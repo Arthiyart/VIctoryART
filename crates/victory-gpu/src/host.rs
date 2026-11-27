@@ -13712,6 +13712,8 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        // From edsuuu/VI-BR-PORT 813b1dc5e
+        crate::rtcalls::frame();
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -13848,6 +13850,8 @@ impl Meter {
             // by another (memory is back): reported with this interval.
             // From Kemerd/VIctory-NVIDIA-RT a353de774
             flush_refusals();
+            // From edsuuu/VI-BR-PORT 813b1dc5e
+            crate::rtcalls::line();
                 tracing::info!(
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
