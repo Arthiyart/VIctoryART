@@ -1733,6 +1733,9 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // whether the host could walk ray-tracing structures itself (tier 1.1: ray queries in
+        // translated programs) (From edsuuu/VI-BR-PORT 9c26dbc44)
+        crate::dxr::log_tier(&device);
         // From voidopcode/vilocity 9b29c08c9: raw twins in list slots moved on AMD's cards.
         crate::descriptor::host::set_amd(crate::indirect::amd(&device));
         // From ProjectLeonida/mandy 1bb188cf5: raw twins off 16 bytes kept
