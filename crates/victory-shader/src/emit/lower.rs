@@ -30,6 +30,11 @@ pub(super) mod intersect;
 /// they compute (after DexNom/VIctory 5f4c3df4).
 #[path = "packed_mask.rs"]
 mod packed_mask;
+/// The host's ray query at a site that stands for a walk the translation
+/// took out (`walk/replace.rs`), a child module so it shares the emitter's
+/// state.
+#[path = "walk/query.rs"]
+mod query;
 
 type Why = &'static str;
 
@@ -6835,9 +6840,13 @@ impl<'a> Lower<'a> {
             // program where its results are needed, and two trace programs
             // came out without their test that way.
             Fields::Image { .. } if name.starts_with("image_bvh") => {
-                return self
-                    .bvh(inst, b, i)
-                    .map_err(|why| unsupported(offset, why));
+                // (a site that stands for a walk taken out: the host's ray query)
+                let walk = super::walk::query_at(inst.machine.offset);
+                return match walk {
+                    Some(q) => self.ray_query(inst, b, i, &q),
+                    None => self.bvh(inst, b, i),
+                }
+                .map_err(|why| unsupported(offset, why));
             }
             Fields::Image { .. } => self.image(inst, b, i),
             Fields::Buffer { .. } => self.buffer(inst, b, i),

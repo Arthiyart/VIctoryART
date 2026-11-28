@@ -139,6 +139,10 @@ fn build() -> [u8; 32] {
             "VICTORY_LOOP_LANES",
             // Interpolation pairs' rewritten first halves (voidopcode/vilocity cc50d058c).
             "VICTORY_PAIR_REWRITE_UNREAD",
+            // Whether the ray-tracing node test always misses.
+            "VICTORY_RT_MISS",
+            // Which walks of the title's structure become host ray queries.
+            "VICTORY_RT_QUERY",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
