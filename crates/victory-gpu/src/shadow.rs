@@ -4135,7 +4135,7 @@ impl Shadow {
                 let most = (n / 260 + 1) as i64;
                 let fused = crate::host::words_under()
                     && under_fused()
-                    && !crate::host::upcheck::on()
+                    && !crate::host::upcheck::noting(self.id, at, n)
                     && at.is_multiple_of(4)
                     && lo.is_multiple_of(4)
                     && n.is_multiple_of(4)
@@ -4164,7 +4164,7 @@ impl Shadow {
                 if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
                     return Err(());
                 }
-                let was = (!runs.is_empty() && crate::host::upcheck::on()).then(|| held.to_vec());
+                let was = (!runs.is_empty() && crate::host::upcheck::noting(self.id, at, n)).then(|| held.to_vec());
                 if !fused {
                     for &(r, m) in &runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
@@ -4539,7 +4539,9 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
+            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo()
+                && !crate::host::upcheck::noting(self.id, from.saturating_sub(self.start as usize), to.saturating_sub(from))
+            {
                 return self.take_landed(from, to);
             }
             return self.copy(from, to);
@@ -4559,7 +4561,7 @@ impl Shadow {
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = crate::host::upcheck::on().then(|| held.to_vec());
+                let was = crate::host::upcheck::noting(self.id, at - start, n).then(|| held.to_vec());
                 let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
@@ -4587,7 +4589,7 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
-        if self.card.is_some() && from < to && crate::host::upcheck::on() {
+        if self.card.is_some() && from < to && crate::host::upcheck::noting(self.id, from - start, to - from) {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
