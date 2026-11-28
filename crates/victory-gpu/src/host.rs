@@ -1387,7 +1387,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    twins: Mutex<ByCopy<TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]); with
     /// [`prelude_pool`] taken from [`PRELUDES`] then and given back when
@@ -1419,6 +1419,10 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// With `srv_cache`: [`HostList::epoch`], but for the first use of a
+    /// texture in read-only states, which leaves what earlier draws brought
+    /// up to date as it was ([`HostList::write_epoch`]).
+    write_epoch: std::sync::atomic::AtomicU64,
     /// A depth plane's pass was recorded in the middle of the title's
     /// commands ([`plane_early`]): the heap, graphics root signature,
     /// pipeline, targets, viewport, scissor and topology the title set are
@@ -1600,10 +1604,12 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
-type States = std::collections::HashMap<
-    usize,
-    (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
->;
+/// By host copy, as every table of a list that is asked at each draw: the
+/// keys are addresses of ours ([`AddressHash`]). (From voidopcode/vilocity
+/// 10b81fc5b, after ProjectLeonida/mandy 46f0ef3, GPL-3.0-or-later: this, a
+/// list's twins, the textures it and the submission bring up to date and the
+/// root view slots were the last per-draw tables on the standard SipHash.)
+type States = ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -2211,10 +2217,17 @@ impl Drop for Counted {
 }
 
 /// A chunk of upload memory for lists' scratch data: the buffer, its
-/// mapping.
+/// mapping, and its address on the card. A buffer has one address for as
+/// long as it lives, so it is asked once, when the chunk is made: a list
+/// asked the buffer each time it took scratch memory (every constant buffer
+/// of a table made afresh, every root constant buffer copied), and took a
+/// reference to the buffer for the asking. (From voidopcode/vilocity
+/// 10b81fc5b, after ProjectLeonida/mandy 956a1fc and maren-halv/VIctory-DXR
+/// e0e549a, GPL-3.0-or-later.)
 struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
+    gpu: u64,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -2310,9 +2323,12 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     Some(Chunk {
         buffer,
         data: data as usize,
+        gpu,
     })
 }
 
@@ -2665,7 +2681,7 @@ struct Deferred {
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -4693,6 +4709,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 plane_recorded: std::sync::atomic::AtomicBool::new(false),
                 left_open: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
@@ -7193,12 +7210,30 @@ impl HostList {
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
     pub(crate) fn changed_something(&self) {
-        self.epoch.store(next_epoch(), Ordering::Relaxed);
+        let epoch = next_epoch();
+        self.epoch.store(epoch, Ordering::Relaxed);
+        self.write_epoch.store(epoch, Ordering::Relaxed);
     }
 
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// What the caches of a list's draws go by ([`HostList::epoch`]): with
+    /// `srv_cache`, a number that the first use of a texture in read-only
+    /// states (shader resource, depth read) does not move on. Such a use
+    /// changes nothing of what an earlier draw brought up to date: a texture
+    /// read for the first time in the list was in none of those draws'
+    /// views. (From RAZDA4A-XEN 491bbc738, GPL-3.0-or-later: in a pass that
+    /// reads a new material's textures at nearly every draw, the epoch moved
+    /// on at nearly every draw and the caches of `draw.rs` that go by it
+    /// were of no use.)
+    pub(crate) fn write_epoch(&self) -> u64 {
+        if !srv_cache() {
+            return self.epoch();
+        }
+        self.write_epoch.load(Ordering::Relaxed)
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -7219,7 +7254,14 @@ impl HostList {
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
-                self.changed_something();
+                // DEPTH_READ, NON_PIXEL_SHADER_RESOURCE, PIXEL_SHADER_RESOURCE.
+                const READ_ONLY: u32 = 0x20 | 0x40 | 0x80;
+                if srv_cache() && wanted != 0 && wanted & !READ_ONLY == 0 {
+                    // (`write_epoch` stays.)
+                    self.epoch.store(next_epoch(), Ordering::Relaxed);
+                } else {
+                    self.changed_something();
+                }
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -7452,6 +7494,10 @@ impl HostList {
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
+        if srv_cache() {
+            // (As RAZDA4A-XEN 491bbc738: what reads it is brought up to date again.)
+            self.changed_something();
+        }
         if !crate::texback::wanted(resource) {
             return;
         }
@@ -7853,6 +7899,13 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+            drop(deferred);
+            if srv_cache() {
+                // A new write among the list's steps: what reads the range
+                // is brought up to date again (RAZDA4A-XEN 491bbc738 did so
+                // at every declaration).
+                self.changed_something();
+            }
         }
     }
 
@@ -7884,31 +7937,39 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        let (buffer, at, data) = self.scratch_at(len)?;
-        // SAFETY: a live buffer.
-        Some((unsafe { buffer.GetGPUVirtualAddress() } + at, data))
+        let (base, at, data, _) = self.scratch_piece(len, false)?;
+        Some((base + at, data))
     }
 
     /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
     /// slot to hold: the slot outlives the list's use of it.
     pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        let (buffer, at, data) = self.scratch_at(len)?;
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
-        Some((buffer, gpu, data))
+        let (base, at, data, buffer) = self.scratch_piece(len, true)?;
+        Some((buffer?, base + at, data))
     }
 
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
     /// pointer.
     fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        let (_, at, data, buffer) = self.scratch_piece(len, true)?;
+        Some((buffer?, at, data))
+    }
+
+    /// A piece of the list's scratch memory: its buffer's address on the
+    /// card ([`Chunk`]: not asked of the buffer each time), the offset in the
+    /// buffer, the CPU pointer and, with `held`, the buffer.
+    fn scratch_piece(&self, len: u64, held: bool) -> Option<(u64, u64, *mut u8, Option<ID3D12Resource>)> {
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
             let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
-            self.deferred().hold_upload(buffer.clone(), len);
-            return Some((buffer, 0, data));
+            // SAFETY: a live buffer.
+            let base = unsafe { buffer.GetGPUVirtualAddress() };
+            let kept = held.then(|| buffer.clone());
+            self.deferred().hold_upload(buffer, len);
+            return Some((base, 0, data, kept));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
@@ -7925,10 +7986,10 @@ impl HostList {
             s.chunks.push((chunk, size));
             s.used = 0;
         }
-        let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
         let at = s.used;
         s.used += len;
-        Some((buffer, at, (data + at as usize) as *mut u8))
+        let chunk = &s.chunks[s.current].0;
+        Some((chunk.gpu, at, (chunk.data + at as usize) as *mut u8, held.then(|| chunk.buffer.clone())))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
@@ -8393,6 +8454,30 @@ impl HostList {
     }
 }
 
+/// Whether draws skip bringing up to date a shader resource view they
+/// already did since the list's [`HostList::write_epoch`] last moved on
+/// (`draw.rs` `SrvReadable`), and whether that epoch stays at a texture's
+/// first use in read-only states. `VICTORY_SRV_CACHE=1`; off by default.
+/// Measured (diagnostics build, `VICTORY_AB` 4-5 s phases, dormitory 205-268
+/// s, runs sp1 + sp2, ~600 frames a side): 40.0 ms a frame on, 40.35 off, and
+/// 40.4 with the three switches of sp1 on as well: within the noise, so left
+/// off; the picture was not looked at frame by frame with it on.
+/// After RAZDA4A-XEN 491bbc738 (GPL-3.0-or-later; its `DirectSrvCache` is the
+/// same cache here, the host slot asked as before).
+pub(crate) fn srv_cache() -> bool {
+    // (Named by `VICTORY_AB`, diagnostics builds: on and off while the
+    // title runs. `write_epoch` moves on with every change while it is off.)
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_SRV_CACHE")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SRV_CACHE").is_some_and(|v| v == "1"))
+}
+
 /// The numbers of [`HostList::epoch`].
 fn next_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -8608,7 +8693,7 @@ struct Batch {
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title

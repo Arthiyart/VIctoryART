@@ -2805,6 +2805,43 @@ fn under_fused() -> bool {
     crate::toggled!("VICTORY_UNDER_FUSED")
 }
 
+/// Whether [`Shadow::take`] compares and copies a page in one pass and marks
+/// what goes up to the card once for all its pages ([`Shadow::take_fused`];
+/// `VICTORY_TAKE_FUSED=1`; off: run by run and page by page, as before).
+fn take_fused() -> bool {
+    // Off by default: no gain measured (diagnostics A/B, sp1 + sp2: 40.4
+    // ms a frame on against 40.35 off in the dormitory, 35.9 both in the cell). Named by
+    // `VICTORY_AB` (diagnostics builds): on and off while the title runs.
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_TAKE_FUSED")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TAKE_FUSED").is_some_and(|v| v == "1"))
+}
+
+/// Whether [`Shadow::take_all`] cuts the runs of a refresh into parts for
+/// several threads from 256 KiB on, 64 KiB a part (`VICTORY_TAKE_PARTS_SMALL=1`;
+/// off: from 1 MiB on, 256 KiB a part, as before). From RAZDA4A-XEN 56c30802d
+/// ("lower parallel thresholds").
+fn take_parts_small() -> bool {
+    // Off by default: no gain measured (diagnostics A/B, sp1 + sp2: 40.4
+    // ms a frame on against 40.35 off in the dormitory, 35.9 both in the cell). Named by
+    // `VICTORY_AB` (diagnostics builds): on and off while the title runs.
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_TAKE_PARTS_SMALL")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TAKE_PARTS_SMALL").is_some_and(|v| v == "1"))
+}
+
 /// [`word_runs`], and every 32-byte block of `held` in which a word differs
 /// takes `title`'s bytes (the words of the tail that differ, one by one):
 /// `held` is `title` afterwards.
@@ -4848,21 +4885,21 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        // (Smaller with `take_parts_small`.)
+        let (long, part): (usize, usize) = if take_parts_small() { (256 << 10, 64 << 10) } else { (1 << 20, 256 << 10) };
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < long || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
-        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
+        let mut parts = Vec::with_capacity(bytes / part + runs.len());
         for (from, to, known) in runs {
             let mut at = from;
             while at < to {
                 // Whole pages to a part.
-                let next = ((at / PAGE) * PAGE + PART).min(to);
+                let next = ((at / PAGE) * PAGE + part).min(to);
                 parts.push((at, next, known));
                 at = next;
             }
@@ -4971,6 +5008,9 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        if take_fused() {
+            return self.take_fused(from, to, whole);
+        }
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -5003,6 +5043,67 @@ impl Shadow {
                 at += n;
             }
         });
+        to - from
+    }
+
+    /// [`Shadow::take`] with `take_fused`: each page compared and copied in
+    /// one pass ([`word_runs_put`], AVX2) instead of [`dword_runs`] and a copy
+    /// of each run, and the runs of all the pages handed to
+    /// [`Shadow::card_changed_runs`] (one lock) and to `SEND` at the end
+    /// instead of page by page. The same bytes end up in the copy and the
+    /// same runs go up. (From RAZDA4A-XEN 56c30802d, GPL-3.0-or-later;
+    /// its lower thresholds of `send.rs`'s direct moves have no counterpart
+    /// here.)
+    fn take_fused(&self, from: usize, to: usize, whole: bool) -> usize {
+        thread_local! {
+            /// A page of title memory, as read.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        let mut card_runs: Vec<(usize, usize)> = Vec::new();
+        let (mut total, mut same, mut sent, mut count) = (0u64, 0u64, 0u64, 0u64);
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let mut at = from;
+            while at < to {
+                let n = (PAGE - at % PAGE).min(to - at);
+                let title = &mut title[..n];
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                // SAFETY: as in `take`: inside the mapping of the copy's CPU
+                // side, which nothing else writes there; the card copies
+                // from it, and the words of a block that do not differ are
+                // stored again with the value they hold.
+                let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                let was = crate::host::upcheck::on().then(|| held.to_vec());
+                let runs = if whole {
+                    held.copy_from_slice(title);
+                    vec![(0, n)]
+                } else {
+                    word_runs_put(at, title, held)
+                };
+                for &(a, len) in &runs {
+                    self.changed(at - start + a, at - start + a + len);
+                    card_runs.push((at - start + a, at - start + a + len));
+                }
+                if let Some(was) = was {
+                    crate::host::upcheck::note_runs(self.id, at - start, &was, held, &runs, false);
+                }
+                total += n as u64;
+                if runs.is_empty() {
+                    same += n as u64;
+                }
+                sent += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                count += runs.len() as u64;
+                at += n;
+            }
+        });
+        // (After the bytes are in, as `card_changed` of each page was.)
+        self.card_changed_runs(card_runs.into_iter());
+        SEND[0].fetch_add(total, Ordering::Relaxed);
+        SEND[1].fetch_add(same, Ordering::Relaxed);
+        SEND[2].fetch_add(sent, Ordering::Relaxed);
+        SEND[3].fetch_add(count, Ordering::Relaxed);
         to - from
     }
 

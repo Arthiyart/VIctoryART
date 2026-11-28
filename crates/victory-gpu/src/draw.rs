@@ -550,6 +550,20 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+/// A shader resource view a list brought up to date ([`readable`]): its
+/// record words, the depth target the draw tested then, the list's
+/// [`HostList::write_epoch`] then, and whether the view showed that target.
+/// While the record and the epoch are the same, [`readable`] of it again
+/// does nothing new. (After RAZDA4A-XEN 491bbc738 `SrvReadableCache`,
+/// GPL-3.0-or-later.)
+#[derive(Clone, Copy, Default)]
+struct SrvReadable {
+    words: [u32; 3],
+    tested: usize,
+    epoch: u64,
+    depth: bool,
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -611,6 +625,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// With `VICTORY_SRV_CACHE=1` ([`crate::host::srv_cache`]): shader
+    /// resource views this list brought up to date ([`readable`]), by record
+    /// words, one place each of 256 ([`SrvReadable`]).
+    srv_readable: Option<Box<[SrvReadable; 256]>>,
     /// The dynamic slots the list holds: title heap, its host heap's
     /// identity ([`crate::descriptor::host::HostHeap::id`]), first, count;
     /// given back when the list has run, is reset or released.
@@ -619,9 +637,9 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -1947,7 +1965,7 @@ impl State {
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
-                for &(slot, param) in views {
+                for (at, &(slot, param)) in views.iter().enumerate() {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -1990,12 +2008,10 @@ impl State {
                         }
                         continue;
                     };
-                    // The shader adds the bytes a raw view begins early by.
-                    let biased = srv
-                        && t.host.user_data.iter().any(|u| {
-                            u.slot == slot
-                                && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
-                        });
+                    // The shader adds the bytes a raw view begins early by
+                    // (known with the pipeline, not asked of its user data at
+                    // every draw: vilocity 10b81fc5b, after mandy cce1184).
+                    let biased = srv && stage.root_srv_biased(at);
                     if tabled {
                         if !self.root_srv_table(list, Some(address), param, compute, biased) {
                             return false;
@@ -4287,7 +4303,7 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -4299,7 +4315,13 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            if u.kind == ResourceType::Srv && crate::host::srv_cache() {
+                // SAFETY: a descriptor slot in title memory.
+                let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                self.readable_srv(list, words, &view);
+            } else {
+                readable(list, u.kind, &view);
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -4307,6 +4329,30 @@ impl State {
                 host.slot_tabled(index);
             }
         }
+    }
+
+    /// [`readable`] of shader resource view `view`, recorded as `words`,
+    /// unless this list did it since its [`HostList::write_epoch`] last
+    /// moved on, for the same depth target tested ([`SrvReadable`]).
+    fn readable_srv(&mut self, list: &HostList, words: [u32; 3], view: &View) {
+        let (tested, read) = TESTED_DEPTH.get();
+        let epoch = list.write_epoch();
+        let at = ((words[1] ^ words[2].rotate_left(7)) as usize) & 255;
+        let cache = self.srv_readable.get_or_insert_with(|| Box::new([SrvReadable::default(); 256]));
+        let e = cache[at];
+        if e.words == words && e.tested == tested && e.epoch == epoch {
+            if e.depth {
+                TESTED_DEPTH.set((tested, true));
+            }
+            return;
+        }
+        TESTED_DEPTH.set((tested, false));
+        readable(list, ResourceType::Srv, view);
+        let depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((tested, read || depth));
+        // (The epoch as it is now: what this changed itself it need not do
+        // again.)
+        cache[at] = SrvReadable { words, tested, epoch: list.write_epoch(), depth };
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -4409,7 +4455,7 @@ impl State {
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
-                    && known.epoch == list.epoch()
+                    && known.epoch == list.write_epoch()
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
@@ -4420,10 +4466,17 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                let cached = crate::host::srv_cache();
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                        if cached && u.kind == ResourceType::Srv {
+                            // SAFETY: a descriptor slot in title memory.
+                            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                            self.readable_srv(list, words, &view);
+                        } else {
+                            readable(list, u.kind, &view);
+                        }
                     }
                 }
                 for k in selected {
@@ -4434,7 +4487,13 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        readable(list, kind, &view);
+                        if cached && kind == ResourceType::Srv {
+                            // SAFETY: a descriptor slot in title memory.
+                            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                            self.readable_srv(list, words, &view);
+                        } else {
+                            readable(list, kind, &view);
+                        }
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -4442,7 +4501,7 @@ impl State {
                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
-                    let epoch = list.epoch();
+                    let epoch = list.write_epoch();
                     if known.epoch != epoch {
                         known.epoch = epoch;
                         known.ready.clear();
@@ -4497,7 +4556,7 @@ impl State {
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                        if kind == ResourceType::Srv && listed.ready.0 == list.write_epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
@@ -4507,7 +4566,7 @@ impl State {
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv {
-                                listed.ready = (list.epoch(), tested.0, depth);
+                                listed.ready = (list.write_epoch(), tested.0, depth);
                             }
                         }
                     }
