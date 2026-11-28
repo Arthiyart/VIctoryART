@@ -282,6 +282,18 @@ static BAKE_NAMED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// an upload at the bake mends. The slots are found as edsuuu b3d49db3
 /// finds them ([`State::bake_sources`]); `crate::texture`
 /// `bake_source_buffer` is the staging side.
+///
+/// With the pool at 512 MiB (`VICTORY_STAGING_CARD`), run bk3 of 28 Nov:
+/// 621 sources found waiting in 240 passes, 30 uploaded there, 87 on the
+/// card already, 503 mapped in part with nothing new, no buffer past the
+/// pool; one frame of the cell's first shot with the inmate's face black
+/// (76 s, gone the next second), none in bk0-bk2 without it; 24.8 fps in the
+/// dormitory against 26.85 (one run). Still off. edsuuu's later attempt
+/// (`VICTORY_BAKE_ADMIT`, 99e9ec976 to 3d3231d1f) and `VICTORY_BAKE_ROOM`
+/// (e0b816a96) give a bake's sources the room the queue's line refuses: no
+/// bake pass here was ever refused for room (`refused_for_room=0` in every
+/// line of bk0-bk3, cf1, cf2, xd0, xd1, mem0-mem6, tn1, tn2), so neither is
+/// ported.
 fn bake_sources_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SOURCES").is_some_and(|v| v == "1"))
