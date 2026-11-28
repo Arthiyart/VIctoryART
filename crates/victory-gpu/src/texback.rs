@@ -444,6 +444,7 @@ fn write<'a>(
         }
     }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    crate::host::upcheck::wrote("a texture read-back", 0, 0, at, &tiled[..size.min(tiled.len())], None);
     spent(stat::TB_WORK, working);
     count(stat::TB_WRITTEN, 1);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;

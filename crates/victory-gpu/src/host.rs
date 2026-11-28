@@ -4132,6 +4132,11 @@ fn late_line(frames: f64) {
                 t[3] / 1000.0,
             );
         }
+        if crate::shadow::card_writes_held() {
+            let n = send::HELD_WORDS.swap(0, Ordering::Relaxed) as f64 / frames;
+            let kept = crate::shadow::HELD_KEPT.swap(0, Ordering::Relaxed) as f64 / frames;
+            tracing::info!("words put in under flights' writes, sent up where the card holds what the CPU's side does (VICTORY_CARD_WRITES_HELD), per frame: {n:.0}; left out of landings fetched before their store, as the card's before it: {kept:.0}");
+        }
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if t[0] > 0.0 {
             tracing::info!(
@@ -4154,6 +4159,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    cross::log(frames);
     crate::port::log(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
@@ -4175,6 +4181,10 @@ fn late_line(frames: f64) {
              {runs:.0} changed runs, {:.2} MB",
             bytes / (1 << 20) as f64
         );
+        if crate::shadow::alias_landings() {
+            let left = crate::shadow::ALIAS_LEFT.swap(0, Ordering::Relaxed) as f64 / frames;
+            tracing::info!("pages a landing wrote through another address of their memory, left alone under flights' writes per frame (VICTORY_ALIAS_LANDINGS): {left:.1}");
+        }
         let u = crate::shadow::under_stats().map(|n| n as f64 / frames);
         let ms = |i: usize| u[i] / 1e6;
         tracing::info!(
@@ -4196,6 +4206,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod cross;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -4385,6 +4396,10 @@ fn read_backs(list: &HostList) {
                 let from = data.cast::<u8>().cast_const();
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
+                    if upcheck::on() {
+                        let put = std::slice::from_raw_parts(from.add(line * row.next_multiple_of(256)), *row);
+                        upcheck::wrote("a buffer read-back", 0, 0, *at + line * pitch, put, None);
+                    }
                 }
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
@@ -4772,7 +4787,7 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool, crossed: Vec<cross::Cross>) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -4795,8 +4810,11 @@ impl Host {
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        if crate::shadow::card_writes_held() && send::own() {
+            crate::shadow::held_back_join(&mut dirty);
+        }
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty() && crossed.is_empty() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4821,9 +4839,9 @@ impl Host {
         let mut up = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let own = if send::own() { send::take(self, &dirty, sent_as) } else { None };
         taking.end();
-        if !dirty.is_empty() {
+        if !dirty.is_empty() || !crossed.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -4920,6 +4938,9 @@ impl Host {
                             }
                         }
                     }
+                    // Behind the sends: what flights write through other
+                    // copies, into the copies this submission reads it through.
+                    cross::record(self, list, &crossed);
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
@@ -4975,7 +4996,11 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: dirty
+                .into_iter()
+                .map(|(shadow, _)| shadow)
+                .chain(crossed.into_iter().flat_map(|c| [c.reader, c.writer]))
+                .collect(),
             lists: used,
             sent_as,
             looks,
@@ -6303,7 +6328,8 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let card = self.card_before(&declared, &picked, flown);
+        let crossed = if behind && cross::on() { cross::find(runs) } else { Vec::new() };
+        let card = self.card_before(&declared, &picked, flown, crossed);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -8158,6 +8184,12 @@ impl HostList {
                         crate::port_journal::prep_wrote();
                     }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    if upcheck::on() {
+                        let mut put = vec![0u8; len];
+                        if read_into(dst as *const u8, &mut put) {
+                            upcheck::wrote("a title copy on the CPU", src as u64, 0, dst, &put, None);
+                        }
+                    }
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although

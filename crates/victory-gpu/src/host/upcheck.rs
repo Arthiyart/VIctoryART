@@ -96,6 +96,13 @@ pub(crate) struct Taken {
     at: usize,
     was: Vec<u8>,
     new: Vec<u8>,
+    /// Whether the piece goes up whole ([`note`]); else only runs of dwords
+    /// the title changed do ([`note_runs`]).
+    sent: bool,
+    /// What took it ([`note`], [`note_runs`]).
+    how: &'static str,
+    /// For a look at runs alone: the title's bytes that went up in them.
+    title: Option<Vec<u8>>,
 }
 
 /// Refreshes since the last send, per copy (by its number).
@@ -107,6 +114,58 @@ const MOST: usize = 128 << 20;
 /// Offsets `[at, at + was.len())` of `copy`'s CPU side held `was` and hold
 /// `new` from here on. (Whole words: a word only partly in it is left out.)
 pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8]) {
+    note_as(copy, at, was, new, true, "whole", None);
+}
+
+/// As [`note`], for a piece of which only `runs` (offsets in it) go up: a
+/// refresh that compares a page and sends the dwords that changed, the
+/// title's bytes put in under a flight's writes (`under`). Each run is of
+/// dwords the title changed, which the look never counts (it counts words
+/// the title did not change): such a piece is looked at only for the words
+/// beside the runs, which do not go up, and counted on a line of its own
+/// ("not sent"). Until 28 Nov such pieces were noted as sent whole: under a
+/// flight's writes, which have not landed, the card holds what its shaders
+/// wrote and the CPU's side does not yet, and every such word was counted
+/// as an older value sent up although none went (runs vl0, vl1).
+pub(crate) fn note_runs(copy: u64, at: usize, was: &[u8], new: &[u8], runs: &[(usize, usize)], under: bool) {
+    if let [(0, n)] = runs
+        && *n >= was.len()
+    {
+        return note(copy, at, was, new);
+    }
+    note_as(copy, at, was, new, false, if under { "beside runs under writes" } else { "beside runs of a refresh" }, None);
+    // The runs themselves go up over whatever the card holds there: where
+    // that is not what the CPU's side held before (a shader wrote the word
+    // and it has not come back), the title's value goes over the shader's.
+    // Looked at as a piece of its own whose words outside the runs are
+    // left out (another value than `was`), and whose words in them are
+    // counted where the card's is not `was`.
+    let n = was.len().min(new.len());
+    let mut over = vec![0u8; n];
+    for (o, w) in over.iter_mut().zip(was) {
+        *o = !*w;
+    }
+    let mut any = false;
+    for &(r, m) in runs {
+        let (r, e) = (r.min(n), (r + m).min(n));
+        over[r..e].copy_from_slice(&was[r..e]);
+        any |= r < e;
+    }
+    if any {
+        // With `crate::shadow::card_writes_held` the words of runs under
+        // writes go up only where the card holds `was`: those counted here
+        // are the ones held back, not sent.
+        let held = under && crate::shadow::card_writes_held();
+        let how = match (under, held) {
+            (true, true) => "runs under writes, held back from over the card's",
+            (true, false) => "runs under writes, over the card's",
+            _ => "runs of a refresh, over the card's",
+        };
+        note_as(copy, at, &was[..n], &over, !held, how, Some(&new[..n]));
+    }
+}
+
+fn note_as(copy: u64, at: usize, was: &[u8], new: &[u8], sent: bool, how: &'static str, title: Option<&[u8]>) {
     let skip = at.wrapping_neg() & 3;
     let n = was.len().min(new.len()).saturating_sub(skip) & !3;
     if n == 0 {
@@ -114,6 +173,7 @@ pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8]) {
     }
     let at = at + skip;
     let (mut was, new) = (was[skip..skip + n].to_vec(), new[skip..skip + n].to_vec());
+    let title = title.map(|t| t[skip..skip + n].to_vec());
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.entry(copy).or_default();
     // What was noted before in this submission has not gone up yet: the card
@@ -123,18 +183,23 @@ pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8]) {
         let (a, b) = (at.max(t.at), (at + n).min(t.at + t.was.len()));
         if a < b {
             was[a - at..b - at].copy_from_slice(&t.was[a - t.at..b - t.at]);
-            t.new[a - t.at..b - t.at].copy_from_slice(&new[a - at..b - at]);
+            // (Not into or out of a look at runs alone, whose `new` is
+            // made up: [`note_runs`].)
+            if !how.ends_with(" the card's") && !t.how.ends_with(" the card's") {
+                t.new[a - t.at..b - t.at].copy_from_slice(&new[a - at..b - at]);
+            }
         }
     }
-    noted.push(Taken { at, was, new });
+    noted.push(Taken { at, was, new, sent, how, title });
 }
 
 /// A submission's look at what it sends up, until it has run.
 pub(super) struct Looks {
     found: (ID3D12Resource, usize),
     _bytes: ID3D12Resource,
-    /// Per answer: the copy, and the bytes looked at.
-    of: Vec<(std::sync::Arc<Shadow>, usize)>,
+    /// Per answer: the copy, the bytes looked at, whether they went up, and
+    /// what took them.
+    of: Vec<(std::sync::Arc<Shadow>, usize, bool, &'static str, Option<(usize, Vec<u8>)>)>,
 }
 
 /// Per copy, since the last line: sends looked at, their bytes, words an
@@ -148,7 +213,8 @@ struct Stale {
     some: Vec<String>,
 }
 
-static STALE: Mutex<BTreeMap<(u64, u64), Stale>> = Mutex::new(BTreeMap::new());
+/// By the copy's span, and whether the pieces went up whole.
+static STALE: Mutex<BTreeMap<(u64, u64, bool), Stale>> = Mutex::new(BTreeMap::new());
 
 /// Records the looks at what `dirty` sends up into `list`, ahead of the
 /// sends.
@@ -206,14 +272,14 @@ pub(super) fn record(
     Some(Looks {
         found: (found, answers as usize),
         _bytes: bytes,
-        of: all.into_iter().map(|(s, t)| (s, t.was.len())).collect(),
+        of: all.into_iter().map(|(s, t)| (s, t.was.len(), t.sent, t.how, t.title.map(|b| (t.at, b)))).collect(),
     })
 }
 
 impl Looks {
     /// Whether `shadow` was looked at: it is left in `COPY_DEST`.
     pub(super) fn hold(&self, shadow: &Shadow) -> bool {
-        self.of.iter().any(|(s, _)| s.id() == shadow.id())
+        self.of.iter().any(|(s, ..)| s.id() == shadow.id())
     }
 
     /// The submission has run: what it found is counted.
@@ -221,16 +287,29 @@ impl Looks {
         // SAFETY: the mapping holds an answer for each; the card has run.
         let answers = unsafe { std::slice::from_raw_parts(self.found.1 as *const [u32; 4], self.of.len()) };
         let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
-        for ((shadow, bytes), &[words, at, card, cpu]) in self.of.iter().zip(answers) {
+        for ((shadow, bytes, sent, how, title), &[words, at, card, cpu]) in self.of.iter().zip(answers) {
             let (start, len) = shadow.span();
-            let e = stale.entry((start, len)).or_default();
+            let e = stale.entry((start, len, *sent)).or_default();
             e.looked += 1;
             e.bytes += *bytes as u64;
             if words > 0 {
                 e.sends += 1;
                 e.words += u64::from(words);
+                // The title's word that went up there, and who put it into
+                // title memory ([`wrote`]).
+                let whence = title
+                    .as_ref()
+                    .and_then(|(from, b)| {
+                        let k = (at as usize).checked_sub(*from)?;
+                        let w = u32::from_le_bytes(b.get(k..k + 4)?.try_into().ok()?);
+                        Some(format!("; title {w:#x}, {}", source_of(shadow.span().0 as usize + at as usize, w)))
+                    })
+                    .unwrap_or_default();
                 if e.some.len() < 4 {
-                    e.some.push(format!("{words} words from +{at:#x} (card {card:#x}, sent {cpu:#x}; {})", known(shadow.id(), at as usize)));
+                    e.some.push(format!(
+                        "{words} words from +{at:#x} (card {card:#x}, CPU side had {cpu:#x}{whence}; {how}; {})",
+                        known(shadow.id(), at as usize)
+                    ));
                 }
             }
         }
@@ -239,7 +318,7 @@ impl Looks {
 }
 
 /// Once a second: what was found since.
-fn line(stale: &mut BTreeMap<(u64, u64), Stale>) {
+fn line(stale: &mut BTreeMap<(u64, u64, bool), Stale>) {
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let said = SAID.load(Ordering::Relaxed);
@@ -247,25 +326,37 @@ fn line(stale: &mut BTreeMap<(u64, u64), Stale>) {
         return;
     }
     let all = std::mem::take(stale);
-    let sum = |f: fn(&Stale) -> u64| all.values().map(f).sum::<u64>();
+    let sum = |sent: bool, f: fn(&Stale) -> u64| all.iter().filter(|(k, _)| k.2 == sent).map(|(_, s)| f(s)).sum::<u64>();
     tracing::info!(
         frame = crate::frame::current(),
-        "up-copy check: {} pieces ({} KB) sent up again in {} buffers; {} of them put an older value over {} words the card had written",
-        sum(|s| s.looked),
-        sum(|s| s.bytes) >> 10,
-        all.len(),
-        sum(|s| s.sends),
-        sum(|s| s.words),
+        "up-copy check: {} pieces ({} KB) sent up again in {} buffers; {} of them put an older value over {} words the card had written; beside runs sent, not sent: {} pieces ({} KB), {} words the card's",
+        sum(true, |s| s.looked),
+        sum(true, |s| s.bytes) >> 10,
+        all.keys().filter(|k| k.2).count(),
+        sum(true, |s| s.sends),
+        sum(true, |s| s.words),
+        sum(false, |s| s.looked),
+        sum(false, |s| s.bytes) >> 10,
+        sum(false, |s| s.words),
     );
     let mut worst: Vec<_> = all.into_iter().filter(|(_, s)| s.words > 0).collect();
     worst.sort_by_key(|(_, s)| std::cmp::Reverse(s.words));
-    for ((start, len), s) in worst.into_iter().take(12) {
-        tracing::warn!(
-            "up-copy check: older values sent up to {start:#x}+{len:#x}: {} words in {} pieces: {}",
-            s.words,
-            s.sends,
-            s.some.join(", ")
-        );
+    for ((start, len, sent), s) in worst.into_iter().take(12) {
+        if sent {
+            tracing::warn!(
+                "up-copy check: older values sent up to {start:#x}+{len:#x}: {} words in {} pieces: {}",
+                s.words,
+                s.sends,
+                s.some.join(", ")
+            );
+        } else {
+            tracing::info!(
+                "up-copy check: not sent, the card's differs from the CPU side's beside runs sent up to {start:#x}+{len:#x}: {} words in {} pieces: {}",
+                s.words,
+                s.sends,
+                s.some.join(", ")
+            );
+        }
     }
 }
 
@@ -312,16 +403,17 @@ fn known(copy: u64, at: usize) -> String {
 }
 
 /// Reads of title memory through one copy while a flight in the air may
-/// write it through another: (reader, writer) by their spans: how often, and
-/// the last range they share.
-type Crossed = BTreeMap<((u64, u64), (u64, u64)), (u64, usize, usize)>;
-static CROSSED: Mutex<(u64, Crossed)> = Mutex::new((0, BTreeMap::new()));
+/// write it through another: (reader, writer) by their spans: how often, the
+/// last range they share, and what the two are (once).
+type Crossed = BTreeMap<((u64, u64), (u64, u64)), (u64, usize, usize, String)>;
+static CROSSED: Mutex<(u64, Crossed, u64)> = Mutex::new((0, BTreeMap::new(), 0));
 
 /// Flights are in the air and `runs` are about to be prepared: which
 /// refreshes of theirs read title memory that a flight may be writing through
 /// another copy of it. Such a refresh takes what was there before the flight
 /// (nothing waits for it), and no later one knows that it was too early but
-/// for the landing's own write.
+/// for the landing's own write. Those `crate::host::cross` takes from the
+/// writer on the card (`VICTORY_CROSS_CARD=1`) are counted apart.
 pub(super) fn reads(runs: &[&HostList]) {
     let mut writes: Vec<(std::sync::Arc<Shadow>, usize, usize)> = Vec::new();
     let mut all = Vec::new();
@@ -348,8 +440,21 @@ pub(super) fn reads(runs: &[&HostList]) {
             }
             for (writer, a, b) in &writes {
                 if *a < to && from < *b && !std::sync::Arc::ptr_eq(writer, shadow) {
+                    let (lo, hi) = ((*a).max(from), (*b).min(to));
+                    if super::cross::on() && super::cross::why_not(shadow, writer, lo, hi) == 0 {
+                        crossed.2 += 1;
+                        continue;
+                    }
                     let e = crossed.1.entry((shadow.span(), writer.span())).or_default();
-                    *e = (e.0 + 1, (*a).max(from), (*b).min(to));
+                    if e.3.is_empty() {
+                        e.3 = format!(
+                            "reader: {}; writer: {}; left by the cross switch as {}",
+                            what_copy(shadow, lo, hi, false),
+                            what_copy(writer, lo, hi, true),
+                            super::cross::why_not(shadow, writer, lo, hi)
+                        );
+                    }
+                    *e = (e.0 + 1, lo, hi, std::mem::take(&mut e.3));
                 }
             }
         }
@@ -359,13 +464,85 @@ pub(super) fn reads(runs: &[&HostList]) {
         return;
     }
     crossed.0 = now;
+    if super::cross::on() {
+        tracing::info!("up-copy check: {} refreshes over flights' writes through another copy taken from it on the card (VICTORY_CROSS_CARD)", crossed.2);
+        crossed.2 = 0;
+    }
     let mut all: Vec<_> = std::mem::take(&mut crossed.1).into_iter().collect();
     all.sort_by_key(|(_, e)| std::cmp::Reverse(e.0));
-    for (((r, rn), (w, wn)), (n, a, b)) in all.into_iter().take(12) {
+    for (((r, rn), (w, wn)), (n, a, b, what)) in all.into_iter().take(12) {
         tracing::warn!(
-            "up-copy check: {n} refreshes of {r:#x}+{rn:#x} read title memory that flights in the air may write through              {w:#x}+{wn:#x} (the last at {a:#x}..{b:#x})"
+            "up-copy check: {n} refreshes of {r:#x}+{rn:#x} read title memory that flights in the air may write through              {w:#x}+{wn:#x} (the last at {a:#x}..{b:#x}); {what}"
         );
     }
+}
+
+/// A copy in short, and who asked for `[from, to)` of it (read or written).
+fn what_copy(shadow: &Shadow, from: usize, to: usize, write: bool) -> String {
+    format!(
+        "{}{}{}{}{}; asked by {}",
+        if shadow.is_window() { "a window" } else { "a buffer's copy" },
+        if shadow.carded() { ", on the card" } else { ", in the PC's memory" },
+        if shadow.in_place() { ", in place" } else { "" },
+        if shadow.written() { ", written by shaders" } else { "" },
+        if shadow.writes_pending_in(from, to) { ", its own flights write there" } else { "" },
+        askers(shadow.id(), from, to, write)
+    )
+}
+
+thread_local! {
+    /// What asks for copies on this thread now: how, and the pipeline.
+    static ASKER: std::cell::RefCell<(&'static str, std::sync::Arc<str>)> = std::cell::RefCell::new(("", std::sync::Arc::from("")));
+}
+
+/// A draw or dispatch with the pipeline named `name` binds its views.
+pub(crate) fn user(name: &str) {
+    ASKER.with_borrow_mut(|a| {
+        if &*a.1 != name {
+            a.1 = std::sync::Arc::from(name);
+        }
+        a.0 = "views";
+    });
+}
+
+/// What it asks for next: "vertex", "index", "indirect".
+pub(crate) fn kind(kind: &'static str) {
+    ASKER.with_borrow_mut(|a| a.0 = kind);
+}
+
+/// Per copy (by number): ranges asked for, written or read, how, by which
+/// pipeline (the last 24 kinds).
+type Asks = HashMap<u64, Vec<(usize, usize, bool, &'static str, std::sync::Arc<str>)>>;
+static ASKS: Mutex<Option<Asks>> = Mutex::new(None);
+
+/// `[from, from + len)` of the copy `copy` is refreshed or declared written.
+pub(crate) fn asked(copy: u64, from: usize, len: usize, write: bool) {
+    let (kind, name) = ASKER.with_borrow(|a| (a.0, a.1.clone()));
+    let mut asks = ASKS.lock().unwrap_or_else(|e| e.into_inner());
+    let v = asks.get_or_insert_with(HashMap::new).entry(copy).or_default();
+    if let Some(e) = v.iter_mut().find(|e| e.2 == write && e.3 == kind && e.4 == name) {
+        (e.0, e.1) = (e.0.min(from), e.1.max(from + len));
+        return;
+    }
+    if v.len() >= 24 {
+        v.remove(0);
+    }
+    v.push((from, from + len, write, kind, name));
+}
+
+fn askers(copy: u64, from: usize, to: usize, write: bool) -> String {
+    let asks = ASKS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(v) = asks.as_ref().and_then(|a| a.get(&copy)) else {
+        return "nobody known".into();
+    };
+    let found: Vec<String> = v
+        .iter()
+        .filter(|e| e.2 == write && e.0 < to && from < e.1)
+        .rev()
+        .take(4)
+        .map(|e| format!("{} {:#x}..{:#x} {}", e.3, e.0, e.1, e.4))
+        .collect();
+    if found.is_empty() { "nobody known over it".into() } else { found.join(" | ") }
 }
 
 /// The title's buffer copies that are out of their place in a submission:
@@ -658,6 +835,236 @@ fn look(host: &Host) -> Option<u64> {
     Some(words)
 }
 
+/// Who put a word into title memory, of our code ([`wrote`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Source {
+    kind: &'static str,
+    /// The host copy it came through (its number; 0: none), or a source
+    /// address.
+    copy: u64,
+    /// The send the fetch came after (landings), else 0.
+    number: u64,
+    frame: u64,
+    /// Through another address of the same pages (`crate::inplace::pages_of`).
+    alias: bool,
+}
+
+/// Per 4 KiB page of title memory in [`source_range`]: the last word our code
+/// put at each dword, and its [`Source`] (an index into the first, plus one;
+/// 0: none).
+type Pages = HashMap<usize, (Box<[u32; 1024]>, Box<[u32; 1024]>)>;
+static WROTE: Mutex<(Vec<Source>, Option<Pages>)> = Mutex::new((Vec::new(), None));
+
+/// The title memory whose writers of ours are noted
+/// (`VICTORY_UPCOPY_SOURCE=<address>+<bytes>`, hex; with the check only):
+/// by default the copy of 25 MB the older words went up to (runs vl0, up2).
+fn source_range() -> (usize, usize) {
+    static R: OnceLock<(usize, usize)> = OnceLock::new();
+    *R.get_or_init(|| {
+        let hex = |v: &str| usize::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok();
+        std::env::var("VICTORY_UPCOPY_SOURCE")
+            .ok()
+            .and_then(|v| {
+                let (a, n) = v.split_once('+')?;
+                let a = hex(a)?;
+                Some((a, a + hex(n)?))
+            })
+            .unwrap_or((0xac93_60000, 0xac93_60000 + 0x190_0000))
+    })
+}
+
+/// Our code put `bytes` into title memory at `at` (`kind`, through copy
+/// `copy`, after send `number`): noted for each whole dword in
+/// [`source_range`], where it differs from `before` if that is given (a
+/// landing writes only the bytes the card changed).
+pub(crate) fn wrote(kind: &'static str, copy: u64, number: u64, at: usize, bytes: &[u8], before: Option<&[u8]>) {
+    if !on() || bytes.is_empty() {
+        return;
+    }
+    let source = Source { kind, copy, number, frame: crate::frame::current(), alias: false };
+    wrote_at(source, at, bytes, before);
+    // The same pages shown at other addresses: written there too.
+    const K64: usize = 64 << 10;
+    let end = at + bytes.len();
+    for page in (at & !(K64 - 1)..end).step_by(K64) {
+        let (a, b) = (at.max(page), end.min(page + K64));
+        for other in crate::inplace::pages_of(page).into_iter().filter(|&o| o != page) {
+            let alias = Source { alias: true, ..source };
+            wrote_at(alias, other + (a - page), &bytes[a - at..b - at], before.map(|x| &x[a - at..b - at]));
+        }
+    }
+}
+
+fn wrote_at(source: Source, at: usize, bytes: &[u8], before: Option<&[u8]>) {
+    let (lo, hi) = source_range();
+    let (from, to) = (at.max(lo).next_multiple_of(4), (at + bytes.len()).min(hi) & !3);
+    if from >= to {
+        return;
+    }
+    let mut all = WROTE.lock().unwrap_or_else(|e| e.into_inner());
+    let (tags, pages) = &mut *all;
+    if tags.last() != Some(&source) {
+        tags.push(source);
+    }
+    let tag = tags.len() as u32;
+    let pages = pages.get_or_insert_with(HashMap::new);
+    for a in (from..to).step_by(4) {
+        let k = a - at;
+        let word = |b: &[u8]| u32::from_le_bytes([b[k], b[k + 1], b[k + 2], b[k + 3]]);
+        let w = word(bytes);
+        if before.is_some_and(|b| word(b) == w) {
+            continue;
+        }
+        let page = pages.entry(a / 4096).or_insert_with(|| (Box::new([0; 1024]), Box::new([0; 1024])));
+        page.0[a % 4096 / 4] = w;
+        page.1[a % 4096 / 4] = tag;
+    }
+}
+
+/// Who of our code put `value` at title address `at` last, as a few words.
+fn source_of(at: usize, value: u32) -> String {
+    let all = WROTE.lock().unwrap_or_else(|e| e.into_inner());
+    let (tags, pages) = &*all;
+    let (lo, hi) = source_range();
+    if at < lo || at >= hi {
+        return "outside the range whose writers are noted".into();
+    }
+    let Some((w, t)) = pages.as_ref().and_then(|p| p.get(&(at / 4096))).map(|p| (p.0[at % 4096 / 4], p.1[at % 4096 / 4])) else {
+        return "not put there by our code".into();
+    };
+    if t == 0 {
+        return "not put there by our code".into();
+    }
+    let s = tags[t as usize - 1];
+    let what = format!(
+        "{}{} (copy {:#x}, after send {}) {} frames ago",
+        s.kind,
+        if s.alias { " at another address of the pages" } else { "" },
+        s.copy,
+        s.number,
+        crate::frame::current().saturating_sub(s.frame)
+    );
+    if w == value { format!("put there by {what}") } else { format!("not that value; our last there {w:#x}, by {what}") }
+}
+
+/// Per kind of writer: words in runs that went up under a flight's writes.
+static SOURCES: Mutex<(u64, BTreeMap<String, u64>)> = Mutex::new((0, BTreeMap::new()));
+
+/// A refresh under a flight's writes sends `runs` of `title` (title memory
+/// from `lo` on, of copy `copy`) up: who put those words there is counted,
+/// and said every few seconds.
+pub(crate) fn sources(copy: u64, lo: usize, title: &[u8], runs: &[(usize, usize)]) {
+    let (rlo, rhi) = source_range();
+    if lo + title.len() <= rlo || lo >= rhi {
+        return;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        const K64: usize = 64 << 10;
+        let shown: Vec<(usize, Vec<usize>)> =
+            (rlo..rhi).step_by(K64).map(|p| (p, crate::inplace::pages_of(p))).filter(|(_, o)| o.len() > 1).collect();
+        tracing::warn!(
+            "up-copy check: of {rlo:#x}..{rhi:#x}, {} of {} 64 KiB pages are shown at other addresses too (first: {:x?})",
+            shown.len(),
+            (rhi - rlo) / K64,
+            shown.first()
+        );
+    });
+    let mut counted: BTreeMap<String, u64> = BTreeMap::new();
+    {
+        let all = WROTE.lock().unwrap_or_else(|e| e.into_inner());
+        let (tags, pages) = &*all;
+        let now = crate::frame::current();
+        for &(r, m) in runs {
+            let from = (lo + r).next_multiple_of(4).max(rlo);
+            let to = (lo + r + m).min(rhi) & !3;
+            for a in (from..to).step_by(4) {
+                let k = a - lo;
+                let v = u32::from_le_bytes([title[k], title[k + 1], title[k + 2], title[k + 3]]);
+                let rec = pages.as_ref().and_then(|p| p.get(&(a / 4096))).map(|p| (p.0[a % 4096 / 4], p.1[a % 4096 / 4]));
+                let key = match rec {
+                    Some((w, t)) if t != 0 => {
+                        let s = tags[t as usize - 1];
+                        let whose = match (s.copy == copy, s.alias) {
+                            (true, false) => "this copy",
+                            (false, false) => "another copy",
+                            (_, true) => "another address of the pages",
+                        };
+                        let age = now.saturating_sub(s.frame).min(3);
+                        if w == v {
+                            format!("{} through {whose}, {age}{} frames ago", s.kind, if age == 3 { "+" } else { "" })
+                        } else {
+                            format!("the title's or unnoted, over {} through {whose}", s.kind)
+                        }
+                    }
+                    _ => format!("the title's or unnoted{}", if v == 0 { ", zero" } else { "" }),
+                };
+                *counted.entry(key).or_default() += 1;
+            }
+        }
+    }
+    let mut all = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    for (k, n) in counted {
+        *all.1.entry(k).or_default() += n;
+    }
+    let now = now_ms();
+    if now < all.0 + 2000 {
+        return;
+    }
+    all.0 = now;
+    let said: Vec<String> = std::mem::take(&mut all.1).into_iter().map(|(k, n)| format!("{n} {k}")).collect();
+    if !said.is_empty() {
+        tracing::warn!("up-copy check, sources of title words sent under flights' writes to {rlo:#x}..{rhi:#x}: {}", said.join("; "));
+    }
+}
+
+/// Per 64 KiB page of [`source_range`] (by number): the submission whose
+/// preparing last looked at it under flights' writes, and whether it was found
+/// written then.
+static LOOKS: Mutex<(u64, Option<HashMap<usize, (u64, bool)>>, BTreeMap<String, u64>)> = Mutex::new((0, None, BTreeMap::new()));
+
+/// A look under flights' writes at `[a, e)` of a copy in the card's memory, by
+/// the preparing of submission `prep`: `stale` the pages found written, `sent`
+/// those of them that had words to go up (page, words). The flights that hold
+/// the range: the most that hold one of its declared ranges, and the last
+/// submission that declared one. Where the words sent were found against when
+/// the page was looked at before is counted, and said every few seconds.
+pub(crate) fn looked(a: usize, e: usize, stale: &[usize], prep: u64, latest: u64, holding: u32, sent: &[(usize, usize)]) {
+    const K64: usize = 64 << 10;
+    let (rlo, rhi) = source_range();
+    let (a, e) = (a.max(rlo), e.min(rhi));
+    if a >= e {
+        return;
+    }
+    let mut all = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    let (said, looks, tally) = &mut *all;
+    let looks = looks.get_or_insert_with(HashMap::new);
+    for page in a / K64..e.div_ceil(K64) {
+        let found = stale.contains(&page);
+        let words = sent.iter().find(|s| s.0 == page).map_or(0, |s| s.1);
+        if words > 0 {
+            let key = match looks.get(&page) {
+                None => "never looked at before".to_string(),
+                Some(&(p, st)) => format!(
+                    "looked at {} submission(s) before ({}), {} the last that declared it was prepared; {} flight(s) hold it",
+                    prep.saturating_sub(p).min(4),
+                    if st { "written then too" } else { "clean then" },
+                    if p >= latest { "after" } else { "before" },
+                    holding.min(3)
+                ),
+            };
+            *tally.entry(key).or_default() += words as u64;
+        }
+        looks.insert(page, (prep, found));
+    }
+    let now = now_ms();
+    if now >= *said + 2000 && !tally.is_empty() {
+        *said = now;
+        let out: Vec<String> = std::mem::take(tally).into_iter().map(|(k, n)| format!("{n} words: {k}")).collect();
+        tracing::warn!("up-copy check, words sent under flights' writes to {rlo:#x}..{rhi:#x}, their page {}", out.join("; "));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -834,7 +1241,7 @@ mod tests {
         settle_now(WHY_SYNC);
         let undone = card(host, &shadow)[(5 << 16) + 512] == 0;
         let stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
-        let found = stale.get(&shadow.span()).map_or(0, |s| s.words);
+        let found = stale.get(&(shadow.span().0, shadow.span().1, true)).map_or(0, |s| s.words);
         eprintln!("undone on the card: {undone}; the check found {found} words");
         assert_eq!((undone, found), (true, 16));
     }
@@ -939,7 +1346,7 @@ mod tests {
         }
         eprintln!("read another submission's value (round, submission, whose + 1): {wrong:?}");
         let stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
-        let found = stale.get(&shadow.span()).map_or(0, |s| s.words);
+        let found = stale.get(&(shadow.span().0, shadow.span().1, true)).map_or(0, |s| s.words);
         eprintln!("the check at sends found {found} words");
         assert!(wrong.is_empty());
         assert_eq!(found, 0);

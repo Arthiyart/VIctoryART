@@ -79,6 +79,23 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// With `crate::shadow::card_writes_held`: triples (offset, the word the
+/// CPU's side held before, the title's), each stored where the card's word
+/// is still the first.
+const HELD: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer Part : register(b0) { uint at; uint count; };
+ByteAddressBuffer triples : register(t0);
+RWByteAddressBuffer card : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= count) return;
+    uint3 t = triples.Load3(at + id.x * 12u);
+    if (card.Load(t.x) == t.y) card.Store(t.x, t.z);
+}
+"#;
+
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -86,8 +103,18 @@ struct Pass {
 
 fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+    PASS.get_or_init(|| make_pass(host, SCATTER, "victory: changed words sent to the card")).as_ref()
+}
+
+/// The pass of [`HELD`].
+fn held_pass(host: &Host) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| make_pass(host, HELD, "victory: words sent where the card did not write them")).as_ref()
+}
+
+fn make_pass(host: &Host, source: &str, what: &'static str) -> Option<Pass> {
+    {
+        let code = compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
         // SAFETY: the code lives through the calls; the root signature is
         // inside it.
         unsafe {
@@ -103,11 +130,10 @@ fn pass(host: &Host) -> Option<&'static Pass> {
                     ..Default::default()
                 })
                 .ok()?;
-            name(&pso, || "victory: changed words sent to the card".into());
+            name(&pso, || what.into());
             Some(Pass { root, pso })
         }
-    })
-    .as_ref()
+    }
 }
 
 /// A part of the memory a submission's sends come from, mapped.
@@ -244,6 +270,9 @@ pub(super) fn unsent(shadow: &Shadow, ranges: &[(usize, usize)]) {
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
 /// microseconds of taking them out of the CPU sides.
+/// Words sent as triples ([`HELD`]) since they were last counted.
+pub(crate) static HELD_WORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// One copy's sends: ranges copied (offset in the copy, part, offset in the
@@ -251,6 +280,8 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 struct Copy {
     runs: Vec<(usize, usize, u64, usize)>,
     pairs: (usize, u64, u32),
+    /// Triples of [`HELD`]: part, offset, how many.
+    held: (usize, u64, u32),
 }
 
 /// Where a submission's bytes are taken to.
@@ -294,7 +325,9 @@ fn failed(what: std::fmt::Arguments<'_>) {
 
 /// Takes what `dirty` sends up out of the CPU sides. `None` with nothing to
 /// send, or (said) when the pass or the memory could not be made.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+/// `sent_as`: the send's number in the order of the queue (with
+/// `crate::shadow::card_writes_held`, which its triples are known by).
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)], sent_as: u64) -> Option<Own> {
     let began = std::time::Instant::now();
     if pass(host).is_none() {
         failed(format_args!("the pass that stores words could not be made"));
@@ -304,6 +337,21 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let most = most();
+    // With `crate::shadow::card_writes_held`: the words put in under a
+    // flight's writes, as triples.
+    let triples: Vec<(crate::shadow::HeldPages, usize)> = if crate::shadow::card_writes_held() {
+        dirty
+            .iter()
+            .map(|(shadow, _)| {
+                let held = crate::shadow::held_back_take(shadow.id(), sent_as);
+                let n = held.iter().map(|p| p.len()).sum();
+                HELD_WORDS.fetch_add(n as u64, Ordering::Relaxed);
+                (held, n)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // What goes where: each copy's runs (cut to `most`), then its pairs.
     let mut runs: Vec<Vec<(usize, usize)>> = Vec::with_capacity(dirty.len());
     let mut words: Vec<usize> = Vec::with_capacity(dirty.len());
@@ -323,6 +371,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         if w > 0 {
             sizes.push(w as u64 * 8);
         }
+        if let Some(t) = triples.get(runs.len()).filter(|t| t.1 > 0) {
+            sizes.push(t.1 as u64 * 12);
+        }
         runs.push(these);
         words.push(w);
     }
@@ -332,7 +383,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let (placed, used) = lay_out(sizes, most);
     let mut placed = placed.into_iter();
     let mut copies = Vec::with_capacity(dirty.len());
-    for (these, &w) in runs.iter().zip(&words) {
+    for (i, (these, &w)) in runs.iter().zip(&words).enumerate() {
         let runs: Vec<_> = these
             .iter()
             .map(|&(a, n)| {
@@ -346,7 +397,14 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         } else {
             (0, 0, 0)
         };
-        copies.push(Copy { runs, pairs });
+        let held = match triples.get(i).filter(|t| t.1 > 0) {
+            Some(t) => {
+                let (p, at) = placed.next().unwrap_or_default();
+                (p, at, t.1 as u32)
+            }
+            None => (0, 0, 0),
+        };
+        copies.push(Copy { runs, pairs, held });
     }
     let mut parts = Vec::with_capacity(used.len());
     for &bytes in &used {
@@ -360,6 +418,19 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     }
     let memory = Memory(parts);
+    for (copy, t) in copies.iter().zip(&triples) {
+        if copy.held.2 > 0 {
+            let mut to = (memory.0[copy.held.0].data + copy.held.1 as usize) as *mut [u32; 3];
+            for page in &t.0 {
+                // SAFETY: the memory has room for them all where they were
+                // placed, page after page.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(page.as_ptr(), to, page.len());
+                    to = to.add(page.len());
+                }
+            }
+        }
+    }
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
@@ -430,7 +501,7 @@ impl Own {
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source(part), from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.2 > 0 {
+            if copy.pairs.2 > 0 || copy.held.2 > 0 {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
                 }
@@ -439,7 +510,7 @@ impl Own {
             let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
                 && hashed
-                && (!copy.runs.is_empty() || copy.pairs.2 > 0)
+                && (!copy.runs.is_empty() || copy.pairs.2 > 0 || copy.held.2 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
             }
@@ -467,6 +538,33 @@ impl Own {
                     while done < words {
                         let n = (words - done).min(MOST);
                         let constants = [at as u32 + done * 8, n];
+                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                        list.Dispatch(n.div_ceil(64), 1, 1);
+                        done += n;
+                    }
+                }
+            }
+            // Behind the pairs: a word a later refresh sent as a pair (the
+            // CPU's side's, whose triple would then find another word) is
+            // stored before the triple compares.
+            if let Some(pass) = held_pass(host)
+                && self.copies.iter().any(|c| c.held.2 > 0)
+            {
+                if self.copies.iter().any(|c| c.pairs.2 > 0) {
+                    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                    list.ResourceBarrier(&[barrier]);
+                }
+                list.SetComputeRootSignature(&pass.root);
+                list.SetPipelineState(&pass.pso);
+                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.held.2 > 0) {
+                    let (part, at, count) = copy.held;
+                    list.SetComputeRootShaderResourceView(1, source(part).GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                    const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                    let mut done = 0;
+                    while done < count {
+                        let n = (count - done).min(MOST);
+                        let constants = [at as u32 + done * 12, n];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
                         list.Dispatch(n.div_ceil(64), 1, 1);
                         done += n;

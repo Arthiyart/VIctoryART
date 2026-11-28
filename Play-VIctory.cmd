@@ -65,12 +65,22 @@ rem profile picks and which comes out wrong here: no anti-aliasing, grainy hair,
 rem and 5 fps slower (run up6: 30 fps, the title's cap, against 25 in run sk1).
 rem VICTORY_UPSCALER=7 is FidelityFX again.
 if not defined VICTORY_UPSCALER set "VICTORY_UPSCALER=6"
-rem Every frame is settled before it is presented (stage 2; the relay alone would
-rem pick stage 3, where the title records the next frame while the card finishes
-rem this one). At stage 3 skinned meshes and cloth showed stretched triangles for a
-rem frame (runs b0, h2 against k1, k2 and what was seen at the screen); stage 2
-rem costs 1 to 5 fps in the dormitory. VICTORY_LATE_WAIT=3 is the faster one again.
-if not defined VICTORY_LATE_WAIT set "VICTORY_LATE_WAIT=2"
+rem Stage 3: the title records the next frame while the card finishes this one.
+rem It used to stretch skinned meshes and cloth for a frame; three fixes close the
+rem paths that sent older bytes over what the card had just written:
+rem   VICTORY_ALIAS_LANDINGS   pages another copy of the same memory landed into
+rem                            are not sent while a flight writes them
+rem   VICTORY_CARD_WRITES_HELD words sent under a flight's writes are stored only
+rem                            where the card still holds the expected word
+rem   VICTORY_CROSS_CARD       ranges read through one copy and written on the
+rem                            card through another are copied card to card
+rem Runs xd1 (fixes) / xd0 (none), ~1,000 captures each: 0 stretches seen against
+rem many; 25.6 fps in the dormitory against 20.9 at stage 2 (vs2).
+rem VICTORY_LATE_WAIT=2 is the slower, settled stage again.
+if not defined VICTORY_LATE_WAIT set "VICTORY_LATE_WAIT=3"
+if not defined VICTORY_ALIAS_LANDINGS set "VICTORY_ALIAS_LANDINGS=1"
+if not defined VICTORY_CARD_WRITES_HELD set "VICTORY_CARD_WRITES_HELD=1"
+if not defined VICTORY_CROSS_CARD set "VICTORY_CROSS_CARD=1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 rem Opt-in, off here (Belobug's ports):
 rem   HUD overlay (FPS, frame-time graph, VRAM/RAM, CPU), F3 toggles it:

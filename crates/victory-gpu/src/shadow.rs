@@ -165,6 +165,286 @@ pub(crate) fn plain_sides() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PLAIN_SIDES").is_none_or(|v| v != "0"))
 }
 
+/// Whether the title's words put into a copy in the card's memory under a
+/// flight's writes ([`Shadow::merge_under_writes`]) go up only where the card
+/// still holds what the CPU's side held before (`VICTORY_CARD_WRITES_HELD=1`;
+/// off by default): a word a flight's shader wrote on the card, which has
+/// not come back, stays the shader's, as it was when the flights were
+/// settled first (stage 1). Each such word goes as a triple (offset, the CPU
+/// side's word, the title's), stored by one dispatch per copy where the
+/// card's word is the first ([`crate::host::send`]).
+///
+/// The CPU's side takes the title's word, as without the switch, so that
+/// later refreshes find nothing new there and the copy's two sides stay
+/// alike; the word is not on the dirty list. A landing whose fetch ran
+/// before the triple went up (its send number is above the fetch's, or it
+/// has not gone yet) takes a fetched word that is still the triple's first
+/// for "not written by a shader" and leaves it out, as it leaves out the
+/// title's bytes still to go up ([`held_back_kept`]); any other fetched
+/// word is a shader's and lands as before (the triple then finds another
+/// word on the card and stores nothing).
+///
+/// Measured (agent held, stage 3 with card steps and the relay, dormitory,
+/// median 205-268 s): 25.4, 25.3 and 25.4 fps (runs held1, held3, held5;
+/// 26.6 without the switch, vm0; 21.8 the first way, up5), the taking out
+/// of the sends 1.5 ms a frame (held5), 0.5-0.7 M words a frame held back.
+/// `VICTORY_UPCOPY_CHECK=1` (held2 in the cell, held4 at ~5,900 draws): no
+/// older value sent over the 25 MB copy of skinned vertices (up2: 26 lines,
+/// 2.24 M words), while the check's lines of words held back from over the
+/// card's own there were 24 (held4: what went over them before); left over, one line of
+/// 8 words (0xaf3e30000, held2) and one of 4 (a 460-byte buffer, held4),
+/// whole sends of other copies.
+///
+/// Before (agent up's first way, runs up5, up7): the CPU's side kept its
+/// word and the landing took whatever the card ended with. Every refresh
+/// until the landing found the title's word again and held it back again:
+/// 400,000-500,000 triples a frame, each sorted and joined at the send (the
+/// taking out of the sends 6.5-8 ms a frame against 1.15, 21.8 fps against
+/// 26.6 at stage 3 in the dormitory, up5); and where no landing came (a copy
+/// never fetched) the card kept the title's word over a CPU side that did
+/// not, which the next whole send of the page undid (up7: 2.5 M words of
+/// zeros and older words sent up over 0xaee5f0000, 0xac6160000, 0xaeb720000).
+/// (Put into the CPU's side and left out of the landing whatever the card
+/// held, a word held back stayed the title's on the CPU's side over the
+/// shader's on the card, and the next whole send of its page put it over:
+/// run up3, 0.10 M words in 6 lines.)
+///
+/// Why (runs up1, up2, `VICTORY_UPCOPY_CHECK=1`, stage 3): the "older values
+/// sent up" over skinned vertices of the 25 MB copy at 0xac9360000 were,
+/// once the check looked at what really goes up, none of the words beside
+/// the runs (0 words, up1) but words of the runs themselves: the title's
+/// words of a page under a flight's writes, which differed from the CPU's
+/// side, went over 2.24 M words the card had written (26 lines, up2; all
+/// "runs under writes, over the card's"). With the flights settled once a
+/// frame (stage 2, `VICTORY_LATE_WAIT_LISTS=64`, agents dep and lead) no
+/// page is merged under writes while a flight still holds it unlanded.
+///
+/// Needs `crate::host::send`'s own memory (on by default), words
+/// (`VICTORY_UNDER_WORDS`, on by default) and the relay (its send numbers);
+/// else nothing changes. It takes `VICTORY_UNDER_FUSED=0` with it (the
+/// fused compare does not keep the CPU side's words it replaces).
+pub(crate) fn card_writes_held() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::host::words_under() && relay() && std::env::var_os("VICTORY_CARD_WRITES_HELD").is_some_and(|v| v == "1"))
+}
+
+/// Triples of [`card_writes_held`]: offset in the copy, the word the card
+/// is to hold for the store, the title's.
+pub(crate) type HeldBack = Vec<[u32; 3]>;
+
+/// A send's triples, by page, as [`held_back_take`] gives them out (shared
+/// with what a landing looks at: they are copied once, into the send's
+/// memory).
+pub(crate) type HeldPages = Vec<Arc<HeldBack>>;
+
+/// Of a copy, with [`card_writes_held`]: its words held back, by title page.
+/// A frame has some 300,000 of them (whole pages of vertices): kept in a map
+/// of words, with a lock for each, they cost 8 fps (run up4); by page, under
+/// one lock taken once a page, they cost little.
+struct Held {
+    me: std::sync::Weak<Shadow>,
+    /// Not gone up yet: per page, one triple per offset, by offset.
+    pending: BTreeMap<usize, Vec<[u32; 3]>>,
+    /// Gone up and maybe not landed: per send number (rising), its triples
+    /// as they were waiting.
+    air: std::collections::VecDeque<(u64, BTreeMap<usize, Arc<HeldBack>>)>,
+}
+
+/// [`Held`] by copy number.
+static HELD_BACK: Mutex<BTreeMap<u64, Held>> = Mutex::new(BTreeMap::new());
+
+/// Words of `copy` (`me`) put in under writes: `words` (offset, the CPU
+/// side's word before, the title's), by offset, all in title page `page`.
+/// One already waiting at an offset keeps its first word and takes the new
+/// title's (both would go in one dispatch, in no order).
+fn held_back_put(copy: u64, me: &std::sync::Weak<Shadow>, page: usize, words: Vec<[u32; 3]>) {
+    let mut all = HELD_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    let held = all.entry(copy).or_insert_with(|| Held {
+        me: me.clone(),
+        pending: BTreeMap::new(),
+        air: Default::default(),
+    });
+    let old = held.pending.entry(page).or_default();
+    if old.is_empty() {
+        *old = words;
+        return;
+    }
+    let mut out = Vec::with_capacity(old.len() + words.len());
+    let (mut a, mut b) = (old.iter().peekable(), words.iter().peekable());
+    loop {
+        match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if x[0] == y[0] => {
+                out.push([x[0], x[1], y[2]]);
+                a.next();
+                b.next();
+            }
+            (Some(x), Some(y)) if x[0] < y[0] => {
+                out.push(**x);
+                a.next();
+            }
+            (_, Some(y)) => {
+                out.push(**y);
+                b.next();
+            }
+            (Some(x), None) => {
+                out.push(**x);
+                a.next();
+            }
+            (None, None) => break,
+        }
+    }
+    *old = out;
+}
+
+/// The copies with words held back that `dirty` does not hold yet, added to
+/// it with no ranges (their words go up as triples).
+pub(crate) fn held_back_join(dirty: &mut Vec<(Arc<Shadow>, Vec<(usize, usize)>)>) {
+    let all = HELD_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    for held in all.values().filter(|h| !h.pending.is_empty()) {
+        if let Some(shadow) = held.me.upgrade()
+            && !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, &shadow))
+        {
+            dirty.push((shadow, Vec::new()));
+        }
+    }
+}
+
+/// The triples of a copy waiting to go up, taken by the send numbered
+/// `sent_as`, which a landing then knows them by; notes of sends every fetch
+/// still to be merged came after go.
+pub(crate) fn held_back_take(copy: u64, sent_as: u64) -> HeldPages {
+    let mut all = HELD_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    // (Copies let go, and those with nothing left, leave.)
+    all.retain(|_, h| {
+        while h.air.front().is_some_and(|g| g.0 <= fetched) {
+            h.air.pop_front();
+        }
+        h.me.strong_count() > 0 && !(h.pending.is_empty() && h.air.is_empty())
+    });
+    let Some(held) = all.get_mut(&copy) else {
+        return Vec::new();
+    };
+    let pending = std::mem::take(&mut held.pending);
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let pending: BTreeMap<usize, Arc<HeldBack>> = pending.into_iter().map(|(page, words)| (page, Arc::new(words))).collect();
+    let pages: HeldPages = pending.values().cloned().collect();
+    match held.air.back_mut() {
+        Some(last) if last.0 == sent_as => {
+            // (Taken twice for one send: a page of both is one, by offset.)
+            for (page, words) in pending {
+                let words = match last.1.remove(&page) {
+                    Some(was) => {
+                        let mut all = [&was[..], &words[..]].concat();
+                        all.sort_by_key(|w| w[0]);
+                        Arc::new(all)
+                    }
+                    None => words,
+                };
+                last.1.insert(page, words);
+            }
+        }
+        _ => held.air.push_back((sent_as, pending)),
+    }
+    pages
+}
+
+/// Words [`held_back_kept`] left out of landings, since they were last
+/// counted.
+pub(crate) static HELD_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// For a landing of `[lo, hi)` (offsets) of `copy`, `fetched_after` the
+/// number of the last send ahead of its fetch, `gpu` the fetched bytes from
+/// `lo` on: the words held back there whose store had not run when the
+/// fetch did and that the card still held as before it (not a shader's
+/// write), added to `skip` as offsets. Their CPU side holds the title's.
+pub(crate) fn held_back_kept(copy: u64, start: usize, lo: usize, hi: usize, fetched_after: u64, gpu: &[u8], skip: &mut Vec<(usize, usize)>) {
+    let all = HELD_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(held) = all.get(&copy) else {
+        return;
+    };
+    let pages = (start + lo) / PAGE..=(start + hi.max(lo + 1) - 1) / PAGE;
+    // The word the card held before the first store still to come after
+    // the fetch: the earliest send's above it, else the one waiting.
+    let mut first: Vec<[u32; 2]> = Vec::new();
+    let mut take = |words: &[[u32; 3]]| {
+        let from = words.partition_point(|w| (w[0] as usize) < lo);
+        first.extend(words[from..].iter().take_while(|w| (w[0] as usize) + 4 <= hi).map(|&[o, c, _]| [o, c]));
+    };
+    for (_, group) in held.air.iter().filter(|g| g.0 > fetched_after) {
+        for (_, words) in group.range(pages.clone()) {
+            take(words);
+        }
+    }
+    for (_, words) in held.pending.range(pages) {
+        take(words);
+    }
+    drop(all);
+    if first.is_empty() {
+        return;
+    }
+    // (Stable: the earliest of an offset stays first.)
+    first.sort_by_key(|w| w[0]);
+    first.dedup_by_key(|w| w[0]);
+    for [o, c] in first {
+        let k = o as usize - lo;
+        if let Some(b) = gpu.get(k..k + 4)
+            && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == c
+        {
+            HELD_KEPT.fetch_add(1, Ordering::Relaxed);
+            match skip.last_mut() {
+                Some(last) if last.1 == o as usize => last.1 += 4,
+                _ => skip.push((o as usize, o as usize + 4)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    /// A word waiting keeps its first word and takes the latest title's; a
+    /// landing fetched before a store leaves out the words still as before
+    /// it and lands the others; one fetched after it looks at none.
+    #[test]
+    fn held_words_are_left_out_of_landings_fetched_before_their_store() {
+        // (A copy that is alive: those let go leave at the taking.)
+        let data = Box::leak(vec![0u8; 4096].into_boxed_slice());
+        let shadow = Shadow::unbacked(0, data.as_mut_ptr(), 4096, false);
+        let (copy, me) = (shadow.id(), Arc::downgrade(&shadow));
+        // Title page 0 of a copy at 0: offsets 0, 4, 8.
+        held_back_put(copy, &me, 0, vec![[0, 10, 11], [4, 20, 21]]);
+        held_back_put(copy, &me, 0, vec![[4, 21, 22], [8, 30, 31]]);
+        let pending: Vec<[u32; 3]> = HELD_BACK.lock().unwrap()[&copy].pending[&0].clone();
+        assert_eq!(pending, vec![[0, 10, 11], [4, 20, 22], [8, 30, 31]]);
+        // Fetched before anything went up: 0 as before (left out), 4 a
+        // shader's, 8 as before.
+        let gpu: Vec<u8> = [10u32, 99, 30].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut skip = Vec::new();
+        held_back_kept(copy, 0, 0, 12, 5, &gpu, &mut skip);
+        assert_eq!(skip, vec![(0, 4), (8, 12)]);
+        let mut skip = Vec::new();
+        held_back_kept(copy, 0, 4, 12, 5, &gpu[4..], &mut skip);
+        assert_eq!(skip, vec![(8, 12)]);
+        // Taken by send 6: a fetch after send 6 leaves out nothing, one
+        // after send 5 still does.
+        let pages = held_back_take(copy, 6);
+        assert_eq!(pages.iter().map(|p| p.len()).sum::<usize>(), 3);
+        let mut skip = Vec::new();
+        held_back_kept(copy, 0, 0, 12, 6, &gpu, &mut skip);
+        assert!(skip.is_empty());
+        held_back_kept(copy, 0, 0, 12, 5, &gpu, &mut skip);
+        assert_eq!(skip, vec![(0, 4), (8, 12)]);
+        HELD_BACK.lock().unwrap().remove(&copy);
+    }
+}
+
 /// Bytes alive of plain CPU sides ([`plain_sides`]).
 pub(crate) static PLAIN_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -2274,6 +2554,61 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 /// The kernel's page.
 const KERNEL_PAGE: usize = 4096;
 
+/// Whether a refresh under a flight's writes leaves alone, in a copy in the
+/// card's memory, a 64 KiB page that a landing lately put bytes into through
+/// another address of the same pages (`VICTORY_ALIAS_LANDINGS=1`; off by
+/// default): the page is not compared, nothing of it goes up, and it stays
+/// to be taken once no flight holds it.
+///
+/// Why: the title shows the pages of its 25 MB buffer of skinned vertices
+/// (`0xac9360000+0x1900000`) at five other addresses too, and another host
+/// copy over one of them (another resource in the same memory) is written by
+/// shaders as well. Its landing puts its card's bytes into title memory; this
+/// copy's CPU side does not take them, so its next refresh under the
+/// skinning flights' writes took them for the title's and sent them up, in
+/// the prelude of a later submission: over the vertices the skinning had
+/// written on the card since (stage 3, `VICTORY_LATE_WAIT=3`, where flights
+/// hold the buffer without a break). The landing came first in the card's
+/// order (landings are in order, and the skinning's flight was still in the
+/// air), so the card's vertices are the newer ones. Run src3
+/// (`VICTORY_UPCOPY_CHECK=1`, who wrote each word noted): of 0.73 M words sent
+/// so under flights' writes to that buffer, 0.73 M had been put there by a
+/// landing through another address of its pages, 115 by anything else; each
+/// of the 29 "older values sent up" over the card's whose source was known
+/// was one (values such as 0xf8003c00 and 0xfffe03ff over skinned floats).
+/// Through the same address (AnyXboxX 304b08b, `L6_LATE_ALIAS`) none.
+///
+/// What it leaves out: words of such a page that the title's CPU wrote, and
+/// words the other copy wrote that this copy's shaders do not, reach the
+/// card when the page is next taken with no flight holding it (as at stage
+/// 2, where the line empties every frame), not under the flights' writes.
+pub(crate) fn alias_landings() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ALIAS_LANDINGS"))
+}
+
+/// The 64 KiB pages (by number) a landing put bytes into through another
+/// address of their memory ([`alias_landings`]), and the frame it did.
+static ALIAS_LANDED: Mutex<std::collections::BTreeMap<usize, u64>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Since the last frame-rate line: pages left alone so.
+pub(crate) static ALIAS_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// A landing put bytes into the 64 KiB page at `page` (an address in it)
+/// through another address of the same memory (`crate::watch`).
+pub(crate) fn alias_landed(page: usize) {
+    if alias_landings() {
+        ALIAS_LANDED.lock().unwrap_or_else(|e| e.into_inner()).insert(page / PAGE, crate::frame::current());
+    }
+}
+
+/// Whether [`alias_landed`] said so of page `page` (a number) in the last
+/// two frames.
+fn alias_landed_lately(page: usize) -> bool {
+    let at = ALIAS_LANDED.lock().unwrap_or_else(|e| e.into_inner()).get(&page).copied();
+    at.is_some_and(|f| crate::frame::current().saturating_sub(f) <= 2)
+}
+
 /// Whether a refresh looks if what counts as written is only what a landing
 /// put there, and then sends nothing of it up (`VICTORY_LAND_ECHO=0`: it copies
 /// and sends it, as before).
@@ -2526,6 +2861,7 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    crate::host::upcheck::wrote("a put-back of shaders' bytes", 0, 0, at, merged, Some(title));
     crate::watch::landing(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
@@ -3367,6 +3703,11 @@ impl Shadow {
         self.id
     }
 
+    /// Whether it is a window of title memory outside buffers.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     /// Whether it is no copy but title memory in place (`crate::inplace`).
     pub(crate) fn in_place(&self) -> bool {
         self.place.is_some()
@@ -3398,6 +3739,9 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        if crate::host::upcheck::on() {
+            crate::host::upcheck::asked(self.id, address as usize, len as usize, false);
+        }
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -3482,6 +3826,9 @@ impl Shadow {
                 self.keep_stores();
             }
             return;
+        }
+        if crate::host::upcheck::on() {
+            crate::host::upcheck::asked(self.id, address as usize, len as usize, true);
         }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -3989,10 +4336,15 @@ impl Shadow {
                 return true;
             };
             let t = under_ns(0, t);
-            let stale: Vec<usize> = {
+            let mut stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 stale_pages_in(base, &copied, a, e, &written)
             };
+            if alias_landings() && self.card.is_some() {
+                let n = stale.len();
+                stale.retain(|&page| !alias_landed_lately(page));
+                ALIAS_LEFT.fetch_add((n - stale.len()) as u64, Ordering::Relaxed);
+            }
             UNDER_NS[8].fetch_add(stale.len() as u64, Ordering::Relaxed);
             let t = under_ns(1, t);
             if stale.is_empty() {
@@ -4073,6 +4425,27 @@ impl Shadow {
             }
             MERGED[1].fetch_add(runs_in, Ordering::Relaxed);
             MERGED[2].fetch_add(bytes_in, Ordering::Relaxed);
+            if crate::host::upcheck::on() && self.card.is_some() {
+                // When the pages sent were looked at before, against the
+                // flights that hold the range.
+                let (holding, latest) = self
+                    .flights
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+                    .iter()
+                    .filter(|(r, _)| r.0 < e && r.1 > a)
+                    .fold((0u32, 0u64), |(n, l), (_, f)| (n.max(f.0), l.max(f.1)));
+                let mut sent: Vec<(usize, usize)> = Vec::new();
+                for &(from, to) in &changed {
+                    let page = (start + from) / PAGE;
+                    match sent.last_mut() {
+                        Some(s) if s.0 == page => s.1 += (to - from) / 4,
+                        _ => sent.push((page, (to - from) / 4)),
+                    }
+                }
+                crate::host::upcheck::looked(a, e, &stale, PREPARED.load(Ordering::Relaxed), latest, holding, &sent);
+            }
             self.card_changed_runs(changed.into_iter());
             drop(before);
             drop(merging);
@@ -4136,6 +4509,7 @@ impl Shadow {
                 let fused = crate::host::words_under()
                     && under_fused()
                     && !crate::host::upcheck::on()
+                    && !card_writes_held()
                     && at.is_multiple_of(4)
                     && lo.is_multiple_of(4)
                     && n.is_multiple_of(4)
@@ -4154,12 +4528,35 @@ impl Shadow {
                 } else {
                     changed_runs(title, held)
                 };
+                if crate::host::upcheck::on() && !runs.is_empty() {
+                    crate::host::upcheck::sources(self.id, lo, title, &runs);
+                }
                 let own = |&&(r, m): &&(usize, usize)| !crate::host::words_under() || !crate::host::goes_as_words(at + r, m);
                 let copies = runs.iter().filter(own).count() as i64;
                 if fused {
                     debug_assert!(copies <= most);
                     left.fetch_add(most - copies, Ordering::Relaxed);
                     return Ok(Some(runs));
+                }
+                if card_writes_held() && !runs.is_empty() && at.is_multiple_of(4) && runs.iter().all(|&(r, m)| (r | m).is_multiple_of(4)) {
+                    // Held back: the card takes the title's words where it
+                    // holds the CPU side's, which takes them (no copy of
+                    // their own: not counted in `left`).
+                    let word = |b: &[u8], k: usize| u32::from_le_bytes([b[k], b[k + 1], b[k + 2], b[k + 3]]);
+                    let mut words: HeldBack = Vec::with_capacity(runs.iter().map(|r| r.1 / 4).sum());
+                    for &(r, m) in &runs {
+                        words.extend((r..r + m).step_by(4).map(|k| [(at + k) as u32, word(held, k), word(title, k)]));
+                    }
+                    let me = self.card.as_ref().and_then(|c| c.me.get()).cloned().unwrap_or_default();
+                    held_back_put(self.id, &me, lo / PAGE, words);
+                    let was = crate::host::upcheck::on().then(|| held.to_vec());
+                    for &(r, m) in &runs {
+                        held[r..r + m].copy_from_slice(&title[r..r + m]);
+                    }
+                    if let Some(was) = was {
+                        crate::host::upcheck::note_runs(self.id, at, &was, held, &runs, true);
+                    }
+                    return Ok(Some(Vec::new()));
                 }
                 if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
                     return Err(());
@@ -4171,7 +4568,7 @@ impl Shadow {
                     }
                 }
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at, &was, held);
+                    crate::host::upcheck::note_runs(self.id, at, &was, held, &runs, true);
                 }
                 return Ok(Some(runs));
             }
@@ -4567,7 +4964,7 @@ impl Shadow {
                 }
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
+                    crate::host::upcheck::note_runs(self.id, at - start, &was, held, &runs, false);
                 }
                 SEND[0].fetch_add(n as u64, Ordering::Relaxed);
                 if runs.is_empty() {
@@ -4924,6 +5321,12 @@ impl Shadow {
         let Some(first) = first_difference(gpu, held) else {
             return 0;
         };
+        // (Of the whole piece: a word held back may begin before the first
+        // byte that differs.)
+        let mut kept = Vec::new();
+        if card_writes_held() {
+            held_back_kept(self.id, start, at, at + gpu.len(), fetched_after, gpu, &mut kept);
+        }
         let last = last_difference(gpu, held).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
@@ -4934,6 +5337,8 @@ impl Shadow {
             sent.near(fetched_after, at, at + n, &mut skip);
             skip
         };
+        let mut skip = skip;
+        skip.extend(kept);
         title.clear();
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
@@ -5036,15 +5441,33 @@ impl Shadow {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
+            let mut near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
+            if card_writes_held() {
+                // SAFETY: the caller's: `hi - lo` fetched bytes.
+                let gpu = unsafe { std::slice::from_raw_parts(now as *const u8, hi - lo) };
+                held_back_kept(self.id, self.start as usize, lo, hi, fetched_after, gpu, &mut near);
+            }
             let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
+            // (With `VICTORY_UPCOPY_CHECK=1`: what the CPU's side held, so
+            // that the words the landing puts into title memory are noted.)
+            let before = crate::host::upcheck::on().then(|| {
+                // SAFETY: as below.
+                unsafe { std::slice::from_raw_parts(self.data.add(lo), hi - lo) }.to_vec()
+            });
             let merged =
                 unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
+            if let Some(before) = before {
+                // SAFETY: the caller's.
+                let now = unsafe { std::slice::from_raw_parts(now as *const u8, hi - lo) };
+                for &(a, b) in &parts {
+                    crate::host::upcheck::wrote("a landing", self.id, fetched_after, self.start as usize + lo + a, &now[a..b], Some(&before[a..b]));
+                }
+            }
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
@@ -5077,7 +5500,14 @@ impl Shadow {
         // keeps out what else writes them. Title memory that is not there
         // is looked at again when the next flight that declared the range
         // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        let before = crate::host::upcheck::on().then(|| unsafe { std::slice::from_raw_parts(held.add(at), n) }.to_vec());
+        let put = unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) };
+        if let Some(before) = before {
+            // SAFETY: as above.
+            let now = unsafe { std::slice::from_raw_parts(self.data.add(at), n) };
+            crate::host::upcheck::wrote("a landing of a copy in PC memory", self.id, 0, self.start as usize + at, now, Some(&before));
+        }
+        put
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this

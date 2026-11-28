@@ -1691,6 +1691,9 @@ impl State {
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
+            if crate::host::upcheck::on() {
+                crate::host::upcheck::kind("vertex");
+            }
             shadow.refresh(list, v.address, u64::from(v.size));
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -1709,6 +1712,9 @@ impl State {
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 return false;
             };
+            if crate::host::upcheck::on() {
+                crate::host::upcheck::kind("index");
+            }
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -1753,6 +1759,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if crate::host::upcheck::on() {
+            crate::host::upcheck::user(&p.name);
+        }
         // A depth plane's pass recorded since the last draw (a copy out of
         // a depth texture, `crate::host::plane_early`) replaced the list's
         // state: the title's again, first.

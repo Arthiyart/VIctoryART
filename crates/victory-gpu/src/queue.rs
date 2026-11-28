@@ -863,6 +863,8 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
+        #[cfg(windows)]
+        crate::host::upcheck::wrote("a value written when a list had run", 0, 0, at as usize, &value.to_le_bytes()[..bytes.min(8)], None);
     }
 }
 

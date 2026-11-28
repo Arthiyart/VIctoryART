@@ -2568,6 +2568,7 @@ pub(crate) fn landing(at: usize, len: usize) {
             let here = first.max(block)..=last.min(block + BLOCK / KERNEL_PAGE - 1);
             for other in others {
                 here.clone().for_each(|page| LANDED.note(page - block + other / KERNEL_PAGE, frame));
+                crate::shadow::alias_landed(other);
             }
         }
     }
@@ -2598,6 +2599,9 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     // The same pages at other addresses: copies of the memory there have not
     // what was put in either.
     let elsewhere: Vec<(usize, Vec<usize>)> = spans.iter().flat_map(|&(at, len)| elsewhere(at, len)).collect();
+    for other in elsewhere.iter().flat_map(|(_, others)| others) {
+        crate::shadow::alias_landed(*other);
+    }
     {
         let frame = crate::frame::current();
         for &page in pages {
