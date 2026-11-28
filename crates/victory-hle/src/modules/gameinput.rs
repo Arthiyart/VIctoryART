@@ -646,6 +646,7 @@ impl Hub {
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys(), source.mouse())
         };
+        let (pads, keys, mouse) = taped::through(pads, keys, mouse);
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse);
@@ -2103,5 +2104,170 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+}
+
+/// What the player did, kept and played again, so that a run reaches a
+/// scene no fixed input gets to (behind the dormitory's door) without a
+/// hand on the pad. `VICTORY_INPUT_RECORD=<file>` writes every change of
+/// the host's pads, keys and mouse with the milliseconds since the first
+/// poll; `VICTORY_INPUT_REPLAY=<file>` feeds that back instead of the host
+/// (the host is not read while it lasts; after its last line, the last
+/// state stays). Lines: `<ms>|<pad 0>|..|<pad 3>|<keys>|<mouse>`, a pad
+/// `-` or `buttons,lt,rt,lx,ly,rx,ry`, keys `scan:char:vk:dead` joined by
+/// `;`, the mouse `-` or `buttons,x,y`.
+mod taped {
+    use super::{KeyState, MouseState, PADS, PadState};
+    use std::io::{BufRead, Write};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+
+    type Frame = ([Option<PadState>; PADS], Vec<KeyState>, Option<MouseState>);
+
+    struct Recorder {
+        out: std::io::BufWriter<std::fs::File>,
+        last: String,
+        flushed: Instant,
+    }
+
+    static FIRST: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+    static RECORD: LazyLock<Option<Mutex<Recorder>>> = LazyLock::new(|| {
+        let path = std::env::var_os("VICTORY_INPUT_RECORD")?;
+        match std::fs::File::create(&path) {
+            Ok(f) => {
+                tracing::info!(?path, "recording the player's input (VICTORY_INPUT_RECORD)");
+                Some(Mutex::new(Recorder { out: std::io::BufWriter::new(f), last: String::new(), flushed: Instant::now() }))
+            }
+            Err(e) => {
+                tracing::warn!(?path, error = %e, "VICTORY_INPUT_RECORD: cannot create the file");
+                None
+            }
+        }
+    });
+
+    static REPLAY: LazyLock<Option<Vec<(u64, Frame)>>> = LazyLock::new(|| {
+        let path = std::env::var_os("VICTORY_INPUT_REPLAY")?;
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(?path, error = %e, "VICTORY_INPUT_REPLAY: cannot open the file");
+                return None;
+            }
+        };
+        let tape: Vec<(u64, Frame)> = std::io::BufReader::new(file).lines().map_while(Result::ok).filter_map(|l| parse(&l)).collect();
+        tracing::info!(?path, lines = tape.len(), "playing the player's input again (VICTORY_INPUT_REPLAY)");
+        Some(tape)
+    });
+
+    fn pad_text(p: &Option<PadState>) -> String {
+        match p {
+            None => "-".into(),
+            Some(p) => format!(
+                "{},{},{},{},{},{},{}",
+                p.buttons, p.left_trigger, p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y
+            ),
+        }
+    }
+
+    fn text(frame: &Frame) -> String {
+        let pads: Vec<String> = frame.0.iter().map(pad_text).collect();
+        let keys: Vec<String> = frame
+            .1
+            .iter()
+            .map(|k| format!("{}:{}:{}:{}", k.scan_code, k.code_point, k.virtual_key, u8::from(k.dead_key)))
+            .collect();
+        let mouse = match &frame.2 {
+            None => "-".into(),
+            Some(m) => format!("{},{},{}", m.buttons, m.position_x, m.position_y),
+        };
+        format!("{}|{}|{}", pads.join("|"), keys.join(";"), mouse)
+    }
+
+    fn parse(line: &str) -> Option<(u64, Frame)> {
+        let mut parts = line.split('|');
+        let ms = parts.next()?.parse().ok()?;
+        let mut pads = [None; PADS];
+        for pad in &mut pads {
+            let t = parts.next()?;
+            if t != "-" {
+                let v: Vec<f32> = t.split(',').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+                if v.len() != 7 {
+                    return None;
+                }
+                *pad = Some(PadState {
+                    buttons: v[0] as u32,
+                    left_trigger: v[1],
+                    right_trigger: v[2],
+                    left_x: v[3],
+                    left_y: v[4],
+                    right_x: v[5],
+                    right_y: v[6],
+                });
+            }
+        }
+        let keys = parts
+            .next()?
+            .split(';')
+            .filter(|k| !k.is_empty())
+            .map(|k| {
+                let v: Vec<u32> = k.split(':').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+                (v.len() == 4).then(|| KeyState {
+                    scan_code: v[0],
+                    code_point: v[1],
+                    virtual_key: v[2] as u8,
+                    dead_key: v[3] != 0,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let m = parts.next()?;
+        let mouse = if m == "-" {
+            None
+        } else {
+            let v: Vec<i64> = m.split(',').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+            (v.len() == 3).then(|| MouseState { buttons: v[0] as u32, position_x: v[1], position_y: v[2], ..Default::default() })?.into()
+        };
+        Some((ms, (pads, keys, mouse)))
+    }
+
+    /// The host's input as read, or what the tape says now; noted when recording.
+    pub(super) fn through(pads: [Option<PadState>; PADS], keys: Vec<KeyState>, mouse: Option<MouseState>) -> Frame {
+        let ms = FIRST.elapsed().as_millis() as u64;
+        if let Some(tape) = REPLAY.as_ref() {
+            let at = tape.partition_point(|(t, _)| *t <= ms);
+            if at > 0 {
+                return tape[at - 1].1.clone();
+            }
+            return ([None; PADS], Vec::new(), None);
+        }
+        let frame = (pads, keys, mouse);
+        if let Some(rec) = RECORD.as_ref() {
+            let mut r = rec.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let line = text(&frame);
+            if line != r.last {
+                let _ = writeln!(r.out, "{ms}|{line}");
+                r.last = line;
+            }
+            if r.flushed.elapsed().as_secs() >= 1 {
+                let _ = r.out.flush();
+                r.flushed = Instant::now();
+            }
+        }
+        frame
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn a_line_reads_back_as_written() {
+            let pad = super::PadState { buttons: 4, left_trigger: 0.5, right_trigger: 0.0, left_x: -0.25, left_y: 1.0, right_x: 0.0, right_y: -1.0 };
+            let key = super::KeyState { scan_code: 0x11, code_point: 'w' as u32, virtual_key: b'W', dead_key: false };
+            let mouse = super::MouseState { buttons: 1, position_x: -5, position_y: 12, ..Default::default() };
+            let frame = ([Some(pad), None, None, None], vec![key, key], Some(mouse));
+            let line = format!("1234|{}", super::text(&frame));
+            assert_eq!(super::parse(&line), Some((1234, frame)));
+            let empty = ([None; super::PADS], Vec::new(), None);
+            assert_eq!(super::parse(&format!("7|{}", super::text(&empty))), Some((7, empty)));
+        }
     }
 }
