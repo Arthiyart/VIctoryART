@@ -1374,3 +1374,295 @@ fn both_host_waves_observe_the_lds_flag_after_the_join() {
     }
     eprintln!("all 14 flag dispatches passed on a 32-lane hardware adapter");
 }
+
+/// [`lower::lower`] of `native` on a host of `host_wave` lanes with the
+/// `VICTORY_FORCE_WAVE64` family set to `force`.
+fn lowered_forced(native: &NativeProgram, host_wave: u32, force: bool) -> lower::Lowered {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+    let was_force = lower::TEST_FORCE_WAVE64.replace(Some(force));
+    let lowered = lower::lower(&lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    lower::TEST_FORCE_WAVE64.set(was_force);
+    let lowered = lowered.expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    lowered
+}
+
+/// A console wave64 program with no cross-lane code asks for 64-lane host
+/// waves where the host has them (`VICTORY_FORCE_WAVE64`), not on a host of
+/// 32-lane waves, and not with the switch off.
+#[test]
+fn every_wave64_compute_program_asks_for_64_lane_waves() {
+    let native = native_of(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xE070_1000,
+            0x8002_0001, // buffer_store_dword v0, v1, s[8:11], 0 offen
+        ],
+        true,
+        256,
+    );
+    assert_eq!(lowered_forced(&native, 64, true).wave_size, Some(64));
+    assert_eq!(lowered_forced(&native, 64, false).wave_size, None);
+    assert_eq!(lowered_forced(&native, 32, true).wave_size, None);
+    // A console wave32 program is left to the driver.
+    let native32 = native_of(&native_body_of(&native), false, 256);
+    assert_eq!(lowered_forced(&native32, 64, true).wave_size, None);
+}
+
+/// The body `native_of` was given (its code after the descriptor load, without `s_endpgm`).
+fn native_body_of(native: &NativeProgram) -> Vec<u32> {
+    let words: Vec<u32> = native.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    words[3..words.len() - 1].to_vec()
+}
+
+/// LDS shared within one 64-lane host wave: a group-shared fence before the
+/// read after a write (and none with the switch off): the translations
+/// differ and both validate. `v_readlane_b32` takes its lane modulo 64.
+#[test]
+fn lds_within_a_wave_is_fenced_and_lane_reads_wrap() {
+    let lds = native_of(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xD834_0000,
+            0x0000_0001, // ds_write_b32 v1, v0
+            0xD8D8_0000,
+            0x0200_0001, // ds_read_b32 v2, v1
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE070_1000,
+            0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        ],
+        true,
+        64,
+    );
+    let mut lds = lds;
+    if let StageIo::Cs(cs) = &mut lds.io {
+        cs.rsrc2 |= 1 << 15; // 512 B of LDS
+    }
+    let (on, off) = (lowered_forced(&lds, 64, true), lowered_forced(&lds, 64, false));
+    assert_eq!(on.wave_size, Some(64));
+    assert_ne!(on.dxil, off.dxil, "no fence");
+    let read = native_of(
+        &[
+            0xD760_0013,
+            0x0000_0100, // v_readlane_b32 s19, v0, s0
+            0x7E00_0213, // v_mov_b32 v0, s19
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xE070_1000,
+            0x8002_0001, // buffer_store_dword v0, v1, s[8:11], 0 offen
+        ],
+        true,
+        64,
+    );
+    let (on, off) = (lowered_forced(&read, 64, true), lowered_forced(&read, 64, false));
+    assert_ne!(on.dxil, off.dxil, "the lane is not masked");
+}
+
+/// Console lanes in a group of rows (8 x 8) number their host waves'
+/// threads by an LDS counter (`VICTORY_WAVE_COUNTER`): the translation
+/// differs from the one by the first flat id and validates.
+#[test]
+fn console_lanes_in_a_group_of_rows_take_their_threads_from_a_counter() {
+    let body = [
+        0xD765_0001,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001,
+        0x0002_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0xE070_1000,
+        0x8002_0102, // buffer_store_dword v1, v2, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&body, true, 8);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.threads = [8, 8, 1];
+    }
+    let (on, off) = (lowered_forced(&native, 64, true), lowered_forced(&native, 64, false));
+    assert_eq!((on.wave_size, off.wave_size), (Some(64), Some(64)));
+    assert_ne!(on.dxil, off.dxil, "no counter");
+}
+
+/// A select on a mask held as a number (`s_cselect_b64 vcc, -1, 0`, then
+/// `v_cndmask_b32` with vcc) in a program not set up with the console's
+/// lanes, the construct of 9fee3732b3d43198 (the title's colour-grading LUT,
+/// whose translation turned the frame grey), is refused
+/// (`VICTORY_STRICT_MASKS`), not translated by the host's lane numbers.
+#[test]
+fn a_mask_held_as_a_number_without_console_lanes_is_refused() {
+    let native = native_of(
+        &[
+            0xBF06_8000, // s_cmp_lg_i32 s0, 0
+            0x85EA_80C1, // s_cselect_b64 vcc, -1, 0
+            0x0202_0081, // v_cndmask_b32 v1, 1, v0, vcc
+            0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+            0xE070_1000,
+            0x8002_0102, // buffer_store_dword v1, v2, s[8:11], 0 offen
+        ],
+        true,
+        256,
+    );
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(64));
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    match lowered {
+        Err(e) => assert!(e.to_string().contains("cross-lane code"), "{e}"),
+        Ok(l) => panic!("translated (wave size {:?})", l.wave_size),
+    }
+}
+
+/// [`lowered_counted`]'s shader for a host of 64-lane waves with the counter of
+/// `VICTORY_WAVE_COUNTER` on and `VICTORY_WAVE_COUNTER_MASKS` set to `masks`.
+fn lowered_with_counter(
+    native: &NativeProgram,
+    p: &ir::Program,
+    wide: &HashSet<usize>,
+    masks: bool,
+) -> Result<HostShader, ShaderError> {
+    let was_force = lower::TEST_FORCE_WAVE64.replace(Some(true));
+    let was_masks = lower::TEST_COUNTER_MASKS.replace(Some(masks));
+    let shader = lowered_on(native, p, wide, 64);
+    lower::TEST_FORCE_WAVE64.set(was_force);
+    lower::TEST_COUNTER_MASKS.set(was_masks);
+    if let Ok(shader) = &shader
+        && let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref())
+    {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    shader
+}
+
+/// "Some lane is left" of a mask operation as a number
+/// ([`some_lane_of_a_mask_is_a_number_the_whole_wave_agrees_on`]) in a group of rows (8 x 8)
+/// on a host of 64-lane waves: the counter numbers the wave's threads
+/// (`VICTORY_WAVE_COUNTER`), and the wave is still one whole console wave, whose own answer
+/// it is (`VICTORY_WAVE_COUNTER_MASKS`; off: refused as a wave cut in two is).
+#[test]
+fn some_lane_of_a_mask_in_a_wave_the_counter_numbers() {
+    let mut native = native_of(
+        &[
+            0xD765_0001,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0xD766_0001,
+            0x0002_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+            0x7D84_0200, // v_cmp_eq_u32 vcc, s0, v1
+            0x8792_7E6A, // s_and_b64 s[18:19], vcc, exec
+            0x8592_80C1, // s_cselect_b64 s[18:19], -1, 0
+            0xBF09_8501, // s_cmp_ge_u32 s1, 5
+            0x8594_80C1, // s_cselect_b64 s[20:21], -1, 0
+            0x8B92_1214, // s_orn2_b64 s[18:19], s[20:21], s[18:19]
+            0x8506_8081, // s_cselect_b32 s6, 1, 0
+            0x7E04_0206, // v_mov_b32 v2, s6
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+        ],
+        true,
+        8,
+    );
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.threads = [8, 8, 1];
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let refused = lowered_with_counter(&native, &p, &HashSet::new(), false);
+    assert!(
+        matches!(&refused, Err(ShaderError::Unsupported { what, .. }) if *what == "a lane mask read as data"),
+        "{:?}",
+        refused.err()
+    );
+    let shader = lowered_with_counter(&native, &p, &HashSet::new(), true).expect("lower");
+    // (lane s0 waits, if there is one; s1 rounds)
+    for (wait, rounds, done) in [(0, 0, 0), (37, 4, 0), (63, 4, 0), (64, 0, 1), (37, 5, 1), (64, 9, 1)] {
+        let Some(out) = dispatched(&shader, &[wait, rounds]) else {
+            return;
+        };
+        assert_eq!(out, done, "lane {wait} after {rounds} rounds");
+    }
+    eprintln!("ran on the hardware device: 6 dispatches of 8 x 8 groups");
+}
+
+/// The title's two water programs (5dc3b25986622949 at 0x2e68-0x2eb4, 6f225b641c5b0708 at
+/// 0x4de0-0x4e2c; console wave64, 8 x 8 groups): `if (lane < s0) { ... SCC = (s1 == 7) }`
+/// and a branch on SCC after the join, the skip bringing the SCC of `s_and_saveexec_b64`
+/// ("some lane is left") along
+/// ([`scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide`], here in a
+/// 64-lane wave whose threads the counter numbers). Refused per lane; with the skip taken
+/// wave-wide the host wave decides for itself, being the whole console wave. Lane 63
+/// stores what it saw.
+#[test]
+fn scc_joined_with_a_scalar_test_in_a_wave_the_counter_numbers() {
+    let words = [
+        0xD765_0001,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001,
+        0x0002_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0x7D88_0200, // v_cmp_gt_u32 vcc, s0, v1
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0001, // s_cbranch_execz over the next
+        0xBF06_8701, // s_cmp_eq_u32 s1, 7
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF85_0002, // s_cbranch_scc1 to "seven"
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0xBF82_0001, // s_branch over the next
+        0x7E0A_0282, // seven: v_mov_b32 v5, 2
+        0x7DA4_02BF, // v_cmpx_eq_u32 exec, 63, v1
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 5 << 8, // buffer_store_dword v5, off, s[8:11], 0
+    ];
+    let mut native = native_of(&words, true, 8);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.threads = [8, 8, 1];
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let branch = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .expect("the skip");
+    lower::take_needs();
+    let per_lane = lowered_with_counter(&native, &p, &HashSet::new(), true);
+    assert!(
+        matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == "a lane mask read as data"),
+        "{:?}",
+        per_lane.err()
+    );
+    let st = structure::structure(&p).expect("structure");
+    assert_eq!(lower::branches_around(&st, &lower::take_needs()), Some(vec![branch]));
+    // (without the switch the wave counts as cut in two, with no one to exchange with)
+    assert!(lowered_with_counter(&native, &p, &HashSet::from([branch]), false).is_err());
+    let shader = lowered_with_counter(&native, &p, &HashSet::from([branch]), true).expect("lower");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // (lanes below s0 inside, s1) -> what lane 63 stores: 2 if SCC was set at the branch
+    for (below, s1, expected) in [(0u32, 7u32, 1u32), (10, 7, 2), (10, 3, 1), (40, 7, 2), (64, 3, 1), (64, 7, 2)] {
+        let Some(got) = on_the_card(&shader, [below, s1]) else { return };
+        assert_eq!(got, expected, "{below} lanes inside, s1 = {s1}");
+    }
+    eprintln!("ran on the hardware device: the inner test's SCC for every lane once some lane is inside");
+}

@@ -71,6 +71,33 @@ const HEAP_TILES: u32 = 1024;
 /// no heap could be had); uploads recorded again for such a level.
 pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
+/// Now: bytes of tiles alive that were given on a full card
+/// ([`small_when_full_mb`]); since the start: levels given that way.
+pub(crate) static SMALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `VICTORY_TILES_SMALL_WHEN_FULL_MB` (512 unless set, at most 1024; 0:
+/// off): while the card has no room, an upload still gives tiles to the
+/// smallest held levels of its texture (the packed ones, then standard
+/// ones from the smallest up, at most [`SMALL_TILES`] tiles a texture), as
+/// long as the tiles given that way stand under this many megabytes. A
+/// texture then shows blurred from its small levels instead of black; its
+/// larger levels wait for room as before. Hand-ported from fxceless
+/// (e4245f3, f6a09d3; 0a40a00 made 512 the default: without it their run
+/// 341 showed 612 black textures).
+fn small_when_full_mb() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_TILES_SMALL_WHEN_FULL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(512, |mb| mb.min(1024))
+    })
+}
+
+/// Tiles a texture gets at most on a full card ([`small_when_full_mb`]): a
+/// megabyte.
+const SMALL_TILES: u32 = 16;
+
 /// Whether textures are made this way: the switch
 /// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
 /// zeros from, and drops writes to, levels without memory (tiled resources
@@ -105,16 +132,52 @@ pub(crate) fn wanted() -> bool {
     })
 }
 
+/// Why a host copy of a placed texture the title fills, of the shape this
+/// takes, was or was not made level by level (`resource.rs` `hosted`).
+#[derive(Clone, Copy)]
+pub(crate) enum Why {
+    /// Looked at (every one, also counted under one of the others).
+    Looked,
+    /// An XOR layout the upload does not read.
+    Unreadable,
+    /// Under [`floor`].
+    Small,
+    /// Its memory all mapped and its own, viewed from level 0.
+    Whole,
+    /// No reserved texture could be made.
+    NoReserved,
+    /// The card cut the reserved texture in a way not handled.
+    NotCut,
+    /// Made level by level.
+    Made,
+}
+
+static WHY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Counts one decision ([`Why`]).
+pub(crate) fn why(why: Why) {
+    WHY[why as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The decisions so far, in [`Why`]'s order.
+pub(crate) fn whys() -> [u64; 7] {
+    std::array::from_fn(|i| WHY[i].load(Ordering::Relaxed))
+}
+
 fn parse_floor(value: Option<&str>) -> u64 {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(1 << 20, |kb| kb.max(64).saturating_mul(1024))
+        .map_or(256 << 10, |kb| kb.max(64).saturating_mul(1024))
 }
 
-/// The bytes from which a texture is made this way: a megabyte, or
-/// `VICTORY_LEVELS_MIN_KB`. (The accounting of run 189: the levels not
-/// held are 1.9 MB a copy on some 1,600 copies; a 512x512 texture has six
-/// tiles at most, and most of the calls for nothing.)
+/// The bytes from which a texture is made this way: 256 KiB, or
+/// `VICTORY_LEVELS_MIN_KB` (1024: the megabyte of before). (The accounting
+/// of run 189: the levels not held are 1.9 MB a copy on some 1,600 copies;
+/// a 512x512 texture has six tiles at most, and most of the calls for
+/// nothing. With the megabyte, run all1 still counted 1,071 MB of levels
+/// whose title memory was not mapped in 3,040 committed copies, 43,431 of
+/// 47,176 textures looked at under the floor: about 350 KB a copy, the
+/// largest level of textures of 256 KiB to 1 MiB.)
 pub(crate) fn floor() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| parse_floor(std::env::var("VICTORY_LEVELS_MIN_KB").ok().as_deref()))
@@ -245,6 +308,8 @@ struct Given {
     packed: bool,
     /// The runs taken: the heap's place, first tile, tiles.
     runs: Vec<(usize, u32, u32)>,
+    /// Bytes of tiles given on a full card ([`small_when_full_mb`]).
+    small: u64,
 }
 
 /// A host texture made without memory, and the tiles its levels have been
@@ -328,6 +393,7 @@ impl Tiled {
                 levels: vec![false; standard.len()],
                 packed: false,
                 runs: Vec::new(),
+                small: 0,
             }),
             standard,
             packed: packed_tiles,
@@ -378,9 +444,69 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        // On a full card, with `VICTORY_TILES_SMALL_WHEN_FULL_MB`, the
+        // smallest held levels too: this list writes every level whole
+        // (hand-ported from fxceless, f6a09d3 / 0a40a00).
+        let small = if room { 0 } else { self.small_levels(held) };
+        let small_new = if small != 0 { self.without_locked(&given, small) } else { 0 };
+        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card | small });
+        if small_new != 0 {
+            let got = small_new & !self.without_locked(&given, small_new);
+            let bytes = self.tiles_of(got) * TILE;
+            if bytes > 0 {
+                given.small += bytes;
+                SMALL[0].fetch_add(bytes, Ordering::Relaxed);
+                SMALL[1].fetch_add(u64::from(got.count_ones()), Ordering::Relaxed);
+            }
+        }
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
+    }
+
+    /// The tiles of the levels `levels` (a bit a level): their own, and the
+    /// packed ones once if any packed level is named.
+    fn tiles_of(&self, levels: u32) -> u64 {
+        let first_packed = self.standard.len() as u32;
+        let own: u64 = (0..first_packed).filter(|&l| levels & (1 << l) != 0).map(|l| u64::from(self.standard[l as usize])).sum();
+        let packed_bits = self.every_level() & !((1u32 << first_packed) - 1);
+        own + if levels & packed_bits != 0 { u64::from(self.packed) } else { 0 }
+    }
+
+    /// Of the levels `held` (a bit a level), the smallest ones that may get
+    /// tiles on a full card ([`small_when_full_mb`]): the packed levels if
+    /// any of them is held, then standard levels from the smallest up while
+    /// each is held, within [`SMALL_TILES`] tiles; none if the switch is
+    /// off or the tiles given this way already reach its megabytes.
+    /// Contiguous from the smallest level, so that a view shown from the
+    /// first of them reads no level without memory. (fxceless's
+    /// `small_levels`, f6a09d3; there the cap is on all tiles given, here
+    /// on those given on a full card, since levels on demand here takes
+    /// textures from 256 KiB up and holds more tiles in all.)
+    fn small_levels(&self, held: u32) -> u32 {
+        let cap = small_when_full_mb() << 20;
+        if cap == 0 || SMALL[0].load(Ordering::Relaxed) >= cap {
+            return 0;
+        }
+        let first_packed = self.standard.len() as u32;
+        let mut bits = 0u32;
+        let mut tiles = 0u32;
+        if self.packed > 0 {
+            let packed_bits = self.every_level() & !((1u32 << first_packed) - 1);
+            if held & packed_bits == 0 {
+                return 0;
+            }
+            bits |= packed_bits;
+            tiles += self.packed;
+        }
+        for level in (0..first_packed).rev() {
+            let tiles_here = self.standard[level as usize];
+            if held & (1 << level) == 0 || tiles + tiles_here > SMALL_TILES {
+                break;
+            }
+            tiles += tiles_here;
+            bits |= 1 << level;
+        }
+        if tiles > SMALL_TILES { 0 } else { bits }
     }
 
     /// At the submission of a list in which the card itself writes the
@@ -642,19 +768,20 @@ impl Drop for Tiled {
         STATS[0].fetch_sub(1, Ordering::Relaxed);
         STATS[1].fetch_sub(self.full, Ordering::Relaxed);
         STATS[2].fetch_sub(bytes, Ordering::Relaxed);
+        SMALL[0].fetch_sub(given.small, Ordering::Relaxed);
     }
 }
 
 /// Keeps a two-dimensional shader view (2D or 2D array) from the levels
 /// before `first` of a texture of `levels` levels: it starts at `first` if
 /// it started before it, shows as many levels fewer (clamped to the
-/// remaining levels), and reduces `ResourceMinLODClamp` by the same shift so
-/// the effective minimum LOD stays at the same resource level.
+/// remaining levels). `ResourceMinLODClamp` is measured from mip 0 of the
+/// resource, so moving the start of the view preserves that field.
 pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32) {
     if first >= levels {
         return;
     }
-    let clamp = |most: &mut u32, mips: &mut u32, min_lod: &mut f32| {
+    let clamp = |most: &mut u32, mips: &mut u32| {
         if first <= *most {
             return;
         }
@@ -663,20 +790,17 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
         if *mips != u32::MAX {
             *mips = mips.saturating_sub(fewer).clamp(1, levels - first);
         }
-        if *min_lod > 0.0 {
-            *min_lod = (*min_lod - fewer as f32).max(0.0);
-        }
     };
     match desc.ViewDimension {
         D3D12_SRV_DIMENSION_TEXTURE2D => {
             // SAFETY: `ViewDimension` selects `Texture2D`.
             let view = unsafe { &mut desc.Anonymous.Texture2D };
-            clamp(&mut view.MostDetailedMip, &mut view.MipLevels, &mut view.ResourceMinLODClamp);
+            clamp(&mut view.MostDetailedMip, &mut view.MipLevels);
         }
         D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
             // SAFETY: `ViewDimension` selects `Texture2DArray`.
             let view = unsafe { &mut desc.Anonymous.Texture2DArray };
-            clamp(&mut view.MostDetailedMip, &mut view.MipLevels, &mut view.ResourceMinLODClamp);
+            clamp(&mut view.MostDetailedMip, &mut view.MipLevels);
         }
         _ => {}
     }
@@ -687,6 +811,19 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
 pub(crate) fn status() {
     static BEFORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let w = whys();
+    if w[0] > 0 {
+        tracing::info!(
+            looked = w[0],
+            xor_layout = w[1],
+            under_floor = w[2],
+            all_mapped_own = w[3],
+            no_reserved = w[4],
+            tiling_refused = w[5],
+            made = w[6],
+            "levels on demand: host copies of placed title textures looked at so far, and why each was or was not made level by level"
+        );
+    }
     if s[4] == 0 {
         return;
     }
@@ -712,6 +849,13 @@ pub(crate) fn status() {
         s[7],
         s[9],
         s[10],
+    );
+    tracing::info!(
+        "textures with levels on demand, on a full card (VICTORY_TILES_SMALL_WHEN_FULL_MB={}): {} MB of tiles alive given to their \
+         smallest held levels, {} levels given that way since the start",
+        small_when_full_mb(),
+        SMALL[0].load(Ordering::Relaxed) >> 20,
+        SMALL[1].load(Ordering::Relaxed),
     );
 }
 
@@ -1264,10 +1408,10 @@ void look() {
         give_back(singles[1].1, &singles[1].2);
     }
 
-    /// (v) A view made by [`show_from`] of a texture whose level 0 has no
-    /// tiles returns level 1's colour for a sample at level 0; the view as
-    /// the title asked returns zero.
-    fn the_view_starts_at_the_first_level_with_tiles(rig: &mut Rig) -> Option<()> {
+    /// (v) Sample LOD 0 through the adjusted and original views. Level 0
+    /// has no tiles. A minimum LOD inside the resident range should select
+    /// the same resource level through either view.
+    fn sample_resident_views(rig: &mut Rig, min_lod: f32) -> Option<[u32; 2]> {
         rig.step = "step 5, the view from the first level with tiles";
         let cs = compile(LOOK, s!("look"), s!("cs_5_1")).ok()?;
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1313,7 +1457,7 @@ void look() {
                         MostDetailedMip: 0,
                         MipLevels: u32::MAX,
                         PlaneSlice: 0,
-                        ResourceMinLODClamp: 0.0,
+                        ResourceMinLODClamp: min_lod,
                     },
                 },
             };
@@ -1355,14 +1499,12 @@ void look() {
             let mut data = std::ptr::null_mut();
             let range = D3D12_RANGE { Begin: 0, End: 16 };
             back.Map(0, Some(&range), Some(&mut data)).unwrap();
-            let read = std::slice::from_raw_parts(data.cast::<u32>(), 2).to_vec();
+            let read = data.cast::<[u32; 2]>().read();
             back.Unmap(0, None);
             read
         };
-        eprintln!("a sample at level 0: {} through the view from level 1, {} through the view as asked", read[0], read[1]);
-        assert_eq!(read[0], 32, "the view from the first level with tiles reads level 1");
-        assert_eq!(read[1], 0, "the view from level 0 reads a level without tiles");
-        Some(())
+        eprintln!("sample at LOD 0, minimum {min_lod}: adjusted and original {read:?}");
+        Some(read)
     }
 
     fn a_full_card_keeps_new_levels_waiting(rig: &mut Rig) {
@@ -1451,8 +1593,12 @@ void look() {
         a_level_on_several_ranges(&mut rig);
         a_full_card_keeps_new_levels_waiting(&mut rig);
         a_claim_given_up_is_made_again(&mut rig);
-        if the_view_starts_at_the_first_level_with_tiles(&mut rig).is_none() {
-            eprintln!("the view test's shader or objects could not be made; that part was skipped");
+        for (min_lod, expected) in [(0.0, [32, 0]), (3.0, [64, 64])] {
+            let Some(read) = sample_resident_views(&mut rig, min_lod) else {
+                eprintln!("the view test's shader or objects could not be made; that part was skipped");
+                break;
+            };
+            assert_eq!(read, expected, "resource minimum LOD {min_lod}");
         }
         rig.step = "the end";
         rig.check("every step done");
@@ -1473,7 +1619,7 @@ void look() {
 
     #[test]
     fn floor_saturates_instead_of_wrapping() {
-        assert_eq!(parse_floor(None), 1 << 20);
+        assert_eq!(parse_floor(None), 256 << 10);
         assert_eq!(parse_floor(Some("0")), 64 << 10);
         assert_eq!(parse_floor(Some("2048")), 2048 << 10);
         assert_eq!(parse_floor(Some(&(1u64 << 54).to_string())), u64::MAX);
@@ -1481,7 +1627,7 @@ void look() {
     }
 
     #[test]
-    fn show_from_clamps_2d_and_2d_array_and_adjusts_min_lod() {
+    fn show_from_preserves_resource_min_lod_for_2d_and_2d_array() {
         let mut srv2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -1501,7 +1647,7 @@ void look() {
         assert_eq!(v2d.MostDetailedMip, 3);
         // Clamped to remaining levels (11 - 3 = 8), not 12 - 3 = 9.
         assert_eq!(v2d.MipLevels, 8);
-        assert_eq!(v2d.ResourceMinLODClamp, 0.5);
+        assert_eq!(v2d.ResourceMinLODClamp, 3.5);
 
         let mut srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1523,7 +1669,7 @@ void look() {
         let varr = unsafe { srv_arr.Anonymous.Texture2DArray };
         assert_eq!(varr.MostDetailedMip, 2);
         assert_eq!(varr.MipLevels, 4);
-        assert_eq!(varr.ResourceMinLODClamp, 0.0);
+        assert_eq!(varr.ResourceMinLODClamp, 1.5);
     }
 
     #[test]
@@ -1564,6 +1710,7 @@ void look() {
                 levels: vec![false, false],
                 packed: false,
                 runs: Vec::new(),
+                small: 0,
             }),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),
@@ -1579,9 +1726,53 @@ void look() {
         // Even if level 0 later becomes allocatable, an upload with `room == false`
         // that does not hold level 0 must not treat level 0 as card-owned.
         tiled.standard[0] = 1;
+        // (Level 1 over the full card's small share, `small_levels`: the
+        // texture is a committed one, which no tile mapping may name.)
+        tiled.standard[1] = SMALL_TILES + 1;
         let (changed, waiting) = tiled.uploaded_on(host.queue(), &host.device, &tex, 1 << 1, false);
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
+    }
+
+    fn shape(standard: Vec<u32>, packed: u32, levels: u32) -> Tiled {
+        Tiled {
+            given: Mutex::new(Given {
+                levels: vec![false; standard.len()],
+                packed: false,
+                runs: Vec::new(),
+                small: 0,
+            }),
+            standard,
+            packed,
+            levels,
+            full: 0,
+            shown: AtomicU32::new(u32::MAX),
+            held: AtomicU32::new(0),
+            card: AtomicU32::new(0),
+            claimed: AtomicU32::new(0),
+        }
+    }
+
+    /// On a full card only the smallest held levels, contiguous from the
+    /// packed ones up, within 16 tiles.
+    #[test]
+    fn small_levels_on_a_full_card() {
+        if small_when_full_mb() == 0 {
+            return;
+        }
+        // Levels 0..3 standard (64, 16, 4 tiles), 3..6 packed (1 tile).
+        let t = shape(vec![64, 16, 4], 1, 6);
+        // All held: packed + level 2 (5 tiles); level 1 would make 21.
+        assert_eq!(t.small_levels(0b11_1111), 0b11_1100);
+        // No packed level held: nothing.
+        assert_eq!(t.small_levels(0b00_0111), 0);
+        // Level 2 not held: only the packed ones.
+        assert_eq!(t.small_levels(0b11_1011), 0b11_1000);
+        assert_eq!(t.tiles_of(0b11_1100), 5);
+        assert_eq!(t.tiles_of(0b00_0011), 80);
+        // Without packed levels: from the smallest standard one up.
+        let t = shape(vec![16, 4, 2, 1], 0, 4);
+        assert_eq!(t.small_levels(0b1111), 0b1110);
     }
 }

@@ -719,7 +719,33 @@ fn runs_most() -> usize {
 /// 0: both are).
 fn frames_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
+    *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(usize::from(crate::host::late_free_present())))
+}
+
+/// Whether the line's thread is kept where the present is not sent ahead
+/// (`VICTORY_LINE_SETTLED=1`, with `VICTORY_LATE_WAIT=1` or `2`; unset or `0`:
+/// not, as before).
+///
+/// Why: the line was only started with the present sent ahead (stage 3 of
+/// `crate::host::late`). The launcher's `VICTORY_LATE_WAIT=2` (stretched
+/// skinned meshes at stage 3) therefore turned off, without saying more than
+/// one warning at the start, everything that hangs on the line: the line
+/// itself, list calls written down and translated by threads of ours
+/// (`VICTORY_THIN=1`), parts of submissions prepared together
+/// (`VICTORY_JOIN_PARTS`) and the rounds of the heaps' records asked for at the
+/// title's submit (renderer port 7). In the logs: 17 preparings a frame with
+/// their rounds asked early before (runs up6, m2), 29-30 with "no mark" since
+/// (runs k1 to qh4), and every list call translated inside the title's call.
+///
+/// With the switch the line runs at stages 1 and 2 as well. Its present is
+/// then the synchronous one (`Host::execute`: the flights are settled, the
+/// copy to the back buffer is waited for), done by the line's thread in its
+/// place in the line; the title's present call returns once that present is
+/// done (`VICTORY_SUBMIT_FRAMES` is 0 here unless given: the title is not let
+/// a frame ahead of what it was shown, as at stage 2 without the line).
+fn settled_line() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::host::relay() && std::env::var_os("VICTORY_LINE_SETTLED").is_some_and(|v| v == "1"))
 }
 
 fn number(name: &str) -> Option<usize> {
@@ -758,7 +784,7 @@ pub(super) fn leave() {
 fn started() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !crate::host::late_free_present() || !super::cuts() {
+        if !(crate::host::late_free_present() || settled_line()) || !super::cuts() {
             tracing::warn!("VICTORY_ASYNC_SUBMIT=1 needs the relay and lists cut at their waits: submissions are prepared by the thread that makes them");
             return false;
         }
@@ -921,7 +947,8 @@ pub(super) fn present(
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-    LANE.wait_presents(frames_most());
+    // (`VICTORY_LATE_WAIT_FRAMES=0` waits for this frame to land: it is sent first.)
+    LANE.wait_presents(if crate::host::late_frames() == Some(0) { 0 } else { frames_most() });
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 

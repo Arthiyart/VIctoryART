@@ -105,7 +105,18 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+    build_cs_with(body, threads, lds_bytes, 0)
+}
+
+/// [`build_cs`] with `rsrc2` bits added to COMPUTE_PGM_RSRC2 (system SGPRs
+/// after the 5 user SGPRs).
+fn build_cs_with(body: &[u32], threads: u32, lds_bytes: u32, rsrc2: u32) -> HostShader {
     let mut words = Vec::new();
+    if rsrc2 != 0 {
+        // s5, the first system SGPR, into v7 before the table's high half
+        // takes it.
+        words.push(vop1(0x001, 7, sgpr(5)));
+    }
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
     words.extend_from_slice(&s_load_dwordx4(8, 4));
@@ -152,7 +163,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
             slot: 1,
         }],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: (5 << 1) | ((lds_bytes / 512) << 15), // 5 user SGPRs: s0..s4
+            rsrc2: (5 << 1) | ((lds_bytes / 512) << 15) | rsrc2, // 5 user SGPRs: s0..s4
             threads: [threads, 1, 1],
         }),
         code,
@@ -2230,4 +2241,60 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             assert!(same, "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
         }
     }
+}
+
+/// SOP1 `op sdst, src0`.
+const fn sop1(op: u8, sdst: u8, src0: u8) -> u32 {
+    0xBE80_0000 | (sdst as u32) << 16 | (op as u32) << 8 | src0 as u32
+}
+
+/// `s_pack_ll/lh/hh_b32_b16`, `s_bfm_b64` and `s_bitreplicate_b64_b32` (the
+/// title's deserialized compute programs) give RDNA2's words: the scalar
+/// result is moved into `v0`.
+#[test]
+fn scalar_packs_bit_masks_and_bit_replication() {
+    // The two root constants s0 and s1 are the sources.
+    let to_v0 = |s: u8| vop1(0x001, 0, sgpr(s)); // v_mov_b32 v0, s
+    let bodies: [(&str, Vec<u32>, fn(u32, u32) -> u32); 7] = [
+        ("s_pack_ll", vec![sop2(0x32, 20, 0, 1), to_v0(20)], |a, b| (a & 0xFFFF) | b << 16),
+        ("s_pack_lh", vec![sop2(0x33, 20, 0, 1), to_v0(20)], |a, b| (a & 0xFFFF) | (b & 0xFFFF_0000)),
+        ("s_pack_hh", vec![sop2(0x34, 20, 0, 1), to_v0(20)], |a, b| a >> 16 | (b & 0xFFFF_0000)),
+        ("s_bfm_b64 low", vec![sop2(0x25, 20, 0, 1), to_v0(20)], |a, b| bfm64(a, b) as u32),
+        ("s_bfm_b64 high", vec![sop2(0x25, 20, 0, 1), to_v0(21)], |a, b| (bfm64(a, b) >> 32) as u32),
+        ("s_bitreplicate low", vec![sop1(0x3B, 20, 0), to_v0(20)], |a, _| replicate(a) as u32),
+        ("s_bitreplicate high", vec![sop1(0x3B, 20, 0), to_v0(21)], |a, _| (replicate(a) >> 32) as u32),
+    ];
+    fn bfm64(a: u32, b: u32) -> u64 {
+        ((1u64 << (a & 63)).wrapping_sub(1)) << (b & 63)
+    }
+    fn replicate(a: u32) -> u64 {
+        (0..32).filter(|i| a >> i & 1 != 0).map(|i| 3u64 << (2 * i)).sum()
+    }
+    assert_eq!(replicate(0b101), 0b110011);
+    let cases = [
+        [0x1234_5678, 0x9ABC_DEF0, 0, 0],
+        [0xFFFF_FFFF, 0, 0, 0],
+        [5, 3, 0, 0],
+        [40, 20, 0, 0],
+        [0x8000_0001, 0xFFFF_0000, 0, 0],
+    ];
+    for (name, body, want) in bodies {
+        let shader = build_valu_cs(&body);
+        run_cases(&shader, &cases, |backend, i, [a, b, ..], got| {
+            assert_eq!(got, want(a, b), "{name} on {backend}, case {i}: {a:#x} {b:#x}");
+        });
+    }
+}
+
+/// The thread-group info SGPR (COMPUTE_PGM_RSRC2.TG_SIZE_EN, bit 10), in s5
+/// after the 5 user SGPRs (in v7, see [`build_cs_with`]): the console waves in the group in bits 0-5, this
+/// thread's wave in bits 6-11. 96 threads in waves of 32: 3 waves.
+#[test]
+fn the_thread_group_info_sgpr_counts_waves() {
+    let shader = build_cs_with(&[vop1(0x001, 0, vgpr(7))], 96, 0, 1 << 10);
+    run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
+        // Every thread stores to dword 0: one of the three waves' words.
+        assert_eq!(got & 0x3F, 3, "{backend}: {got:#x}");
+        assert!(got >> 6 < 3, "{backend}: {got:#x}");
+    });
 }

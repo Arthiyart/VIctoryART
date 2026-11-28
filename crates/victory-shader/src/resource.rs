@@ -1000,6 +1000,25 @@ impl<'a> Tracer<'a> {
             || matches!(hi, Term::Value(v) if self.sop2(v, &["s_addc_u32"]).is_some_and(
                 |(_, [a, b])| a == want && b == Term::Const(0) || b == want && a == Term::Const(0)
             ))
+            || matches!(hi, Term::Value(v) if self.plus_scc(v) == Some(want))
+    }
+
+    /// `x` where `v` is `s_add_u32 v, x, src_scc` (either order): ACO's
+    /// carry into an address's high half after `s_add_u32` of the low one
+    /// (`s_add_u32 s21, 0, src_scc` after `s_add_u32 s20, s10, s14`).
+    fn plus_scc(&self, v: Value) -> Option<Term> {
+        const SCC: u8 = 253;
+        let inst = self.def(v)?;
+        if !matches!(inst.name(), "s_add_u32" | "s_addc_u32") || inst.writes.first()?.1 != v {
+            return None;
+        }
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return None;
+        };
+        match src.get(..2)? {
+            [Operand::Const(SCC), x] | [x, Operand::Const(SCC)] if inst.name() == "s_add_u32" => self.term(inst, x),
+            _ => None,
+        }
     }
 
     /// `hi` adds something (with carry) to `high`: `s_addc_u32` or

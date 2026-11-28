@@ -244,6 +244,11 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
+        // They have run: their descriptor tables' slots are free again, as
+        // in `submit_cut` (cccw's fxceless commit af23c65, #1320): with
+        // `VICTORY_CUT_WAITS=0` every submission kept its first lists'
+        // slots until the title's reset and the ring ran out.
+        crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -970,6 +975,17 @@ extern "system" fn present(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            // `VICTORY_EARLY_DEPTH`: what became of the console's early depth
+            // test in the pixel programs translated so far.
+            let [given, off, exports] = victory_shader::emit::early_depth_counts();
+            if given + off + exports > 0 {
+                tracing::info!(
+                    given,
+                    off,
+                    exports,
+                    "pixel programs translated so far whose console code tests depth before them: given the host's early test, left with the late test (VICTORY_EARLY_DEPTH=0), left with it as they write depth, stencil or coverage"
+                );
+            }
         }
     }
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -1017,6 +1033,7 @@ extern "system" fn present(
             overlay.map(|(_, copy, state)| (copy, state)),
             Shown { frame, resource },
         );
+        crate::host::late_frames_wait(frame);
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
@@ -1053,6 +1070,7 @@ extern "system" fn present(
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
             Shown { frame, resource: resource as usize },
         );
+        crate::host::late_frames_wait(frame);
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
             crate::resource::host_transition(over_res, over_state);

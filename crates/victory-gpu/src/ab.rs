@@ -34,9 +34,10 @@ pub(crate) fn pick(switch: &str) -> Option<bool> {
     bit(switch).map(on)
 }
 
-/// The number of `switch` among those that change.
+/// The number of `switch` among those that change. (`A+B` names switches
+/// that change together, as one.)
 pub(crate) fn bit(switch: &str) -> Option<u32> {
-    Some(asked()?.switches.iter().position(|s| s == switch)? as u32)
+    Some(asked()?.switches.iter().position(|s| s.split('+').any(|one| one == switch))? as u32)
 }
 
 /// Whether the switch of that number is on now.

@@ -60,6 +60,15 @@ pub const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// Not a pass of its own, nor one `VICTORY_SHADER_OPT` names: with it,
+/// [`REUSE`] gives a `getDimensions` only the result of an earlier one in its
+/// own block, never one of a block above it. The AMD driver's compiler
+/// (amdxc64.dll, RX 9070 XT) faults in `CreateComputePipelineState` on 33 of
+/// the title's compute programs when a later block reads an earlier block's
+/// sizes (bisected over the reuses to one such `getDimensions`; the handle,
+/// index and every other value given across blocks are not it). The shader
+/// sets it by `emit::amd_compiler_workaround()`.
+pub const LOCAL_DIMS: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
@@ -723,6 +732,13 @@ impl Module {
         }
     }
 
+    /// Whether `key` is that of a `getDimensions` ([`LOCAL_DIMS`]).
+    fn is_dims(&self, key: &Key) -> bool {
+        let Key::Call(f, _) = key else { return false };
+        let name = &self.funcs[*f as usize].name;
+        name.starts_with("dx.op.getDimensions")
+    }
+
     fn key(&self, i: u32) -> Option<Key> {
         let inst = &self.insts[i as usize];
         Some(match &inst.op {
@@ -801,6 +817,8 @@ impl Module {
         let mut known: HashMap<Key, V> = HashMap::new();
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
+        // The sizes asked for in the block being walked ([`LOCAL_DIMS`]).
+        let mut dims: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -841,6 +859,7 @@ impl Module {
                 None => v,
             };
             read.clear();
+            dims.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
@@ -899,13 +918,17 @@ impl Module {
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = known.get(&key) {
+                    let local = passes & LOCAL_DIMS != 0 && self.is_dims(&key);
+                    let seen = if local { &mut dims } else { &mut known };
+                    if let Some(&first) = seen.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
+                    seen.insert(key.clone(), V::Inst(i));
+                    if !local {
+                        added.push(key);
+                    }
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -1501,6 +1524,47 @@ mod tests {
         assert_eq!(body(&m, other), 2);
         assert_eq!(body(&m, join), 2);
         m.write();
+    }
+
+    #[test]
+    fn local_dims_keeps_a_size_query_to_its_own_block() {
+        let ask = |local: u32| {
+            let Diamond {
+                k:
+                    Kit {
+                        mut m,
+                        b,
+                        pure,
+                        writes,
+                        ..
+                    },
+                x,
+                y,
+                then,
+                ..
+            } = diamond();
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t, i32t]);
+            let dims = m.function("dx.op.getDimensions", fty, Some(Attr::ReadOnly), false);
+            let (top, top_dims) = (m.call(b, pure, vec![x, y]), m.call(b, dims, vec![x, y]));
+            m.call(b, writes, vec![top, top_dims]);
+            // In a block below: the same value, and the same size twice.
+            let again = m.call(then, pure, vec![x, y]);
+            let first = m.call(then, dims, vec![x, y]);
+            let second = m.call(then, dims, vec![x, y]);
+            m.call(then, writes, vec![again, first]);
+            m.call(then, writes, vec![second, second]);
+            m.optimise(REUSE | local);
+            m.write();
+            (stores(&m, then), top, top_dims, first)
+        };
+        // As before: the entry's size is read below it.
+        let (s, top, top_dims, _) = ask(0);
+        assert_eq!(s, [[top, top_dims], [top_dims, top_dims]]);
+        // The size is asked for again in the block, once; the other value
+        // is still the entry's.
+        let (s, top, _, first) = ask(LOCAL_DIMS);
+        assert_eq!(s, [[top, first], [first, first]]);
     }
 
     #[test]

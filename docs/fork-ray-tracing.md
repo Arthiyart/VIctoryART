@@ -159,6 +159,7 @@ fork's constant.
 | `VICTORY_AMBIENT=constant:<level>` | the same light everywhere |
 | `VICTORY_AMBIENT_SHADE=<strength>,<metres>` | the creases (1,0.6) |
 | `VICTORY_AMBIENT_AIR=<multiple>` | what the air scatters is bounded by a multiple of the light around (off: the brown veil in the day room stays with it, light-14) |
+| `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]` | reflections whose rays found nothing (`CS_RayMiss` gives them the sky's light: eyes glowing white-blue, shining glossy surfaces) take that share of the estimate along the reflected direction, right after that program; `<sky>` (0 to 1) of the title's sky is kept, no brighter than the estimate. On with `VICTORY_AMBIENT` (`1`, i.e. `1,0`); `0`/`off`: the title's own. Opaque surfaces only; `VICTORY_AMBIENT_SPECULAR_ALPHA=1` adds the alpha layer (hand-ported from trustno1-coder/VIctory-NVIDIA 2db59d48, 9f6fb779) |
 
 It is off while the builder runs.
 

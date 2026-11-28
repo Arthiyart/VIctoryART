@@ -18,6 +18,13 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+// The process's allocator, which says so when memory runs out
+// (`victory_core::oom`); a diagnostics build has `victory-gpu`'s own, which
+// counts blocks.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: victory_core::oom::Reporting = victory_core::oom::Reporting;
+
 #[derive(Parser)]
 #[command(
     name = "victory",

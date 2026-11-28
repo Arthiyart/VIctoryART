@@ -82,10 +82,18 @@
 
 mod bitcode;
 mod container;
+/// A container from parts, hashed (`native::fspx_container`).
+pub(crate) use container::build as build_container;
+/// Signature parts for containers put together outside (`native::graphics`).
+pub(crate) mod container_sig {
+    pub(crate) use super::container::{SigElement, signature};
+}
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
+#[cfg(all(test, windows))]
+mod helper_lane_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
@@ -157,6 +165,120 @@ pub fn helper_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
+/// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
+/// depth and stencil tests (and the depth write) run before the program, as
+/// HLSL's `[earlydepthstencil]` asks.
+pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+/// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE,
+/// STENCIL_OP_VAL_EXPORT_ENABLE and MASK_EXPORT_ENABLE: the program writes
+/// depth, stencil or coverage.
+const DEPTH_STENCIL_EXPORT: u32 = 0b111 | 1 << 8;
+
+#[cfg(test)]
+thread_local! {
+    /// [`early_depth`] for the tests of one thread.
+    static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A pixel program whose console code tests depth and stencil before it runs
+/// ([`DEPTH_BEFORE_SHADER`]) gets D3D12's early depth-stencil test too (DXIL
+/// shader flag ForceEarlyDepthStencil); on unless `VICTORY_EARLY_DEPTH=0`.
+/// Without it the host tests after the program wherever the program writes
+/// to unordered views or discards, and its writes to unordered views land
+/// for pixels the depth test then rejects.
+///
+/// What that broke: the title's transparent pass (26 draws in a frame of the
+/// prologue's window scene, pixel programs 629743ca412296d4,
+/// 5436c45060d74ebe and five more; run h2, frame 2956) keeps each pixel's
+/// transparent surfaces in unordered views (1280x720 R32G32 and R16G16B16A16,
+/// masks of 640x360 and 320x180) that the alpha layer's shading and the hair
+/// tiles read. The frosted window pane, drawn under its screen rectangle
+/// behind the character's head, wrote itself there for the hair's pixels
+/// too: the hair in front of the pane was rippled by the pane's refraction
+/// and showed rectangles, inside that rectangle only. In-game, same
+/// executable: run gz0 (`VICTORY_EARLY_DEPTH=0`) has the rippled hair, runs
+/// e1 and gz1 (on; 503 pixel programs given the early test) do not.
+///
+/// Hand-ported from trustno1-coder/VIctory-NVIDIA 41b4a056 (where it is off
+/// by default) and edsuuu 40d2b1b0 (fxceless/victory-fork PR #907; a program
+/// that exports coverage keeps the late test, as there).
+///
+/// Part of the translation. The shader cache keys on it for the programs it
+/// changes only ([`early_depth_asked`]), and only while it is on: every other
+/// translation cached before keeps its key, and `VICTORY_EARLY_DEPTH=0` is
+/// served what was cached without it.
+pub fn early_depth() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EARLY_DEPTH_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
+/// Runs `f` with [`early_depth`] as `on` on this thread.
+#[cfg(test)]
+pub(crate) fn with_early_depth<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let before = EARLY_DEPTH_FOR_TESTS.with(|c| c.replace(Some(on)));
+    let out = f();
+    EARLY_DEPTH_FOR_TESTS.with(|c| c.set(before));
+    out
+}
+
+/// What a pixel program gets of its console code's early depth test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EarlyDepth {
+    /// The console tests after the program (or it is no pixel program).
+    NotAsked,
+    /// D3D12's early test ([`early_depth`] on).
+    Given,
+    /// The late test: [`early_depth`] is off.
+    Off,
+    /// The late test: the program writes depth, stencil or coverage, which
+    /// the early test would not take.
+    Exports,
+}
+
+/// [`EarlyDepth`] of a pixel program with `db_shader_control` and these
+/// outputs, with [`early_depth`] `on`. Pure, for testing.
+pub(crate) fn early_depth_of(db_shader_control: u32, outputs: &[container::SigElement], on: bool) -> EarlyDepth {
+    if db_shader_control & DEPTH_BEFORE_SHADER == 0 {
+        EarlyDepth::NotAsked
+    } else if db_shader_control & DEPTH_STENCIL_EXPORT != 0
+        // SV_Coverage, SV_Depth, SV_DepthGreaterEqual, SV_DepthLessEqual,
+        // SV_StencilRef.
+        || outputs.iter().any(|o| matches!(o.kind, 14 | 17..=20))
+    {
+        EarlyDepth::Exports
+    } else if on {
+        EarlyDepth::Given
+    } else {
+        EarlyDepth::Off
+    }
+}
+
+/// Whether one of `programs` (a container's) is a pixel program whose
+/// console code tests depth before it runs: those whose translation
+/// [`early_depth`] may change, for the shader cache's key.
+pub fn early_depth_asked(programs: &[crate::NativeProgram]) -> bool {
+    programs.iter().any(|p| {
+        matches!(&p.io, crate::native::StageIo::Ps { db_shader_control, .. }
+            if db_shader_control & DEPTH_BEFORE_SHADER != 0)
+    })
+}
+
+static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Pixel programs translated since the start whose console code tests depth
+/// before them ([`early_depth`]): given D3D12's early test, left with the
+/// late one because the switch is off, left with it because they write
+/// depth, stencil or coverage. (Translations served from the shader cache
+/// are not counted.)
+pub fn early_depth_counts() -> [u64; 3] {
+    EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Which of a translated program's group barriers wait for the whole
 /// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
 /// fence and lose the wait. A wait that some thread of the group never
@@ -221,6 +343,19 @@ pub fn builder_bounds() -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+/// Whether the clean-up's reuse ([`shader_opt`]'s 4) gives a `getDimensions`
+/// only an earlier one of its own block (`bitcode::opt::LOCAL_DIMS`): the AMD
+/// driver's compiler (amdxc64.dll, RX 9070 XT) faults in
+/// `CreateComputePipelineState` on 33 of the title's compute programs when a
+/// later block reads the sizes an earlier block asked for. The same values
+/// either way, on every host; a size asked for again costs next to nothing.
+/// On unless `VICTORY_AMD_COMPILER_WORKAROUND=0`. Part of the translation:
+/// the shader cache keys on it.
+pub fn amd_compiler_workaround() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMD_COMPILER_WORKAROUND").is_none_or(|v| v != "0"))
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -794,6 +929,13 @@ fn emit_program(
         }
         _ => 0,
     };
+    // (As `lower` decides it; counted for a program that translates.)
+    let early = match &native.io {
+        crate::native::StageIo::Ps { db_shader_control, .. } => {
+            early_depth_of(*db_shader_control, &outputs, early_depth())
+        }
+        _ => EarlyDepth::NotAsked,
+    };
     let l = lower::lower(&lower::Parts {
         native,
         p,
@@ -805,6 +947,14 @@ fn emit_program(
         prims,
         mesh_stride,
     })?;
+    if let Some(at) = match early {
+        EarlyDepth::NotAsked => None,
+        EarlyDepth::Given => Some(0),
+        EarlyDepth::Off => Some(1),
+        EarlyDepth::Exports => Some(2),
+    } {
+        EARLY_DEPTH_COUNTS[at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -1199,6 +1349,133 @@ mod tests {
         let sfi0 = host.part(FourCC::SFI0).unwrap().data;
         let features = u64::from_le_bytes(sfi0.try_into().unwrap());
         assert_ne!(features & 0x200, 0, "SFI0 {features:#x}: no StencilRef");
+    }
+
+    /// Which pixel programs keep the console's early depth test: those whose
+    /// `DB_SHADER_CONTROL` asks for it and that write neither depth, stencil
+    /// nor coverage, with the switch on. (Tests hand-ported with the rule
+    /// from trustno1-coder/VIctory-NVIDIA 41b4a056.)
+    #[test]
+    fn early_depth_is_given_where_the_console_tests_before_the_program() {
+        let el = |kind| SigElement {
+            name: "X".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let target = [el(16)];
+        // The title's transparent pass: early Z then late Z, kill, run for
+        // no-op colour writes, depth before the program.
+        let glass = 0x1450;
+        assert_eq!(early_depth_of(glass, &target, true), EarlyDepth::Given);
+        assert_eq!(early_depth_of(glass, &target, false), EarlyDepth::Off);
+        // Early Z then late Z alone is the hardware's choice, not the title's.
+        assert_eq!(early_depth_of(0x50, &target, true), EarlyDepth::NotAsked);
+        assert_eq!(early_depth_of(0, &target, true), EarlyDepth::NotAsked);
+        // A depth, stencil or coverage export keeps the late test.
+        for bit in [1, 2, 4, 0x100] {
+            assert_eq!(early_depth_of(glass | bit, &target, true), EarlyDepth::Exports);
+        }
+        for kind in [14, 17, 18, 19, 20] {
+            assert_eq!(early_depth_of(glass, &[el(16), el(kind)], true), EarlyDepth::Exports);
+        }
+    }
+
+    /// A pixel program whose console code tests depth before it declares
+    /// D3D12's early depth-stencil test (ShaderFlags bit 3) unless
+    /// `VICTORY_EARLY_DEPTH=0`, and not where the console tests after it;
+    /// dxil.dll, where there is one, takes the declaration. The shader
+    /// cache's key changes for such a container only.
+    #[test]
+    fn the_consoles_early_depth_test_is_declared_with_the_switch() {
+        let native = |db_shader_control: u32| {
+            let words = [
+                0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+                0xF800_180F,
+                0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
+                0xBF81_0000,
+            ];
+            NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 1,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            }
+        };
+        let translate = |db_shader_control: u32, on: bool| {
+            with_early_depth(on, || {
+                let native = native(db_shader_control);
+                let target = SigElement {
+                    name: "SV_Target".into(),
+                    index: 0,
+                    kind: 16,
+                    comp: 9,
+                    interp: 0,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    usage: 15,
+                    half: false,
+                };
+                let osg1 = container::signature(&[target], false);
+                let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+                let c = Container::parse(&bytes).unwrap();
+                let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+                let st = structure::structure(&p).unwrap();
+                let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+                let io = io::raise(&p, &native).unwrap();
+                let outputs = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+                let lowered = lower::lower(&lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: vec![],
+                    outputs,
+                    prims: vec![],
+                    mesh_stride: 0,
+                })
+                .unwrap();
+                let before = early_depth_counts();
+                let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+                let after = early_depth_counts();
+                (lowered.early_depth, out.dxil, before, after)
+            })
+        };
+        let (given, dxil, before, after) = translate(0x1450, true);
+        assert!(given, "asked for and switched on: declared");
+        assert!(after[0] > before[0], "counted as given");
+        let (off, late_dxil, before, after) = translate(0x1450, false);
+        assert!(!off, "switched off: the late test, as before");
+        assert!(after[1] > before[1], "counted as left late");
+        assert_ne!(dxil, late_dxil, "the declaration changed nothing");
+        let (late, _, _, _) = translate(0, true);
+        assert!(!late, "the console tests after the program: the late test");
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut dxil.clone()).unwrap();
+        }
+        assert!(early_depth_asked(&[native(0x1450)]));
+        assert!(early_depth_asked(&[native(0x1451)]), "keyed apart though it keeps the late test");
+        assert!(!early_depth_asked(&[native(0x50)]));
+        assert!(!early_depth_asked(&[]));
     }
 
     /// A level query (`image_get_lod`) of a 2D array passes no array slice:
@@ -2756,7 +3033,7 @@ mod barycentric_tests {
         3 << 25 | dst << 17 | b << 9 | (256 + a)
     }
 
-    fn element(name: &str, kind: u8, row: u32) -> SigElement {
+    pub(super) fn element(name: &str, kind: u8, row: u32) -> SigElement {
         SigElement {
             name: name.into(),
             index: 0,
@@ -2777,7 +3054,7 @@ mod barycentric_tests {
         pixel_with_inputs(words, input_addr, &[element("TEXCOORD", 0, 0)])
     }
 
-    fn pixel_with_inputs(words: &[u32], input_addr: u32, inputs: &[container::SigElement]) -> Result<HostShader, ShaderError> {
+    pub(super) fn pixel_with_inputs(words: &[u32], input_addr: u32, inputs: &[container::SigElement]) -> Result<HostShader, ShaderError> {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64: false,
@@ -2877,6 +3154,32 @@ mod barycentric_tests {
             v.validate(&mut shader.dxil.clone()).unwrap();
         }
         let _ = shader;
+    }
+
+    /// Pixel quad swizzles and DPP translate (pixel helpers read through
+    /// quad operations); DPP8 within quads does too, DPP8 across quads is
+    /// refused (after DexNom/VIctory 921d8d3b).
+    #[test]
+    fn pixel_quad_swizzles_validate_and_dpp8_cannot_cross_quads() {
+        let [e0, e1] = exp_mrt0(3);
+        let swizzle = |instruction: [u32; 2]| {
+            let words = [
+                0xc808_0000, 0xc809_0001, // interpolate attr0.x into v2
+                instruction[0], instruction[1], e0, e1, 0xbf81_0000,
+            ];
+            pixel(&words, PERSP_CENTER)
+        };
+        for permutation in [0x00, 0x55, 0xaa, 0xff, 0xb1, 0x4e, 0x1b, 0xe4, 0x27] {
+            // ds_swizzle_b32 v3,v2 and v_mov_b32 v3,v2 quad_perm.
+            validate(&swizzle([0xd8d4_8000 | permutation, 0x0300_0002]).unwrap());
+            validate(&swizzle([0x7e06_02fa, 0xff00_0002 | permutation << 8]).unwrap());
+        }
+        // DPP8: different permutations in the two quads of an octet.
+        let selections = [3u32, 0, 2, 1, 4, 6, 5, 7];
+        let sel = selections.into_iter().enumerate().fold(0, |s, (i, n)| s | n << (3 * i));
+        let mov_dpp8 = |sel: u32| [0x7e06_02e9, (sel << 8) | 2];
+        validate(&swizzle(mov_dpp8(sel)).unwrap());
+        assert!(swizzle(mov_dpp8(sel ^ 4)).is_err(), "lane 0 now reads lane 7");
     }
 
     /// Custom interpolation reads I and J (v0, v1 with PERSP_CENTER) as

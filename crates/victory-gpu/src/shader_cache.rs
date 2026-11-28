@@ -139,6 +139,17 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // `VICTORY_BVH_MISS=1` and `VICTORY_NAN_SCRUB=1` (from
+        // rorodev6/victory-nvidia-megafork 24a479d3 and 77e13a97, which name
+        // them in the list above): here only when on, as the translator reads
+        // them, so the translations cached without them keep their key.
+        for name in ["VICTORY_BVH_MISS", "VICTORY_NAN_SCRUB"] {
+            if std::env::var_os(name).is_some_and(|v| v == "1") {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.extend_from_slice(b"=1");
+                bytes.push(0);
+            }
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -147,6 +158,43 @@ fn build() -> [u8; 32] {
         hash.update(&value.to_le_bytes());
     }
     *hash.finalize().as_bytes()
+}
+
+/// [`build`] for a container with these console `programs`. A pixel program
+/// whose console code tests depth before it runs is translated with the
+/// host's early depth-stencil test (`victory_shader::emit::early_depth`, on
+/// unless `VICTORY_EARLY_DEPTH=0`): while that is on, such a container has a
+/// key of its own, so that the translation cached before the switch existed
+/// (the late test) is not served for it, and is still there for
+/// `VICTORY_EARLY_DEPTH=0`. Every other container keeps its key: a first run
+/// translates the pixel programs concerned again, not every shader.
+fn build_for(programs: &[victory_shader::NativeProgram]) -> [u8; 32] {
+    early_key(
+        build(),
+        victory_shader::emit::early_depth() && victory_shader::emit::early_depth_asked(programs),
+    )
+}
+
+/// `build`, or with `early` the key of a translation with the early
+/// depth-stencil test ([`build_for`]).
+fn early_key(build: [u8; 32], early: bool) -> [u8; 32] {
+    if !early {
+        return build;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build);
+    hash.update(b"VICTORY_EARLY_DEPTH=1");
+    *hash.finalize().as_bytes()
+}
+
+/// The console programs of `container` (none if it does not parse).
+fn programs(container: &[u8]) -> Vec<victory_shader::NativeProgram> {
+    use victory_shader::{Container, FourCC};
+    Container::parse(container)
+        .ok()
+        .and_then(|c| c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)).map(|p| p.data))
+        .and_then(|data| victory_shader::native_programs(data).ok())
+        .unwrap_or_default()
 }
 
 /// What tells one set of translations from another ([`build`]).
@@ -163,7 +211,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
+        Some(cache) => cached(cache, &build_for(&programs(container)), container, translate, true)?,
         None => translate(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
@@ -171,11 +219,12 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 }
 
 /// The translation of a console shader container, from the cache when
-/// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+/// there is one. `programs`: the container's console programs, which the
+/// caller has parsed already ([`build_for`]).
+pub(crate) fn host_shader(container: &[u8], programs: &[victory_shader::NativeProgram]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &build_for(programs), container, translate, refresh_in_runs()),
         None => translate(container),
     }
 }
@@ -520,6 +569,20 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail, false).is_err());
+    }
+
+    /// A container whose translation takes the early depth-stencil test has
+    /// a key of its own while the switch is on; the others keep theirs.
+    #[test]
+    fn the_early_depth_test_keys_only_the_programs_it_changes() {
+        let build = [7u8; 32];
+        assert_eq!(early_key(build, false), build);
+        assert_ne!(early_key(build, true), build);
+        assert_eq!(early_key(build, true), early_key(build, true));
+        assert_ne!(early_key(build, true), early_key([8; 32], true));
+        // What does not parse has no programs: the plain key.
+        assert!(programs(b"not a container").is_empty());
+        assert!(!victory_shader::emit::early_depth_asked(&programs(b"not a container")));
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

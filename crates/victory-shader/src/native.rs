@@ -72,6 +72,12 @@
 use crate::ShaderError::{self, Malformed};
 use crate::dxbc::{u32_at, u64_at};
 
+mod graphics;
+pub use graphics::{
+    FETCH_SEMANTIC, FspxGraphics, FspxGraphicsParts, GraphicsRegisters, HostInput, InputElement,
+    PipelineMeta, fspx_graphics,
+};
+
 const XDAT_OFFSET: usize = 0x18;
 const MAX_XDAT_ENTRIES: usize = 64;
 const KIND_NATIVE: u32 = 0x0d;
@@ -457,6 +463,56 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     Ok(out)
 }
 
+/// The four FSPX entries `DeserializeComputePipelineStateX` (device method
+/// 0x218) is handed: the pipeline registers (kind 0), the pipeline metadata
+/// (kind 1), the GFX10 code (kind 6) and the program metadata (kind 7), in
+/// that order. The AMD upscaler fills the description from an `ACCC`
+/// part's entries of those kinds (`amd_fidelityfx_upscaler_xbox.dll`,
+/// around file offset 0x4ad9).
+pub struct FspxParts<'a> {
+    pub packet: &'a [u8],
+    pub pipeline_metadata: &'a [u8],
+    pub code: &'a [u8],
+    pub program_metadata: &'a [u8],
+}
+
+/// A container with one `ACCC` part holding `parts` as an FSPX blob, laid
+/// out as [`fspx_program`] reads it: what the title would have shipped
+/// before taking it apart, so that the usual container path translates it.
+/// Checks what [`fspx_program`] checks (the program metadata's code size)
+/// and that the program parses.
+pub fn fspx_container(parts: &FspxParts<'_>) -> Result<Vec<u8>, ShaderError> {
+    const KINDS: [u32; 4] = [FSPX_PACKET, 1, FSPX_CODE, FSPX_METADATA];
+    let blobs = [
+        parts.packet,
+        parts.pipeline_metadata,
+        parts.code,
+        parts.program_metadata,
+    ];
+    let table = FSPX_HEADER + 16 * KINDS.len();
+    let total = table + blobs.iter().map(|b| b.len().next_multiple_of(4)).sum::<usize>();
+    let total32 = u32::try_from(total).map_err(|_| Malformed("FSPX blob too large"))?;
+    let mut fspx = Vec::with_capacity(total);
+    fspx.extend_from_slice(b"FSPX");
+    fspx.extend_from_slice(&FSPX_VERSION.to_le_bytes());
+    fspx.extend_from_slice(&(KINDS.len() as u32).to_le_bytes());
+    fspx.extend_from_slice(&total32.to_le_bytes());
+    let mut offset = table;
+    for (kind, blob) in KINDS.iter().zip(&blobs) {
+        fspx.extend_from_slice(&kind.to_le_bytes());
+        fspx.extend_from_slice(&(offset as u32).to_le_bytes());
+        fspx.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        fspx.extend_from_slice(&0u32.to_le_bytes());
+        offset += blob.len().next_multiple_of(4);
+    }
+    for blob in blobs {
+        fspx.extend_from_slice(blob);
+        fspx.resize(fspx.len().next_multiple_of(4), 0);
+    }
+    fspx_program(&fspx)?;
+    Ok(crate::emit::build_container(&[(b"ACCC", &fspx)]))
+}
+
 /// The compute program of an `ACCC` part, which a container carries in place
 /// of `DXIL` when another compiler made the native code (the AMD
 /// FidelityFX upscaler's shaders). Layout as observed (offsets from "FSPX"):
@@ -475,7 +531,12 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
 ///         entries), u8 root type, u16 0, u32 table offset (dwords), u32
 ///         register, u32 view dimension (1 buffer, 4 2D, 0 root view),
 ///         u8 descriptor dwords, u8 user-data dword, u8 root slot, u8 0,
-///         u32 -1, u32 0
+///         u32 -1, u32 0; the user-data dword is the first user SGPR
+///         (absolute: the AMD upscaler's start at s4, the header's first
+///         user-data dword); root types taken: table (1 user SGPR), root
+///         view (2), fixed sampler (none), resource or sampler heap (1),
+///         root constants (up to the next parameter's first SGPR, or to
+///         COMPUTE_PGM_RSRC2.USER_SGPR); others are refused (`FspxRootType`)
 ///   0x42  a view declaration: u32 0, u8 1, u8 class (0 SRV, 1 UAV),
 ///         u8 resource kind (DXIL's), u8 0, u32 register
 ///   0x43  the shader hash (16 B); the last record
@@ -502,6 +563,10 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let packet = entry(FSPX_PACKET)?;
     let code = entry(FSPX_CODE)?;
     let meta = entry(FSPX_METADATA)?;
+    // A graphics stage put together by `graphics::fspx_graphics`.
+    if let Ok(stage) = entry(graphics::FSPX_STAGE) {
+        return graphics::fspx_graphics_program(stage, code, meta);
+    }
     if u32_at(meta, 8)? as usize * 4 != code.len() {
         return Err(Malformed("FSPX code size disagrees"));
     }
@@ -510,13 +575,47 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
-    let mut layout: Vec<RootParam> = Vec::new();
-    let mut used = Vec::new();
-    for e in meta
-        .get(FSPX_RECORDS..)
+    let rsrc2 = u32_at(packet, PACKET_RSRC2)?;
+    let user_sgprs = ComputeIo { rsrc2, threads: [0; 3] }.user_sgprs();
+    // The header's first user-data dword (see the heaps in [`fspx_resources`]).
+    let first = meta.get(0x15).copied().unwrap_or(0) & 0x3F;
+    let (layout, used) = fspx_resources(meta, FSPX_RECORDS, first, user_sgprs, false)?;
+    Ok(NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs,
+        layout,
+        used,
+        io: StageIo::Cs(ComputeIo {
+            rsrc2,
+            threads: [threads(0)?, threads(1)?, threads(2)?],
+        }),
+        code: code.to_vec(),
+    })
+}
+
+/// The root parameters and resources of FSPX program metadata: 32-byte
+/// records from `records_at` (see [`fspx_program`]), `first` the header's
+/// first user-data dword, `user_sgprs` the stage's user SGPR count. With
+/// `heaps_on_top` (graphics stages) the descriptor heaps are the last two
+/// user SGPRs, when there is room for them.
+fn fspx_resources(
+    meta: &[u8],
+    records_at: usize,
+    first: u8,
+    user_sgprs: u8,
+    heaps_on_top: bool,
+) -> Result<(Vec<RootParam>, Vec<UsedResource>), ShaderError> {
+    // (record index, the resource, its user SGPRs or `None` for root
+    // constants, sized once every record is known)
+    let mut found: Vec<(usize, UsedResource, Option<u32>)> = Vec::new();
+    for (record, e) in meta
+        .get(records_at..)
         .unwrap_or(&[])
         .as_chunks::<FSPX_RECORD>()
         .0
+        .iter()
+        .enumerate()
     {
         match e[0] {
             0x41 => {}
@@ -542,15 +641,81 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             slot: e[22],
         };
         let sgprs = match root {
-            RootType::Table => 1,
-            RootType::Descriptor => 2,
+            RootType::Table => Some(1),
+            RootType::Descriptor => Some(2),
             // The code holds its words; no user data.
-            RootType::ImmediateSampler => 0,
-            _ => return Err(Malformed("an FSPX resource of an unknown root type")),
+            RootType::ImmediateSampler => Some(0),
+            // The 32-bit heap address, one user SGPR, as in FSSM layouts
+            // (SM 6.6 dynamic resources: `ResourceDescriptorHeap[i]`).
+            RootType::ResourceHeap | RootType::SamplerHeap => Some(1),
+            // Root constants: sized below, from where the next parameter's
+            // user data begins (or where the user SGPRs end).
+            RootType::Constants => None,
+            RootType::Other(_) => {
+                return Err(ShaderError::FspxRootType {
+                    record,
+                    raw: e[5],
+                    root: "unknown",
+                });
+            }
         };
-        if sgprs > 0 && !layout.iter().any(|p| p.slot == u.slot) {
+        found.push((record, u, sgprs));
+    }
+    // Every parameter's first user SGPR, for sizing root constants.
+    let starts: Vec<u8> = found
+        .iter()
+        .filter(|(_, _, s)| *s != Some(0))
+        .map(|(_, u, _)| u.user_data)
+        .collect();
+    // Where the descriptor heaps' addresses begin. Compute programs: after
+    // the parameters (below). Graphics programs (`heaps_on_top`): the last
+    // two user SGPRs, when there is room for them past the last parameter's
+    // first SGPR; root constants end before them. The title's pixel
+    // programs with 12 user SGPRs read a table at s8, b500 constant 0 at s9
+    // and the sampler heap at s11 (s10 never), its vertex programs of the
+    // same pipelines only the table at s8; with 9 or 10 user SGPRs no heap.
+    let heap_base = match starts.iter().max() {
+        Some(&last) if heaps_on_top && user_sgprs >= 2 && user_sgprs - 2 > last => u32::from(user_sgprs - 2),
+        None if heaps_on_top && user_sgprs >= 2 + first => u32::from(user_sgprs - 2),
+        _ => u32::from(user_sgprs),
+    };
+    let mut layout: Vec<RootParam> = Vec::new();
+    let mut used = Vec::new();
+    for (record, u, sgprs) in found {
+        let sgprs = match sgprs {
+            Some(n) => n,
+            // The root signature's parameters sit in user SGPRs in their
+            // order, the constants' dwords one per SGPR: they reach at most
+            // up to the next parameter the code reads, or to the last user
+            // SGPR (COMPUTE_PGM_RSRC2.USER_SGPR); and no further than the
+            // record's dword count (its "descriptor dwords" byte: 2 for a
+            // root view, the constants' count here: the title's b500
+            // constants say 4, with a fifth user SGPR after them that is no
+            // constant, see the heaps below).
+            None => {
+                let end = starts
+                    .iter()
+                    .copied()
+                    .filter(|&s| s > u.user_data)
+                    .min()
+                    .unwrap_or(heap_base as u8);
+                if end <= u.user_data {
+                    return Err(ShaderError::FspxRootType {
+                        record,
+                        raw: 0,
+                        root: "root constants past the user SGPRs",
+                    });
+                }
+                let gap = u32::from(end - u.user_data);
+                if u.dwords > 0 { gap.min(u32::from(u.dwords)) } else { gap }
+            }
+        };
+        // One parameter per first user SGPR: a table has a record per range
+        // the code reads. (Not one per root slot: the heaps are no root
+        // parameter, and their records' slot can be a table's.)
+        if sgprs > 0 && !layout.iter().any(|p| p.user_data == u.user_data) {
             layout.push(RootParam {
-                root,
+                root: u.root,
                 table_offset_dwords: 0,
                 sgprs,
                 base_register: u.lower_bound,
@@ -560,18 +725,37 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }
         used.push(u);
     }
-    Ok(NativeProgram {
-        stage: HwStage::Cs,
-        wave64,
-        vgprs,
-        layout,
-        used,
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
-            threads: [threads(0)?, threads(1)?, threads(2)?],
-        }),
-        code: code.to_vec(),
-    })
+    // User SGPRs past the root parameters that no record names: the
+    // descriptor heaps' addresses (SM 6.6 `ResourceDescriptorHeap[i]`, then
+    // `SamplerDescriptorHeap[i]`), which only get a record when an index is
+    // known. The title's programs load descriptors at such an SGPR plus a
+    // root constant times 32 (05439dea5edd923a: `s_load_dwordx4 s[20:23],
+    // s[10:11], s9`, s9 = constant dword 3 << 5, s10 after constants
+    // s6..s9). Those before the header's first user-data dword are the
+    // driver's, never read as parameters.
+    // (Bit 7 of the byte is a flag of its own: 0x84 in 05439dea5edd923a,
+    // whose parameters begin at s4 too.)
+    let mut heaps = [RootType::ResourceHeap, RootType::SamplerHeap].into_iter();
+    let end = layout.iter().map(|p| u32::from(p.user_data) + p.sgprs).max().unwrap_or(u32::from(first));
+    let from = if heaps_on_top { heap_base } else { end.max(u32::from(first)) };
+    for sgpr in from..u32::from(user_sgprs) {
+        let covered = layout
+            .iter()
+            .any(|p| (u32::from(p.user_data)..u32::from(p.user_data) + p.sgprs).contains(&sgpr));
+        if covered {
+            continue;
+        }
+        let Some(root) = heaps.next() else { break };
+        layout.push(RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: sgpr as u8,
+            slot: u8::MAX,
+        });
+    }
+    Ok((layout, used))
 }
 
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
@@ -1270,5 +1454,331 @@ mod tests {
         let mut bad_adler = good.clone();
         *bad_adler.last_mut().unwrap() ^= 1;
         assert!(unpack(&bad_adler).is_err());
+    }
+
+    /// The four parts of a deserialized compute pipeline, as the AMD
+    /// upscaler hands them to device method 0x218: 8 bytes of code, one SRV
+    /// read through a table at root slot 2, 64x1x1 threads in wave32.
+    fn fspx_parts() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut packet = vec![0u8; 0x1c];
+        for (i, n) in [64u16, 1, 1].iter().enumerate() {
+            packet[PACKET_THREADS + 2 * i..][..2].copy_from_slice(&n.to_le_bytes());
+        }
+        packet[PACKET_FLAGS..][..2].copy_from_slice(&PACKET_WAVE32.to_le_bytes());
+        packet[PACKET_RSRC1..][..4].copy_from_slice(&3u32.to_le_bytes());
+        packet[PACKET_RSRC2..][..4].copy_from_slice(&0x84u32.to_le_bytes());
+        let pipeline_metadata = vec![0xab; 0x10];
+        let code = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let mut meta = Vec::new();
+        meta.extend(0x403u32.to_le_bytes());
+        meta.extend(0u32.to_le_bytes()); // size - 0x14, patched below
+        meta.extend(((code.len() / 4) as u32).to_le_bytes());
+        meta.extend(0u64.to_le_bytes());
+        meta.extend([0x40, 0, 1, 0]);
+        let mut srv = [0u8; FSPX_RECORD];
+        srv[0] = 0x41;
+        srv[4] = 0; // SRV
+        srv[5] = 3; // table
+        srv[8..12].copy_from_slice(&4u32.to_le_bytes());
+        srv[12..16].copy_from_slice(&7u32.to_le_bytes());
+        srv[20] = 8;
+        srv[21] = 1;
+        srv[22] = 2;
+        meta.extend(srv);
+        let mut end = [0u8; FSPX_RECORD];
+        end[0] = 0x43;
+        meta.extend(end);
+        let size = (meta.len() - 0x14) as u32;
+        meta[4..8].copy_from_slice(&size.to_le_bytes());
+        (packet, pipeline_metadata, code, meta)
+    }
+
+    #[test]
+    fn a_deserialized_compute_pipeline_parses_back_from_its_container() {
+        let (packet, pipeline_metadata, code, program_metadata) = fspx_parts();
+        let parts = FspxParts {
+            packet: &packet,
+            pipeline_metadata: &pipeline_metadata,
+            code: &code,
+            program_metadata: &program_metadata,
+        };
+        let bytes = fspx_container(&parts).unwrap();
+        let c = crate::Container::parse(&bytes).unwrap();
+        assert!(c.part(crate::FourCC::DXIL).is_none());
+        let accc = c.part(crate::FourCC::ACCC).unwrap();
+        assert!(accc.data.starts_with(b"FSPX"));
+        assert_eq!(u32_at(accc.data, 12).unwrap() as usize, accc.data.len());
+        // Every part is where the table says, kind 1 included.
+        for (kind, blob) in [(0u32, &packet), (1, &pipeline_metadata), (6, &code), (7, &program_metadata)] {
+            let at = (0..4)
+                .map(|i| FSPX_HEADER + 16 * i)
+                .find(|&at| u32_at(accc.data, at).unwrap() == kind)
+                .unwrap();
+            let (offset, size) = (u32_at(accc.data, at + 4).unwrap(), u32_at(accc.data, at + 8).unwrap());
+            assert_eq!(&accc.data[offset as usize..][..size as usize], blob.as_slice());
+        }
+        let programs = native_programs(accc.data).unwrap();
+        let [p] = programs.as_slice() else {
+            panic!("one program, not {}", programs.len())
+        };
+        assert_eq!(p.stage, HwStage::Cs);
+        assert!(!p.wave64);
+        assert_eq!(p.vgprs, 32);
+        assert_eq!(p.code, code);
+        assert_eq!(p.io, StageIo::Cs(ComputeIo { rsrc2: 0x84, threads: [64, 1, 1] }));
+        assert_eq!(p.used.len(), 1);
+        assert_eq!((p.used[0].kind, p.used[0].root, p.used[0].lower_bound), (ResourceType::Srv, RootType::Table, 7));
+        assert_eq!((p.used[0].table_offset_dwords, p.used[0].user_data, p.used[0].slot), (4, 1, 2));
+        assert_eq!(p.layout.len(), 1);
+    }
+
+    /// One 0x41 record: resource type, root type, table offset, register,
+    /// user-data dword, root slot.
+    fn fspx_record(kind: u8, root: u8, offset: u32, register: u32, user_data: u8, slot: u8) -> [u8; FSPX_RECORD] {
+        let mut e = [0u8; FSPX_RECORD];
+        e[0] = 0x41;
+        e[4] = kind;
+        e[5] = root;
+        e[8..12].copy_from_slice(&offset.to_le_bytes());
+        e[12..16].copy_from_slice(&register.to_le_bytes());
+        e[20] = 8;
+        e[21] = user_data;
+        e[22] = slot;
+        e[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        e
+    }
+
+    /// `fspx_parts`' program metadata with `records` in place of its one.
+    fn fspx_meta(code_dwords: u32, records: &[[u8; FSPX_RECORD]]) -> Vec<u8> {
+        let mut meta = Vec::new();
+        meta.extend(0x403u32.to_le_bytes());
+        meta.extend(0u32.to_le_bytes());
+        meta.extend(code_dwords.to_le_bytes());
+        meta.extend(0u64.to_le_bytes());
+        meta.extend([0x40, 4, records.len() as u8, 0]);
+        for r in records {
+            meta.extend(r);
+        }
+        let mut end = [0u8; FSPX_RECORD];
+        end[0] = 0x43;
+        meta.extend(end);
+        let size = (meta.len() - 0x14) as u32;
+        meta[4..8].copy_from_slice(&size.to_le_bytes());
+        meta
+    }
+
+    /// Resource-heap and sampler-heap records take one user SGPR; unknown
+    /// types are refused with the record and the raw type.
+    #[test]
+    fn fspx_root_types() {
+        let (packet, _, code, mut meta) = fspx_parts();
+        let root_at = FSPX_RECORDS + 5;
+        for (raw, root) in [(5u8, RootType::ResourceHeap), (6, RootType::SamplerHeap)] {
+            meta[root_at] = raw;
+            let fspx = fspx_blob(&packet, &code, &meta);
+            let p = fspx_program(&fspx).unwrap();
+            assert_eq!(p.used[0].root, root);
+            assert_eq!((p.layout[0].root, p.layout[0].sgprs, p.layout[0].user_data), (root, 1, 1));
+        }
+        for (raw, root) in [(2u8, "unknown"), (9, "unknown")] {
+            meta[root_at] = raw;
+            let fspx = fspx_blob(&packet, &code, &meta);
+            let err = fspx_program(&fspx).unwrap_err();
+            assert_eq!(err, ShaderError::FspxRootType { record: 0, raw, root });
+            assert!(err.to_string().contains(&format!("root type {raw}")), "{err}");
+        }
+    }
+
+    /// Root constants reach up to the next parameter's first user SGPR, or,
+    /// last, to the user SGPR count COMPUTE_PGM_RSRC2 gives.
+    #[test]
+    fn fspx_root_constants_are_sized_by_their_neighbours() {
+        let (mut packet, _, code, _) = fspx_parts();
+        // 12 user SGPRs (s0..s11).
+        packet[PACKET_RSRC2..][..4].copy_from_slice(&(12u32 << 1).to_le_bytes());
+        // Constants at s4 (slot 0), a table at s7 (slot 1), constants at
+        // s8 (slot 2) up to the end.
+        let meta = fspx_meta(
+            2,
+            &[
+                fspx_record(2, 0, 0, 0, 4, 0),
+                fspx_record(0, 3, 8, 3, 7, 1),
+                fspx_record(2, 0, 0, 1, 8, 2),
+            ],
+        );
+        let p = fspx_program(&fspx_blob(&packet, &code, &meta)).unwrap();
+        let params: Vec<_> = p.layout.iter().map(|r| (r.root, r.user_data, r.sgprs, r.slot)).collect();
+        assert_eq!(
+            params,
+            [
+                (RootType::Constants, 4, 3, 0),
+                (RootType::Table, 7, 1, 1),
+                (RootType::Constants, 8, 4, 2),
+            ]
+        );
+        assert_eq!(p.used.len(), 3);
+        // Constants past the user SGPRs are refused.
+        packet[PACKET_RSRC2..][..4].copy_from_slice(&(8u32 << 1).to_le_bytes());
+        let err = fspx_program(&fspx_blob(&packet, &code, &meta)).unwrap_err();
+        assert!(matches!(err, ShaderError::FspxRootType { record: 2, raw: 0, .. }), "{err}");
+    }
+
+    /// The title's layout (05439dea5edd923a): tables at s4 and s5, b500
+    /// constants at s6 whose record says 4 dwords, 11 user SGPRs: s10, which
+    /// no record names, is the resource heap's address.
+    #[test]
+    fn fspx_an_unnamed_user_sgpr_after_the_parameters_is_the_heap() {
+        let (mut packet, _, code, _) = fspx_parts();
+        packet[PACKET_RSRC2..][..4].copy_from_slice(&(11u32 << 1).to_le_bytes());
+        let mut constants = fspx_record(2, 0, 0, 500, 6, 2);
+        constants[20] = 4;
+        let meta = fspx_meta(2, &[fspx_record(0, 3, 0, 77, 4, 0), fspx_record(0, 3, 0, 14, 5, 1), constants]);
+        let p = fspx_program(&fspx_blob(&packet, &code, &meta)).unwrap();
+        let params: Vec<_> = p.layout.iter().map(|r| (r.root, r.user_data, r.sgprs)).collect();
+        assert_eq!(
+            params,
+            [
+                (RootType::Table, 4, 1),
+                (RootType::Table, 5, 1),
+                (RootType::Constants, 6, 4),
+                (RootType::ResourceHeap, 10, 1),
+            ]
+        );
+        // Two left over: the sampler heap after the resource heap.
+        packet[PACKET_RSRC2..][..4].copy_from_slice(&(12u32 << 1).to_le_bytes());
+        let p = fspx_program(&fspx_blob(&packet, &code, &meta)).unwrap();
+        assert_eq!(p.layout[4].root, RootType::SamplerHeap);
+        assert_eq!(p.layout[4].user_data, 11);
+        // The upscaler's (header first user-data dword 4): nothing below s4.
+        let (packet, _, code, meta) = fspx_parts();
+        assert_eq!(fspx_program(&fspx_blob(&packet, &code, &meta)).unwrap().layout.len(), 1);
+    }
+
+    /// A heap record whose root slot is a table's keeps its own parameter
+    /// (by first user SGPR), as does a sampler heap next to a resource heap;
+    /// two ranges of one table stay one parameter.
+    #[test]
+    fn fspx_heaps_beside_tables_keep_their_parameters() {
+        let (packet, _, code, _) = fspx_parts();
+        let meta = fspx_meta(
+            2,
+            &[
+                fspx_record(3, 3, 0, 0, 4, 0),
+                fspx_record(3, 3, 8, 1, 4, 0),
+                fspx_record(0, 5, 0, 0, 5, 0),
+                fspx_record(1, 6, 0, 0, 6, 0),
+            ],
+        );
+        let p = fspx_program(&fspx_blob(&packet, &code, &meta)).unwrap();
+        let params: Vec<_> = p.layout.iter().map(|r| (r.root, r.user_data, r.sgprs)).collect();
+        assert_eq!(
+            params,
+            [
+                (RootType::Table, 4, 1),
+                (RootType::ResourceHeap, 5, 1),
+                (RootType::SamplerHeap, 6, 1),
+            ]
+        );
+        assert_eq!(p.used.len(), 4);
+    }
+
+    /// Offline check of real programs: `VICTORY_FSPX_FILES` lists files
+    /// (`;`-separated): images holding FSPX blobs (the AMD upscaler DLL) or
+    /// containers `VICTORY_SHADER_SAVE` wrote (`.cdxil`); each program is
+    /// parsed and translated, and the translator's errors printed.
+    /// `cargo test -p victory-shader --lib native::tests::real_fspx -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_fspx_programs_translate() {
+        let Ok(files) = std::env::var("VICTORY_FSPX_FILES") else {
+            return;
+        };
+        let (mut ok, mut failed) = (0, 0);
+        for file in files.split(';').filter(|f| !f.is_empty()) {
+            let data = std::fs::read(file).unwrap();
+            let mut containers = Vec::new();
+            if data.starts_with(b"DXBC") {
+                containers.push((0, data.clone()));
+            } else {
+                let mut at = 0;
+                while let Some(i) = data[at..].windows(4).position(|w| w == b"FSPX").map(|i| at + i) {
+                    at = i + 4;
+                    let Ok(size) = u32_at(&data, i + 12) else { break };
+                    let Some(blob) = data.get(i..i + size as usize) else { continue };
+                    if fspx_program(blob).is_ok() {
+                        containers.push((i, crate::emit::build_container(&[(b"ACCC", blob)])));
+                    }
+                }
+            }
+            for (at, c) in containers {
+                let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+                // `VICTORY_FSPX_DUMP=<dir>`: each program's code as text.
+                if let Some(dir) = std::env::var_os("VICTORY_FSPX_DUMP")
+                    && let Ok(cont) = crate::Container::parse(&c)
+                    && let Some(part) = cont.part(crate::FourCC::ACCC).or(cont.part(crate::FourCC::DXIL))
+                    && let Ok(programs) = native_programs(part.data)
+                {
+                    for (k, p) in programs.iter().enumerate() {
+                        let mut text = format!("{:?} wave64 {} layout {:?}\nused {:?}\n{:?}\n", p.stage, p.wave64, p.layout, p.used, p.io);
+                        for i in crate::gfx10::decode(&p.code).unwrap_or_default() {
+                            text += &format!("{:5x}: {}\n", i.offset, i.text(p.wave64));
+                        }
+                        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.{at:x}.{k}.s")), text);
+                    }
+                }
+                match std::panic::catch_unwind(|| crate::emit::translate(&c)) {
+                    Ok(Ok(_)) => ok += 1,
+                    Ok(Err(e)) => {
+                        failed += 1;
+                        println!("{name} @{at:#x}: {e}");
+                    }
+                    Err(_) => {
+                        failed += 1;
+                        println!("{name} @{at:#x}: the translator panicked");
+                    }
+                }
+            }
+        }
+        println!("{ok} translate, {failed} do not");
+    }
+
+    /// The bare FSPX blob of [`fspx_container`]'s container.
+    fn fspx_blob(packet: &[u8], code: &[u8], meta: &[u8]) -> Vec<u8> {
+        // Built unchecked: the container's own check would refuse some.
+        let parts = [packet, &[][..], code, meta];
+        let kinds = [FSPX_PACKET, 1, FSPX_CODE, FSPX_METADATA];
+        let table = FSPX_HEADER + 16 * 4;
+        let mut out = Vec::new();
+        out.extend(b"FSPX");
+        out.extend(FSPX_VERSION.to_le_bytes());
+        out.extend(4u32.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        let mut offset = table;
+        for (kind, part) in kinds.iter().zip(parts) {
+            out.extend(kind.to_le_bytes());
+            out.extend((offset as u32).to_le_bytes());
+            out.extend((part.len() as u32).to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            offset += part.len();
+        }
+        for part in parts {
+            out.extend(part);
+        }
+        out
+    }
+
+    #[test]
+    fn a_deserialized_compute_pipeline_with_a_wrong_code_size_is_refused() {
+        let (packet, pipeline_metadata, _, program_metadata) = fspx_parts();
+        let code = [0u8; 12]; // the metadata says 2 dwords
+        let parts = FspxParts {
+            packet: &packet,
+            pipeline_metadata: &pipeline_metadata,
+            code: &code,
+            program_metadata: &program_metadata,
+        };
+        assert!(fspx_container(&parts).is_err());
+        let short = FspxParts { packet: &packet[..0x10], code: &[0; 8], ..parts };
+        assert!(fspx_container(&short).is_err());
     }
 }

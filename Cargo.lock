@@ -170,6 +170,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dxil-repro"
+version = "0.1.0"
+dependencies = [
+ "victory-shader",
+ "windows",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -657,6 +665,7 @@ dependencies = [
  "thiserror",
  "toml",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]

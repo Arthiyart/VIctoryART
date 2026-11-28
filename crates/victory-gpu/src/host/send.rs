@@ -18,13 +18,18 @@
 //! card copies them from there. Runs of a few words, which a refresh that
 //! sends only what changed makes many of, go as pairs of offset and value,
 //! stored by one dispatch per copy; the others as a copy each.
+//!
+//! With `crate::shadow::plain_sides` (on by default) this is on whatever
+//! `VICTORY_SEND_OWN` says: CPU sides in plain memory cannot be copied from
+//! by the card, and this is the only way their bytes go up. (`0` takes
+//! `VICTORY_PLAIN_SIDES=0` beside it.)
 
 use super::*;
 use crate::shadow::Shadow;
 
 pub(super) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::shadow::plain_sides() || std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
 
 /// Runs up to this many bytes go as pairs.
@@ -105,22 +110,65 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
-/// Memory a submission's sends come from, mapped.
-pub(super) struct Memory {
+/// A part of the memory a submission's sends come from, mapped.
+struct Part {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
 }
 
-// SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
-unsafe impl Send for Memory {}
+/// Memory a submission's sends come from: one part, or more when they
+/// take more than [`most`].
+pub(super) struct Memory(Vec<Part>);
+
+// SAFETY: D3D12 objects (free-threaded) and their mappings, with one owner.
+unsafe impl Send for Part {}
 
 /// What submissions that have run gave back.
-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+static SPARE: Mutex<Vec<Part>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (of the card's memory, with [`on_card`]):
+/// `VICTORY_SEND_KEPT_MB` if set, else 256 MiB on the card, and in the PC's
+/// 128 MiB, 256 with little of it (`crate::residency::limited_host_ram`).
+///
+/// It was 768 MiB in the PC's memory: upload memory is memory shared with
+/// the card, which on a PC of 16 GB Windows holds to some 7.9 GB, and that
+/// was full. A steady frame sends 73-93 MB (runs card-1 to card-3), one part
+/// of 128 MiB, so one is kept; a submission in the air beside it may make
+/// another and let it go when it has run.
+///
+/// With little of the PC's memory it was 64 MiB: the parts are powers of two
+/// from 8 MiB and the largest go first, so most were made anew, 23,659 upload
+/// buffers of 258 GB in a run of five minutes (diag3: 110 a second). At 256
+/// MiB the same run made 9.6 GB of them, with 25 MB more of the memory
+/// shared with the card and the frame at 60.6 ms for 64.7 (diag4).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    static KEPT: OnceLock<u64> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_SEND_KEPT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let mb = mb.unwrap_or(if on_card() {
+            256
+        } else if crate::residency::limited_host_ram() {
+            256
+        } else {
+            128
+        });
+        mb << 20
+    })
+}
+
+/// The most bytes of one part of a submission's memory (`VICTORY_SEND_MB`,
+/// 256 unless set; at least 8): sends past it go in further parts, and a run
+/// longer than it in pieces. A submission that sent a world's buffers whole
+/// made one buffer of their size, rounded up to a power of two (1 GiB and
+/// more, of memory shared with the card); a copy's pairs of words, one
+/// dispatch's, are the only thing longer than this that stays whole.
+fn most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_SEND_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256);
+        mb.max(8) << 20
+    })
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -135,7 +183,7 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
-fn memory(host: &Host, size: u64) -> Option<Memory> {
+fn part(host: &Host, size: u64) -> Option<Part> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
@@ -144,15 +192,16 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         }
     }
     // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    // submissions send differs from frame to frame. (Not past a part's
+    // most, unless what is asked is.)
+    let size = size.max(8 << 20).next_power_of_two().min(size.max(most()));
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
-    Some(Memory {
+    Some(Part {
         buffer,
         data: data as usize,
         size,
@@ -162,10 +211,34 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
+    spare.extend(memory.0);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
     while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
         spare.remove(0);
+    }
+}
+
+/// A copy's ranges that could not go up: its CPU side is plain memory
+/// (`crate::shadow::plain_sides`), which only this module's memory carries,
+/// and [`take`] made none (its pass or its memory could not be made). Said,
+/// and noted to go up with the next send; the card's side is behind until
+/// then.
+pub(super) fn unsent(shadow: &Shadow, ranges: &[(usize, usize)]) {
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if ranges.is_empty() {
+        return;
+    }
+    shadow.card_send_again(ranges);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        let bytes: usize = ranges.iter().map(|&(a, b)| b - a).sum();
+        let (start, len) = shadow.span();
+        tracing::error!(
+            frame = crate::frame::current(),
+            "{bytes} bytes in {} runs of the copy of {start:#x}+{len:#x} did not go up to the card: its CPU side is plain memory and \
+             there was no memory to send them from; they go with the next send ({n} times so far)",
+            ranges.len()
+        );
     }
 }
 
@@ -173,54 +246,127 @@ pub(super) fn give_back(memory: Memory) {
 /// microseconds of taking them out of the CPU sides.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// One copy's sends: ranges copied (offset in the copy, in the memory,
-/// bytes), and its pairs (where in the memory, how many).
+/// One copy's sends: ranges copied (offset in the copy, part, offset in the
+/// part, bytes), and its pairs (part, where in it, how many).
 struct Copy {
-    runs: Vec<(usize, u64, usize)>,
-    pairs: (u64, u32),
+    runs: Vec<(usize, usize, u64, usize)>,
+    pairs: (usize, u64, u32),
 }
 
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
-    /// Bytes of memory used.
-    used: u64,
+    /// Bytes used of each part.
+    used: Vec<u64>,
 }
 
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
-/// Takes what `dirty` sends up out of the CPU sides.
+/// Where sends of these sizes go: parts of at most `most` bytes (one longer
+/// only for a single thing longer), each thing on 16 bytes. Returns, for
+/// each, the part and the offset in it, and the bytes used of each part.
+fn lay_out(sizes: impl IntoIterator<Item = u64>, most: u64) -> (Vec<(usize, u64)>, Vec<u64>) {
+    let mut used = vec![0u64];
+    let mut out = Vec::new();
+    for bytes in sizes {
+        let bytes = bytes.next_multiple_of(16);
+        let last = used.len() - 1;
+        if used[last] > 0 && used[last] + bytes > most {
+            used.push(0);
+        }
+        let i = used.len() - 1;
+        out.push((i, used[i]));
+        used[i] += bytes;
+    }
+    (out, used)
+}
+
+/// Says that a send could not be made, the first times and then now and then.
+fn failed(what: std::fmt::Arguments<'_>) {
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::error!(frame = crate::frame::current(), "no sends to copies in the card's memory: {what} ({n} times so far)");
+    }
+}
+
+/// Takes what `dirty` sends up out of the CPU sides. `None` with nothing to
+/// send, or (said) when the pass or the memory could not be made.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
-    pass(host)?;
+    if pass(host).is_none() {
+        failed(format_args!("the pass that stores words could not be made"));
+        return None;
+    }
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
-    let mut at = 0u64;
-    let mut copies = Vec::with_capacity(dirty.len());
+    let most = most();
+    // What goes where: each copy's runs (cut to `most`), then its pairs.
+    let mut runs: Vec<Vec<(usize, usize)>> = Vec::with_capacity(dirty.len());
+    let mut words: Vec<usize> = Vec::with_capacity(dirty.len());
+    let mut sizes: Vec<u64> = Vec::new();
     for (_, ranges) in dirty {
-        let mut runs = Vec::new();
+        let mut these = Vec::new();
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+            let mut a = a;
+            while a < b {
+                let n = (b - a).min(most as usize);
+                these.push((a, n));
+                sizes.push(n as u64);
+                a += n;
+            }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+        let w: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        if w > 0 {
+            sizes.push(w as u64 * 8);
+        }
+        runs.push(these);
+        words.push(w);
     }
-    if at == 0 {
+    if sizes.is_empty() {
         return None;
     }
-    let memory = memory(host, at)?;
+    let (placed, used) = lay_out(sizes, most);
+    let mut placed = placed.into_iter();
+    let mut copies = Vec::with_capacity(dirty.len());
+    for (these, &w) in runs.iter().zip(&words) {
+        let runs: Vec<_> = these
+            .iter()
+            .map(|&(a, n)| {
+                let (p, at) = placed.next().unwrap_or_default();
+                (a, p, at, n)
+            })
+            .collect();
+        let pairs = if w > 0 {
+            let (p, at) = placed.next().unwrap_or_default();
+            (p, at, w as u32)
+        } else {
+            (0, 0, 0)
+        };
+        copies.push(Copy { runs, pairs });
+    }
+    let mut parts = Vec::with_capacity(used.len());
+    for &bytes in &used {
+        match part(host, bytes) {
+            Some(made) => parts.push(made),
+            None => {
+                failed(format_args!("no memory of {} MB to send from", bytes >> 20));
+                give_back(Memory(parts));
+                return None;
+            }
+        }
+    }
+    let memory = Memory(parts);
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        moves.extend(copy.runs.iter().map(|&(a, p, to, n)| (from + a, memory.0[p].data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
+        let mut to = memory.0[copy.pairs.0].data + copy.pairs.1 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
             let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
@@ -249,10 +395,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     crate::land::each_under(work.len(), &one);
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.2)).sum(), Ordering::Relaxed);
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies, used: at })
+    Some(Own { memory, copies, used })
 }
 
 impl Own {
@@ -270,19 +416,21 @@ impl Own {
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
     ) {
-        // (With `crate::host::upq`: a copy of the memory in the card's.)
-        let source = from.unwrap_or(&self.memory.buffer);
+        // (With `crate::host::upq`: a copy of the memory in the card's,
+        // which there is only of memory in one part, [`Own::source`].)
+        let from = from.filter(|_| self.memory.0.len() == 1);
+        let source = |part: usize| from.unwrap_or(&self.memory.0[part].buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
+            for &(a, part, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source(part), from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            if copy.pairs.2 > 0 {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
                 }
@@ -291,7 +439,7 @@ impl Own {
             let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
                 && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+                && (!copy.runs.is_empty() || copy.pairs.2 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
             }
@@ -302,15 +450,19 @@ impl Own {
                 list.ResourceBarrier(&first);
             }
             if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
+                && self.copies.iter().any(|c| c.pairs.2 > 0)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                let mut bound = None;
+                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.2 > 0) {
+                    let (part, at, words) = copy.pairs;
+                    if bound != Some(part) {
+                        bound = Some(part);
+                        list.SetComputeRootShaderResourceView(1, source(part).GetGPUVirtualAddress());
+                    }
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-                    let (at, words) = copy.pairs;
                     let mut done = 0;
                     while done < words {
                         let n = (words - done).min(MOST);
@@ -327,13 +479,35 @@ impl Own {
         }
     }
 
-    /// The memory and the bytes of it used.
-    pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
-        (&self.memory.buffer, self.used)
+    /// The memory and the bytes of it used, if it is in one part (as it is
+    /// unless a submission sends more than [`most`]).
+    pub(super) fn source(&self) -> Option<(&ID3D12Resource, u64)> {
+        match (&self.memory.0[..], &self.used[..]) {
+            ([part], [used]) => Some((&part.buffer, *used)),
+            _ => None,
+        }
     }
 
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lay_out;
+
+    #[test]
+    fn sends_lay_out_in_parts_of_at_most_most() {
+        // One part while it fits; on 16 bytes.
+        assert_eq!(lay_out([10, 20, 16], 1 << 10), (vec![(0, 0), (0, 16), (0, 48)], vec![64]));
+        // A new part when the next would not fit; a thing longer than a part
+        // has one of its own.
+        let (at, used) = lay_out([600, 600, 2000, 16], 1024);
+        assert_eq!(at, vec![(0, 0), (1, 0), (2, 0), (3, 0)]);
+        assert_eq!(used, vec![608, 608, 2000, 16]);
+        // Nothing: one empty part.
+        assert_eq!(lay_out([], 1024), (vec![], vec![0]));
     }
 }

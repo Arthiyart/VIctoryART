@@ -47,7 +47,36 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    // `VICTORY_CAPTURE_AT_S` (comma-separated seconds since the first frame
+    // asked about): the frame after the first one seen at or past each. A
+    // cutscene's shots fall on the same seconds from run to run, not on the
+    // same frame numbers (run h1: the window scene 860 frames into the world
+    // at 10 fps, some 2300 at 27).
+    static AT: std::sync::OnceLock<(std::time::Instant, Vec<(u64, std::sync::atomic::AtomicU64)>)> =
+        std::sync::OnceLock::new();
+    let (start, at) = AT.get_or_init(|| {
+        let list = std::env::var("VICTORY_CAPTURE_AT_S").unwrap_or_default();
+        let at = list
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .map(|s| (s, std::sync::atomic::AtomicU64::new(u64::MAX)))
+            .collect();
+        (std::time::Instant::now(), at)
+    });
+    let timed = !at.is_empty() && {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = start.elapsed().as_secs();
+        at.iter().any(|(s, frame)| {
+            let mut f = frame.load(Relaxed);
+            if f == u64::MAX && now >= *s {
+                f = frame.compare_exchange(u64::MAX, n + 2, Relaxed, Relaxed).unwrap_or_else(|f| f);
+            }
+            // `VICTORY_CAPTURE_AT_PAIR=1`: the frame after it too (what a
+            // temporal pass keeps from one frame to the next).
+            f == n || f != u64::MAX && f + 1 == n && crate::switch::on("VICTORY_CAPTURE_AT_PAIR")
+        })
+    };
+    named || timed || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to
@@ -163,14 +192,17 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+    // `VICTORY_CAPTURE_FULL=1`: every pixel (an edge's steps, which half
+    // size hides).
+    let step = if crate::switch::on("VICTORY_CAPTURE_FULL") { 1 } else { 2 };
+    let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
     // Filter byte 0 per row, then RGB of every other pixel of every other row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -462,6 +494,39 @@ fn dump_one(
             };
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
         }
+        // Two half floats a texel (a velocity target): the signed range of
+        // each channel, how many texels are not zero, and the values of a
+        // coarse grid, which the picture (scaled, negatives black) hides.
+        if matches!(f.Format.0, 33 | 34) {
+            let at = |x: usize, y: usize, c: usize| {
+                let o = y * pitch + x * 4 + c * 2;
+                half(u16::from_le_bytes([rows[o], rows[o + 1]]))
+            };
+            let (w, h) = (f.Width as usize, f.Height as usize);
+            let (mut lo, mut hi, mut set) = ([f32::MAX; 2], [f32::MIN; 2], 0u32);
+            for y in 0..h {
+                for x in 0..w {
+                    let v = [at(x, y, 0), at(x, y, 1)];
+                    for c in 0..2 {
+                        lo[c] = lo[c].min(v[c]);
+                        hi[c] = hi[c].max(v[c]);
+                    }
+                    set += u32::from(v != [0.0; 2]);
+                }
+            }
+            let grid: Vec<String> = (0..6)
+                .map(|j| {
+                    (0..8)
+                        .map(|i| {
+                            let (x, y) = ((2 * i + 1) * w / 16, (2 * j + 1) * h / 12);
+                            format!("{:.5},{:.5}", at(x, y, 0), at(x, y, 1))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect();
+            tracing::info!(frame, ?resource, width = w, height = h, ?lo, ?hi, set, ?grid, "two-channel float target values");
+        }
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
             let name = format!(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
@@ -648,6 +713,18 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         finite.fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v), h.max(v)))
     } else {
         (0.0, finite.fold(0.0f32, f32::max))
+    };
+    // `VICTORY_DUMP_PERCENTILE=1`: colour scaled by the value 99 texels in
+    // 100 stay under instead of the largest (one lamp left the rest black).
+    let high = if !grey && crate::switch::on("VICTORY_DUMP_PERCENTILE") {
+        let mut tops: Vec<f32> = values
+            .iter()
+            .map(|v| v.iter().copied().filter(|c| c.is_finite()).fold(0.0f32, f32::max))
+            .collect();
+        tops.sort_by(f32::total_cmp);
+        tops.get(tops.len() * 99 / 100).copied().unwrap_or(high).max(1e-20)
+    } else {
+        high
     };
     let range = (high - low).max(1e-20);
     // How much of the target holds anything: a lit scene and one bright

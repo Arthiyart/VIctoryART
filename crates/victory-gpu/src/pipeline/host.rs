@@ -150,7 +150,93 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// The formats of what a draw draws into, as the host has them: the eight
+/// render targets (0 where there is none), then depth (0 for none).
+pub(crate) type TargetFormats = [u32; 9];
+
+/// Whether a draw into views of the formats `bound` cannot go to the host
+/// with a pipeline that declares `declared`: a render target slot for which
+/// the pipeline declares a format AND a view of another format is bound
+/// (fxceless's run 289, debug layer message 613: a pipeline declaring
+/// R10G10B10A2_UNORM into an R11G11B10_FLOAT target; an invalid call on the
+/// host, undefined without the layer, garbage on some drivers). Slots with
+/// nothing bound, views in slots the pipeline declares nothing for, and the
+/// depth view do not count. Hand-ported from fxceless's commit a35c557
+/// (`VICTORY_TARGET_VARIANTS`).
+pub(crate) fn formats_differ(declared: &TargetFormats, bound: &TargetFormats) -> bool {
+    declared[..8].iter().zip(&bound[..8]).any(|(&d, &b)| d != 0 && b != 0 && b != d)
+}
+
+/// The formats a pipeline for a draw into `bound` declares
+/// ([`formats_differ`]): the title's own, but for the render target slots
+/// it declares a format for and a view of another format is bound to,
+/// which take the view's. The count of targets and the depth format stay
+/// the title's.
+pub(crate) fn formats_for(declared: &TargetFormats, bound: &TargetFormats) -> TargetFormats {
+    let mut formats = *declared;
+    for i in 0..8 {
+        if declared[i] != 0 && bound[i] != 0 {
+            formats[i] = bound[i];
+        }
+    }
+    formats
+}
+
 impl GraphicsState {
+    /// The formats the state declares ([`TargetFormats`]): nothing past its
+    /// count of render targets.
+    pub(crate) fn formats(&self) -> TargetFormats {
+        let mut formats = [0; 9];
+        let n = (self.targets.NumRenderTargets as usize).min(8);
+        for (to, from) in formats.iter_mut().zip(&self.targets.RTFormats[..n]) {
+            *to = from.0 as u32;
+        }
+        formats[8] = self.depth_format.0 as u32;
+        formats
+    }
+
+    /// The same state for a draw into views of the formats `bound` (what
+    /// [`formats_for`] gives): those render target formats, everything else
+    /// the title's. Blending stays the title's: [`host_blend`] turns it off
+    /// for targets that hold integers when the pipeline is made. Its
+    /// [`GraphicsState::describe`] differs (the formats are part of it), so
+    /// its host pipeline has a name of its own in the library.
+    pub(crate) fn with_formats(&self, bound: &TargetFormats) -> GraphicsState {
+        let names = self.names.clone();
+        // Each element points at its own copy of the name it points at here
+        // (several elements may share one: the native path's fetch name).
+        let inputs: Vec<D3D12_INPUT_ELEMENT_DESC> = self
+            .inputs
+            .iter()
+            .map(|e| {
+                let at = self.names.iter().position(|n| n.as_ptr().cast::<u8>() == e.SemanticName.0);
+                match at {
+                    Some(i) => D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(names[i].as_ptr().cast()), ..*e },
+                    None => *e,
+                }
+            })
+            .collect();
+        let mut targets = self.targets;
+        let n = (targets.NumRenderTargets as usize).min(8);
+        for (to, &from) in targets.RTFormats[..n].iter_mut().zip(bound) {
+            *to = DXGI_FORMAT(from as i32);
+        }
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
     /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
@@ -242,6 +328,170 @@ impl GraphicsState {
                 _ => {}
             }
         }
+    }
+
+    /// The graphics state of a pipeline the title deserialized (device
+    /// method 0x1c8): from its GFX10 registers (`victory_shader::native`'s
+    /// graphics module names them) and its pipeline metadata, the input
+    /// layout being the one the vertex program's fetches became. `Err` for
+    /// a register value with no D3D12 equivalent.
+    /// shortcut: depth bias, alpha to coverage, logic ops and the strip cut
+    /// value are not read (D3D12's defaults); the depth clip stays on.
+    pub(crate) fn from_fspx(g: &victory_shader::FspxGraphics) -> Result<GraphicsState, String> {
+        let r = &g.registers;
+        let m = &g.meta;
+        let mut s = GraphicsState::default();
+        // CB_BLENDn_CONTROL: COLOR_SRCBLEND 4:0, COLOR_COMB_FCN 7:5,
+        // COLOR_DESTBLEND 12:8, ALPHA_* 20:16, 23:21, 28:24,
+        // SEPARATE_ALPHA_BLEND 29, ENABLE 30.
+        let factor = |f: u32, alpha: bool| -> Result<D3D12_BLEND, String> {
+            let b = match f {
+                0..=10 => D3D12_BLEND(f as i32 + 1),
+                13 => D3D12_BLEND_BLEND_FACTOR,
+                14 => D3D12_BLEND_INV_BLEND_FACTOR,
+                15 => D3D12_BLEND_SRC1_COLOR,
+                16 => D3D12_BLEND_INV_SRC1_COLOR,
+                17 => D3D12_BLEND_SRC1_ALPHA,
+                18 => D3D12_BLEND_INV_SRC1_ALPHA,
+                _ => return Err(format!("blend factor {f}")),
+            };
+            // D3D12 takes no colour factor for alpha.
+            Ok(match (alpha, b) {
+                (true, D3D12_BLEND_SRC_COLOR) => D3D12_BLEND_SRC_ALPHA,
+                (true, D3D12_BLEND_INV_SRC_COLOR) => D3D12_BLEND_INV_SRC_ALPHA,
+                (true, D3D12_BLEND_DEST_COLOR) => D3D12_BLEND_DEST_ALPHA,
+                (true, D3D12_BLEND_INV_DEST_COLOR) => D3D12_BLEND_INV_DEST_ALPHA,
+                (true, D3D12_BLEND_SRC1_COLOR) => D3D12_BLEND_SRC1_ALPHA,
+                (true, D3D12_BLEND_INV_SRC1_COLOR) => D3D12_BLEND_INV_SRC1_ALPHA,
+                (_, b) => b,
+            })
+        };
+        let op = |f: u32| -> Result<D3D12_BLEND_OP, String> {
+            Ok(match f {
+                0 => D3D12_BLEND_OP_ADD,
+                1 => D3D12_BLEND_OP_SUBTRACT,
+                2 => D3D12_BLEND_OP_MIN,
+                3 => D3D12_BLEND_OP_MAX,
+                4 => D3D12_BLEND_OP_REV_SUBTRACT,
+                _ => return Err(format!("blend function {f}")),
+            })
+        };
+        s.blend.IndependentBlendEnable = true.into();
+        for (i, t) in s.blend.RenderTarget.iter_mut().enumerate() {
+            let b = r.blend[i];
+            t.RenderTargetWriteMask = (r.target_mask >> (4 * i) & 0xF) as u8;
+            if b & 1 << 30 == 0 {
+                continue;
+            }
+            let separate = b & 1 << 29 != 0;
+            let (src, f, dst) = (b & 0x1F, b >> 5 & 7, b >> 8 & 0x1F);
+            let (asrc, af, adst) = if separate {
+                (b >> 16 & 0x1F, b >> 21 & 7, b >> 24 & 0x1F)
+            } else {
+                (src, f, dst)
+            };
+            t.BlendEnable = true.into();
+            t.SrcBlend = factor(src, false)?;
+            t.DestBlend = factor(dst, false)?;
+            t.BlendOp = op(f)?;
+            t.SrcBlendAlpha = factor(asrc, true)?;
+            t.DestBlendAlpha = factor(adst, true)?;
+            t.BlendOpAlpha = op(af)?;
+        }
+        s.sample_mask = m.sample_mask;
+        // PA_SU_SC_MODE_CNTL: CULL_FRONT 0, CULL_BACK 1, FACE 2 (clockwise
+        // front).
+        let mode = r.pa_su_sc_mode_cntl;
+        s.rasterizer.CullMode = match mode & 3 {
+            0 => D3D12_CULL_MODE_NONE,
+            1 => D3D12_CULL_MODE_FRONT,
+            2 => D3D12_CULL_MODE_BACK,
+            _ => return Err("both faces culled".into()),
+        };
+        s.rasterizer.FrontCounterClockwise = (mode & 4 == 0).into();
+        // DB_DEPTH_CONTROL: STENCIL_ENABLE 0, Z_ENABLE 1, Z_WRITE_ENABLE 2,
+        // DEPTH_BOUNDS_ENABLE 3, ZFUNC 6:4, BACKFACE_ENABLE 7, STENCILFUNC
+        // 10:8, STENCILFUNC_BF 22:20; compare functions as D3D12's minus 1.
+        let dc = r.db_depth_control;
+        let func = |f: u32| D3D12_COMPARISON_FUNC(f as i32 + 1);
+        // DB_STENCIL_CONTROL: fail, z-pass, z-fail ops at 3:0, 7:4, 11:8,
+        // the back face's at 15:12, 19:16, 23:20.
+        let sop = |o: u32| -> Result<D3D12_STENCIL_OP, String> {
+            Ok(match o {
+                0 => D3D12_STENCIL_OP_KEEP,
+                1 => D3D12_STENCIL_OP_ZERO,
+                3 | 4 => D3D12_STENCIL_OP_REPLACE,
+                5 => D3D12_STENCIL_OP_INCR_SAT,
+                6 => D3D12_STENCIL_OP_DECR_SAT,
+                7 => D3D12_STENCIL_OP_INVERT,
+                8 => D3D12_STENCIL_OP_INCR,
+                9 => D3D12_STENCIL_OP_DECR,
+                _ => return Err(format!("stencil op {o}")),
+            })
+        };
+        let sc = r.db_stencil_control;
+        let face = |shift: u32, f: u32| -> Result<D3D12_DEPTH_STENCILOP_DESC, String> {
+            Ok(D3D12_DEPTH_STENCILOP_DESC {
+                StencilFailOp: sop(sc >> shift & 0xF)?,
+                StencilPassOp: sop(sc >> (shift + 4) & 0xF)?,
+                StencilDepthFailOp: sop(sc >> (shift + 8) & 0xF)?,
+                StencilFunc: func(f),
+            })
+        };
+        let front = face(0, dc >> 8 & 7)?;
+        let back = if dc & 1 << 7 != 0 {
+            face(12, dc >> 20 & 7)?
+        } else {
+            front
+        };
+        // DB_STENCILREFMASK: STENCILMASK 15:8, STENCILWRITEMASK 23:16.
+        let refmask = r.stencil_refmask[0];
+        s.depth = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: (dc & 2 != 0).into(),
+            DepthWriteMask: if dc & 4 != 0 {
+                D3D12_DEPTH_WRITE_MASK_ALL
+            } else {
+                D3D12_DEPTH_WRITE_MASK_ZERO
+            },
+            DepthFunc: func(dc >> 4 & 7),
+            StencilEnable: (dc & 1 != 0).into(),
+            StencilReadMask: (refmask >> 8) as u8,
+            StencilWriteMask: (refmask >> 16) as u8,
+            FrontFace: front,
+            BackFace: back,
+        };
+        s.depth_bounds = dc & 8 != 0;
+        s.names = vec![CString::new(victory_shader::native::FETCH_SEMANTIC).expect("no NUL")];
+        s.inputs = g
+            .inputs
+            .iter()
+            .map(|i| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(s.names[0].as_ptr().cast()),
+                SemanticIndex: i.index,
+                Format: DXGI_FORMAT(crate::resource::pc_format(i.format) as i32),
+                InputSlot: i.slot,
+                AlignedByteOffset: i.offset,
+                InputSlotClass: if i.per_instance {
+                    D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA
+                } else {
+                    D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA
+                },
+                InstanceDataStepRate: if i.per_instance { i.step } else { 0 },
+            })
+            .collect();
+        s.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(i32::from(m.topology));
+        s.targets.NumRenderTargets = m.targets.len() as u32;
+        for (i, &f) in m.targets.iter().enumerate() {
+            s.targets.RTFormats[i] = DXGI_FORMAT(
+                crate::resource::target_format(crate::resource::pc_format(u32::from(f))) as i32,
+            );
+        }
+        s.depth_format = DXGI_FORMAT(crate::resource::pc_format(u32::from(m.depth_format)) as i32);
+        s.samples = DXGI_SAMPLE_DESC {
+            Count: m.samples.max(1),
+            Quality: m.quality,
+        };
+        Ok(s)
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in

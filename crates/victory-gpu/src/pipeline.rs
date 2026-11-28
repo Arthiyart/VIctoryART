@@ -67,6 +67,10 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// A pixel program of the title's decoration bake by the name its
+    /// container carries ([`bakes`]).
+    #[cfg(windows)]
+    pub(crate) bakes: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -113,6 +117,16 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            // `VICTORY_COMPUTE_NAMES=1`: each compute program's entry name as
+            // its container has it, once, when the title first hands it over
+            // (to find which of the title's programs a run uses).
+            if stage == "compute" && std::env::var_os("VICTORY_COMPUTE_NAMES").is_some_and(|v| v == "1") {
+                let name = bytes.windows(3).position(|w| w == b"CS_" || w == b"CSC").map(|at| {
+                    let end = bytes[at..].iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).unwrap_or(0);
+                    String::from_utf8_lossy(&bytes[at..at + end]).into_owned()
+                });
+                tracing::info!(?name, hash = &full.to_hex()[..16], "compute program");
+            }
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -122,10 +136,33 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
+                bakes: stage == "pixel" && bakes(bytes),
+                #[cfg(windows)]
                 translated: OnceLock::new(),
             })
         })
         .clone()
+}
+
+/// Whether a container is a pixel program of the title's decoration bake,
+/// by the name inside it (`PS_DecorationBlend_*`, `PS_BakeDecorations_*`;
+/// ten of them among the shaders run ed3 saved, six of those bound in the
+/// opening). Brought over from edsuuu 10ac68f9; what it is for:
+/// `crate::draw`'s `bake_by_name` (off by default) and its count of such
+/// draws.
+#[cfg(windows)]
+fn bakes(bytes: &[u8]) -> bool {
+    [&b"PS_DecorationBlend_"[..], b"PS_BakeDecorations_"]
+        .iter()
+        .any(|name| bytes.windows(name.len()).any(|w| w == *name))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn bake_programs_are_known_by_name() {
+    assert!(bakes(b"..\0PS_DecorationBlend_0011_ff00f5de_Wrapped\0.."));
+    assert!(bakes(b"PS_BakeDecorations_0100_583f45fe_Wrapped"));
+    assert!(!bakes(b"PS_PedSkin_0001"));
 }
 
 /// A translated shader and the console resources its code reads.
@@ -214,7 +251,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = crate::shader_cache::host_shader(container, &programs)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -337,8 +374,9 @@ pub(crate) fn builder_rests(why: &'static str) {
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    // (`VICTORY_BVH_BUILDER=1`: the same answer leaves the passes that only
+    // serve the rays out while it is off, `ray_tracing`.)
+    if !ray_tracing::asked_on() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -465,6 +503,33 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// As [`host_pipeline`], for a draw into render target and depth views of
+/// the formats `bound`: if a bound view has another format than the title's
+/// pipeline declares for its slot (`host::formats_differ`), the host
+/// pipeline of the same shaders and state made for the bound formats
+/// (`make::for_formats`). A draw whose views are as declared pays one
+/// comparison of the nine words. Hand-ported from fxceless's commit a35c557
+/// (`VICTORY_TARGET_VARIANTS`).
+#[cfg(windows)]
+pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = &pipeline(this).host;
+    if p.formats != *bound && host::formats_differ(&p.formats, bound) {
+        return make::for_formats(p, bound);
+    }
+    make::ready(p)
+}
+
+/// Whether one of the containers of the title pipeline `this` is one `f`
+/// picks (false for none bound). Known at the call, before any host
+/// pipeline is made.
+#[cfg(windows)]
+pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
 }
 
 /// Host pipelines queued and not made yet.
@@ -602,6 +667,42 @@ fn hand_out(
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 
+/// [`hand_out`] for deserialized graphics pipelines, which the title asks
+/// for again and again with the same parts (12,000 calls in two minutes,
+/// run b02 of 2026-11-26): pipelines of the same shaders and state share
+/// one host pipeline (made once, by a worker) instead of each its own.
+/// Distinct deserialized graphics pipelines (by shaders and state).
+pub(crate) static DISTINCT_GRAPHICS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+fn hand_out_shared(shaders: Vec<Arc<Shader>>, graphics: host::GraphicsState, iid: *const Iid, out: *mut This) -> HRESULT {
+    static SHARED: Mutex<Option<HashMap<String, Arc<make::Pending>>>> = Mutex::new(None);
+    let fresh = Arc::new(make::Pending::new(shaders.clone(), Some(Box::new(graphics))));
+    let host = {
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = shared.get_or_insert_with(HashMap::new);
+        match map.get(fresh.key()) {
+            Some(h) => h.clone(),
+            None => {
+                map.insert(fresh.key().to_owned(), fresh.clone());
+                DISTINCT_GRAPHICS.store(map.len(), std::sync::atomic::Ordering::Relaxed);
+                known::note(fresh.key(), &shaders, fresh.graphics.as_deref());
+                make::early(&fresh);
+                fresh
+            }
+        }
+    };
+    let pipeline = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        host,
+        builder: false,
+        shaders,
+        bound: std::sync::atomic::AtomicBool::new(false),
+    });
+    object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_graphics(
     _: This,
@@ -657,6 +758,309 @@ pub(crate) extern "system" fn create_compute_x(
     out: *mut This,
 ) -> HRESULT {
     create_compute(this, desc, iid, out)
+}
+
+/// What `DeserializeComputePipelineStateX` (device method 0x218) is handed:
+/// the root signature, then the four FSPX entries of the program's `ACCC`
+/// part, each as an address and a 64-bit size: pipeline registers (kind 0),
+/// pipeline metadata (kind 1), the GFX10 code (kind 6, copied by the caller
+/// into 256-byte-aligned graphics memory) and the program metadata
+/// (kind 7). Read from the AMD upscaler's call
+/// (`amd_fidelityfx_upscaler_xbox.dll`, file offset ~0x4ad9); the title
+/// calls the method too (title+0x24800d5).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DeserializeComputeDesc {
+    root: usize,
+    parts: [[u64; 2]; 4],
+}
+const _: () = assert!(size_of::<DeserializeComputeDesc>() == 0x48);
+
+/// Largest part taken: GFX10 code beyond this is not a compute program.
+const MOST_PART_BYTES: u64 = 16 << 20;
+
+/// `len` bytes of title memory at `at`; `None` where a page is not there.
+fn title_bytes(at: u64, len: u64) -> Option<Vec<u8>> {
+    let mut bytes = vec![0u8; usize::try_from(len).ok()?];
+    if len == 0 {
+        return Some(bytes);
+    }
+    #[cfg(windows)]
+    {
+        crate::host::read_into(at as *const u8, &mut bytes).then_some(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: the title passes `len` bytes at `at` (non-null, checked).
+        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), bytes.len()) };
+        Some(bytes)
+    }
+}
+
+/// Device method 0x218, `(desc, iid, out)`: a compute pipeline from the
+/// parts of an `ACCC` container the caller took apart, put back together
+/// as one ([`victory_shader::fspx_container`]) so that it takes the usual
+/// path: shared container, translation on first use, host pipeline. The
+/// root signature is not kept, as for the other compute pipelines.
+///
+/// `Err` with the reason, and nothing made, when the description does not
+/// hold together (an address that is null or not there, a part too large,
+/// code of another size than its metadata says); the caller then fails the
+/// call as before.
+///
+/// With `make_now`, also `Err` unless the program translates and its host
+/// pipeline is made, now, by a pipeline worker (waited for up to
+/// [`DESERIALIZE_WAIT`]; never on the caller's thread, see
+/// [`make::on_worker`]): the AMD upscaler falls back to its own
+/// shaders when the call fails, and could not once it holds a pipeline
+/// whose dispatches are all dropped (a black frame, 2026-11-26, with the
+/// title's calls refused, so the upscaler's ones were the only ones made).
+/// `Ok` carries the pipeline and a summary of the program for the log.
+/// `accept` is asked with the program's shader hash first; `false` gives
+/// an `Err` beginning with [`LEFT_OUT`] and nothing made.
+pub(crate) fn deserialize_compute(
+    desc: *const DeserializeComputeDesc,
+    iid: *const Iid,
+    out: *mut This,
+    make_now: bool,
+    accept: &dyn Fn(&str) -> bool,
+) -> Result<(HRESULT, String), String> {
+    if desc.is_null() {
+        return Err("no description".into());
+    }
+    let words = title_bytes(desc as u64, size_of::<DeserializeComputeDesc>() as u64)
+        .ok_or("the description is not readable")?;
+    // SAFETY: as many bytes as the plain-data description.
+    let d: DeserializeComputeDesc = unsafe { words.as_ptr().cast::<DeserializeComputeDesc>().read_unaligned() };
+    const NAMES: [&str; 4] = ["registers", "pipeline metadata", "code", "program metadata"];
+    let mut parts: [Vec<u8>; 4] = Default::default();
+    for (i, &[at, len]) in d.parts.iter().enumerate() {
+        // Only the pipeline metadata (a hash) may be left out.
+        if (at == 0 || len == 0) && !(i == 1 && at == 0 && len == 0) {
+            return Err(format!("no {}", NAMES[i]));
+        }
+        if len > MOST_PART_BYTES {
+            return Err(format!("{} of {len:#x} bytes", NAMES[i]));
+        }
+        parts[i] = title_bytes(at, len).ok_or_else(|| format!("the {} at {at:#x} are not readable", NAMES[i]))?;
+    }
+    let [packet, pipeline_metadata, code, program_metadata] = &parts;
+    let container = victory_shader::fspx_container(&victory_shader::FspxParts {
+        packet,
+        pipeline_metadata,
+        code,
+        program_metadata,
+    })
+    .map_err(|e| format!("the parts do not make a program: {e}"))?;
+    let summary = fspx_summary(&container);
+    let compute = shader("compute", &container);
+    let summary = format!("shader {} {summary}", compute.hash);
+    if !accept(&compute.hash) {
+        return Err(format!("{LEFT_OUT}{summary}"));
+    }
+    #[cfg(windows)]
+    if make_now && compute.translated().is_none() {
+        // The translator's reason (translated again: `Shader::translated`
+        // keeps only the outcome; this is the failing case alone).
+        let why = translate(&compute.container).err().unwrap_or_default();
+        return Err(format!("{summary}: does not translate: {why}"));
+    }
+    #[cfg(not(windows))]
+    let _ = make_now;
+    let hr = hand_out(
+        vec![compute],
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    );
+    #[cfg(windows)]
+    if make_now && hr == crate::object::S_OK && !out.is_null() {
+        // SAFETY: `hand_out` just wrote our pipeline there.
+        let made = unsafe { *out };
+        // On a pipeline worker, never here: the driver's compiler crashes on
+        // some programs, and only a worker's crash is caught (the guard in
+        // `make`); on the title's thread it ended the process.
+        let outcome = (!made.is_null()).then(|| make::on_worker(&pipeline(made).host, DESERIALIZE_WAIT));
+        if let Some(outcome @ (None | Some(false))) = outcome {
+            release(made);
+            // SAFETY: the title's out pointer, written above.
+            unsafe { *out = std::ptr::null() };
+            return Err(match outcome {
+                None => format!("{summary}: no host pipeline within {DESERIALIZE_WAIT:?} (or no pipeline workers)"),
+                _ => format!("{summary}: no host pipeline (refused, or the driver's compiler crashed on it)"),
+            });
+        }
+    }
+    Ok((hr, summary))
+}
+
+/// Device method 0x1c8, `(desc, iid, out)`: a graphics pipeline from the
+/// parts the title took apart, the graphics counterpart of 0x218 (see
+/// `victory_shader::native`'s graphics module for the layout). The
+/// description: the root signature, the pipeline registers and the pipeline
+/// metadata as (address, size), then one (code address, size, program
+/// metadata address, size) record per stage slot from word 5: slot 0 the
+/// pixel program (absent for depth-only pipelines), slot 1 the vertex
+/// program. Each stage becomes a container of its own
+/// ([`victory_shader::fspx_graphics`]) and takes the usual path: shared
+/// container, translation on first use, host pipeline on a worker (made
+/// early or at the first draw, never on the title's thread), with the
+/// graphics state the registers give ([`host::GraphicsState::from_fspx`]).
+///
+/// `Err` with the reason, and nothing made, when the description does not
+/// hold together or uses what is not read yet (a third stage slot, the
+/// vertex program fetching otherwise than the module knows...); the caller
+/// then fails the call as before. `accept` is asked with the pixel
+/// program's shader hash (the vertex program's without one); `false` gives
+/// an `Err` beginning with [`LEFT_OUT`]. With `make_now`, also `Err` unless
+/// both stages translate and the host pipeline is made within
+/// [`DESERIALIZE_WAIT`] on a worker.
+#[cfg(windows)]
+pub(crate) fn deserialize_graphics(
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+    make_now: bool,
+    accept: &dyn Fn(&str) -> bool,
+) -> Result<(HRESULT, String), String> {
+    if desc.is_null() {
+        return Err("no description".into());
+    }
+    // Words 0-16: up to the third stage slot's last word.
+    let words = title_bytes(desc as u64, 8 * 17).ok_or("the description is not readable")?;
+    let w = |i: usize| u64::from_le_bytes(words[8 * i..8 * i + 8].try_into().expect("8 bytes"));
+    if (13..17).any(|i| w(i) != 0) {
+        return Err("a third stage slot".into());
+    }
+    let part = |at: u64, len: u64, most: u64, name: &str| -> Result<Vec<u8>, String> {
+        if at == 0 || len == 0 || len > most {
+            return Err(format!("{name} at {at:#x} of {len:#x} bytes"));
+        }
+        title_bytes(at, len).ok_or_else(|| format!("the {name} at {at:#x} are not readable"))
+    };
+    let packet = part(w(1), w(2), 0x1000, "registers")?;
+    let pipeline_metadata = part(w(3), w(4), 0x1_0000, "pipeline metadata")?;
+    let stage = |slot: usize, name: &str| -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+        let at = 5 + 4 * slot;
+        if (at..at + 4).all(|i| w(i) == 0) {
+            return Ok(None);
+        }
+        Ok(Some((
+            part(w(at), w(at + 1), MOST_PART_BYTES, &format!("{name} code"))?,
+            part(w(at + 2), w(at + 3), 0x1_0000, &format!("{name} program metadata"))?,
+        )))
+    };
+    let ps = stage(0, "pixel")?;
+    let vs = stage(1, "vertex")?.ok_or("no vertex program")?;
+    let g = victory_shader::fspx_graphics(&victory_shader::FspxGraphicsParts {
+        packet: &packet,
+        pipeline_metadata: &pipeline_metadata,
+        vs: (&vs.0, &vs.1),
+        ps: ps.as_ref().map(|(c, m)| (&c[..], &m[..])),
+    })
+    .map_err(|e| format!("the parts do not make a pipeline: {e}"))?;
+    let graphics = host::GraphicsState::from_fspx(&g).map_err(|e| format!("graphics state: {e}"))?;
+    let vertex = shader("vertex", &g.vs);
+    let pixel = g.ps.as_deref().map(|c| shader("pixel", c));
+    let summary = format!(
+        "vertex {} ({} fetches), pixel {}, {} targets {:?}, depth {}",
+        vertex.hash,
+        g.inputs.len(),
+        pixel.as_ref().map_or("-", |p| p.hash.as_str()),
+        g.meta.targets.len(),
+        g.meta.targets,
+        g.meta.depth_format,
+    );
+    if !accept(pixel.as_ref().map_or(&vertex.hash, |p| &p.hash)) {
+        return Err(format!("{LEFT_OUT}{summary}"));
+    }
+    let mut shaders = vec![vertex];
+    shaders.extend(pixel);
+    if make_now {
+        for s in &shaders {
+            if s.translated().is_none() {
+                let why = translate(&s.container).err().unwrap_or_default();
+                return Err(format!("{summary}: the {} program does not translate: {why}", s.stage));
+            }
+        }
+    }
+    let hr = hand_out_shared(shaders, graphics, iid, out);
+    if make_now && hr == crate::object::S_OK && !out.is_null() {
+        // SAFETY: `hand_out` just wrote our pipeline there.
+        let made = unsafe { *out };
+        let outcome = (!made.is_null()).then(|| make::on_worker(&pipeline(made).host, DESERIALIZE_WAIT));
+        if let Some(outcome @ (None | Some(false))) = outcome {
+            release(made);
+            // SAFETY: the title's out pointer, written above.
+            unsafe { *out = std::ptr::null() };
+            return Err(match outcome {
+                None => format!("{summary}: no host pipeline within {DESERIALIZE_WAIT:?} (or no pipeline workers)"),
+                _ => format!("{summary}: no host pipeline (refused, or the driver's compiler crashed on it)"),
+            });
+        }
+    }
+    Ok((hr, summary))
+}
+
+/// How an `Err` of [`deserialize_compute`] begins when `accept` turned the
+/// program's hash down (a bisection filter, not a failure).
+pub(crate) const LEFT_OUT: &str = "left out by the filter: ";
+
+/// How long a deserialized pipeline's eager make waits for its worker
+/// (below the title's 30 s watchdog).
+#[cfg(windows)]
+const DESERIALIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// For the log: a deserialized program's code size, wave size, VGPRs,
+/// thread-group size and the resources it reads (kind, root type,
+/// register, root slot, user-data dword, table offset).
+fn fspx_summary(container: &[u8]) -> String {
+    use victory_shader::{Container, FourCC, native::StageIo};
+    let program = Container::parse(container)
+        .ok()
+        .and_then(|c| c.part(FourCC::ACCC).map(|p| p.data))
+        .and_then(|part| victory_shader::native_programs(part).ok())
+        .and_then(|mut p| p.pop());
+    let Some(p) = program else {
+        return "(does not parse back)".into();
+    };
+    let (threads, rsrc2, user_sgprs, lds) = match &p.io {
+        StageIo::Cs(cs) => (
+            format!("{}x{}x{}", cs.threads[0], cs.threads[1], cs.threads[2]),
+            cs.rsrc2,
+            cs.user_sgprs(),
+            cs.lds_bytes(),
+        ),
+        _ => ("-".into(), 0, 0, 0),
+    };
+    // Where each root parameter arrives: root type, first user SGPR, SGPRs,
+    // root slot.
+    let params: Vec<String> = p
+        .layout
+        .iter()
+        .map(|r| format!("{:?}@s{}x{}/slot {}", r.root, r.user_data, r.sgprs, r.slot))
+        .collect();
+    let resources: Vec<String> = p
+        .used
+        .iter()
+        .map(|u| {
+            format!(
+                "{:?}/{:?} r{} slot {} ud {} off {}",
+                u.kind, u.root, u.lower_bound, u.slot, u.user_data, u.table_offset_dwords
+            )
+        })
+        .collect();
+    format!(
+        "code {:#x} B, wave{}, {} VGPRs, threads {threads}, rsrc2 {rsrc2:#x} ({user_sgprs} user SGPRs, \
+         {lds} B LDS), {} root params [{}], resources [{}]",
+        p.code.len(),
+        if p.wave64 { 64 } else { 32 },
+        p.vgprs,
+        p.layout.len(),
+        params.join("; "),
+        resources.join("; ")
+    )
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
@@ -771,6 +1175,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+mod ray_tracing;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -863,6 +1269,65 @@ mod tests {
             &pipeline(q).shaders[1]
         ));
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+    }
+
+    /// A compute pipeline from its `ACCC` parts (device method 0x218): the
+    /// container put back together parses to the program; a description
+    /// that does not hold together makes nothing.
+    #[test]
+    fn deserialized_compute_pipelines_are_put_back_together() {
+        let mut packet = [0u8; 0x1c];
+        packet[0x0c..0x12].copy_from_slice(&[8, 0, 8, 0, 1, 0]);
+        let code = [0u8; 8];
+        let mut meta = Vec::new();
+        meta.extend(0x403u32.to_le_bytes());
+        meta.extend(0x24u32.to_le_bytes());
+        meta.extend(2u32.to_le_bytes());
+        meta.extend(0u64.to_le_bytes());
+        meta.extend([0x40, 0, 0, 0]);
+        let mut end = [0u8; 32];
+        end[0] = 0x43;
+        meta.extend(end);
+        let hash = [7u8; 16];
+        let part = |b: &[u8]| [b.as_ptr() as u64, b.len() as u64];
+        let desc = DeserializeComputeDesc {
+            root: 0,
+            parts: [part(&packet), part(&hash), part(&code), part(&meta)],
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(deserialize_compute(&desc, &PIPELINE_IIDS[0], &mut p, false, &|_| true).map(|r| r.0), Ok(S_OK));
+        let [(stage, container)] = shaders(p).try_into().unwrap();
+        assert_eq!(stage, "compute");
+        let c = victory_shader::Container::parse(&container).unwrap();
+        let accc = c.part(victory_shader::FourCC::ACCC).unwrap();
+        let [program] = victory_shader::native_programs(accc.data).unwrap().try_into().unwrap();
+        assert_eq!(program.stage, victory_shader::HwStage::Cs);
+        assert_eq!(program.code, code);
+
+        // Code of another size than its metadata says; a part left out; a
+        // part too large; no description.
+        let mut bad = desc;
+        bad.parts[2] = part(&[0u8; 12]);
+        let mut none = std::ptr::null();
+        assert!(deserialize_compute(&bad, &PIPELINE_IIDS[0], &mut none, false, &|_| true).is_err());
+        bad = desc;
+        bad.parts[3] = [0, 0];
+        assert!(deserialize_compute(&bad, &PIPELINE_IIDS[0], &mut none, false, &|_| true).is_err());
+        bad = desc;
+        bad.parts[0][1] = MOST_PART_BYTES + 1;
+        assert!(deserialize_compute(&bad, &PIPELINE_IIDS[0], &mut none, false, &|_| true).is_err());
+        assert!(deserialize_compute(std::ptr::null(), &PIPELINE_IIDS[0], &mut none, false, &|_| true).is_err());
+        assert!(none.is_null());
+        // The pipeline metadata may be left out.
+        bad = desc;
+        bad.parts[1] = [0, 0];
+        assert_eq!(deserialize_compute(&bad, &PIPELINE_IIDS[0], &mut none, false, &|_| true).map(|r| r.0), Ok(S_OK));
+        assert!(!none.is_null());
+        // A program the filter turns down: nothing made, the reason marked.
+        let mut left = std::ptr::null();
+        let err = deserialize_compute(&desc, &PIPELINE_IIDS[0], &mut left, false, &|_| false).unwrap_err();
+        assert!(err.starts_with(LEFT_OUT), "{err}");
+        assert!(left.is_null());
     }
 
     /// The stream layout the title builds (title+0x86f090): root

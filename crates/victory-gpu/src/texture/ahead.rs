@@ -51,19 +51,23 @@ pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
-    /// What to do when it has run; `None`: it has.
-    then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    /// What to do when it is over, told whether the copy ran; `None`: it is.
+    then: Mutex<Option<Vec<Box<dyn FnOnce(bool) + Send>>>>,
+    /// Whether the copy ran, once it is over ([`finish`]).
+    ran: std::sync::atomic::AtomicBool,
 }
 
 impl Job {
-    /// Calls `f` when the copy has run: now if it has.
-    pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
+    /// Calls `f` when the job is over, with whether the copy ran: now if it
+    /// is. (Told it did not, a slot waiting to show the texture must not
+    /// show the host copy, which is still empty: it is due again instead.)
+    pub(crate) fn then(&self, f: impl FnOnce(bool) + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
         match then.as_mut() {
             Some(then) => then.push(Box::new(f)),
             None => {
                 drop(then);
-                f();
+                f(self.ran.load(Relaxed));
             }
         }
     }
@@ -115,7 +119,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
         || super::host_wrote(resource as usize)
-        || crate::resource::alias_of(resource).is_some()
+        || crate::resource::has_alias(resource)
     {
         return turned_down();
     }
@@ -134,7 +138,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job {
+        staging,
+        copy,
+        asked: std::time::Instant::now(),
+        then: Mutex::new(Some(Vec::new())),
+        ran: std::sync::atomic::AtomicBool::new(false),
+    });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
@@ -231,10 +241,17 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
-            }
-            finish(jobs);
+            let ran = match self.copy(&jobs, value) {
+                Ok(()) => true,
+                Err(e) => {
+                    // (Out of memory: the lists' uploads hold off a moment
+                    // too, `crate::residency`.)
+                    crate::residency::allocation_error(&e);
+                    tracing::warn!(error = %e, textures = jobs.len(), "uploads ahead did not run: left to the lists");
+                    false
+                }
+            };
+            finish(jobs, ran);
         }
     }
 
@@ -286,13 +303,27 @@ impl Job {
     }
 }
 
-/// The jobs' copies have run.
-fn finish(jobs: Vec<Arc<Job>>) {
+/// The jobs are over: their copies have run if `ran`.
+///
+/// Not run (the allocator's or the list's reset, its closing or the signal
+/// failed: out of memory, mostly), the host copies are as empty as they
+/// were. They were marked filled all the same: the staging buffer uploaded,
+/// the host copy holding the title's bytes (`texture::unchanged`) and filled
+/// here (`there`), so the texture pass took each slot for up to date and the
+/// texture stayed black until the title wrote it again. Now nothing is
+/// marked, the host copy is the lists' (`LISTED`: a list's upload records
+/// it, and no other is taken here), and the slots that waited are due again
+/// (`HostHeap::texture_slot_show_ahead`).
+fn finish(jobs: Vec<Arc<Job>>, ran: bool) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        if ran {
+            job.staging.uploaded.store(true, Relaxed);
+            job.staging.dirty.store(false, Relaxed);
+            job.staging.note_held();
+            job.staging.count();
+        }
+        job.copy.ahead.store(if ran { DONE } else { LISTED }, Relaxed);
+        job.ran.store(ran, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     {
@@ -300,7 +331,13 @@ fn finish(jobs: Vec<Arc<Job>>) {
         way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
         LANDED.notify_all();
     }
-    for job in &jobs {
+    for job in jobs.iter().filter(|_| !ran) {
+        let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for f in then.into_iter().flatten() {
+            f(false);
+        }
+    }
+    for job in jobs.iter().filter(|_| ran) {
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
@@ -318,7 +355,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
         for f in then.into_iter().flatten() {
-            f();
+            f(true);
         }
     }
     crate::descriptor::host::flip_now();
@@ -365,11 +402,11 @@ mod tests {
         let also = told.clone();
         let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else { panic!("not known") };
         assert!(Arc::ptr_eq(&job, &same));
-        job.then(move || told.send(1).unwrap());
-        same.then(move || also.send(2).unwrap());
+        job.then(move |ran| told.send((1, ran)).unwrap());
+        same.then(move |ran| also.send((2, ran)).unwrap());
         send(&job);
         let wait = std::time::Duration::from_secs(20);
-        assert_eq!((heard.recv_timeout(wait), heard.recv_timeout(wait)), (Ok(1), Ok(2)));
+        assert_eq!((heard.recv_timeout(wait), heard.recv_timeout(wait)), (Ok((1, true)), Ok((2, true))));
         assert!(there(texture) && claim(texture, 0, u64::MAX).is_none());
         // Level 0 as the card has it, and as the layout says.
         let layout = crate::resource::texture_memory(texture)
@@ -417,5 +454,43 @@ mod tests {
             assert!(seen == expected.as_slice(), "level 0's blocks");
             back.Unmap(0, None);
         }
+    }
+
+    /// A job whose copy did not run marks nothing filled: the host copy is
+    /// not "there", holds none of the title's bytes, is the lists' from then
+    /// on, and what waited for it (and waits later) is told it did not run.
+    #[test]
+    fn a_job_that_did_not_run_leaves_the_texture_to_the_lists() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() {
+            return;
+        }
+        // 128x128 BC7, one level.
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { (0..whole).for_each(|i| at.add(i).write((i * 7 + 3) as u8)) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let (told, heard) = std::sync::mpsc::channel();
+        let later = told.clone();
+        job.then(move |ran| told.send(ran).unwrap());
+        // (Not sent: over as a submission that failed would leave it.)
+        finish(vec![job.clone()], false);
+        job.then(move |ran| later.send(ran).unwrap());
+        assert_eq!((heard.try_recv(), heard.try_recv()), (Ok(false), Ok(false)));
+        assert!(!there(texture));
+        assert_eq!(copy.ahead.load(Relaxed), LISTED);
+        assert!(copy.holds.lock().unwrap().is_none());
+        assert!(!job.staging.uploaded.load(Relaxed));
+        assert!(!ON_THEIR_WAY.lock().unwrap().iter().any(|(serial, _)| *serial == copy.serial));
+        assert!(claim(texture, 0, u64::MAX).is_none());
     }
 }

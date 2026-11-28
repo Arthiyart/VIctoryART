@@ -59,6 +59,21 @@ pub(crate) fn upload_refused() -> bool {
     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
 
+/// What is left of the budget Windows gives this process in the PC's memory
+/// shared with the card (`u64::MAX` before the device exists).
+///
+/// Upload and shared buffers, and whatever the system moves off a full card,
+/// live there, and Windows caps it at half of the PC's RAM: 7.9 GiB on a
+/// 16 GiB host. A world load there filled it (7.7 GiB in use) while 10 GiB of
+/// Windows commit was still free, and every allocation after that failed
+/// with `E_OUTOFMEMORY` until a host list could not be made and the run
+/// ended. Commit alone never saw it coming.
+fn shared_gpu_headroom() -> u64 {
+    crate::host::host_if_made()
+        .and_then(|host| host.video_memory())
+        .map_or(u64::MAX, |[_, _, budget, used]| budget.saturating_sub(used))
+}
+
 fn sample_commit(now: u64) -> u64 {
     let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
     if now >= next
@@ -67,7 +82,7 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
-        AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_COMMIT.store(status.ullAvailPageFile.min(shared_gpu_headroom()), Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
@@ -121,7 +136,37 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
+#[cfg(test)]
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    next_pressure_for_host(was, physical, commit, 0)
+}
+
+/// `VICTORY_PRESSURE_SMALL=1` (off by default): on a host with 20 GiB of RAM
+/// or less, pressure begins at 768 MiB of free physical memory or 2 GiB of
+/// commit and ends at 1.25 GiB and 3 GiB, instead of 3/4 GiB and 5/6 GiB.
+/// (The thresholds are RAZDA4A-XEN's `next_pressure_for_host`.) Why: on a
+/// 16 GB host the latch goes on in the menus (runs pf1, pf3: frame ~1720,
+/// 2.9 GiB free) and never goes off, 5 GiB free being more than such a host
+/// has with the title loaded.
+fn small_host() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESSURE_SMALL").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_PRESSURE_TRIMS=0`: under pressure the once-a-second sweep does
+/// not let go of the spare scratch chunks, and the texture and staging pools
+/// keep the spares they keep without pressure (the prefetch limit stays).
+/// For measuring what those trims cost; unset: as before.
+pub(crate) fn trims() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESSURE_TRIMS").is_none_or(|v| v != "0"))
+}
+
+/// [`next_pressure`] for a host with `total` bytes of RAM (0: not known).
+fn next_pressure_for_host(was: bool, physical: u64, commit: u64, total: u64) -> bool {
+    if total > 0 && total <= 20 * GIB {
+        return if was { physical < 1280 * MIB || commit < 3 * GIB } else { physical <= 768 * MIB || commit <= 2 * GIB };
+    }
     if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
@@ -135,10 +180,11 @@ pub(crate) fn refresh() {
         return;
     }
     let Some(status) = memory_status() else { return };
-    let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    let shared = shared_gpu_headroom();
+    let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile.min(shared));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for_host(was, physical, commit, if small_host() { status.ullTotalPhys } else { 0 });
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -147,6 +193,7 @@ pub(crate) fn refresh() {
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,
+                shared_gpu_free_mib = if shared == u64::MAX { -1 } else { (shared >> 20) as i64 },
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
@@ -217,6 +264,13 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        // A host of 16 GiB (`VICTORY_PRESSURE_SMALL=1`): later in, earlier out.
+        assert!(!next_pressure_for_host(false, GIB, 5 * GIB, 16 * GIB));
+        assert!(next_pressure_for_host(false, 700 * MIB, 5 * GIB, 16 * GIB));
+        assert!(next_pressure_for_host(false, 4 * GIB, 2 * GIB, 16 * GIB));
+        assert!(next_pressure_for_host(true, GIB, 5 * GIB, 16 * GIB));
+        assert!(!next_pressure_for_host(true, 1280 * MIB, 3 * GIB, 16 * GIB));
+        assert!(next_pressure_for_host(true, 4 * GIB, 5 * GIB, 64 * GIB));
     }
 
     #[test]

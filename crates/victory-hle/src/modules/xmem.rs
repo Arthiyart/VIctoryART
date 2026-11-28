@@ -180,6 +180,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    if !at.is_null() && kind & MEM_COMMIT != 0 {
+        victory_gpu::RAM_CENSUS[1].fetch_add(size as u64, Ordering::Relaxed);
+    }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
@@ -187,6 +190,11 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // Write-combined: memory the title's CPU writes and is not meant to read
+    // (`VICTORY_WC_NO_BACK`).
+    if !at.is_null() && asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
+    }
     at
 }
 
@@ -257,6 +265,19 @@ const ALLOC_32BIT: u64 = 1 << 33;
 /// Our block header: the block's size and alignment, just below the
 /// pointer handed out.
 const HEADER: usize = 2 * size_of::<usize>();
+
+/// [`XMemAllocDefault`]: the size from which a block is pages of its own,
+/// the largest alignment such pages serve (the system's granule), the mark
+/// of such a block in its header's size, and how many were made.
+const WATCHED_FROM: usize = 1 << 20;
+const WATCHED_ALIGN: usize = 64 << 10;
+const WATCHED_BIT: usize = 1 << (usize::BITS - 1);
+static WATCHED_MADE: AtomicU64 = AtomicU64::new(0);
+
+fn watched_alloc() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_WATCHED_ALLOC").is_none_or(|v| v != "0"));
+    *ON
+}
 
 fn layout(size: usize, attributes: u64) -> Option<Layout> {
     // An alignment of at least 16 leaves room for the header.
@@ -340,6 +361,32 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
     // reservation below 2^40 if one does.
+    // From a megabyte up: pages of its own that the system watches for
+    // writes, as the title's own reservations are (`XMemVirtualAlloc`). The
+    // GPU side copies only the pages written since its last copy of a buffer
+    // in watched memory; a buffer in the host heap's memory it copied whole
+    // at every refresh (run diag11: a committed buffer of 21 MB twice a
+    // frame, 42 MB and 4.5 ms of the submitting thread).
+    // `VICTORY_WATCHED_ALLOC=0`: from the host heap, as before.
+    if size >= WATCHED_FROM && layout.align() <= WATCHED_ALIGN && watched_alloc() {
+        // SAFETY: a plain allocation of committed, zeroed pages.
+        let block = unsafe {
+            VirtualAlloc(std::ptr::null(), layout.size(), MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        }
+        .cast::<u8>();
+        if !block.is_null() {
+            let n = WATCHED_MADE.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(mb = size >> 20, so_far = n, "XMemAllocDefault: write-watched pages of their own (VICTORY_WATCHED_ALLOC)");
+            }
+            // SAFETY: as below; the size's top bit says where it came from.
+            unsafe {
+                let user = block.add(layout.align());
+                user.sub(HEADER).cast::<[usize; 2]>().write([layout.size() | WATCHED_BIT, layout.align()]);
+                return user.cast();
+            }
+        }
+    }
     // SAFETY: the layout has a non-zero size.
     let block = unsafe { alloc(layout) };
     if block.is_null() {
@@ -371,6 +418,10 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        if size & WATCHED_BIT != 0 {
+            VirtualFree(user.sub(align).cast(), 0, MEM_RELEASE);
+            return;
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -468,10 +519,13 @@ impl Section {
         if !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
+        // For the RAM census line: the pages committed now for the first time.
+        let mut new = 0;
         for p in pages {
             let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            new += u64::from(word.fetch_or(bit, Ordering::AcqRel) & bit == 0);
         }
+        victory_gpu::RAM_CENSUS[0].fetch_add(new * PAGE as u64, Ordering::Relaxed);
         true
     }
 }
@@ -495,6 +549,8 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
+        let committed: u64 = self.committed.iter().map(|w| u64::from(w.load(Ordering::Relaxed).count_ones())).sum();
+        victory_gpu::RAM_CENSUS[2].fetch_add(committed * PAGE as u64, Ordering::Relaxed);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
     }

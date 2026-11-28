@@ -15,7 +15,13 @@
 //! that long over one submission), and by then no list names it (the owners' rule, as for allocations of their own): a
 //! texture's piece comes back when the last reference to the host texture
 //! goes (an object of ours the texture holds says so), a staging buffer's
-//! when the last list that recorded its copy is reset.
+//! when the last list that recorded its copy is reset. A staging piece
+//! needs less ([`STAGING_REST`]): it waits for every submission begun when
+//! it came back to finish, as an object let go does (`crate::host::retire`).
+//!
+//! Staging blocks lie in the card's memory that the CPU maps where the card
+//! has it ([`staging_bar`], `VICTORY_STAGING_BAR`), and there are at most
+//! [`staging_cap`] bytes of them (`VICTORY_STAGING_MB`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -49,7 +55,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
     // spares while the system is short of memory, and idle blocks let go now,
     // not at the pool's next allocation.)
-    let pressure = crate::residency::pressured();
+    let pressure = crate::residency::pressured() && crate::residency::trims();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
@@ -57,6 +63,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
+        pool.finished = crate::host::submissions().1;
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure {
@@ -79,6 +86,116 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// frames, a tenth of a second while the title shows a loading screen at 30
 /// a second, with up to 18 submissions in the air.)
 const REST: u64 = 2500;
+
+/// The same for a staging piece, which waits too for the submissions begun
+/// when it came back ([`Pool::give_after`]): those end what reads it, and
+/// it is used again a third of a second later, not 2.5 seconds. (With the
+/// 2.5 s every staging piece of a world load stayed out of use that long,
+/// and the pool grew by blocks of PC memory meanwhile: on a 16 GB PC those
+/// filled the 7.9 GB Windows lets the card share and every upload failed.)
+const STAGING_REST: u64 = 300;
+
+/// Whether staging blocks are asked for in the card's memory that the CPU
+/// maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`, resizable BAR) before the PC's
+/// (`VICTORY_STAGING_BAR`; on where the card has such memory, `0`: off).
+///
+/// The PC's memory the card reads (upload heaps) counts against the share
+/// of RAM Windows lets the card have, half of it: 7.9 GB on a 16 GB PC,
+/// filled by staging and the rest while the card (RX 9070 XT, 16 GB) had 3-4
+/// GB free, and ~50,000 textures waited for staging that every allocation
+/// refused (`E_OUTOFMEMORY`). The CPU only writes a staging buffer (zeros,
+/// detiled levels, a stored texture's levels), never reads it, which is
+/// what such memory is good at; the card's copy out of it crosses no bus.
+pub(crate) fn staging_bar(host: &crate::host::Host) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_BAR").is_none_or(|v| v != "0")) && host.mapped_card_memory()
+}
+
+/// No staging buffer is asked for in the card's memory before this time
+/// (ms) after it refused one: the PC's is then asked for at once, not after a
+/// refusal (and a warning) each time.
+static BAR_REFUSED_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// A mapped buffer of `size` bytes for staging: in the card's memory first
+/// ([`staging_bar`]), else in the PC's; and whether it lies in the card's.
+/// Also for staging buffers of their own (`crate::texture`).
+pub(crate) fn staging_memory(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
+    if staging_bar(host) && now() >= BAR_REFUSED_UNTIL.load(Ordering::Relaxed) {
+        if let Some((buffer, data)) = host.mapped_card_buffer(size, false) {
+            return Some((buffer, data, true));
+        }
+        BAR_REFUSED_UNTIL.store(now().saturating_add(5000), Ordering::Relaxed);
+    }
+    let (buffer, data) = host.upload_buffer(size)?;
+    Some((buffer, data, false))
+}
+
+/// The most bytes of staging blocks (`VICTORY_STAGING_MB`, 512; 256 on a PC
+/// with little RAM, `crate::residency::limited_host_ram`). They are the PC's
+/// memory the card shares, or (with [`staging_bar`]) the card's own: run
+/// crash-1 held 5.2 GB of them. With all of them in use a texture waits for
+/// a piece to come back ([`Staging::Full`]) rather than taking a buffer of
+/// its own, which only moves the same bytes out of the pool.
+///
+/// The 256 of a PC with little RAM are for blocks in the PC's memory. Where
+/// they lie in the card's ([`staging_bar`]) they take none of it, and 256
+/// was what ended the texture passes through the opening cutscene: a piece
+/// comes back only when the list that used it has run, and at ten frames a
+/// second that is 256 MiB out at any moment. Run bf11 (256): of the frame's
+/// own passes that did not get through all that was due, 686 were ended by
+/// staging, 204 by their bytes; of those ahead of the title's bakes, 354 of
+/// 364; a texture was shown 1.3 to 1.6 s after its view was written (mean;
+/// 90 % under 8 s), and until then its slot shows the empty copy: a face,
+/// clothes or posters black, or baked black (runs bf16, bf8, ed4, ed5, ed7;
+/// one run of three clean with nothing else running). With 64 the whole
+/// scene is black for all of it (bf17, mean 15 s); with 512, 84 to 97 passes
+/// ended by staging, 0.9 to 1.0 s, 90 % under 4 s, and the characters were
+/// right from their first frame in three runs of three (bf12, bf13, bf15);
+/// with 1024, 0.6 s (bf18). Frame rate of the window scene the same (23.6
+/// to 24.8 a second either way), the card's memory 0.3 to 0.6 GB more, the
+/// PC's the same. So there too it is 512 (`VICTORY_STAGING_CARD=0`: 256, as
+/// before; a block the card refuses is still taken from the PC's memory).
+fn staging_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(cap) = CAP.get() {
+        return *cap;
+    }
+    let asked = std::env::var("VICTORY_STAGING_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let limited = crate::residency::limited_host_ram();
+    // (Before the device is there nothing is cached: where the blocks lie is
+    // not known yet.)
+    let Some(host) = crate::host::host_if_made() else {
+        return asked.unwrap_or(if limited { 256 } else { 512 }) << 20;
+    };
+    *CAP.get_or_init(|| {
+        let in_card = staging_bar(host) && std::env::var_os("VICTORY_STAGING_CARD").is_none_or(|v| v != "0");
+        let cap = asked.unwrap_or(if limited && !in_card { 256 } else { 512 });
+        tracing::info!(
+            mb = cap,
+            little_ram = limited,
+            blocks_in_card_memory = in_card,
+            "the most staging blocks for textures (VICTORY_STAGING_MB; VICTORY_STAGING_CARD=0: 256 MiB on a PC with little RAM even with the blocks in the card's memory)"
+        );
+        cap << 20
+    })
+}
+
+/// [`staging_cap`] in blocks, one at least.
+fn staging_cap_blocks() -> usize {
+    (staging_cap() / BLOCK).max(1) as usize
+}
+
+/// When (ms) a staging piece was last refused for want of a block under
+/// [`staging_cap`] (0: never).
+static STAGING_FULL_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a staging piece was refused under [`staging_cap`] in the last
+/// second: idle staging buffers are let go sooner then
+/// (`crate::texture::let_go_idle`).
+pub(crate) fn staging_full_lately() -> bool {
+    let at = STAGING_FULL_AT.load(Ordering::Relaxed);
+    at != 0 && now() < at.saturating_add(1000)
+}
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -198,19 +315,43 @@ struct Block<B> {
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
-    /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back, when each may be used again, and the submission
+    /// that must have finished first (0: none).
+    resting: VecDeque<(u64, u64, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// The most blocks there are ([`staging_cap`]), and whether one was not
+    /// made for that since [`Pool::full`] was last asked.
+    cap: usize,
+    was_full: bool,
+    /// The newest submission finished ([`crate::host::submissions`]), set by
+    /// the pool's users before they take or reclaim: pieces given back
+    /// with [`Pool::give_after`] wait for it.
+    finished: u64,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+            cap: usize::MAX,
+            was_full: false,
+            finished: 0,
+        }
+    }
+
+    /// Whether a block was not made for [`Pool::cap`] since this was last
+    /// asked.
+    fn full(&mut self) -> bool {
+        std::mem::take(&mut self.was_full)
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -282,8 +423,14 @@ impl<B: Clone> Pool<B> {
 
     /// A new block from `make`, unless one was refused less than 500 ms ago
     /// (codec-d/cool_fox 08e4574d: a refused 64 MiB block is not asked for
-    /// again for each small texture; the blocks there are still used).
+    /// again for each small texture; the blocks there are still used), or
+    /// there are [`Pool::cap`] blocks. That is no refusal: a piece may come
+    /// back the next moment, and the next ask is not put off.
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
+        if self.blocks() >= self.cap {
+            self.was_full = true;
+            return None;
+        }
         if now < self.retry_growth_at {
             return None;
         }
@@ -307,7 +454,13 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.resting.push_back((now + REST, 0, piece));
+    }
+
+    /// [`Pool::give`] for a piece used again once submission `after` has
+    /// finished ([`Pool::finished`]) and [`STAGING_REST`] has gone by.
+    fn give_after(&mut self, piece: Piece, now: u64, after: u64) {
+        self.resting.push_back((now + STAGING_REST, after, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -320,8 +473,12 @@ impl<B: Clone> Pool<B> {
     /// empty blocks are looked at even if no piece came back.
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
+        // (In the order given back: the times and the submissions waited
+        // for only grow, but for threads that overtake each other, whose
+        // pieces come back a little later than they could.)
+        while let Some(&(ready, after, piece)) = self.resting.front()
             && ready <= now
+            && after <= self.finished
         {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
@@ -350,9 +507,10 @@ impl<B: Clone> Pool<B> {
     }
 }
 
-/// A mapped upload buffer's memory.
+/// A mapped upload buffer's memory, and whether it lies in the card's
+/// memory ([`staging_bar`]).
 #[derive(Clone)]
-struct Upload(ID3D12Resource, *mut u8);
+struct Upload(ID3D12Resource, *mut u8, bool);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
@@ -372,10 +530,30 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
-/// For the memory line: blocks of textures and of staging buffers, in MiB.
-#[cfg(feature = "diagnostics")]
+/// For the memory line: blocks of textures and of staging buffers, in MiB
+/// (those of staging in the card's memory as well: [`staging_card_bytes`]).
+/// (Also read by the panel, `VICTORY_PANEL=1`, in every build.)
 pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+}
+
+/// For the card census line (`resource::card_census`): bytes of texture
+/// blocks, of the pieces textures hold in them, of staging blocks, and of
+/// the staging blocks in the card's memory.
+pub(crate) fn card_census() -> [u64; 4] {
+    let staging = lock(&STAGING);
+    let staging_all = staging.blocks() as u64 * BLOCK;
+    let staging_card = staging.blocks.iter().flatten().filter(|b| b.memory.2).count() as u64 * BLOCK;
+    drop(staging);
+    [lock(&TEXTURES).blocks() as u64 * BLOCK, HELD.load(Ordering::Relaxed), staging_all, staging_card]
+}
+
+/// Bytes of the staging blocks in the card's memory ([`staging_bar`]): the
+/// card's memory in use by us that is no texture's, and that new textures
+/// do not take ([`texture_room`] counts none of it). At most
+/// [`staging_cap`].
+pub(crate) fn staging_card_bytes() -> u64 {
+    lock(&STAGING).blocks.iter().flatten().filter(|b| b.memory.2).count() as u64 * BLOCK
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -383,29 +561,68 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        // Every submission begun now, and those the title sent that the host
+        // has not begun (they get the next numbers), as for an object let go
+        // (`crate::host::retire`).
+        let after = crate::host::submissions().0 + crate::queue::queued();
+        lock(&STAGING).give_after(self.0, now(), after);
     }
 }
 
+/// Why [`staging`] gave no piece.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Staging {
+    /// The pool is off, or the bytes are more than a piece is.
+    NotPooled,
+    /// There are [`staging_cap`] bytes of blocks and none has room: noted
+    /// as put off (`crate::residency::note_staging_deferred`), for the
+    /// caller to try again later, not to take a buffer of its own.
+    Full,
+    /// A new block was refused (or not asked for: `VICTORY_RESIDENCY=1`).
+    NotMade,
+}
+
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
-/// that buffer, and its mapping. `None`: not pooled.
-pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
-    if !on() {
-        return None;
+/// that buffer, and its mapping.
+pub(crate) fn staging(
+    host: &crate::host::Host,
+    bytes: u64,
+) -> Result<(StagingPiece, ID3D12Resource, u64, *mut u8), Staging> {
+    if !on() || bytes == 0 || bytes.next_multiple_of(512) > BLOCK / 2 {
+        return Err(Staging::NotPooled);
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
-        // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
-        // while commit is short; those a draw samples now still get one.)
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
+    let taken = {
+        let mut pool = lock(&STAGING);
+        pool.cap = staging_cap_blocks();
+        pool.finished = crate::host::submissions().1;
+        let taken = pool.take(bytes, 512, now(), || {
+            // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
+            // while commit is short; those a draw samples now still get one.)
+            let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+            if speculative && !crate::residency::allow_staging_growth(false) {
+                return None;
+            }
+            let (buffer, data, card) = staging_memory(host, BLOCK)?;
+            crate::host::name(&buffer, || {
+                if card { "staging of textures (a block, card memory)" } else { "staging of textures (a block)" }.into()
+            });
+            Some(Upload(buffer, data, card))
+        });
+        let full = pool.full();
+        taken.ok_or(if full { Staging::Full } else { Staging::NotMade })
+    };
+    let (piece, memory, again) = match taken {
+        Ok(taken) => taken,
+        Err(why) => {
+            if why == Staging::Full {
+                STAGING_FULL_AT.store(now().max(1), Ordering::Relaxed);
+                crate::residency::note_staging_deferred();
+            }
+            return Err(why);
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
-    })?;
+    };
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
@@ -415,7 +632,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // SAFETY: the piece is ours alone.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
-    Some((owned, memory.0, piece.start, data))
+    Ok((owned, memory.0, piece.start, data))
 }
 
 /// An object the host texture holds and releases when it goes: its piece
@@ -769,6 +986,47 @@ mod tests {
     }
 
     #[test]
+    fn a_full_pool_waits_without_putting_growth_off() {
+        let mut pool: Pool<u32> = Pool::new(STAGING_KEPT);
+        pool.cap = 2;
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let a = pool.take(BLOCK / 2, 512, 0, make).unwrap().0;
+        pool.take(BLOCK / 2, 512, 0, make).unwrap();
+        pool.take(BLOCK / 2, 512, 0, make).unwrap();
+        pool.take(BLOCK / 2, 512, 0, make).unwrap();
+        assert_eq!(made.get(), 2);
+        assert!(!pool.full());
+        // At the cap: none, no block asked for, and said so once.
+        assert!(pool.take(BLOCK / 2, 512, 1, make).is_none());
+        assert_eq!(made.get(), 2);
+        assert!(pool.full());
+        assert!(!pool.full());
+        // Nothing put off: room again the next moment is used at once.
+        pool.cap = 3;
+        assert!(pool.take(BLOCK / 2, 512, 2, make).is_some());
+        assert!(pool.take(BLOCK / 2, 512, 2, make).is_some());
+        assert_eq!(made.get(), 3);
+        // A staging piece comes back once the submissions begun when it was
+        // given back have finished, and STAGING_REST has gone by.
+        pool.give_after(a, 10, 7);
+        pool.finished = 6;
+        pool.rested(10 + STAGING_REST);
+        assert_eq!(pool.resting.len(), 1);
+        pool.finished = 7;
+        pool.rested(10 + STAGING_REST - 1);
+        assert_eq!(pool.resting.len(), 1);
+        pool.rested(10 + STAGING_REST);
+        assert!(pool.resting.is_empty());
+        let (p, _, again) = pool.take(BLOCK / 2, 512, 20 + STAGING_REST, make).unwrap();
+        assert_eq!((p, again), (a, true));
+        assert_eq!(made.get(), 3);
+    }
+
+    #[test]
     fn ranges_are_cut_aligned_and_join_again() {
         let mut r = Ranges::new(1024);
         assert_eq!(r.take(100, 64), Some(0));
@@ -930,7 +1188,11 @@ mod tests {
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
-            lock(&STAGING).rested(u64::MAX);
+            {
+                let mut pool = lock(&STAGING);
+                pool.finished = u64::MAX;
+                pool.rested(u64::MAX);
+            }
             let (_piece, _, _, data) = staging(host, 4096).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.

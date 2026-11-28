@@ -1,0 +1,87 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+if not "%~1"=="" if /i not "%~1"=="pareto-residency" (
+  echo Usage: Play-VIctory.cmd pareto-residency 1>&2
+  exit /b 2
+)
+if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\game"
+if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
+  echo Set VICTORY_GAME_DIR to your own dump folder containing game_scarlett_master.exe. 1>&2
+  exit /b 2
+)
+set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"
+if not exist "%runner%" set "runner=%~dp0target\release\victory.exe"
+if not exist "%runner%" (
+  echo Extract the Windows release or run cargo build --release --locked -p victory. 1>&2
+  exit /b 2
+)
+rem Hosts with 20 GB of RAM or less: Windows caps the PC memory shared with
+rem the card at half the RAM (about 7.9 GB on 16 GB), which a world load filled
+rem until every allocation failed. Cap the textures the title fills, put
+rem windows of title memory in card memory the CPU maps, and cut them finer.
+set "VICTORY_HOST_RAM_GB="
+for /f %%m in ('powershell -NoProfile -Command "[math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB)" 2^>nul') do set "VICTORY_HOST_RAM_GB=%%m"
+if defined VICTORY_HOST_RAM_GB if %VICTORY_HOST_RAM_GB% LEQ 20 (
+  if not defined VICTORY_RIPE_BLOCKS set "VICTORY_RIPE_BLOCKS=2"
+  if not defined VICTORY_WINDOWS_BAR_MB set "VICTORY_WINDOWS_BAR_MB=4096"
+  if not defined VICTORY_WINDOW_KB set "VICTORY_WINDOW_KB=1024"
+  if not defined VICTORY_TEXTURE_KEEP set "VICTORY_TEXTURE_KEEP=0"
+)
+if not defined VICTORY_RESIDENCY set "VICTORY_RESIDENCY=1"
+if not defined VICTORY_TITLE_PRIORITIES set "VICTORY_TITLE_PRIORITIES=0"
+if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
+if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
+if not defined VICTORY_TEXTURE_NO_WAIT set "VICTORY_TEXTURE_NO_WAIT=1"
+if not defined VICTORY_RELAY set "VICTORY_RELAY=2"
+if not defined VICTORY_WIDE_BACK set "VICTORY_WIDE_BACK=1"
+if not defined VICTORY_CARD_REHASH_RUNS set "VICTORY_CARD_REHASH_RUNS=1"
+if not defined VICTORY_JOIN_COPIES set "VICTORY_JOIN_COPIES=1"
+if not defined VICTORY_INDIRECT_WINDOW set "VICTORY_INDIRECT_WINDOW=1"
+if not defined VICTORY_RELAY_COPY set "VICTORY_RELAY_COPY=1"
+if not defined VICTORY_CARD_STEPS set "VICTORY_CARD_STEPS=2"
+if not defined VICTORY_INDIRECT_BATCH set "VICTORY_INDIRECT_BATCH=2"
+if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
+if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
+if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
+if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.8"
+if not defined VICTORY_THIN set "VICTORY_THIN=1"
+if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
+if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
+if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
+if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
+rem Renderer ports 1, 2, 6 and 7 (avatarmanz; off by default in the runtime):
+rem the constants heap read in place, descriptor stores told by the title,
+rem the write guards' shared lock, the journal in parts. Run diag7 against
+rem diag5 on an RX 9070 XT with 16 GB: 47.1 -> 39.1 ms a frame, 1.1 GB less
+rem working set. Set any to 0 to turn it off. VICTORY_PORT_CBV=1 (port 5) is
+rem left off: its first run rebuilds every shader (one crash, frames of
+rem seconds in runs diag8 and diag9).
+if not defined VICTORY_PORT_CONSTANTS set "VICTORY_PORT_CONSTANTS=1"
+if not defined VICTORY_PORT_DESCRIPTORS set "VICTORY_PORT_DESCRIPTORS=1"
+if not defined VICTORY_PORT_GUARD set "VICTORY_PORT_GUARD=1"
+if not defined VICTORY_PORT_JOURNAL set "VICTORY_PORT_JOURNAL=1"
+rem The title's own temporal upscaler instead of FidelityFX, which the Series S
+rem profile picks and which comes out wrong here: no anti-aliasing, grainy hair,
+rem and 5 fps slower (run up6: 30 fps, the title's cap, against 25 in run sk1).
+rem VICTORY_UPSCALER=7 is FidelityFX again.
+if not defined VICTORY_UPSCALER set "VICTORY_UPSCALER=6"
+rem Every frame is settled before it is presented (stage 2; the relay alone would
+rem pick stage 3, where the title records the next frame while the card finishes
+rem this one). At stage 3 skinned meshes and cloth showed stretched triangles for a
+rem frame (runs b0, h2 against k1, k2 and what was seen at the screen); stage 2
+rem costs 1 to 5 fps in the dormitory. VICTORY_LATE_WAIT=3 is the faster one again.
+if not defined VICTORY_LATE_WAIT set "VICTORY_LATE_WAIT=2"
+if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
+rem Opt-in, off here (Belobug's ports):
+rem   HUD overlay (FPS, frame-time graph, VRAM/RAM, CPU), F3 toggles it:
+rem     set "VICTORY_PANEL=1"
+rem   Title texture uploads in the submission prelude are on by default; to go
+rem   back to uploads recorded in the list itself:
+rem     set "VICTORY_PRELUDE_TEXTURES=0"
+rem   PC FSR 4.1.2 to 3840x2160 needs AMD's signed amd_fidelityfx_upscaler_dx12.dll
+rem   (FidelityFX SDK v2.4.0, Kits\FidelityFX\signedbin) in a folder of yours, the
+rem   retail 1.0.2.1 executable, and --console series-x instead of series-s below:
+rem     set "VICTORY_FIDELITYFX_DIR=D:\path\to\fidelityfx"
+rem     set "VICTORY_FSR_4K=quality"   (or balanced, performance)
+"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
+exit /b %errorlevel%

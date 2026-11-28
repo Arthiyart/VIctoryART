@@ -18,7 +18,15 @@
 //! reads are copied back too (about a megabyte per such list). The copy shows
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
+//!
+//! The read-back buffers are kept and used again ([`read_back_buffer`]):
+//! every list that copies back made one and let it go at its reset, about
+//! 770 a second (`copied=965888` in a 21-minute run). Hand-ported from
+//! fxceless's fork, commit b3694a2 ("texback: keep read-back buffers and use
+//! them again", issue #1340); `VICTORY_READBACK_POOL=0` restores making one
+//! per copy, `VICTORY_READBACK_POOL_MB` caps the bytes kept spare (256).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -122,16 +130,106 @@ impl Target {
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
+
+    /// Whether the ticket is still valid: the texture's memory has not been
+    /// reused or remapped since it was registered. A stale target is
+    /// re-registered so the read-back tracks the memory the texture is in
+    /// now (hand-ported from spk's fxceless commit 86d446b, #1376).
+    pub(crate) fn fresh(&self) -> bool { self.ticket.valid.load(Ordering::Acquire) }
+}
+
+/// A read-back buffer nothing holds.
+struct Spare(ID3D12Resource);
+
+// SAFETY: a D3D12 buffer (free-threaded), touched by nobody while it is
+// spare.
+unsafe impl Send for Spare {}
+
+/// Spare read-back buffers by size (a power of two), and their bytes in all.
+static SPARE: Mutex<(BTreeMap<u64, Vec<Spare>>, u64)> = Mutex::new((BTreeMap::new(), 0));
+/// The bytes of the spare read-back buffers, for the RAM census line.
+pub(crate) fn spare_bytes() -> u64 {
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).1
+}
+/// The most bytes kept spare unless `VICTORY_READBACK_POOL_MB` says, and
+/// the largest buffer that is pooled.
+const SPARE_MOST: (u64, u64) = (256 << 20, 16 << 20);
+/// Read-back buffers taken from the spare ones, and made, since the start.
+static SPARE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether read-back buffers are kept and used again (on unless
+/// `VICTORY_READBACK_POOL=0`: made for each copy and let go, as before).
+fn pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READBACK_POOL").is_none_or(|v| v != "0"))
+}
+
+/// The most bytes of read-back buffers kept spare (`VICTORY_READBACK_POOL_MB`).
+fn spare_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_READBACK_POOL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(SPARE_MOST.0, |mb| mb << 20)
+    })
+}
+
+/// The size a buffer of `total` bytes is pooled at; 0: not pooled.
+fn pool_size(total: u64, on: bool) -> u64 {
+    let size = total.max(64 << 10).next_power_of_two();
+    if on && size <= SPARE_MOST.1 { size } else { 0 }
+}
+
+/// A read-back buffer of at least `total` bytes, in COPY_DEST (where a
+/// read-back buffer always stays), and its pool size (0: not pooled).
+/// Nothing needs clearing: [`land`] reads only the footprints the list's
+/// copies wrote.
+fn read_back_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
+    let size = pool_size(total, pool_on());
+    if size != 0 {
+        let spare = {
+            let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = all.0.get_mut(&size).and_then(Vec::pop);
+            if taken.is_some() {
+                all.1 -= size;
+            }
+            taken
+        };
+        if let Some(Spare(buffer)) = spare {
+            SPARE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            return Some((buffer, size));
+        }
+    }
+    let made = if size != 0 { size } else { total };
+    let buffer = host.read_back_buffer(made)?;
+    SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
+    Some((buffer, size))
 }
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    /// The buffer's pool size ([`read_back_buffer`]); 0: its own, released
+    /// when this is dropped.
+    pooled: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+}
+
+/// A list keeps its copies back until it is reset, which is after its last
+/// submission has run (`HostList::reset`), or until the list itself goes:
+/// the buffer is free for another list then.
+impl Drop for Back {
+    fn drop(&mut self) {
+        if self.pooled != 0 {
+            let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            if all.1 + self.pooled <= spare_most() {
+                all.1 += self.pooled;
+                all.0.entry(self.pooled).or_default().push(Spare(self.buffer.clone()));
+            }
+        }
+    }
 }
 
 impl Back {
@@ -177,7 +275,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let (buffer, pooled) = read_back_buffer(host, total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,58 +292,274 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, pooled, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
-/// Once the list has run, tile its texels back into the same title allocation.
+/// Whether texture read-backs are written into title memory by a thread of
+/// their own (`VICTORY_TEXBACK_ASYNC=1`; off unless set and not `0`).
+///
+/// From rorodev6/victory-nvidia-megafork 2d1dc382 ("Texture read-backs:
+/// written by a thread of their own; landing timing split"), where it is on
+/// unless `0`. Writing one takes the lock against mapping changes
+/// ([`crate::watch::title_memory_reading`]), and while the title streams the
+/// world it changes mappings all the time: on the thread that lands
+/// submissions the wait for that lock stood 100-400 ms in some frames there
+/// (16 GB, RTX 3060: "textures shaders wrote" in the read-backs line, two to
+/// ten 350 KB water maps a frame), and with it the landing of everything
+/// else. With this the landing thread only copies the texels out of the
+/// read-back buffer; the waiting, tiling and writing go to [`writer`]. Of
+/// several copies of one allocation waiting there only the newest is written.
+///
+/// shortcut: off by default here, because the write then comes after what
+/// the landing does next, in no order with it: the flight's bottom-of-pipe
+/// writes and fence signals tell the title the card is done before the
+/// texels are in its memory (it reads the frame before), the flight's range
+/// leaves the line's `written` before it is written (a later submission's
+/// upload of that memory is no longer held back for it), and a submission
+/// the title waited for returns before its texels are there. No write is
+/// lost among the read-backs themselves ([`Pending`]): one is dropped only
+/// for a newer one of the same allocation, or because its allocation changed.
+pub(crate) fn asynchronous() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXBACK_ASYNC").is_some_and(|v| v != "0"))
+}
+
+/// A read-back's texels taken out of its buffer, to be tiled into title memory.
+struct Landing {
+    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+    rows: Vec<u32>,
+    mips: u32,
+    layout: victory_formats::texture::Layout,
+    ticket: Arc<Ticket>,
+    /// The read-back buffer's bytes, from 0 to the end of its last subresource.
+    data: Vec<u8>,
+}
+
+/// Once the list has run, tile its texels back into the same title allocation
+/// (on [`writer`]'s thread when [`asynchronous`]).
 pub(crate) fn land(back: &Back) {
-    static COPIED: AtomicU64 = AtomicU64::new(0);
-    static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !back.ticket.valid.load(Ordering::Acquire) {
-        let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
-        if skipped.is_power_of_two() {
-            tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+    let writer = if asynchronous() { writer() } else { None };
+    let Some(writer) = writer else {
+        // As before: tiled from the mapped buffer, where it lands.
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: our read-back buffer, written by the list that has run;
+        // it holds every footprint to its pitched end ([`record`]).
+        unsafe {
+            write(&back.footprints, &back.rows, back.mips, &back.layout, &back.ticket, || {
+                if back.buffer.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
+                    return None;
+                }
+                Some(std::slice::from_raw_parts(mapped.cast::<u8>().cast_const(), extent(&back.footprints, &back.rows)))
+            });
+            if !mapped.is_null() {
+                back.buffer.Unmap(0, None);
+            }
         }
         return;
+    };
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        stale();
+        return;
     }
-    let (at, end) = back.range();
+    let len = extent(&back.footprints, &back.rows);
+    let mut mapped = std::ptr::null_mut();
+    // SAFETY: our read-back buffer, written by the list that has run; `len`
+    // ends with its last subresource, which it holds ([`record`]).
+    let data = unsafe {
+        if back.buffer.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
+            return;
+        }
+        let data = std::slice::from_raw_parts(mapped.cast::<u8>().cast_const(), len).to_vec();
+        back.buffer.Unmap(0, None);
+        data
+    };
+    writer.send(Landing {
+        footprints: back.footprints.clone(),
+        rows: back.rows.clone(),
+        mips: back.mips,
+        layout: back.layout.clone(),
+        ticket: back.ticket.clone(),
+        data,
+    });
+}
+
+/// The bytes of a read-back buffer its footprints use: to the pitched end of
+/// the last one.
+fn extent(footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT], rows: &[u32]) -> usize {
+    footprints
+        .iter()
+        .zip(rows)
+        .map(|(f, &rows)| f.Offset as usize + f.Footprint.RowPitch as usize * rows as usize * f.Footprint.Depth as usize)
+        .max()
+        .unwrap_or(0)
+}
+
+fn stale() {
+    static STALE: AtomicU64 = AtomicU64::new(0);
+    let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+    if skipped.is_power_of_two() {
+        tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+    }
+}
+
+/// Tiles a read-back's texels (`texels`: the read-back buffer's bytes from 0,
+/// asked for once the allocation is known to be the same) into its title
+/// allocation.
+fn write<'a>(
+    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+    rows: &[u32],
+    mips: u32,
+    layout: &victory_formats::texture::Layout,
+    ticket: &Ticket,
+    texels: impl FnOnce() -> Option<&'a [u8]>,
+) {
+    use crate::land::{count, spent, stat};
+    static COPIED: AtomicU64 = AtomicU64::new(0);
+    let asked = std::time::Instant::now();
+    let _mapping = crate::watch::title_memory_reading();
+    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let working = spent(stat::TB_WAIT, asked);
+    if !ticket.valid.load(Ordering::Acquire) {
+        stale();
+        return;
+    }
+    let (at, end) = (ticket.at, ticket.end);
     let size = end - at;
     let mut tiled = vec![0u8; size];
     // Keep title bytes the subresources do not cover.
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
     }
-    let mut data = std::ptr::null_mut();
-    // SAFETY: our read-back buffer, written by the list that has run.
-    unsafe {
-        if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return;
-        }
-    }
-    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+    let Some(data) = texels() else { return };
+    for (i, (footprint, &rows)) in footprints.iter().zip(rows).enumerate() {
+        let (mip, slice) = (i as u32 % mips, i as u32 / mips);
         let f = footprint.Footprint;
         let pitch = f.RowPitch as usize;
-        let len = pitch * rows as usize * f.Depth as usize;
-        // SAFETY: the subresource's part of the mapped buffer.
-        let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+        let from = footprint.Offset as usize;
+        let linear = &data[from..from + pitch * rows as usize * f.Depth as usize];
+        if let Err(e) = layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-            // SAFETY: mapped above.
-            unsafe { back.buffer.Unmap(0, None) };
             return;
         }
     }
-    // SAFETY: mapped above.
-    unsafe { back.buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    spent(stat::TB_WORK, working);
+    count(stat::TB_WRITTEN, 1);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+        tracing::info!(
+            copied,
+            bytes = size,
+            buffers_reused = SPARE_STATS[0].load(Ordering::Relaxed),
+            buffers_made = SPARE_STATS[1].load(Ordering::Relaxed),
+            "texture readback landed"
+        );
     }
+}
+
+/// The most bytes of texels that wait for [`writer`] (16 GB machines): with
+/// more, the landing thread waits for it, as it did for the write itself.
+const PENDING_MOST: usize = 64 << 20;
+
+/// What waits to be written, by title address: of several for one address
+/// only the newest is kept, and they are taken in the order they were sent
+/// (the megafork's map, with the order and the bytes kept beside it).
+struct Pending<T> {
+    by_at: std::collections::HashMap<usize, (u64, usize, T)>,
+    sent: u64,
+    bytes: usize,
+}
+
+impl<T> Pending<T> {
+    fn new() -> Self {
+        Self { by_at: std::collections::HashMap::new(), sent: 0, bytes: 0 }
+    }
+
+    /// Whether one more for `at` must wait: `most` bytes wait already, and
+    /// it would not take the place of one of them.
+    fn full(&self, at: usize, most: usize) -> bool {
+        self.bytes >= most && !self.by_at.contains_key(&at)
+    }
+
+    /// Puts `item` of `bytes` for `at`; whether it replaced an older one.
+    fn put(&mut self, at: usize, bytes: usize, item: T) -> bool {
+        self.sent += 1;
+        self.bytes += bytes;
+        match self.by_at.insert(at, (self.sent, bytes, item)) {
+            Some((_, old, _)) => {
+                self.bytes -= old;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Everything that waits, oldest first.
+    fn take(&mut self) -> Vec<T> {
+        let mut all: Vec<(u64, usize, T)> = self.by_at.drain().map(|(_, v)| v).collect();
+        all.sort_unstable_by_key(|v| v.0);
+        self.bytes = 0;
+        all.into_iter().map(|v| v.2).collect()
+    }
+}
+
+/// The thread that writes read-backs into title memory, and what waits for it.
+struct Writer {
+    waiting: Mutex<Pending<Landing>>,
+    more: std::sync::Condvar,
+    /// The writer took what waited.
+    less: std::sync::Condvar,
+}
+
+impl Writer {
+    fn send(&self, landing: Landing) {
+        let at = landing.ticket.at;
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        while waiting.full(at, PENDING_MOST) {
+            waiting = self.less.wait(waiting).unwrap_or_else(|e| e.into_inner());
+        }
+        if waiting.put(at, landing.data.len(), landing) {
+            crate::land::count(crate::land::stat::TB_REPLACED, 1);
+        }
+        drop(waiting);
+        self.more.notify_one();
+    }
+}
+
+/// The writer, if its thread could be started (if not, landings are written
+/// where they are made, as before).
+fn writer() -> Option<&'static Writer> {
+    static WRITER: OnceLock<Option<&'static Writer>> = OnceLock::new();
+    *WRITER.get_or_init(|| {
+        let writer: &'static Writer =
+            Box::leak(Box::new(Writer { waiting: Mutex::new(Pending::new()), more: std::sync::Condvar::new(), less: std::sync::Condvar::new() }));
+        let started = std::thread::Builder::new().name("texture read-backs".into()).spawn(move || {
+            loop {
+                let batch: Vec<Landing> = {
+                    let mut waiting = writer.waiting.lock().unwrap_or_else(|e| e.into_inner());
+                    while waiting.by_at.is_empty() {
+                        waiting = writer.more.wait(waiting).unwrap_or_else(|e| e.into_inner());
+                    }
+                    waiting.take()
+                };
+                writer.less.notify_all();
+                for l in &batch {
+                    write(&l.footprints, &l.rows, l.mips, &l.layout, &l.ticket, || Some(&l.data));
+                }
+            }
+        });
+        match started {
+            Ok(_) => {
+                tracing::info!("texture read-backs are written into title memory by a thread of their own (VICTORY_TEXBACK_ASYNC=1)");
+                Some(writer)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no thread for texture read-backs: they are written where they land");
+                None
+            }
+        }
+    })
 }
 
 
@@ -269,5 +583,48 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn of_several_readbacks_for_one_allocation_the_newest_is_written_in_the_order_sent() {
+        let mut pending = Pending::new();
+        assert!(!pending.put(0x1000, 10, "a1"));
+        assert!(!pending.put(0x2000, 20, "b1"));
+        assert!(pending.put(0x1000, 30, "a2"));
+        assert!(!pending.put(0x3000, 5, "c1"));
+        assert_eq!(pending.bytes, 55);
+        // a2 took a1's place, and is newer than b1: written after it.
+        assert_eq!(pending.take(), ["b1", "a2", "c1"]);
+        assert_eq!(pending.bytes, 0);
+        assert!(pending.take().is_empty());
+        // One sent after a take is not replaced by anything taken.
+        assert!(!pending.put(0x1000, 10, "a3"));
+        assert_eq!(pending.take(), ["a3"]);
+    }
+
+    #[test]
+    fn waiting_readbacks_are_bounded_in_bytes() {
+        let mut pending = Pending::new();
+        assert!(!pending.full(0x1000, 100));
+        pending.put(0x1000, 60, ());
+        pending.put(0x2000, 60, ());
+        // Over the bound: a new allocation waits, a newer copy of one that
+        // waits does not (it takes the older one's place).
+        assert!(pending.full(0x3000, 100));
+        assert!(!pending.full(0x1000, 100));
+        pending.put(0x1000, 60, ());
+        assert_eq!(pending.bytes, 120);
+        pending.take();
+        assert!(!pending.full(0x3000, 100));
+    }
+
+    #[test]
+    fn readback_buffers_pool_by_power_of_two_up_to_16_mib() {
+        assert_eq!(pool_size(1, true), 64 << 10);
+        assert_eq!(pool_size(64 << 10, true), 64 << 10);
+        assert_eq!(pool_size((256 * 256 * 4) * 4 / 3, true), 512 << 10);
+        assert_eq!(pool_size(16 << 20, true), 16 << 20);
+        assert_eq!(pool_size((16 << 20) + 1, true), 0);
+        assert_eq!(pool_size(1, false), 0);
     }
 }

@@ -516,6 +516,11 @@ fn look(host: &Host) -> Option<u64> {
     // (copy, offset, bytes)
     let mut pieces: Vec<(std::sync::Arc<Shadow>, usize, usize)> = Vec::new();
     for shadow in &copies {
+        // A CPU side in plain memory (`crate::shadow::plain_sides`) the card
+        // cannot read, so cannot compare with: passed over.
+        if shadow.plain_side() {
+            continue;
+        }
         // What has not gone up yet differs rightly.
         let dirty = shadow.card_dirty_now();
         let len = shadow.span().1 as usize & !3;
@@ -541,7 +546,7 @@ fn look(host: &Host) -> Option<u64> {
             list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
             let mut bound = 0;
             for (i, (shadow, at, n)) in pieces.iter().enumerate() {
-                let Some((staging, ..)) = shadow.card_sides() else {
+                let Some((Some(staging), ..)) = shadow.card_sides() else {
                     continue;
                 };
                 if bound != shadow.id() {

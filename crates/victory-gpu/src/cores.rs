@@ -275,6 +275,58 @@ fn ask(what: &str, from: u32) {
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
 }
 
+/// Whether the threads the submitting thread waits for run at its priority
+/// (`VICTORY_HELPER_PRIORITY=1`; unset: at normal priority, as before): above
+/// normal, ahead of the title's threads and of the threads that translate
+/// lists. They are the threads that spread its work (`shadow::wide`, the
+/// pools of `land`), the one that makes the heaps' records and the one that
+/// passes over the heap's views beside the lists. From trustno1's line,
+/// commit 80c70b71 (GPL-3.0-or-later, as this), measured there on six cores
+/// (i5-12400F, off / on in one run): 8.6 / 9.6 fps. With `VICTORY_FAST_CORES`
+/// at its default the wide pool and `victory-land` are raised on the fast
+/// cores only; the other pools of `land` may run on any core. Off by default: measured here (RX 9070 XT, i7-14700F; runs stp4 and stp5,
+/// the five submitting-thread trims alternating every 3 s in one diagnostics
+/// run, the cell's window view) with `VICTORY_WIDE_WAKE` the
+/// refreshes in the lists' steps went from 8.9 to 7.2 ms a frame; the frame stayed
+/// at 45.7 ms off / 46.2 on (7 pairs, within +-0.5 ms): what the thread saved
+/// it stood waiting for the card instead (5.9 -> 7.8 ms a frame).
+fn helpers_raised() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HELPER_PRIORITY") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_PRIORITY").is_some_and(|v| v == "1"))
+}
+
+/// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before
+/// each piece of work; it asks the system only when the switch has changed.
+pub(crate) struct Priority {
+    applied: bool,
+}
+
+impl Priority {
+    pub(crate) fn new() -> Self {
+        let mut priority = Self { applied: false };
+        priority.keep();
+        priority
+    }
+
+    pub(crate) fn keep(&mut self) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let on = helpers_raised();
+        if self.applied == on {
+            return;
+        }
+        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        // SAFETY: our own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        self.applied = on;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

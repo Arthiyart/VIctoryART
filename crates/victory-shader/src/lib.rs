@@ -31,7 +31,8 @@ pub const TRANSLATOR_VERSION: u32 = 1;
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
-    HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
+    FspxGraphics, FspxGraphicsParts, FspxParts, HwStage, NativeProgram, ResourceType, RootParam,
+    RootType, UsedResource, fspx_container, fspx_graphics, native_programs,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -45,4 +46,11 @@ pub enum ShaderError {
     /// Valid code the translator cannot handle yet: an opcode name or a construct.
     #[error("GFX10 code at {offset:#x}: {what} is not supported")]
     Unsupported { offset: usize, what: &'static str },
+    /// An `ACCC` (FSPX) resource record whose root type has no user-data
+    /// layout we know: the record's index among the metadata's records and
+    /// the raw type byte (as `native::RootType::from_raw` numbers them:
+    /// 0 root constants, 1 root view, 3 table, 4 fixed sampler, 5 resource
+    /// heap, 6 sampler heap).
+    #[error("FSPX resource record {record}: root type {raw} ({root}) has no known user-data layout")]
+    FspxRootType { record: usize, raw: u8, root: &'static str },
 }
