@@ -29,9 +29,95 @@ use super::*;
 use crate::shadow::Shadow;
 
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_CHECK").is_some_and(|v| v == "1"))
+    mode() > 0
 }
+
+/// `VICTORY_UPCOPY_CHECK`: 0 (off), 1 (every look, the one above), 2 (the
+/// cheap one, the stretch check, [`cheap`]).
+fn mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_UPCOPY_CHECK").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// `=1`: the looks at rest and the lists' orders too.
+pub(crate) fn full() -> bool {
+    mode() == 1
+}
+
+/// `VICTORY_UPCOPY_CHECK=2`, the stretch check: the look at each send only,
+/// in some submissions. With `=1` the game falls to about 1 fps from the
+/// world's load on (runs vl0, vl1: 0.8-1.5 fps at ~6 000 draws, the card
+/// "about 76% busy" with 50 ms a frame preparing): every refresh was kept
+/// twice whole, every byte of it (~200 MB a frame) went into new upload
+/// memory each submission and was read over the bus by the card, the fast
+/// paths of the refresh were off, and the look at rest stood 9 s now and
+/// then. Here:
+///
+/// - only some submissions are looked at: windows of [`SPAN`] in a row, one
+///   in `VICTORY_UPCOPY_CHECK_EVERY` (default 8); the first of a window is
+///   not counted (what it noted may lean on a refresh before the window);
+///   outside the windows nothing is kept and the fast paths stay on;
+/// - only pieces in ranges shaders were declared to write are kept (all the
+///   older values `=1` found were there: vl0, 45 lines, all "declared");
+/// - no look at rest, no look at the lists' orders.
+///
+/// The line "stretch check: N uploads checked, M with older card-written
+/// words, W words (since the start; of them in the ranges sent: M2 uploads,
+/// W2 words; ...)" (every 5 s, counted from the start: a run's last line is
+/// its count) says how many sends of a copy were looked at, how many found
+/// older values of the CPU's side over words the card had written in the
+/// pieces refreshed (`=1`'s count), how many words; and the same within the
+/// bytes the send copies up.
+///
+/// Measured (dormitory, 270 s with the stick, the median of 205-268 s):
+/// stage 3 (`VICTORY_LATE_WAIT=3`, run det2) 95 sends, 9.84 M words, from
+/// ~150 s on and 5-9 sends a 5 s in the dormitory, at 25.9 fps (vm0 without
+/// the check: 26.5; det1, an earlier build, 25.8); stage 2 (det3) 0 at
+/// 20.95 fps (vs2: 20.9); stage 3 with `VICTORY_LATE_WAIT_LISTS=64` (det4)
+/// 0 at 20.8 fps (vm3b: 21.0): the two clean by eye are 0. Of the words, 0
+/// lay in the bytes the sends copy up (det2): the CPU's side is older than
+/// the card where pieces are refreshed, but these sends do not take it up.
+pub(crate) fn cheap() -> bool {
+    mode() == 2
+}
+
+/// Submissions in a row looked at with [`cheap`].
+const SPAN: u64 = 16;
+
+fn every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_UPCOPY_CHECK_EVERY").ok().and_then(|v| v.parse().ok()).filter(|&n: &u64| n >= 1).unwrap_or(8)
+    })
+}
+
+/// With [`cheap`]: whether refreshes are kept now (inside a window).
+static SAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// With [`cheap`]: submissions recorded so far.
+static RECORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a refresh of offsets `[at, at + len)` of `copy` is to be kept
+/// ([`note`]): with `=1` always; with `=2` inside a window, where shaders
+/// were declared to write.
+pub(crate) fn noting(copy: u64, at: usize, len: usize) -> bool {
+    match mode() {
+        1 => true,
+        2 => {
+            SAMPLING.load(Ordering::Relaxed)
+                && KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&copy).is_some_and(|k| touches(&k.declared, at, at + len))
+        }
+        _ => false,
+    }
+}
+
+/// Since the start: sends of a copy looked at, those that put older values
+/// over words the card had written, the words.
+/// (And of the words in what went up in the send: sends, words.)
+static CHECKED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// One dispatch looks at up to a piece: `words` words of the card's buffer
 /// from `at`, beside `was` (what the CPU's side held when both were known to
@@ -224,13 +310,34 @@ pub(super) fn record(
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
 ) -> Option<Looks> {
     let mut noted = std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut all: Vec<(std::sync::Arc<Shadow>, Taken)> = Vec::new();
+    if cheap() {
+        // What was noted came after the last record; counted when the one
+        // before it was in the window too.
+        let i = RECORDS.fetch_add(1, Ordering::Relaxed);
+        let period = SPAN * every();
+        SAMPLING.store(i % period < SPAN, Ordering::Relaxed);
+        if i == 0 || !(1..SPAN).contains(&((i - 1) % period)) {
+            return None;
+        }
+    }
+    // Each piece with the parts of it that go up in this send.
+    let mut all: Vec<(std::sync::Arc<Shadow>, Taken, Vec<(usize, usize)>)> = Vec::new();
     let mut total = 0;
-    for (shadow, _) in dirty {
-        for taken in noted.remove(&shadow.id()).unwrap_or_default() {
-            total += 2 * taken.was.len();
+    for (shadow, ranges) in dirty {
+        let mut sent = ranges.clone();
+        join_ranges(&mut sent, []);
+        for t in noted.remove(&shadow.id()).unwrap_or_default() {
+            let end = t.at + t.was.len();
+            let first = sent.partition_point(|r| r.1 <= t.at);
+            let parts: Vec<(usize, usize)> = sent[first..]
+                .iter()
+                .take_while(|r| r.0 < end)
+                .map(|r| (r.0.max(t.at).next_multiple_of(4), r.1.min(end) & !3))
+                .filter(|(a, b)| a < b)
+                .collect();
+            total += 2 * t.was.len();
             if total <= MOST {
-                all.push((shadow.clone(), taken));
+                all.push((shadow.clone(), t, parts));
             }
         }
     }
@@ -239,7 +346,8 @@ pub(super) fn record(
     }
     let pass = pass(host)?;
     let (bytes, to) = host.shared_buffer(total.min(MOST) as u64)?;
-    let size = (all.len() as u64 * ANSWER).next_multiple_of(256);
+    // Two answers a piece: the piece whole, the parts of it sent.
+    let size = (all.len() as u64 * 2 * ANSWER).next_multiple_of(256);
     let (found, answers) = host.shared_buffer(size)?;
     // SAFETY: mappings of the sizes asked for; an open list, whose compute
     // state is set whole by what follows; live buffers, the ranges in them.
@@ -250,29 +358,35 @@ pub(super) fn record(
         list.SetComputeRootShaderResourceView(2, bytes.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
         let mut at = 0usize;
-        for (i, (shadow, taken)) in all.iter().enumerate() {
+        for (i, (shadow, taken, parts)) in all.iter().enumerate() {
             let n = taken.was.len();
             std::ptr::copy_nonoverlapping(taken.was.as_ptr(), to.add(at), n);
             std::ptr::copy_nonoverlapping(taken.new.as_ptr(), to.add(at + n), n);
             list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-            let constants = [taken.at as u32, (n / 4) as u32, at as u32, (at + n) as u32, (i as u64 * ANSWER) as u32];
+            let constants = [taken.at as u32, (n / 4) as u32, at as u32, (at + n) as u32, (2 * i as u64 * ANSWER) as u32];
             list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
             list.Dispatch((n / 4).div_ceil(64) as u32, 1, 1);
+            for &(a, b) in parts {
+                let k = a - taken.at;
+                let constants = [a as u32, ((b - a) / 4) as u32, (at + k) as u32, (at + n + k) as u32, ((2 * i + 1) as u64 * ANSWER) as u32];
+                list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                list.Dispatch(((b - a) / 4).div_ceil(64) as u32, 1, 1);
+            }
             at += 2 * n;
         }
         // The sends come after the looks.
         let mut seen = std::collections::HashSet::new();
         let done: Vec<D3D12_RESOURCE_BARRIER> = all
             .iter()
-            .filter(|(s, _)| seen.insert(std::sync::Arc::as_ptr(s) as usize))
-            .map(|(s, _)| transition(&s.buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST))
+            .filter(|(s, ..)| seen.insert(std::sync::Arc::as_ptr(s) as usize))
+            .map(|(s, ..)| transition(&s.buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect();
         list.ResourceBarrier(&done);
     }
     Some(Looks {
         found: (found, answers as usize),
         _bytes: bytes,
-        of: all.into_iter().map(|(s, t)| (s, t.was.len(), t.sent, t.how, t.title.map(|b| (t.at, b)))).collect(),
+        of: all.into_iter().map(|(s, t, _)| (s, t.was.len(), t.sent, t.how, t.title.map(|b| (t.at, b)))).collect(),
     })
 }
 
@@ -285,9 +399,23 @@ impl Looks {
     /// The submission has run: what it found is counted.
     pub(super) fn read(self) {
         // SAFETY: the mapping holds an answer for each; the card has run.
-        let answers = unsafe { std::slice::from_raw_parts(self.found.1 as *const [u32; 4], self.of.len()) };
+        let both = unsafe { std::slice::from_raw_parts(self.found.1 as *const [[u32; 4]; 2], self.of.len()) };
+        // Per send of a copy: words older values went over, in the pieces
+        // whole and in what was sent of them.
+        let mut sends: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        for ((shadow, ..), [whole, sent]) in self.of.iter().zip(both) {
+            let e = sends.entry(shadow.id()).or_default();
+            *e = (e.0 + u64::from(whole[0]), e.1 + u64::from(sent[0]));
+        }
+        CHECKED[0].fetch_add(sends.len() as u64, Ordering::Relaxed);
+        CHECKED[1].fetch_add(sends.values().filter(|w| w.0 > 0).count() as u64, Ordering::Relaxed);
+        CHECKED[2].fetch_add(sends.values().map(|w| w.0).sum(), Ordering::Relaxed);
+        CHECKED[3].fetch_add(sends.values().filter(|w| w.1 > 0).count() as u64, Ordering::Relaxed);
+        CHECKED[4].fetch_add(sends.values().map(|w| w.1).sum(), Ordering::Relaxed);
+        stretch_line();
+        let answers: Vec<[u32; 4]> = both.iter().map(|b| b[0]).collect();
         let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
-        for ((shadow, bytes, sent, how, title), &[words, at, card, cpu]) in self.of.iter().zip(answers) {
+        for ((shadow, bytes, sent, how, title), &[words, at, card, cpu]) in self.of.iter().zip(&answers) {
             let (start, len) = shadow.span();
             let e = stale.entry((start, len, *sent)).or_default();
             e.looked += 1;
@@ -315,6 +443,38 @@ impl Looks {
         }
         line(&mut stale);
     }
+}
+
+/// Every 5 s: [`CHECKED`].
+fn stretch_line() {
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+    let now = now_ms();
+    let said = SAID.load(Ordering::Relaxed);
+    if now < said + 5000 || SAID.compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let all = CHECKED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let since: [u64; 5] = std::array::from_fn(|k| all[k] - last[k]);
+    *last = all;
+    tracing::info!(
+        frame = crate::frame::current(),
+        "stretch check: {} uploads checked, {} with older card-written words, {} words (since the start; of them in the ranges \
+         sent: {} uploads, {} words; the last 5 s: {}, {}, {}, sent {}, {}; VICTORY_UPCOPY_CHECK={}{})",
+        all[0],
+        all[1],
+        all[2],
+        all[3],
+        all[4],
+        since[0],
+        since[1],
+        since[2],
+        since[3],
+        since[4],
+        mode(),
+        if cheap() { format!(", windows of {SPAN} submissions, one in {}", every()) } else { String::new() },
+    );
 }
 
 /// Once a second: what was found since.

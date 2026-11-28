@@ -6209,7 +6209,7 @@ impl Host {
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
-            if upcheck::on() {
+            if upcheck::full() {
                 upcheck::at_rest(self);
             }
             sweep();
@@ -6218,7 +6218,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
-            if upcheck::on() {
+            if upcheck::full() {
                 upcheck::at_rest(self);
             }
             sweep();
@@ -6288,7 +6288,7 @@ impl Host {
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
             // title memory, which other copies of it must see.
-            if upcheck::on() {
+            if upcheck::full() {
                 upcheck::order(runs);
                 if behind {
                     upcheck::reads(runs);
