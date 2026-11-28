@@ -2081,12 +2081,39 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     if len == 0 || !known_holes() {
         return;
     }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    // No known hole there: the lock alone is not taken ([`guards_fast`]).
+    if guards_fast() && guards_shared().held.range(first..last).next().is_none() {
+        return;
+    }
     let g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let blocks: Vec<usize> = g.held.range(first..last).collect();
     for block in blocks {
         g.held.remove(block);
         PUBLISHED.clear(block);
     }
+}
+
+/// Whether [`title_memory_written`] and [`title_memory_allocated`] look
+/// first, without the guards' lock alone (the bits of `PROTECTED`, the
+/// guards shared), whether any block of the range is guarded or a known hole,
+/// and take that lock only then (`VICTORY_GUARDS_FAST=1`; off: always, as before).
+/// From RAZDA4A-XEN 77d7fd442 (GPL-3.0-or-later): file reads and other
+/// writes of the runtime rarely meet a guarded block, and each took the lock
+/// every fault and every guarding waits for.
+fn guards_fast() -> bool {
+    // Off by default: no gain measured (diagnostics A/B, sp1 + sp2: 40.4
+    // ms a frame on against 40.35 off in the dormitory, 35.9 both in the cell). Named by
+    // `VICTORY_AB` (diagnostics builds): on and off while the title runs.
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_GUARDS_FAST")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARDS_FAST").is_some_and(|v| v == "1"))
 }
 
 /// Once a frame: a hundredth of the known holes are looked at, in case one
@@ -3345,7 +3372,17 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
+    // No block there guarded: nothing to count or open, and the lock alone
+    // is not taken ([`guards_fast`]). A block is noted in `PROTECTED` before
+    // its page is looked at to be guarded (as `views_mapped` relies on), so
+    // either the bit is seen here or that look comes after the write; the
+    // fence keeps the write ahead of the read of the bit. (Guards copy a
+    // page after they make it read-only: [`guard`].)
+    let unguarded = guards_fast() && {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        !PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK))
+    };
+    if !unguarded {
         let g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if pages {
