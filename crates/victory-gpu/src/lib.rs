@@ -59,7 +59,7 @@ pub mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
-mod dxr;
+pub mod dxr;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

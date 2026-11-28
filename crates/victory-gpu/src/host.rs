@@ -1816,6 +1816,13 @@ fn create() -> windows::core::Result<Host> {
 }
 
 impl Host {
+    /// Ticks per second of the queue's timestamps (0 if it does not say).
+    /// From edsuuu/VI-BR-PORT ef215d4f1
+    pub(crate) fn timestamp_frequency(&self) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(0)
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -13717,6 +13724,7 @@ impl Meter {
         self.frames += 1;
         // From edsuuu/VI-BR-PORT 813b1dc5e
         crate::rtcalls::frame();
+        crate::dxr::frame();
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -13855,6 +13863,7 @@ impl Meter {
             flush_refusals();
             // From edsuuu/VI-BR-PORT 813b1dc5e
             crate::rtcalls::line();
+            crate::dxr::line();
                 tracing::info!(
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
