@@ -2480,6 +2480,22 @@ fn card_census(video: Option<[u64; 4]>, unmapped_mb: u64) {
         ram(6),
         mb(ram(7)),
     );
+    // Host lists and their preludes (the driver's memory for each allocator
+    // and list is counted nowhere above), and the texture sweep's looks.
+    let [looks, us, longest] = SWEPT_US.each_ref().map(|a| a.load(Relaxed));
+    tracing::info!(
+        "lists census: host lists alive {} ({} idle, {} never reset), made {}; preludes alive {} (VICTORY_PRELUDE_POOL), made {};          texture sweep looks {}, {:.2} ms each, the longest {:.1} ms; slots held back grey for want of room (VICTORY_HELD_GREY) {}",
+        alive(0),
+        crate::list::idle_lists(),
+        crate::host::LISTS[3].load(Relaxed),
+        crate::host::LISTS[0].load(Relaxed),
+        crate::host::PRELUDES_ALIVE.load(Relaxed),
+        crate::host::LISTS[1].load(Relaxed),
+        looks,
+        us as f64 / 1e3 / looks.max(1) as f64,
+        longest as f64 / 1e3,
+        crate::descriptor::host::HELD_GREY.load(Relaxed),
+    );
 }
 
 /// Lets go of the host copies of textures the title fills that nothing
@@ -2599,6 +2615,12 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                // Not used since: the looks pass it by (`used == 0`) until
+                // a use makes its copy again (`hosted` stamps it under this
+                // lock), [`sweep_skips_gone`].
+                if sweep_skips_gone() {
+                    r.host.used.store(0, Relaxed);
+                }
                 made.take()
             } else {
                 None
@@ -2628,6 +2650,21 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// `VICTORY_SWEEP_SKIP_GONE` (on by default; `0`: as before): a texture
+/// whose host copy [`let_go_idle`] let go has its use stamp cleared, so the
+/// sweep's looks pass it by until a use makes its copy again. Kept, it
+/// stayed "idle" for ever: every look near the card's line put it in the
+/// list sorted by age and took its lock, finding nothing to let go, so a
+/// look cost more the longer a session ran. From readmet3xt-lab/foxhound
+/// 3d52ac8a (0.2.0-pre.4, GPL-3.0-or-later, as this; its issue #12: 3 ms a
+/// look after a minute, 14 ms after 30 on a 10 GB card). The looks run on
+/// the submitting thread once a second.
+#[cfg(windows)]
+fn sweep_skips_gone() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_SKIP_GONE").is_none_or(|v| v != "0"))
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the

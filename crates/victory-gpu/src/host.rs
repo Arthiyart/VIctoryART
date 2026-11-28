@@ -1389,8 +1389,10 @@ pub(crate) struct HostList {
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one, made
-    /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    /// when the list first has such transitions ([`lazy_prelude`]); with
+    /// [`prelude_pool`] taken from [`PRELUDES`] then and given back when
+    /// the list is reset ([`HostList::give_prelude`]).
+    prelude: PreludeSlot,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1440,6 +1442,46 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// A host list's prelude, if it holds one ([`HostList::prelude`]); counted
+/// in [`PRELUDES_ALIVE`] while it lives.
+struct PreludeSlot(Mutex<Option<Prelude>>);
+
+impl Drop for PreludeSlot {
+    fn drop(&mut self) {
+        if self.0.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Preludes no host list holds ([`prelude_pool`]).
+static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+
+/// The most preludes [`PRELUDES`] keeps.
+const PRELUDES_KEPT: usize = 256;
+
+/// Preludes alive (held by a list or kept in [`PRELUDES`]), for the memory
+/// census.
+pub(crate) static PRELUDES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_PRELUDE_POOL` (on by default; `0`: each list keeps its own, as
+/// before): a host list takes its prelude from a shared pool ([`PRELUDES`])
+/// when one of its submissions first needs one, and gives it back when it is
+/// reset (every submission of it has run), instead of keeping its own from
+/// its first such submission until the list goes. From
+/// readmet3xt-lab/foxhound 3d52ac8a (0.2.0-pre.4, GPL-3.0-or-later, as this;
+/// 1,140 preludes alive in 25 minutes there, about 190 with the pool).
+/// Here (16 GB PC, RX 9070 XT, dormitory at 205-268 s, `VICTORY_CARD_ACCOUNTING=1`
+/// "lists census"): preludes alive 1,111 (mem0) -> 178 (mem1), the PC's
+/// memory shared with the card 3,352 -> 2,426 MB, process commit 22.3 ->
+/// 21.1 GB, free RAM 750 -> 1,220 MB: about 0.9 MB of the driver's memory
+/// a prelude, counted by none of our censuses. The ~1,500 host lists cost
+/// about as much each and are not touched.
+fn prelude_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0"))
+}
 
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
@@ -4584,7 +4626,10 @@ impl Host {
         };
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         match made {
-            Ok(prelude) => Some(prelude),
+            Ok(prelude) => {
+                PRELUDES_ALIVE.fetch_add(1, Ordering::Relaxed);
+                Some(prelude)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "no host list for a prelude");
                 None
@@ -4604,9 +4649,9 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let prelude = OnceLock::new();
+            let prelude = PreludeSlot(Mutex::new(None));
             if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+                *prelude.0.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude();
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -6381,7 +6426,7 @@ impl Host {
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists() {
+            if let Some([front, behind]) = self.span_lists(*submitted) {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
@@ -7096,6 +7141,8 @@ impl HostList {
                 give_batch_buffers(buffers);
             }
         }
+        // Nor runs its prelude: the next submission to need one takes it.
+        self.give_prelude();
         // Open and empty since it was made or last reset: the allocator holds
         // nothing, the list nothing recorded (`HostList::leave_open`).
         if left_open {
@@ -7113,6 +7160,25 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// Its prelude to [`PRELUDES`] (or gone, past [`PRELUDES_KEPT`]), with
+    /// [`prelude_pool`]. Only after the list's last submission finished.
+    pub(crate) fn give_prelude(&self) {
+        if !prelude_pool() {
+            return;
+        }
+        let Some(prelude) = self.prelude.0.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() < PRELUDES_KEPT {
+            kept.push(prelude);
+        } else {
+            drop(kept);
+            drop(prelude);
+            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// Whether a depth plane's pass was recorded since this was last asked
@@ -7542,14 +7608,17 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
-            fail(format_args!("no host list for a state prelude"));
+        let (allocator, list) = {
+            let mut held = self.prelude.0.lock().unwrap_or_else(|e| e.into_inner());
+            if held.is_none() {
+                let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+                *held = kept.or_else(|| host().and_then(|h| h.make_prelude()));
+            }
+            let Some((allocator, list)) = held.as_ref() else {
+                fail(format_args!("no host list for a state prelude"));
+            };
+            (allocator.clone(), list.clone())
         };
-        let (allocator, list) = (allocator.clone(), list.clone());
         let uploads: Vec<crate::texture::PreludeUpload> = uploads.iter().map(|(upload, _)| upload.clone()).collect();
         let this = std::ptr::from_ref(self) as usize;
         Some(PreludeJob(Box::new(move || {
@@ -9902,6 +9971,41 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    /// The swap chain lets a frame be shown at once ([`tearing`]): its
+    /// flags, kept for ResizeBuffers, which may not change them.
+    tearing: bool,
+    /// Presents ask for that; off for the rest of the run once one such
+    /// present is refused.
+    presents_tearing: bool,
+}
+
+/// Whether the swap chain lets a frame be shown as soon as it is presented,
+/// not at the screen's next refresh (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`;
+/// `VICTORY_TEARING=1`, off by default here). trustno1 8fc22547: a window
+/// in front, which Windows shows without its compositor ("independent
+/// flip"), had each frame wait for a refresh, about 2 fps fewer than the
+/// same window behind another (RTX, 2026-11-28). On a FreeSync screen
+/// nothing tears; on others a frame may.
+fn tearing(factory: &IDXGIFactory2) -> bool {
+    if !std::env::var("VICTORY_TEARING").is_ok_and(|v| v.trim() == "1") {
+        return false;
+    }
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else { return false };
+    let mut allowed = windows::core::BOOL(0);
+    // SAFETY: a BOOL-sized answer for this feature.
+    let asked = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allowed).cast(),
+            size_of_val(&allowed) as u32,
+        )
+    };
+    asked.is_ok() && allowed.as_bool()
+}
+
+/// The swap chain's flags for [`tearing`].
+fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -9945,6 +10049,34 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Logs how even the frames since the last line were: the median, the 95th
+/// and 99th percentile and the longest interval between presents, and how
+/// many took over 50 and over 100 ms (30 fps of even 33 ms frames plays
+/// smoothly; 30 fps of 20 and 80 ms frames stutters). Under its own target,
+/// so that `VICTORY_LOG='warn,victory_gpu::frame_times=info'` keeps it
+/// alone. From trustno1 9fed8976 (shawn), made with the lines of every 5 s
+/// on the meter's thread ([`meter_lines`]) over those 5 s, not on the
+/// presenting thread every second.
+fn frame_times_line(mut intervals: Vec<f32>) {
+    if intervals.is_empty() {
+        return;
+    }
+    intervals.sort_unstable_by(f32::total_cmp);
+    let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
+    let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
+    tracing::info!(
+        target: "victory_gpu::frame_times",
+        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
+        intervals.len(),
+        at(0.5),
+        at(0.95),
+        at(0.99),
+        intervals[intervals.len() - 1],
+        over(50.0),
+        over(100.0)
+    );
+}
+
 struct Meter {
     last_present: windows::core::HRESULT,
     since: std::time::Instant,
@@ -9953,6 +10085,10 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    /// The last present counted, and the intervals between presents since
+    /// the last lines of every 5 s, in ms ([`frame_times_line`]).
+    last: std::time::Instant,
+    intervals: Vec<f32>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -9968,6 +10104,8 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            last: now,
+            intervals: Vec::with_capacity(512),
             caption: None,
         }
     }
@@ -10002,6 +10140,11 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
+        let now = std::time::Instant::now();
+        if self.intervals.len() < 4096 {
+            self.intervals.push((now - self.last).as_secs_f32() * 1000.0);
+        }
+        self.last = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -10023,7 +10166,9 @@ impl Meter {
         }
         #[cfg(feature = "diagnostics")]
         let copy_stats_frames = if five { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
+        let intervals = if five { std::mem::replace(&mut self.intervals, Vec::with_capacity(512)) } else { Vec::new() };
         meter_lines(move || {
+            frame_times_line(intervals);
             // Of a frame, ms preparing submissions and ms waiting for the GPU.
             let [cpu, gpu] = [0, 1].map(|i| {
                 SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -10399,7 +10544,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
             };
             match resized {
                 Ok(()) => {
@@ -10631,7 +10776,15 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let mut status =
+                p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            if status != windows::Win32::Foundation::S_OK && p.presents_tearing && status.is_err() {
+                // (trustno1 8fc22547: a white window on an RTX 5070.) The
+                // rest of the run presents at the next refresh.
+                tracing::warn!(?status, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                p.presents_tearing = false;
+                status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -10660,6 +10813,8 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let tearing = tearing(&factory);
+            tracing::info!(tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=1)");
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -10671,6 +10826,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory
@@ -10691,6 +10847,8 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                tearing,
+                presents_tearing: tearing,
             })
         }
     }

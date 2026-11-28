@@ -542,6 +542,9 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     Some(texture.clone())
 }
 
+/// Slots given the grey by [`HostHeap::texture_slot_grey`] since the start.
+pub(crate) static HELD_GREY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
 /// A slot that goes on showing another texture of the same description
@@ -2262,6 +2265,30 @@ impl HostHeap {
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).hold(index, write, due);
+    }
+
+    /// Slot `index`, held back for lack of room on the card, shows the
+    /// neutral grey ([`neutral_for`], no card memory) while it views no host
+    /// texture, instead of nothing, which reads as black; a slot that still
+    /// shows an earlier copy keeps it. From voidopcode/vilocity b81a5dcd +
+    /// 7aceabdb (GPL-3.0-or-later, as this; black faces and black streaks
+    /// with the card full at 1440p there). Only reached when the card has
+    /// no room for new textures, which it never lacks here in the prologue
+    /// (`VICTORY_CARD_ROOM_FOR_TARGETS_FOLLOW`). `VICTORY_HELD_GREY=1` (off
+    /// by default): forced full (`VICTORY_TEXTURE_ROOM_PERCENT=70`, runs
+    /// mem4 with, mem5 without, 180 s) 227,731 slots given the grey, no grey
+    /// blotch and no black face on either contact sheet, cell 28.8 fps
+    /// against 29.5: no gain seen, so left off.
+    pub(crate) fn texture_slot_grey(&self, index: u32, handle: u64) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_HELD_GREY").is_some_and(|v| v == "1")) || self.kept_in(index).is_some() {
+            return;
+        }
+        let Some(view) = crate::descriptor::view(handle) else { return };
+        if let Some(grey) = neutral_for(&view, self.at(index)) {
+            HELD_GREY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.keep(index, Some(grey));
+        }
     }
 
     /// See [`TextureQueue::room`].
