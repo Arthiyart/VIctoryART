@@ -4388,6 +4388,8 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        // From edsuuu/VI-BR-PORT 8543bcab6
+        crate::rtcalls::dispatched(p, Some([x, y, z]));
         // `VICTORY_COMPUTE_NAMES=1`: each program's first dispatch, by the
         // hash its "compute program" line names it with.
         {
@@ -6201,6 +6203,8 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            // From edsuuu/VI-BR-PORT 8543bcab6
+            crate::rtcalls::dispatched(p, None);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

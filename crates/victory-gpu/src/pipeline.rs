@@ -248,6 +248,12 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// The container as the title gave it (the ray-program census reads
+    /// its entry point's name, `crate::rtcalls`). From edsuuu/VI-BR-PORT 8543bcab6.
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     /// This pixel shader as translated for draws under the console's sample
     /// mask (`victory_shader::emit::with_pixel_mask`): another shader to
     /// pipelines (a key of its own in [`make::Pending`]) and to the pipeline
