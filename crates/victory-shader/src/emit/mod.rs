@@ -203,6 +203,23 @@ thread_local! {
 /// by default) and edsuuu 40d2b1b0 (fxceless/victory-fork PR #907; a program
 /// that exports coverage keeps the late test, as there).
 ///
+/// Which programs it concerns (census of the dump's 12,069 pixel programs,
+/// `translate --list` with `VICTORY_LIST_PS_CONTROL=1`, 28 Nov): 3,009 have
+/// the bit, all with Z_ORDER early-then-late; 2,409 of them also kill
+/// (`PS_Textured`, `PS_MirrorReflectionTextured`, `PS_AlphaPrepass`,
+/// `PS_AlphaTransmission`, `PS_PedAlphaPrepass`, `PS_PedTextured`, the
+/// breakable glass: forward and transparent passes), 919 write views. The
+/// title's alpha-clipped opaque and shadow programs (`PS_DeferredTextured`,
+/// `PS_CascadeShadows`, `PS_DeferredPedTextured`, the deferred decals:
+/// 6,015 programs that kill in all) do not have the bit and keep the late
+/// test, so foliage and cut-out decals are not touched. A program that kills
+/// with the bit writes depth for the pixels it discards, as the console's
+/// early test does. A/B in the prologue (bk0 on, bk1 `=0`): same picture on
+/// the contact sheets (cutscene, window, dormitory), 0 errors, 26.85 against
+/// 26.8 fps in the dormitory. edsuuu 34ceddaa6 limits it to named programs
+/// after a white top, pink tattoos and a trembling sea on its card, not
+/// tied to a program there; none of these seen here.
+///
 /// Part of the translation. The shader cache keys on it for the programs it
 /// changes only ([`early_depth_asked`]), and only while it is on: every other
 /// translation cached before keeps its key, and `VICTORY_EARLY_DEPTH=0` is
@@ -214,6 +231,36 @@ pub fn early_depth() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_EARLY_DEPTH=views`: the early test only for the pixel programs
+/// among those [`early_depth`] concerns that write to unordered views (the
+/// case the switch was made for: writes landing for pixels the test then
+/// rejects, the transparent pass under the hair); the others keep the late
+/// test, as before the switch. The middle way of edsuuu 34ceddaa6's `rule`
+/// (which also names programs by hash), for an A/B of the programs that
+/// discard: with the early test their depth is written for the pixels they
+/// discard too, as the console does with `DEPTH_BEFORE_SHADER`. Unset: every
+/// such program, as before; part of the shader cache's key
+/// (`victory_gpu::shader_cache`).
+pub fn early_depth_views_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "views"))
+}
+
+/// Whether `p` stores to or does atomics on images or buffers (unordered
+/// views).
+pub(crate) fn writes_views(p: &ir::Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(i.fields, crate::gfx10::Fields::Image { .. } | crate::gfx10::Fields::Buffer { .. })
+            && (i.name().contains("store") || i.name().contains("atomic"))
+    })
+}
+
+/// [`early_depth`] for a program that does or does not write views
+/// ([`early_depth_views_only`]).
+pub(crate) fn early_depth_for(writes_views: bool) -> bool {
+    early_depth() && (writes_views || !early_depth_views_only())
 }
 
 /// Runs `f` with [`early_depth`] as `on` on this thread.
@@ -932,7 +979,7 @@ fn emit_program(
     // (As `lower` decides it; counted for a program that translates.)
     let early = match &native.io {
         crate::native::StageIo::Ps { db_shader_control, .. } => {
-            early_depth_of(*db_shader_control, &outputs, early_depth())
+            early_depth_of(*db_shader_control, &outputs, early_depth_for(writes_views(p)))
         }
         _ => EarlyDepth::NotAsked,
     };

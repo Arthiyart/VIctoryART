@@ -184,6 +184,11 @@ fn early_key(build: [u8; 32], early: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&build);
     hash.update(b"VICTORY_EARLY_DEPTH=1");
+    // (`VICTORY_EARLY_DEPTH=views`: a key of its own again, since the
+    // programs among these that write no views take the late test.)
+    if victory_shader::emit::early_depth_views_only() {
+        hash.update(b"views");
+    }
     *hash.finalize().as_bytes()
 }
 

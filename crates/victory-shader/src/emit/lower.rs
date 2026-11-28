@@ -1907,7 +1907,7 @@ impl<'a> Lower<'a> {
         // The console's early depth test, where it asks for one
         // (`VICTORY_EARLY_DEPTH`, `super::early_depth`).
         if let StageIo::Ps { db_shader_control, .. } = &x.native.io
-            && super::early_depth_of(*db_shader_control, &s.outputs, super::early_depth())
+            && super::early_depth_of(*db_shader_control, &s.outputs, super::early_depth_for(super::writes_views(p)))
                 == super::EarlyDepth::Given
         {
             s.flags |= flags::EARLY_DEPTH_STENCIL;
