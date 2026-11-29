@@ -79,6 +79,137 @@ pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
+/// Pipelines made while a save held the library alone, stored by the next
+/// save (From voidopcode/vilocity 06e3dd3fb). A save serialises the whole
+/// library (1,352 MB here in run 60) on a lowest-priority worker; a pipeline
+/// made meanwhile waited for it before it was handed over, and a frame that
+/// needed it with it (upstream: a frame over 100 ms in 34% of the five
+/// seconds around a save, 18% elsewhere; makers waited 44 and 52 ms).
+/// The next save stores them while it holds the library alone, before it
+/// asks the size, so none is lost and none is stored twice (a name already
+/// left is not left again; a name already stored is refused by the host,
+/// which leaves the library as it was). The save at the end of a run closes
+/// the handover first ([`Handover::close`]): a pipeline made from then on
+/// waits for it, as before, and none is left with no save to follow.
+/// `VICTORY_LIBRARY_SAVE_HANDOVER=0`: the maker always waits, as before.
+struct Handover<T> {
+    left: Mutex<Left<T>>,
+}
+
+struct Left<T> {
+    items: Vec<(String, T)>,
+    closed: bool,
+}
+
+impl<T> Handover<T> {
+    const fn new() -> Self {
+        Handover { left: Mutex::new(Left { items: Vec::new(), closed: false }) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Left<T>> {
+        self.left.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Leaves `item` named `name` for the next save. A pipeline of that name
+    /// already left is the same pipeline: the item is dropped. Hands the item
+    /// back once closed (no save follows to store it).
+    fn leave(&self, name: &str, item: T) -> Result<(), T> {
+        let mut left = self.lock();
+        if left.closed {
+            return Err(item);
+        }
+        if !left.items.iter().any(|(n, _)| n == name) {
+            left.items.push((name.to_owned(), item));
+        }
+        Ok(())
+    }
+
+    /// Nothing is left from now on. Under the same lock as [`Handover::leave`],
+    /// so an item is either left before (and taken by the save that closed)
+    /// or handed back.
+    fn close(&self) {
+        self.lock().closed = true;
+    }
+
+    /// All that is left, taken.
+    fn take(&self) -> Vec<(String, T)> {
+        std::mem::take(&mut self.lock().items)
+    }
+}
+
+/// What [`store_or_leave`] did with a pipeline.
+#[derive(Debug, PartialEq, Eq)]
+enum Stored {
+    Now,
+    Left,
+}
+
+/// Stores `item` under the shared side of `saving`; while a save holds it
+/// alone and `handover` is on, leaves the item to the next save instead of
+/// waiting. Returns what was done and the time waited for a save.
+fn store_or_leave<T>(
+    saving: &RwLock<()>,
+    left: &Handover<T>,
+    handover: bool,
+    name: &str,
+    item: T,
+    store: impl FnOnce(&str, &T),
+) -> (Stored, std::time::Duration) {
+    let asked = std::time::Instant::now();
+    let (_stores, item) = match saving.try_read() {
+        Ok(stores) => (stores, item),
+        Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), item),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let item = if handover {
+                match left.leave(name, item) {
+                    Ok(()) => return (Stored::Left, std::time::Duration::ZERO),
+                    Err(item) => item,
+                }
+            } else {
+                item
+            };
+            (saving.read().unwrap_or_else(|e| e.into_inner()), item)
+        }
+    };
+    let waited = asked.elapsed();
+    store(name, &item);
+    (Stored::Now, waited)
+}
+
+/// Stores what earlier saves left (`saving` held alone by the caller).
+/// Returns how many were handed in.
+fn hand_in<T>(left: &Handover<T>, mut store: impl FnMut(&str, &T)) -> u64 {
+    let items = left.take();
+    for (name, item) in &items {
+        store(name, item);
+    }
+    items.len() as u64
+}
+
+struct LeftPso(ID3D12PipelineState);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for LeftPso {}
+static LEFT: Handover<LeftPso> = Handover::new();
+/// Since the last save: pipelines left to a save, and the time makers waited for one.
+static LEFT_COUNT: AtomicU64 = AtomicU64::new(0);
+static WAITED_US: AtomicU64 = AtomicU64::new(0);
+
+fn handover() -> bool {
+    crate::toggled!("VICTORY_LIBRARY_SAVE_HANDOVER")
+}
+
+/// Stores `pso` named `name` in `library` (a name already stored is refused).
+fn store_pso(library: &Library, name: &str, pso: &ID3D12PipelineState) {
+    let wide = HSTRING::from(name);
+    let _call = call("store", name);
+    // SAFETY: a live pipeline; a name already stored (a description that
+    // differs, or one stored twice) is refused, which leaves the library as
+    // it was.
+    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
+        library.added.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Whether the library's file is mapped ([`Blob`]) and saved through a
 /// mapping. On by default; `VICTORY_LIBRARY_MAP=0` uses buffers, as before.
 fn mapped() -> bool {
@@ -567,13 +698,19 @@ pub(crate) fn pipeline(
     });
     let mut storing = crate::timeline::span("pipeline: acquire library store guards");
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    storing.next("pipeline: store a PSO in the driver library");
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    // From voidopcode/vilocity 06e3dd3fb: during a save, the pipeline now
+    // and its store with the next save ([`Handover`]).
+    let (stored, waited) = store_or_leave(&library.saving, &LEFT, handover(), name, LeftPso(pso.clone()), |name, left| {
+        storing.next("pipeline: store a PSO in the driver library");
+        store_pso(library, name, &left.0);
+    });
+    match stored {
+        Stored::Left => {
+            LEFT_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        Stored::Now => {
+            WAITED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+        }
     }
     Ok(pso)
 }
@@ -601,10 +738,20 @@ pub(crate) fn save(now: bool) {
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
+    if now {
+        // The run's last save: a pipeline made from here on waits for it.
+        LEFT.close();
+    }
+    let mut held_ms = 0.0;
+    let handed_in;
     let bytes = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+        let held = std::time::Instant::now();
+        // From voidopcode/vilocity 06e3dd3fb: what earlier saves left goes
+        // in first, under the same hold (nothing can be left in between).
+        handed_in = hand_in(&LEFT, |name, left| store_pso(library, name, &left.0));
         let added = library.added.load(Ordering::Relaxed);
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;
@@ -623,6 +770,7 @@ pub(crate) fn save(now: bool) {
             }
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
+            held_ms = held.elapsed().as_secs_f64() * 1e3;
             size
         }
     };
@@ -655,7 +803,11 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
-            "host pipeline library saved"
+            held_ms = format!("{held_ms:.0}"),
+            handed_in,
+            stores_left = LEFT_COUNT.swap(0, Ordering::Relaxed),
+            stores_waited_ms = WAITED_US.swap(0, Ordering::Relaxed) / 1000,
+            "host pipeline library saved (held_ms: the library held alone while written; stores_left: pipelines made meanwhile, stored by the next save)"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
     }
@@ -941,5 +1093,125 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    /// A stand-in for the host's library: a name already stored is refused
+    /// and leaves the entry as it was.
+    #[derive(Default)]
+    struct FakeLibrary {
+        stored: Mutex<std::collections::HashMap<String, u64>>,
+        refused: AtomicU64,
+    }
+
+    impl FakeLibrary {
+        fn store(&self, name: &str, item: u64) {
+            let mut stored = self.stored.lock().unwrap();
+            if stored.contains_key(name) {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+            } else {
+                stored.insert(name.to_owned(), item);
+            }
+        }
+    }
+
+    /// From voidopcode/vilocity 06e3dd3fb, adapted: makers that meet a save
+    /// leave their pipeline instead of waiting; every one is in the library
+    /// by the last save, each once and with what it was made with, also when
+    /// two makers made the same name.
+    #[test]
+    fn pipelines_made_during_a_save_are_stored_by_the_next_once() {
+        use std::sync::Arc;
+        let saving = Arc::new(RwLock::new(()));
+        let left = Arc::new(Handover::<u64>::new());
+        let library = Arc::new(FakeLibrary::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let left_count = Arc::new(AtomicU64::new(0));
+        // Each save: hand in what was left, then "serialise" (a snapshot)
+        // while holding the library alone, slowly enough to be met.
+        let saver = {
+            let (saving, left, library, stop) = (saving.clone(), left.clone(), library.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut saves = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    {
+                        let _alone = saving.write().unwrap();
+                        hand_in(&left, |name, item| library.store(name, *item));
+                        let _snapshot = library.stored.lock().unwrap().len();
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    saves += 1;
+                }
+                saves
+            })
+        };
+        // Four makers; names 0..500 each made by two of them (the same
+        // pipeline: the item is the name's number).
+        let makers: Vec<_> = (0..4u64)
+            .map(|m| {
+                let (saving, left, library, left_count) =
+                    (saving.clone(), left.clone(), library.clone(), left_count.clone());
+                std::thread::spawn(move || {
+                    for i in 0..500u64 {
+                        if (i + m) % 2 == 0 {
+                            continue;
+                        }
+                        let name = format!("pso-{i}");
+                        let (stored, _) =
+                            store_or_leave(&saving, &left, true, &name, i, |name, item| library.store(name, *item));
+                        if stored == Stored::Left {
+                            left_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
+                })
+            })
+            .collect();
+        for m in makers {
+            m.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let saves = saver.join().unwrap();
+        // The last save of the run.
+        left.close();
+        {
+            let _alone = saving.write().unwrap();
+            hand_in(&left, |name, item| library.store(name, *item));
+        }
+        let stored = library.stored.lock().unwrap();
+        assert!(saves > 0);
+        assert!(left_count.load(Ordering::Relaxed) > 0, "no maker met a save ({saves} saves)");
+        assert_eq!(stored.len(), 500, "a pipeline was lost");
+        for i in 0..500u64 {
+            assert_eq!(stored[&format!("pso-{i}")], i);
+        }
+        assert!(left.take().is_empty());
+    }
+
+    /// A name left twice is left once; once closed, nothing is left and the
+    /// maker waits for the save and stores the pipeline itself.
+    #[test]
+    fn a_closed_handover_makes_the_maker_wait() {
+        let left = Handover::<u64>::new();
+        assert!(left.leave("a", 1).is_ok());
+        assert!(left.leave("a", 2).is_ok());
+        assert_eq!(left.take(), vec![("a".to_owned(), 1)]);
+
+        let saving = std::sync::Arc::new(RwLock::new(()));
+        let library = std::sync::Arc::new(FakeLibrary::default());
+        left.close();
+        assert_eq!(left.leave("b", 3), Err(3));
+        let alone = saving.write().unwrap();
+        std::thread::scope(|s| {
+            let maker = s.spawn(|| {
+                store_or_leave(&saving, &left, true, "b", 3, |name, item| library.store(name, *item)).0
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(library.stored.lock().unwrap().is_empty(), "stored during the save");
+            drop(alone);
+            assert_eq!(maker.join().unwrap(), Stored::Now);
+        });
+        assert_eq!(library.stored.lock().unwrap().get("b"), Some(&3));
+        assert!(left.take().is_empty());
     }
 }
