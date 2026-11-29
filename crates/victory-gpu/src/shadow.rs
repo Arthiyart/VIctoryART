@@ -1232,8 +1232,8 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         if from >= to {
             continue;
         }
-        let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+        // From edsuuu/VI-BR-PORT 8f09bda62: no lock when no range is declared.
+        let busy = shadow.pending_in(from, to);
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -4702,6 +4702,16 @@ impl Shadow {
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
+    /// The ranges shaders may be writing ([`Shadow::writing`]) that meet
+    /// `[from, to)`, in the order declared; without the lock when there is
+    /// none (from edsuuu/VI-BR-PORT 8f09bda62).
+    fn pending_in(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if !self.writes_pending() {
+            return Vec::new();
+        }
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, e)| a < to && e > from).collect()
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
     /// title bytes behind: a range shaders may be writing holds a page the
     /// title wrote since the copy last took it. The answer comes from the
@@ -4719,14 +4729,8 @@ impl Shadow {
         if from >= to {
             return false;
         }
-        let busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect();
+        // From edsuuu/VI-BR-PORT 8f09bda62: no lock when no range is declared.
+        let busy: Vec<(usize, usize)> = self.pending_in(from, to).into_iter().map(|(a, e)| (a.max(from), e.min(to))).collect();
         if busy.is_empty() {
             return false;
         }
@@ -4763,14 +4767,8 @@ impl Shadow {
         if from >= to {
             return false;
         }
-        let busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect();
+        // From edsuuu/VI-BR-PORT 8f09bda62: no lock when no range is declared.
+        let busy: Vec<(usize, usize)> = self.pending_in(from, to).into_iter().map(|(a, e)| (a.max(from), e.min(to))).collect();
         if busy.is_empty() {
             return false;
         }
@@ -5059,14 +5057,8 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        // From edsuuu/VI-BR-PORT 8f09bda62: no lock when no range is declared.
+        let mut busy = self.pending_in(from, to);
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -5103,9 +5095,7 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
-        {
+        if self.writes_pending_in(from, to) {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -6125,6 +6115,35 @@ mod land_tests {
             size: len as u64,
         });
         Some(shadow)
+    }
+
+    /// Whether shaders may be writing a copy is answered without the lock
+    /// as it was with it (from edsuuu/VI-BR-PORT 8f09bda62).
+    #[test]
+    fn ranges_shaders_write_are_known_without_the_lock() {
+        const LEN: usize = 4 * PIECE;
+        let title = memory(LEN, false);
+        let Some(shadow) = copy_of(title, LEN) else {
+            return; // no host GPU
+        };
+        assert!(!shadow.writes_pending());
+        assert!(shadow.pending_in(title, title + LEN).is_empty());
+        let (one, two) = ((title, title + PIECE), (title + 2 * PIECE, title + 3 * PIECE));
+        shadow.writing(one.0, PIECE);
+        shadow.writing(two.0, PIECE);
+        shadow.writing(one.0, PIECE);
+        assert!(shadow.writes_pending());
+        assert!(shadow.writes_pending_in(title + PIECE - 1, title + PIECE));
+        assert!(!shadow.writes_pending_in(title + PIECE, title + 2 * PIECE));
+        assert_eq!(shadow.pending_in(title, title + LEN), vec![one, two]);
+        assert_eq!(shadow.pending_in(title + 2 * PIECE, title + LEN), vec![two]);
+        shadow.copy_back_done(&[one]);
+        assert!(shadow.writes_pending());
+        assert_eq!(shadow.pending_in(title, title + LEN), vec![two]);
+        shadow.copy_back_done(&[two]);
+        assert!(!shadow.writes_pending());
+        assert!(!shadow.writes_pending_in(title, title + LEN));
+        assert!(shadow.pending_in(title, title + LEN).is_empty());
     }
 
     /// Memory that stays (`crate::watch` knows its addresses): private, or a
