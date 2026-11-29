@@ -135,7 +135,13 @@ pub(crate) mod stat {
     pub(crate) const TB_WORK: usize = 33;
     pub(crate) const TB_WRITTEN: usize = 34;
     pub(crate) const TB_REPLACED: usize = 35;
-    pub(crate) const COUNT: usize = 36;
+    /// Copies and resolves into textures the title fills that went back
+    /// into title memory (`VICTORY_COPY_BACK`, vilocity ee93826c8): written,
+    /// bytes read back from the card for them, 4 KiB pages put.
+    pub(crate) const TB_COPY_BACKS: usize = 36;
+    pub(crate) const TB_COPY_READ: usize = 37;
+    pub(crate) const TB_COPY_PAGES: usize = 38;
+    pub(crate) const COUNT: usize = 39;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -211,6 +217,16 @@ pub(crate) fn log(frames: f64) {
         ms(stat::TB_WAIT),
         ms(stat::TB_WORK),
     );
+    if crate::texback::copies_back() {
+        tracing::info!(
+            "copies into textures the title fills, put into title memory per frame (VICTORY_COPY_BACK): {:.1}, {:.2} MB read back \
+             from the card for them, {:.0} pages of 4 KiB written ({:.2} MB)",
+            s[stat::TB_COPY_BACKS],
+            mb(s[stat::TB_COPY_READ]),
+            s[stat::TB_COPY_PAGES],
+            mb(s[stat::TB_COPY_PAGES] * PAGE as f64),
+        );
+    }
     tracing::info!(
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
          {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \
