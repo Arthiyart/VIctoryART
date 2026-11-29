@@ -2117,10 +2117,28 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(DYNAMIC << 2)
     });
-    if null < PORTABLE_VIEWS {
+    if null == 0 {
+        // (No null slot, no host limit known: as before.)
         return DYNAMIC;
     }
+    if null < PORTABLE_VIEWS {
+        return capped_dynamic(null);
+    }
     null.saturating_sub(count).min(most).max(DYNAMIC)
+}
+
+/// [`dynamic_slots`] on a host heap capped at [`PORTABLE_VIEWS`] (NVIDIA):
+/// 393,216 (`VICTORY_DYNAMIC_SLOTS` in its place, at least [`DYNAMIC`], at
+/// most half the heap), leaving the title 606,783 slots. [`DYNAMIC`] ran out
+/// as an area streamed in: up to 1,900 draws dropped in five seconds
+/// (see-through patches on the character, missing and black ground
+/// patches); with 393,216 none on the same recorded walk, and no title slot
+/// past 475,711 asked for. `VICTORY_DYNAMIC_SLOTS=262144`: as before.
+// From readmet3xt-lab/foxhound 16605151d (after trustno1-coder/VIctory-NVIDIA d7c2d8a7f)
+fn capped_dynamic(null: u32) -> u32 {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse().ok()));
+    (asked.unwrap_or(DYNAMIC + (DYNAMIC >> 1)).clamp(DYNAMIC, (null / 2).max(DYNAMIC)) & !1).min(null)
 }
 
 /// The taken-slot words of `slots` dynamic slots, 64 to a word: all free,
@@ -2561,8 +2579,14 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            // From readmet3xt-lab/foxhound 16605151d: said at every power of
+            // two with its count, not once.
+            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
+                let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(n, times, free, dynamic = end, "no free dynamic descriptor slots: a table is not made");
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -7390,6 +7414,16 @@ mod tests {
         // Long after the last table, a write is due at once.
         heap.queue_texture(2, true, false, frame + 3 + TABLED_FRAMES);
         assert_eq!(slots(frame + 3 + TABLED_FRAMES), [2]);
+    }
+
+    #[test]
+    fn a_capped_host_heap_takes_393216_dynamic_slots() {
+        // From readmet3xt-lab/foxhound 16605151d.
+        let nvidia_null = PORTABLE_VIEWS - 1;
+        if std::env::var_os("VICTORY_DYNAMIC_SLOTS").is_none() {
+            assert_eq!(dynamic_slots(1_000_000, nvidia_null), 393_216);
+        }
+        assert_eq!(dynamic_slots(1_000_000, 0), DYNAMIC);
     }
 
     #[test]
