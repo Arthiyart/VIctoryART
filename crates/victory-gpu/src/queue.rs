@@ -1249,6 +1249,11 @@ extern "system" fn copy_page_mappings(
         }
     }
     if let Some(many) = many {
+        // With flights in the air (`VICTORY_LATE_WAIT`) not every earlier
+        // submission has run: `VICTORY_LAND_BEFORE_REMAP=1` lets the
+        // writes over these addresses land first (edsuuu cfff72377).
+        #[cfg(windows)]
+        crate::host::land_before_remap(&gathered);
         ok &= many(&gathered);
     }
     if !ok {

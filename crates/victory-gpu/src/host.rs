@@ -42,6 +42,8 @@ pub(crate) struct Host {
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
+    /// Limits on unfinished render work, updated under the submission lock.
+    pending_frames: Mutex<flight_limit::Pending>,
     event: HANDLE,
     rtvs: ID3D12DescriptorHeap,
     rtv_size: u32,
@@ -1150,6 +1152,7 @@ fn create() -> windows::core::Result<Host> {
             queue,
             fence,
             submitted: Mutex::new(0),
+            pending_frames: Mutex::new(flight_limit::Pending::default()),
             event,
             rtvs,
             rtv_size,
@@ -2601,6 +2604,37 @@ impl CardPlan {
             }
         }
     }
+
+    /// `VICTORY_GPU_RO_CHECK=1`: warns when a compared 64 KiB piece the
+    /// card found changed lies in GPU-read-only title memory.
+    fn check_gpu_ro(&self, differs: &[u32]) {
+        if !crate::shadow::gpu_ro_check() {
+            return;
+        }
+        static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
+            let (base, shadow_len) = r.shadow.span();
+            for p in 0..r.span.pieces {
+                if !differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                    continue;
+                }
+                let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                let (at, len) = (base + lo as u64, (hi - lo) as u64);
+                if crate::shadow::overlaps_gpu_readonly(at, len) {
+                    let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_power_of_two() {
+                        tracing::warn!(
+                            hit = n,
+                            piece = format_args!("{at:#x}..{:#x}", at + len),
+                            declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
+                            shadow = format_args!("{base:#x}+{shadow_len:#x}"),
+                            "VICTORY_GPU_RO_CHECK: the card's compare found changed bytes in GPU-read-only title memory"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// What a submission does for copies in the card's memory.
@@ -3755,6 +3789,55 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// A flight writes back by title address, so a page-mapping copy can send
+/// its bytes to a different physical page if it runs before the landing.
+/// With `VICTORY_LAND_BEFORE_REMAP=1`, wait for writes in flight over the
+/// batch's destinations before mapping them. The caller holds neither the
+/// mapping nor the submission lock. Work still in the queue's preparing
+/// line is covered by `VICTORY_MAP_IN_ORDER=1` instead.
+///
+/// Adapted from VIctory-NVIDIA e80187fd0. Use the ranges the batch actually
+/// maps, and include explicit read-backs and bottom-of-pipe writes, which
+/// are kept outside the joined shader and texture write ranges.
+pub(crate) fn land_before_remap(mappings: &[(u64, u64, u64)]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_LAND_BEFORE_REMAP")) || mappings.is_empty() || !late() {
+        return;
+    }
+    let hits = |from: usize, to: usize| {
+        from < to
+            && mappings.iter().any(|&(at, _, len)| len != 0 && from < at.saturating_add(len) as usize && (at as usize) < to)
+    };
+    let pending = |line: &Line| {
+        // A settle takes flights and writes out of the line before putting
+        // their bytes into title memory. Check again when it gives them back.
+        line.settling
+            || mappings.iter().any(|&(at, _, len)| touches(&line.written, at as usize, at.saturating_add(len) as usize))
+            || line.line.iter().any(|item| match item {
+                Late::Write(at, _, bytes) => hits(*at, at.saturating_add(*bytes)),
+                Late::Run(flight) => flight.order.iter().any(|&i| {
+                    flight.lists[i].host().deferred().backs.iter().any(|&(_, at, [row, rows, pitch])| {
+                        rows != 0 && hits(at, at.saturating_add((rows - 1).saturating_mul(pitch)).saturating_add(row))
+                    })
+                }),
+                Late::Signal(..) => false,
+            })
+    };
+    if !pending(&line()) {
+        return;
+    }
+    static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(n, ranges = mappings.len(), "page-mapping batches met pending landings (VICTORY_LAND_BEFORE_REMAP=1)");
+    }
+    if relay() {
+        relay_wait(WHY_SYNC, |line| !pending(line));
+    } else {
+        settle_now(WHY_SYNC);
+    }
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
@@ -4265,6 +4348,7 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 mod cross;
+mod flight_limit;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -5285,6 +5369,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.check_gpu_ro(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -5683,6 +5768,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.check_gpu_ro(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -5909,6 +5995,9 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        if flight_limit::limit().is_some() {
+            self.pending_frames.lock().unwrap_or_else(|e| e.into_inner()).presented(number, self.video_memory());
+        }
         {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -6150,6 +6239,21 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let bounded = late.then(flight_limit::limit).flatten();
+        if let Some(frames) = bounded {
+            let mut pending = self.pending_frames.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                pending.retire(FINISHED.load(Ordering::Acquire));
+                let Some(through) = pending.wait_through(frames, late_most()) else {
+                    break;
+                };
+                if relay() {
+                    relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= through);
+                } else {
+                    self.settle(&mut submitted, WHY_MOST);
+                }
+            }
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -6209,7 +6313,7 @@ impl Host {
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
-            if upcheck::on() {
+            if upcheck::full() {
                 upcheck::at_rest(self);
             }
             sweep();
@@ -6218,7 +6322,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
-            if upcheck::on() {
+            if upcheck::full() {
                 upcheck::at_rest(self);
             }
             sweep();
@@ -6288,7 +6392,7 @@ impl Host {
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
             // title memory, which other copies of it must see.
-            if upcheck::on() {
+            if upcheck::full() {
                 upcheck::order(runs);
                 if behind {
                     upcheck::reads(runs);
@@ -6476,6 +6580,16 @@ impl Host {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
+            if bounded.is_some() {
+                let list_bytes: u64 = runs.iter().map(|list| {
+                    let scratch = list.scratch_kept();
+                    let deferred = list.deferred();
+                    scratch + deferred.upload_bytes
+                }).sum();
+                let send_bytes = card.as_ref().and_then(|card| card.sends.as_ref()).map_or(0, send::Memory::bytes);
+                self.pending_frames.lock().unwrap_or_else(|e| e.into_inner())
+                    .submitted(this_submission, list_bytes + send_bytes);
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -10290,10 +10404,12 @@ impl Meter {
             split_line(frames);
             {
                 let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                if passes + compares > 0.0 {
+                let gpu_ro_left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+                if passes + compares + gpu_ro_left > 0.0 {
                     tracing::info!(
                         "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                         ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
+                         ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
+                         {gpu_ro_left:.1} MB declared written in GPU-read-only memory left out (VICTORY_GPU_RO_SKIP)",
                         if rehash_runs() { "on" } else { "off" }
                     );
                 }

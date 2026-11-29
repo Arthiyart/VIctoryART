@@ -81,6 +81,7 @@ if not defined VICTORY_LATE_WAIT set "VICTORY_LATE_WAIT=3"
 if not defined VICTORY_ALIAS_LANDINGS set "VICTORY_ALIAS_LANDINGS=1"
 if not defined VICTORY_CARD_WRITES_HELD set "VICTORY_CARD_WRITES_HELD=1"
 if not defined VICTORY_CROSS_CARD set "VICTORY_CROSS_CARD=1"
+if not defined VICTORY_FRAMES_IN_FLIGHT set "VICTORY_FRAMES_IN_FLIGHT=1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 rem Opt-in, off here (Belobug's ports):
 rem   HUD overlay (FPS, frame-time graph, VRAM/RAM, CPU), F3 toggles it:
