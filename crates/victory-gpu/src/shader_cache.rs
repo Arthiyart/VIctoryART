@@ -234,6 +234,31 @@ pub(crate) fn host_shader(container: &[u8], programs: &[victory_shader::NativePr
     }
 }
 
+/// The translation of a pixel shader container for draws under the
+/// console's sample mask (`victory_shader::emit::with_pixel_mask`), cached
+/// apart from its plain one ([`masked_key`]). From
+/// trustno1-coder/VIctory-NVIDIA 0938dd9b0.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        victory_shader::emit::with_pixel_mask(|| victory_shader::emit::translate(c)).map_err(|e| e.to_string())
+    };
+    match CACHE.get() {
+        Some(cache) => cached(cache, &masked_key(build()), container, translate, refresh_in_runs()),
+        None => translate(container),
+    }
+}
+
+/// The key of a sample-mask translation: `build` and a mark, never one of
+/// the plain translation's keys. The early depth test plays no part: the
+/// masked translation never has it (`VICTORY_EARLY_DEPTH` or not).
+fn masked_key(build: [u8; 32]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build);
+    hash.update(b"pixel-mask");
+    *hash.finalize().as_bytes()
+}
+
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
 struct Translate<'a, F> {
@@ -588,6 +613,18 @@ mod tests {
         // What does not parse has no programs: the plain key.
         assert!(programs(b"not a container").is_empty());
         assert!(!victory_shader::emit::early_depth_asked(&programs(b"not a container")));
+    }
+
+    /// The sample mask's pixel-shader twin has a key of its own, apart from
+    /// both of the plain translation's (with and without the early test).
+    #[test]
+    fn the_sample_mask_twin_has_a_key_of_its_own() {
+        let build = [7u8; 32];
+        let masked = masked_key(build);
+        assert_ne!(masked, build);
+        assert_ne!(masked, early_key(build, true));
+        assert_eq!(masked, masked_key(build));
+        assert_ne!(masked, masked_key([8; 32]));
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

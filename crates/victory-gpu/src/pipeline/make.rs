@@ -70,6 +70,12 @@ impl Pending {
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
+            // The sample mask's twin of a pixel shader (its hash is the
+            // plain one's); every other key is as before. From
+            // trustno1-coder/VIctory-NVIDIA 0938dd9b0.
+            if s.masked {
+                key.update(b"-mask");
+            }
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         Pending {
@@ -492,6 +498,31 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
         at = next;
     }
     p
+}
+
+/// The host pipeline of `p` (with `bound`: of its variant for those formats,
+/// as [`for_formats`] picks it) if it is made; otherwise queues it (on first
+/// use) and returns `None` at once, for a draw that has another pipeline to
+/// draw with meanwhile: the sample mask's twin ([`super::host_pipeline_masked`]).
+/// From trustno1-coder/VIctory-NVIDIA 0938dd9b0.
+pub(crate) fn made_or_start<'a>(p: &'a Arc<Pending>, bound: Option<&TargetFormats>) -> Option<&'a HostPipeline> {
+    let p = match (bound, p.graphics.as_deref()) {
+        (Some(bound), Some(g)) if variants_on() => variant(p, g, &super::host::formats_for(&p.formats, bound)),
+        _ => p,
+    };
+    if p.left_out.is_some() {
+        return None;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    match p.made.get() {
+        Some(made) => made.as_ref(),
+        None => {
+            start(p, REQUESTED);
+            None
+        }
+    }
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
