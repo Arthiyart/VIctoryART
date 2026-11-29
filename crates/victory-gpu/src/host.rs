@@ -735,7 +735,9 @@ fn bury_most() -> u64 {
 /// not much later: what waits is bounded ([`bury_most`]).
 // From ScarlettPort 5328982ae
 fn bury_aside() -> Option<&'static BuryAside> {
-    if !crate::toggled!("VICTORY_BURY_ASIDE") {
+    // From edsuuu/VI-BR-PORT 8c16fa756: follows `VICTORY_SUBMIT_FAST` when unset.
+    static FAST: OnceLock<bool> = OnceLock::new();
+    if !crate::toggled!("VICTORY_BURY_ASIDE") || !*FAST.get_or_init(|| fast_part("VICTORY_BURY_ASIDE")) {
         return None;
     }
     static ASIDE: OnceLock<Option<&'static BuryAside>> = OnceLock::new();
@@ -759,6 +761,62 @@ fn bury_aside() -> Option<&'static BuryAside> {
             .ok()
             .map(|_| aside)
     })
+}
+
+/// The submitting thread's speedups of trustno1-coder/VIctory-NVIDIA #1925
+/// that change nothing of what is done, only which thread does it
+/// (`VICTORY_SUBMIT_FAST=0`: none of them, as before; on by default):
+/// [`bury_aside`] and [`land_aside`]. Each has its own switch too, which
+/// wins when set.
+// From edsuuu/VI-BR-PORT 8c16fa756 (tn1 PR #1925)
+fn submit_fast() -> bool {
+    crate::toggled!("VICTORY_SUBMIT_FAST")
+}
+
+/// A switch that follows [`submit_fast`] when unset: `0` off, anything else on.
+fn fast_part(name: &str) -> bool {
+    match std::env::var_os(name) {
+        Some(v) => v != "0",
+        None => submit_fast(),
+    }
+}
+
+/// Whether, with [`relay`], the host lists of landed flights are reset and
+/// given back by the helper thread alone (`VICTORY_LAND_ASIDE`; follows
+/// [`submit_fast`], so on by default) instead of also by the submitting
+/// thread after each submission sent ahead: the relay pokes the helper when
+/// it has landed flights ([`Host::relay_land`]), which does it. Only while
+/// the helper thread runs ([`HELPER_UP`]): without it nothing else would.
+// From edsuuu/VI-BR-PORT 8c16fa756 (tn1 PR #1925)
+fn land_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fast_part("VICTORY_LAND_ASIDE")) && HELPER_UP.load(Ordering::Acquire)
+}
+
+/// The helper thread of [`late`] ([`late_helper`]) was started.
+static HELPER_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether, with [`relay`], a settle for a fence or a memory value the title
+/// waits for waits without the submission lock, only until what was in the
+/// line when it was asked has landed (`VICTORY_SETTLE_UNLOCKED=1`; off by
+/// default, as in edsuuu and trustno1's main). Off: a submission another
+/// thread is preparing meanwhile (holding the lock) is not waited for, which
+/// changes what a blocking fence wait of the title sees.
+/// `VICTORY_SETTLE_UNLOCKED=2`: every [`settle_now`] does so, whatever the
+/// reason (presents and read-backs too), the scope of trustno1 3a943dad3 /
+/// edsuuu 8c015f50d.
+// From edsuuu/VI-BR-PORT 8c16fa756, trustno1-coder/VIctory-NVIDIA 3a943dad3
+fn settle_unlocked(why: usize) -> bool {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    match *LEVEL.get_or_init(|| match std::env::var("VICTORY_SETTLE_UNLOCKED").as_deref().map(str::trim) {
+        Ok("2") => 2,
+        Ok("") | Ok("0") | Err(_) => 0,
+        Ok(_) => 1,
+    }) {
+        2 => true,
+        1 => why == WHY_FENCE || why == WHY_VALUE,
+        _ => false,
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -3641,6 +3699,11 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    /// Things put in `line` since the start, and of them those landed or
+    /// settled ([`settle_unlocked`]).
+    // From edsuuu/VI-BR-PORT 8c16fa756
+    pushed: u64,
+    landed_seq: u64,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3657,6 +3720,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    pushed: 0,
+    landed_seq: 0,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -4166,6 +4231,7 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
         return false;
     }
     line.line.push(Late::Signal(crate::fence::FenceRef::hold(fence), value));
+    line.pushed += 1;
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -4229,6 +4295,19 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
     if !late() {
+        return;
+    }
+    // From edsuuu/VI-BR-PORT 8c16fa756: without the submission lock, until
+    // what is in the line now has landed.
+    if relay() && settle_unlocked(why) {
+        let want = {
+            let line = line();
+            if line.line.is_empty() && !line.settling {
+                return;
+            }
+            line.pushed
+        };
+        relay_wait(why, |line| line.landed_seq >= want || (line.line.is_empty() && !line.settling));
         return;
     }
     let Some(host) = host() else {
@@ -4374,6 +4453,8 @@ fn late_helper() {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
         return;
     };
+    // (It resets landed lists from here on: [`land_aside`].)
+    HELPER_UP.store(true, Ordering::Release);
     loop {
         let target = {
             let mut line = line();
@@ -6172,6 +6253,7 @@ impl Host {
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+        let n_items = items.len() as u64;
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
@@ -6289,11 +6371,13 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
+                landed_seq,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
             landing.clear();
+            *landed_seq += n_items;
             // What is still in the air, from the flights that are.
             written.clear();
             *lists = 0;
@@ -6520,7 +6604,7 @@ impl Host {
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, lists: flying, target, pushed, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -6540,6 +6624,7 @@ impl Host {
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
+            *pushed += 1 + sent.writes.len() as u64;
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
         };
@@ -6558,8 +6643,12 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        // From edsuuu/VI-BR-PORT 8c16fa756: with the relay the helper
+        // thread does it when poked ([`land_aside`]).
+        if !(relay() && land_aside()) {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -6578,7 +6667,7 @@ impl Host {
         }
         {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, lists: flying, target, pushed, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -6598,6 +6687,7 @@ impl Host {
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
+            *pushed += 1 + sent.writes.len() as u64;
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -6646,6 +6736,7 @@ impl Host {
                 line.settling = true;
                 line.written.clear();
                 line.lists = 0;
+                line.landed_seq = line.pushed;
                 std::mem::take(&mut line.line)
             };
             let flights = items.iter().filter(|i| matches!(i, Late::Run(_))).count();
