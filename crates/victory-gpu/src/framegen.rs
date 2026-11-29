@@ -56,6 +56,8 @@ macro_rules! once {
     }};
 }
 
+mod fg_rect;
+
 const LOADER: &str = "amd_fidelityfx_loader_dx12.dll";
 const FRAMEGEN: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 /// What the signer's name must contain (case aside).
@@ -663,6 +665,9 @@ struct Live {
     last_present: Option<Instant>,
     /// The next prepare starts the generation's history again.
     reset: bool,
+    /// The generation rectangle (`VICTORY_FG_RECT`; the whole back buffer by
+    /// default).
+    bars: fg_rect::Bars,
 }
 
 // SAFETY: FidelityFX contexts, used under the lock by one thread at a time.
@@ -719,6 +724,7 @@ pub(crate) fn swap_chain(
         still: None,
         last_present: None,
         reset: true,
+        bars: fg_rect::Bars::new(),
     });
     SWAP_CHAIN.store(true, Release);
     tracing::info!(
@@ -932,6 +938,12 @@ pub(crate) fn before_present(
     let mut prepared = false;
     if let Some(inputs) = &fresh {
         let camera = inputs.camera;
+        let depth = (&inputs.depth.0, inputs.depth.1);
+        let motion = (&inputs.motion.0, inputs.motion.1);
+        live.bars.before_prepare(list, &camera, size, depth, motion, inputs.upscaled);
+        // SAFETY: live textures.
+        let (dd, md) = unsafe { (depth.0.GetDesc(), motion.0.GetDesc()) };
+        live.bars.note(size, [dd.Width as u32, dd.Height], [md.Width as u32, md.Height]);
         let mut prepare = PrepareV2 {
             header: Header::new(DISPATCH_PREPARE_V2),
             frame_id,
@@ -994,7 +1006,10 @@ pub(crate) fn before_present(
         },
         flags: debug,
         only_present_generated: false,
-        generation_rect: Rect { left: 0, top: 0, width: size[0] as i32, height: size[1] as i32 },
+        generation_rect: {
+            let (top, bottom) = live.bars.band().unwrap_or((0, size[1]));
+            Rect { left: 0, top: top as i32, width: size[0] as i32, height: (bottom - top) as i32 }
+        },
         frame_id,
     };
     // SAFETY: our context and a filled description.
