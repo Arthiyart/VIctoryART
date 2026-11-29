@@ -35,6 +35,9 @@
 //!   not reach black (the boat of the first open-world mission). (From
 //!   edsuuu/VIctory 031d6e7f2.)
 //!
+//! `VICTORY_AMBIENT_KEY=<mean>:<most gain>` (unset: off) raises the stand-in
+//! in scenes darker than a key: see [`key`]. (From edsuuu/VIctory 7656395dd.)
+//!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
@@ -428,6 +431,40 @@ fn flags() -> u32 {
     flags
 }
 
+/// `VICTORY_AMBIENT_KEY=<mean>:<most gain>`: the stand-in is raised by the
+/// ratio of `<mean>` to the slow mean of what visible surfaces send out,
+/// when that is lower, by at most `<most gain>` (default 8). Unset: no
+/// raising. What is raised: the constant of `constant:` (and its share of
+/// the light around), the least light of `estimate:<share>:<least>` (as
+/// upstream), and, in the plain estimate mode (`VICTORY_AMBIENT=<share>`,
+/// our launcher's), the estimate itself (an addition here: upstream raises
+/// nothing in that mode). The title's own leftover stays bounded by the
+/// estimate before the gain.
+///
+/// Why: the title's exposure in the prison's halls is pinned at its upper
+/// bound (EV -5.5, the same in the lit corridor, the cell and the common
+/// room: `PS_CalculateExposure`, its average luminance 41 in the corridor
+/// and 5.7 in the common room, edsuuu's capture prisao-d-alvos2), so a room
+/// that gets less light than the console's traced light would give it (the
+/// common room is lit there by its fluorescent tubes) stays that much darker
+/// on screen. The corridor, right with the constant 0.1, has a mean of about
+/// 0.19 in the kept radiance; the common room 0.075. The light itself raises
+/// the mean, so the gain settles below the ratio it starts at. (From
+/// edsuuu/VIctory 7656395dd.)
+fn key() -> [f32; 2] {
+    static SET: OnceLock<[f32; 2]> = OnceLock::new();
+    *SET.get_or_init(|| key_of(&std::env::var("VICTORY_AMBIENT_KEY").unwrap_or_default()))
+}
+
+/// [`key`] as `set` says it: the key and the most gain (no key: 0 and 1).
+fn key_of(set: &str) -> [f32; 2] {
+    let mut parts = set.split(':').take(2).map(|v| v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0));
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(key), most) => [key, most.unwrap_or(8.0)],
+        _ => [0.0, 1.0],
+    }
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -444,7 +481,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -462,6 +499,8 @@ cbuffer Set : register(b0) {
     float around;
     // `estimate:<share>:<least>`: the least light the estimate gives.
     float least;
+    // VICTORY_AMBIENT_KEY: the key (0: none) and the most gain.
+    float key; float most_gain;
 };
 // `flags` bits.
 #define NEAR_AIR 1u
@@ -479,6 +518,18 @@ RWStructuredBuffer<float4> points : register(u2);
 // what the title's resolve left, what was found and what was written.
 RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// How much the stand-in is raised so that a scene whose surfaces send out
+// less than `key` on the mean (the slow mean of the kept radiance) gets
+// closer to it: the ratio, from 1 up to `most_gain` (no key: 1).
+// (VICTORY_AMBIENT_KEY; from edsuuu/VIctory 7656395dd.)
+float gain_of(float measured) {
+    return clamp(key / max(measured, 1e-4), 1.0, max(most_gain, 1.0));
+}
+float gain_to_key(float4 mean_now) {
+    if (key <= 0.0 || mean_now.a <= 0.0) return 1.0;
+    return gain_of(dot(mean_now.rgb, LUMA));
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -774,7 +825,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float4 mean_now = cells[CELLS];
         float3 part = around * mean_now.rgb;
         if (around > 0.0 && mean_now.a > 0.0 && dot(part, LUMA) > dot(found, LUMA)) found = part;
-        found *= open;
+        found *= open * gain_to_key(mean_now);
         light[p] = pack(found);
         return;
     }
@@ -802,7 +853,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     // Never under the least light asked for (estimate:<share>:<least>).
     // (From edsuuu/VIctory a071066b1.)
-    float3 floor_light = float3(1.0, 0.98, 0.94) * least * open;
+    // (VICTORY_AMBIENT_KEY: the floor raised in darker scenes; without a
+    // floor, the estimate itself, below.)
+    float gain = gain_to_key(cells[CELLS]);
+    float3 floor_light = float3(1.0, 0.98, 0.94) * least * open * gain;
     if (dot(found, LUMA) < dot(floor_light, LUMA)) found = floor_light;
     // (VICTORY_AMBIENT_LEFTOVER=0) What the resolve left is not read: the
     // estimate alone. (From edsuuu/VIctory 48177f6a0.)
@@ -822,7 +876,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    float3 written = max(was, found);
+    // (VICTORY_AMBIENT_KEY in the plain estimate mode: the estimate raised by
+    // the key's gain; what the title left stays bounded by the estimate
+    // before it.)
+    float3 written = max(was, least > 0.0 ? found : found * gain);
     light[p] = pack(written);
     if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
@@ -840,7 +897,7 @@ const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// The passes' root constants, in words (the `Set` buffer).
-const WORDS: usize = 18;
+const WORDS: usize = 20;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
@@ -1136,6 +1193,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[15] = flags();
     words[16] = around.to_bits();
     words[17] = least.to_bits();
+    let [key, most_gain] = key();
+    words[18] = key.to_bits();
+    words[19] = most_gain.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1278,6 +1338,18 @@ mod tests {
         assert!((air_cap(1.5, 0.03, 2.0, 0.0) - 0.045).abs() < 1e-6);
         assert!((air_cap(1.5, 0.03, 2.0, 1.0) - 3.0).abs() < 1e-6);
         assert!(air_cap(1.5, 0.03, 2.0, 0.5) < air_cap(1.5, 0.03, 2.0, 1.0));
+    }
+
+    /// `VICTORY_AMBIENT_KEY=<mean>[:<most gain>][:words]`. (After edsuuu/
+    /// VIctory 7656395dd.)
+    #[test]
+    fn key_settings() {
+        assert_eq!(key_of(""), [0.0, 1.0]);
+        assert_eq!(key_of("0"), [0.0, 1.0]);
+        assert_eq!(key_of("x:4"), [0.0, 1.0]);
+        assert_eq!(key_of("0.2"), [0.2, 8.0]);
+        assert_eq!(key_of("0.2:4"), [0.2, 4.0]);
+        assert_eq!(key_of(" 0.2 : 8 :room:air:geo"), [0.2, 8.0]);
     }
 
     #[test]
