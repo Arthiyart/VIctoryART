@@ -30,7 +30,9 @@ pub mod structure;
 /// (3: picked slots read as constant buffers only when marked, ScarlettPort
 /// be92523; comparison samplers replace the reduction, Vice-Tay 037c531; wave64 ds_bpermute halves, s_min/s_max SCC, v_fmac accumulator
 /// modifiers, saveexec scan, Vice-Tay 9bb7dbf, 3c83a33, 8fe3ccd, 17e3e2c.)
-pub const TRANSLATOR_VERSION: u32 = 3;
+/// (4: addresses with two computed terms are lowered, trustno1 73d9691d9 /
+/// 3b8645086, `VICTORY_TWO_TERM_ADDRESSES`.)
+pub const TRANSLATOR_VERSION: u32 = 4;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
