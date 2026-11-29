@@ -1528,9 +1528,58 @@ impl View {
 /// texture: making those host slots would make every host copy at once.
 /// They are made when the texture is: translated shaders index the heap
 /// directly, so a slot is not always made again by the draw that reads it.
+/// (Each slot with the frame it was last written in.)
 #[cfg(windows)]
-static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<(u64, u64)>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether a texture whose view the title writes into a slot again, in a
+/// later frame, while the texture still has no host copy is given its host
+/// copy then (`VICTORY_WAITING_AGAIN`, on; `0`: only once more than
+/// [`wait_for`]'s many slots wait, as before).
+///
+/// The title writes its draws' tables into slots it uses again two frames
+/// later; a texture its shaders pick from the heap by index is never made by
+/// a draw reading it through a table, and the texture pass that would make
+/// it finds the slot written with another view by then: the slot showed the
+/// stand-in every other frame (dull grey discs over car lamps) and objects
+/// popped in and out. A texture written into a slot once more in a later
+/// frame is one the title draws with: made then. Textures whose views are
+/// written once when they are made (most of them) stay as they were.
+/// (Upstream turned it off once over a smeared lamp lens, then back on: off,
+/// objects blinked again; nothing else changed for the smear.)
+// From ReTerryDavis/ReVIctory e3444a652, 15c3179fc.
+#[cfg(windows)]
+fn waiting_again() -> bool {
+    crate::toggled!("VICTORY_WAITING_AGAIN")
+}
+
+/// Slot `handle` was written with a view of a texture whose waiting slots
+/// are `slots` (each with the frame it was last written in), in `frame`:
+/// whether it was written in an earlier frame already ([`waiting_again`]).
+/// (Another slot written earlier does not count: a texture's views written
+/// once when it is made, and copied into a table of the title's later, are
+/// no sign of a draw.)
+// From ReTerryDavis/ReVIctory e3444a652.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn note_waiting(slots: &mut Vec<(u64, u64)>, handle: u64, frame: u64) -> bool {
+    match slots.iter_mut().find(|(h, _)| *h == handle) {
+        Some((_, at)) => {
+            let again = *at < frame;
+            *at = frame;
+            again
+        }
+        None => {
+            slots.push((handle, frame));
+            false
+        }
+    }
+}
+
+/// Since the start: textures given their host copy as their view was written
+/// into a slot again ([`waiting_again`]), and the microseconds it took.
+#[cfg(windows)]
+static MADE_AGAIN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
@@ -1553,13 +1602,13 @@ fn wait_for(resource: usize, handle: u64) {
     /// A texture with more slots waiting than this is in use for all we
     /// know (its views are being copied about): its host copy is made.
     const MOST: usize = 64;
-    let many = {
+    let frame = crate::frame::current();
+    let (many, again) = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         let slots = waiting.entry(resource).or_default();
-        if !slots.contains(&handle) {
-            slots.push(handle);
-        }
-        slots.len() > MOST
+        // From ReTerryDavis/ReVIctory e3444a652.
+        let again = note_waiting(slots, handle, frame);
+        (slots.len() > MOST, again && waiting_again())
     };
     // A small texture written through unordered access alone may be taken
     // from the heap by index only, by the programs that write it and those
@@ -1577,9 +1626,24 @@ fn wait_for(resource: usize, handle: u64) {
             );
         }
     }
-    if many || now {
+    if many || now || again {
         // Makes it, and notes it made.
-        let _ = crate::resource::host_copy(resource as This);
+        let began = std::time::Instant::now();
+        let made = crate::resource::host_copy(resource as This).is_some();
+        // From ReTerryDavis/ReVIctory e3444a652.
+        if again && !many && !now {
+            use std::sync::atomic::Ordering::Relaxed;
+            let n = MADE_AGAIN[0].fetch_add(u64::from(made), Relaxed) + u64::from(made);
+            MADE_AGAIN[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            if made && (n <= 8 || n.is_power_of_two()) {
+                tracing::info!(
+                    resource = format_args!("{resource:#x}"),
+                    made = n,
+                    us = MADE_AGAIN[1].load(Relaxed),
+                    "a texture whose view was written into a slot again while it had no host copy is made (VICTORY_WAITING_AGAIN): textures so far, microseconds in all"
+                );
+            }
+        }
     } else if !crate::resource::host_waits(resource as This) {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.
@@ -1598,7 +1662,7 @@ pub(crate) fn make_waiting() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&resource);
-        for handle in handles.into_iter().flatten() {
+        for (handle, _) in handles.into_iter().flatten() {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
@@ -2110,6 +2174,21 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A waiting texture's slot written again in a later frame is a draw's
+    /// (made); written twice in one frame, or another slot written, is not.
+    // From ReTerryDavis/ReVIctory e3444a652.
+    #[test]
+    fn a_slot_written_again_in_a_later_frame_with_a_waiting_texture_is_told() {
+        let mut slots = Vec::new();
+        assert!(!note_waiting(&mut slots, 0x100, 10));
+        assert!(!note_waiting(&mut slots, 0x100, 10));
+        assert!(!note_waiting(&mut slots, 0x200, 11));
+        assert!(note_waiting(&mut slots, 0x100, 12));
+        assert!(!note_waiting(&mut slots, 0x100, 12));
+        assert!(note_waiting(&mut slots, 0x200, 13));
+        assert_eq!(slots, vec![(0x100, 12), (0x200, 13)]);
+    }
     use crate::object::{S_OK, slot};
 
     /// What newer titles pass; tests use it throughout, so that reading the
