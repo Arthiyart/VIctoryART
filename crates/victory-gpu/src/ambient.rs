@@ -347,6 +347,7 @@ fn frame_ms(role: Role) -> f32 {
 const NEAR_AIR: u32 = 1;
 const LEFTOVER: u32 = 2;
 const SHEEN_LEFTOVER: u32 = 4;
+const DROP_VIOLET: u32 = 8;
 
 /// `VICTORY_AMBIENT_AIR_NEAR` (on unless `0`): near the camera the air is
 /// bound by the lesser of the room's mean light and the surface seen in that
@@ -364,6 +365,14 @@ const SHEEN_LEFTOVER: u32 = 4;
 /// its estimate alone, keeping none of the title's sky (the sky share of
 /// `VICTORY_AMBIENT_SPECULAR` and the alpha layer's bounded sky). On by
 /// default. (Both from edsuuu/VIctory 48177f6a0.)
+///
+/// `VICTORY_AMBIENT_DROP_VIOLET` (on unless `0`): besides the magenta kind
+/// (always dropped), the bluer kind of leftover in the title's light (blue
+/// over 2.5x green and over red) is dropped before the raise bounds it by
+/// luminance, which weighs blue at 0.07 and lets it through: a violet glow
+/// on a lit sheet of paper in the prison cell (Series S). The sky keeps
+/// green above 0.4x blue, sunsets keep blue low. (From Ahyildiz/nvidiart
+/// 4abf99d17 and edsuuu/VIctory 86e24c640, off there.)
 fn flags() -> u32 {
     let mut flags = 0;
     if crate::toggled!("VICTORY_AMBIENT_AIR_NEAR") {
@@ -374,6 +383,9 @@ fn flags() -> u32 {
     }
     if crate::toggled!("VICTORY_AMBIENT_SHEEN_LEFTOVER") {
         flags |= SHEEN_LEFTOVER;
+    }
+    if crate::toggled!("VICTORY_AMBIENT_DROP_VIOLET") {
+        flags |= DROP_VIOLET;
     }
     flags
 }
@@ -412,6 +424,7 @@ cbuffer Set : register(b0) {
 #define NEAR_AIR 1u
 #define LEFTOVER 2u
 #define SHEEN_LEFTOVER 4u
+#define DROP_VIOLET 8u
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are.
@@ -739,6 +752,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 was = (flags & LEFTOVER) != 0 ? unpack(light[p]) : float3(0.0, 0.0, 0.0);
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // (VICTORY_AMBIENT_DROP_VIOLET) And the bluer kind the line above leaves
+    // as a faint violet. (From nvidiart 4abf99d17, edsuuu 86e24c640.)
+    if ((flags & DROP_VIOLET) != 0 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
