@@ -758,8 +758,16 @@ pub(crate) enum Rule {
     /// bytes (or the older within its own). No two textures share the
     /// block of their smallest levels. A view that only reaches into the
     /// address range of an older texture's larger levels says nothing.
+    /// A texture shorter than [`HEAD`] has no head past its end
+    /// ([`heads_meet`]): the next one may start right after it. A view
+    /// at address 0 describes no memory and is not looked at.
+    /// (From trustno1 71add4c99 and ReVIctory 6a5eb5672.)
     #[default]
     Start,
+    /// [`Rule::Start`] without [`heads_meet`]: any start within [`HEAD`]
+    /// bytes of the older one's (`VICTORY_STALE_TEXTURES=head`, the rule
+    /// until 2026-11-28). From ReVIctory 6a5eb5672.
+    Head,
     /// Whenever their spans at full size overlap (the rule until run
     /// 188, where it made null the slots of textures packed as above:
     /// each view written took its neighbours out of the queue and off the
@@ -775,6 +783,17 @@ pub(crate) enum Rule {
 /// pairs of overlapping neighbours in the listings of runs 188 and 189,
 /// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
+
+/// Whether one of two spans starts inside the other's head: its first
+/// [`HEAD`] bytes, or all of it where it is shorter than that. The title
+/// packs its smallest textures back to back (colour tables of 256 bytes,
+/// sixteen to a 4 KiB block): they start well within [`HEAD`] of one
+/// another and share no byte, and each one written made its neighbours
+/// null (far buildings came out black). From trustno1 71add4c99.
+fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
+    let (low, low_end, high) = if a <= b { (a, a_end, b) } else { (b, b_end, a) };
+    high < low.saturating_add(HEAD.min(low_end.saturating_sub(low)))
+}
 
 impl Spans {
     /// The bytes of title memory a placed texture with the resource
@@ -813,17 +832,20 @@ impl Spans {
             return Vec::new();
         }
         self.forget(index);
-        if end <= start {
+        // A view at address 0 describes no memory (the title writes views of
+        // nothing, each with its own size): nothing can be there with it,
+        // and it takes no other view's place (108,157 of a run's 139,485
+        // stale views were these). From trustno1 71add4c99 and ReVIctory
+        // 6a5eb5672.
+        if end <= start || start == 0 {
             return Vec::new();
         }
         let rule = self.rule;
         // The spans the view cannot be there with.
+        let near = self.by_start.range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD));
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
-                .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
-                .collect(),
+            Rule::Start => near.filter(|&(&at, span)| heads_meet(at, span.0, start, end)).map(|(at, _)| *at).collect(),
+            Rule::Head => near.map(|(at, _)| *at).collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
@@ -1004,15 +1026,16 @@ pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// When a view the title writes makes older views of other memory stale
-/// ([`Rule`]): where it starts in the block of their smallest levels, by
-/// default; `VICTORY_STALE_TEXTURES=0`: never, as before;
-/// `VICTORY_STALE_TEXTURES=overlap`: wherever their spans overlap, the rule
-/// until run 188.
+/// ([`Rule`]): where it starts in the head of theirs or they in its
+/// ([`heads_meet`]), by default; `VICTORY_STALE_TEXTURES=head`: wherever it
+/// starts within [`HEAD`] bytes of theirs, the rule until 2026-11-28; `=0`: never, as before; `=overlap`: wherever their
+/// spans overlap, the rule until run 188.
 fn stale_rule() -> Rule {
     static RULE: std::sync::OnceLock<Rule> = std::sync::OnceLock::new();
     *RULE.get_or_init(|| match std::env::var("VICTORY_STALE_TEXTURES").as_deref() {
         Ok("0") => Rule::Never,
         Ok("overlap") => Rule::Overlap,
+        Ok("head") => Rule::Head,
         _ => Rule::Start,
     })
 }
@@ -6577,6 +6600,77 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// Textures smaller than the 4 KiB head, back to back: the colour tables
+    /// far buildings take their walls' tint from are 256 bytes each. Writing
+    /// any of them leaves the others; one written where another lies still
+    /// takes its place. From trustno1 71add4c99.
+    #[test]
+    fn small_neighbours_stay() {
+        let mut spans = Spans::default();
+        assert_eq!(spans.rule, Rule::Start);
+        let at = 0xc_042b_e000u64;
+        let table = |from: u64| (at + from, at + from + 0x100);
+        let (a, b, c) = (table(0), table(0x100), table(0xa00));
+        assert!(spans.note(76_523, a.0, a.1, true).is_empty());
+        assert!(spans.note(97_420, b.0, b.1, true).is_empty());
+        assert!(spans.note(127_320, c.0, c.1, true).is_empty());
+        assert!(spans.note(76_523, a.0, a.1, true).is_empty());
+        assert_eq!(spans.slots_at(a.0), vec![76_523]);
+        assert_eq!(spans.slots_at(b.0), vec![97_420]);
+        // Inside another's bytes: that one is stale, its neighbour is not.
+        assert_eq!(spans.note(5, a.0 + 0x80, a.0 + 0x180, true), vec![76_523, 97_420]);
+        assert_eq!(spans.slots_at(c.0), vec![127_320]);
+        // At the same start with another length, as before.
+        assert_eq!(spans.note(6, c.0, c.0 + 0x400, true), vec![127_320]);
+        // A larger texture's head is its first 4 KiB, as before.
+        let big = 0xb_86bf_8000u64;
+        assert!(spans.note(7, big, big + 0x2c000, true).is_empty());
+        assert_eq!(spans.note(8, big + 0x800, big + 0x800 + 0x2c000, true), vec![7]);
+        assert!(spans.note(9, big + 0x2800, big + 0x2800 + 0x2c000, true).is_empty());
+    }
+
+    /// Small textures packed side by side in a block (0x300 bytes each,
+    /// 0xd00 apart): under the old rule (`VICTORY_STALE_TEXTURES=head`) each
+    /// made the other stale. From ReVIctory 6a5eb5672.
+    #[test]
+    fn small_textures_beside_one_another_in_a_block_stay() {
+        let (a, b) = (0xb_4945_e300u64, 0xb_4945_f000u64);
+        let mut spans = Spans::default();
+        for _ in 0..3 {
+            assert!(spans.note(11_863, a, a + 0x300, true).is_empty());
+            assert!(spans.note(11_931, b, b + 0x300, true).is_empty());
+        }
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        assert_eq!(all, [11_863, 11_931]);
+        // One that does overlap the first still replaces it.
+        assert_eq!(spans.note(7, a + 0x100, a + 0x400, true), [11_863]);
+        let mut head = Spans { rule: Rule::Head, ..Default::default() };
+        assert!(head.note(11_863, a, a + 0x300, true).is_empty());
+        assert_eq!(head.note(11_931, b, b + 0x300, true), [11_863]);
+        assert_eq!(head.note(11_863, a, a + 0x300, true), [11_931]);
+    }
+
+    /// Views at address 0 describe no memory: the title writes them one
+    /// after the other, each of its own size, and none makes another stale
+    /// (108,157 of a run's 139,485 stale views were these). From trustno1
+    /// 71add4c99 and ReVIctory 6a5eb5672.
+    #[test]
+    fn views_of_no_memory_take_no_place() {
+        for rule in [Rule::Start, Rule::Head, Rule::Overlap] {
+            let mut spans = Spans { rule, ..Default::default() };
+            assert!(spans.note(11_680, 0, 0x1000, true).is_empty());
+            assert!(spans.note(11_681, 0, 0x4000, true).is_empty());
+            assert!(spans.note(11_682, 0, 0xc0_0000, true).is_empty());
+            assert!(spans.slots_at(0).is_empty(), "{rule:?}");
+            // One that had memory and is written with none is forgotten there.
+            let at = 0xc_042b_e000u64;
+            assert!(spans.note(3, at, at + 0x100, true).is_empty());
+            assert!(spans.note(3, 0, 0x100, true).is_empty());
+            assert!(spans.slots_at(at).is_empty(), "{rule:?}");
+        }
     }
 
     /// Textures of which only the smallest levels are held, packed into
