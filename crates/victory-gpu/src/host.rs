@@ -6819,6 +6819,18 @@ impl Host {
                 };
                 if relay() {
                     relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= through);
+                    // relay_wait gives up on an empty line (ScarlettPort
+                    // f400db19f): nothing in the air can finish `through`
+                    // then, so go on rather than spin here.
+                    if FINISHED.load(Ordering::Acquire) < through {
+                        let idle = {
+                            let line = line();
+                            line.line.is_empty() && !line.settling
+                        };
+                        if idle {
+                            break;
+                        }
+                    }
                 } else {
                     self.settle(&mut submitted, WHY_MOST);
                 }
