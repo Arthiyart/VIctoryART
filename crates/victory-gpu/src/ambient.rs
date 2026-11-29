@@ -51,7 +51,9 @@
 //! the reflections' are never below their multiple of it. Indoors (typical
 //! light 0) every pass gives what it gave before. (Hand-ported from
 //! ReTerryDavis/ReVIctory 8236863be, with de114c989's quantile,
-//! GPL-3.0-or-later.)
+//! GPL-3.0-or-later.) `VICTORY_RAW_LIGHT=1` (off unless set) tallies the
+//! resolve's pre-temporal radiance instead, which holds none of the last
+//! frame's raise: see [`raw_light`]. (From ReTerryDavis/ReVIctory 81a5b56a3.)
 //!
 //! `VICTORY_AMBIENT_KEY=<mean>:<most gain>` (unset: off) raises the stand-in
 //! in scenes darker than a key: see [`key`]. (From edsuuu/VIctory 7656395dd.)
@@ -149,6 +151,41 @@ pub(crate) fn light_cb() -> bool {
 /// Where a resolve of `cb` writes the diffuse light.
 pub(crate) fn light_at(cb: bool) -> (u8, u32) {
     if cb && light_cb() { LIGHT_CB } else { LIGHT }
+}
+
+/// Where the resolve reads the current frame's diffuse probe radiance before
+/// it blends it with its temporal history (an SRV, R9G9B9E5, the picture's
+/// size); [`RAW_LIGHT_CB`] for the checkerboard `_CB` variants. That history
+/// holds what the stand-in's `raise` wrote the frame before, so the light at
+/// [`LIGHT`] is partly our own; this is the title's alone. // From
+/// ReTerryDavis/ReVIctory 81a5b56a3
+pub(crate) const RAW_LIGHT: (u8, u32) = (1, 120);
+pub(crate) const RAW_LIGHT_CB: (u8, u32) = (1, 128);
+
+/// Where a resolve of `cb` reads its pre-temporal radiance.
+pub(crate) fn raw_light_at(cb: bool) -> (u8, u32) {
+    if cb { RAW_LIGHT_CB } else { RAW_LIGHT }
+}
+
+/// `VICTORY_RAW_LIGHT=1` (off unless set and not `0`): the title's typical
+/// light (`VICTORY_AMBIENT_TYPICAL`) is tallied from the resolve's
+/// pre-temporal radiance ([`RAW_LIGHT`]) instead of its output at [`LIGHT`],
+/// which carries the previous frame's `raise` through the temporal history:
+/// a `raise -> history -> tally` loop that made brightly lit interiors look
+/// sky-lit (a typical light well above 0 indoors) and bounded the estimate
+/// by our own last output. Only with `VICTORY_AMBIENT_TYPICAL` in the
+/// estimate mode (else nothing is tallied); a resolve without such a view
+/// tallies [`LIGHT`] as before. // From ReTerryDavis/ReVIctory 81a5b56a3
+/// (there always on, without a switch).
+pub(crate) fn raw_light() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_RAW_LIGHT");
+        if on && !typical_on() {
+            tracing::warn!("VICTORY_RAW_LIGHT does nothing without VICTORY_AMBIENT_TYPICAL=1 in the estimate mode");
+        }
+        on
+    }) && typical_on()
 }
 /// Where the resolve the prison runs
 /// (`CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`, 34fb51b8a0312e82)
@@ -643,7 +680,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1))"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1)), DescriptorTable(SRV(t2))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -915,6 +952,25 @@ void tally(uint3 at : SV_DispatchThreadID) {
         if (seen(p, size).z > 900.0) continue;
         float3 c = unpack(light[p]);
         if (garbage(c)) continue;
+        uint ignored;
+        stats.InterlockedAdd(TALLY + 4 * octave(dot(c, LUMA)), 1, ignored);
+    }
+}
+// (VICTORY_RAW_LIGHT) The same tally of the resolve's pre-temporal radiance
+// (R9G9B9E5 read as floats; root parameter 7), which holds none of what the
+// raise wrote the frame before. // From ReTerryDavis/ReVIctory 81a5b56a3
+Texture2D<float3> raw_light : register(t2);
+[RootSignature(RS)]
+[numthreads(8, 2, 1)]
+void tally_raw(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= PX || at.y >= PY) return;
+    float2 size = float2(width, height);
+    float2 cell = size / float2(PX, PY);
+    for (uint k = 0; k < 4; k++) {
+        int2 p = int2((float2(at.xy) + float2(k & 1, k >> 1) * 0.5 + 0.25) * cell);
+        if (seen(p, size).z > 900.0) continue;
+        float3 c = max(raw_light.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0)), 0.0);
+        if (any(!(c <= 65504.0)) || garbage(c)) continue;
         uint ignored;
         stats.InterlockedAdd(TALLY + 4 * octave(dot(c, LUMA)), 1, ignored);
     }
@@ -1295,6 +1351,8 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     tally: ID3D12PipelineState,
+    /// (VICTORY_RAW_LIGHT) // From ReTerryDavis/ReVIctory 81a5b56a3
+    tally_raw: ID3D12PipelineState,
     typical: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
@@ -1335,6 +1393,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let tally = pipeline("TITLE", s!("tally"))?;
+    let tally_raw = pipeline("TITLE", s!("tally_raw"))?;
     let typical = pipeline("TITLE", s!("typical"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
@@ -1376,6 +1435,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         place,
         gather,
         tally,
+        tally_raw,
         typical,
         raise,
         air,
@@ -1436,6 +1496,10 @@ pub(crate) struct Views {
     /// The scene's stencil plane, for [`Role::Resolve`] when the key's
     /// words need it and the program has one (`draw.rs` `ambient_stencil`).
     pub(crate) stencil: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// The resolve's pre-temporal radiance ([`RAW_LIGHT`]), for
+    /// [`Role::Resolve`] with [`raw_light`] on and such a view found.
+    /// // From ReTerryDavis/ReVIctory 81a5b56a3
+    pub(crate) raw_light: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -1639,6 +1703,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         if let Some(stencil) = views.stencil {
             l.SetComputeRootDescriptorTable(6, stencil);
         }
+        if let Some(raw) = views.raw_light {
+            l.SetComputeRootDescriptorTable(7, raw);
+        }
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
@@ -1669,7 +1736,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // (VICTORY_AMBIENT_TYPICAL: the title's own light, before the
                 // raise writes over it.)
                 if constant == 0.0 && typical_on() {
-                    run(&pass.tally, 20, 45, 1);
+                    // (VICTORY_RAW_LIGHT: of the pre-temporal radiance.)
+                    // From ReTerryDavis/ReVIctory 81a5b56a3
+                    run(if views.raw_light.is_some() { &pass.tally_raw } else { &pass.tally }, 20, 45, 1);
                     run(&pass.typical, 1, 1, 1);
                 }
                 // (VICTORY_AMBIENT_KEY's `room`: the rooms on screen measured.)
@@ -1950,6 +2019,7 @@ mod tests {
             ("PLACE", s!("inside_share")),
             ("GATHER", s!("gather")),
             ("TITLE", s!("tally")),
+            ("TITLE", s!("tally_raw")),
             ("TITLE", s!("typical")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),

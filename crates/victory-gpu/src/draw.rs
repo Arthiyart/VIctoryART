@@ -3882,10 +3882,31 @@ impl State {
         } else {
             None
         };
+        // The resolve's pre-temporal radiance, for the typical light's tally
+        // (VICTORY_RAW_LIGHT): a 2D R9G9B9E5 view of the image's size, else
+        // the tally reads the written light as before. // From
+        // ReTerryDavis/ReVIctory 81a5b56a3
+        let raw_light = match role {
+            Role::Resolve { cb } if crate::ambient::raw_light() => {
+                let found = entry(ResourceType::Srv, crate::ambient::raw_light_at(cb))
+                    .filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && d.Format.0 == 67
+                            && (d.Width, d.Height) == (of.Width, of.Height)
+                    })
+                    .map(|(_, h)| h);
+                if found.is_none() {
+                    once!(?role, "VICTORY_RAW_LIGHT: no pre-temporal radiance view in the resolve; the written light tallied");
+                }
+                found
+            }
+            _ => None,
+        };
         crate::ambient::after(list, role, &Views {
             image,
             depth,
             stencil,
+            raw_light,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [of.Width as u32, of.Height],
@@ -4115,6 +4136,7 @@ impl State {
             image,
             depth: depth.map(|(_, handle)| handle),
             stencil: None,
+            raw_light: None,
             size: [of.Width as u32, of.Height],
             slices: 1,
             depth_size: depth.map_or([of.Width as u32, of.Height], |(d, _)| [d.Width as u32, d.Height]),
