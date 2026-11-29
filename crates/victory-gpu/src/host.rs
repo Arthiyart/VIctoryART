@@ -545,6 +545,14 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Whether, under memory pressure only, idle host lists past a warm reserve
+/// are let go ([`crate::list::trim_idle`]) and fetch buffers shrink back from
+/// a peak ([`Host::resize_fetch`]) (`VICTORY_IDLE_RECLAIM`, on unless `0`).
+// From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
+fn idle_reclaim() -> bool {
+    crate::toggled!("VICTORY_IDLE_RECLAIM")
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -569,6 +577,10 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    // From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
+    if crate::residency::pressured() && idle_reclaim() {
+        crate::list::trim_idle(now);
+    }
     if crate::residency::pressured() && crate::residency::trims() {
         trim_spare_chunks();
     }
@@ -2514,6 +2526,15 @@ fn scratch_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a list gives its scratch chunks back when its submission lands
+/// ([`HostList::release_scratch`]; `VICTORY_SCRATCH_AT_LANDING`, on unless
+/// `0`: at its reset, or with `VICTORY_LISTS_BACK_EARLY` after
+/// [`retire`]'s lag, as before).
+// From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
+fn scratch_at_landing() -> bool {
+    crate::toggled!("VICTORY_SCRATCH_AT_LANDING")
+}
+
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
@@ -2605,6 +2626,28 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// [`give_chunks`] for a list whose submission has landed but which is reset
+/// (or has what it holds taken, [`HostList::take_held`]) only later
+/// ([`HostList::release_scratch`]): the chunks the spare pool takes go there,
+/// and the others are handed back, to go at that reset as before (nothing is
+/// freed earlier than it was).
+// From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
+fn spare_what_fits(chunks: Vec<(Chunk, u64)>) -> Vec<(Chunk, u64)> {
+    let mut kept = Vec::new();
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+    for (chunk, size) in chunks {
+        match spare.give(chunk, size, limit) {
+            None => {
+                ALIVE[3].fetch_add(1, Ordering::Relaxed);
+                ALIVE[4].fetch_add(size, Ordering::Relaxed);
+            }
+            Some(chunk) => kept.push((chunk, size)),
+        }
+    }
+    kept
+}
+
 /// Lets go of the scratch chunks kept idle, when the system is short of
 /// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]), or when
 /// committing title memory failed (`victory-hle` xmem `commit`, which then
@@ -2644,6 +2687,10 @@ struct CardWork {
     fetch: Prelude,
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// When `fetched` was last needed at its size (not merely used),
+    /// [`Host::resize_fetch`].
+    // From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
+    fetched_large_at: u64,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -3336,6 +3383,11 @@ static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 /// card with nothing to land, microseconds it waited for fetches of card
 /// copies' pieces, microseconds of landing in all.
 static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Waits for landings given up with the line empty ([`relay_wait`]), since
+/// the start.
+// From ScarlettPort f400db19f (= trustno1-coder/VIctory-NVIDIA afe65856b)
+static RELAY_IDLE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of the line's things in order (a flight: the value signalled on the
 /// host's fence behind it; a write or a signal behind a flight: `None`):
@@ -4407,6 +4459,18 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         _ => "waiting for landings: another reason",
     });
     while !done(&line) {
+        // Nothing left to land: no landing would wake this again (a range
+        // still pending that no flight in the line holds). The caller goes
+        // on (most settle or look again themselves).
+        // From ScarlettPort f400db19f (= trustno1-coder/VIctory-NVIDIA afe65856b)
+        if line.line.is_empty() && !line.settling {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            RELAY_IDLE_WAITS.fetch_add(1, Ordering::Relaxed);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(why, "a wait for landings found the line empty and its wait not met; given up (counted in idle waits)");
+            }
+            break;
+        }
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
@@ -4433,6 +4497,10 @@ struct RelayFetch {
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+    /// When `buffer` was last needed at its size (not merely used),
+    /// [`Host::resize_fetch`].
+    // From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
+    buffer_large_at: u64,
     /// Pieces caught while a later flight was writing them.
     suspects: torn::Suspects,
     /// What earlier fetches brought of flights not landed yet.
@@ -4669,6 +4737,11 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        // From ScarlettPort f400db19f (= trustno1-coder/VIctory-NVIDIA afe65856b)
+        let idle = RELAY_IDLE_WAITS.load(Ordering::Relaxed);
+        if idle > 0 {
+            tracing::info!("waits for landings given up with nothing left to land: {idle} since the start");
+        }
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -5333,7 +5406,7 @@ impl Host {
             name(&pso, || crate::replay::play::COMPARE.into());
             Ok((
                 CardShared { root, pso, differs: (differs, data as usize, RESULTS) },
-                CardWork { sync: vec![list()?], check: vec![list()?], fetch: list()?, fetched: None, taken: 0, out: 0 },
+                CardWork { sync: vec![list()?], check: vec![list()?], fetch: list()?, fetched: None, fetched_large_at: 0, taken: 0, out: 0 },
             ))
         }
     }
@@ -5776,10 +5849,47 @@ impl Host {
                 event,
                 sent: 0,
                 buffer: None,
+                buffer_large_at: 0,
                 suspects: torn::Suspects::default(),
                 had: crate::land::Had::default(),
             })
         }
+    }
+
+    /// A fetch buffer (buffer, mapping, bytes) for `needed` bytes: grown as
+    /// before (to a multiple of 16 MiB) when too small; with
+    /// [`idle_reclaim`], under memory pressure, a peak is let go once no fetch
+    /// needed that size for 2 s (only ever grown before: a spike kept its
+    /// buffer for the whole run). Called between finished fetches and merges,
+    /// never while the card or the CPU uses the mapping.
+    // From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
+    fn resize_fetch(&self, buffer: &mut Option<(ID3D12Resource, usize, u64)>, large_at: &mut u64, needed: u64) {
+        let now = now_ms();
+        let capacity = buffer.as_ref().map_or(0, |b| b.2);
+        let wanted = needed.next_multiple_of(16 << 20);
+        let grow = needed > capacity;
+        if wanted >= capacity {
+            *large_at = now;
+        }
+        let shrink = idle_reclaim()
+            && crate::residency::pressured()
+            && wanted < capacity
+            && now.saturating_sub(*large_at) >= 2_000;
+        if !grow && !shrink {
+            return;
+        }
+        if wanted == 0 {
+            *buffer = None;
+        } else if grow {
+            // The old one, too small, goes first: its memory may be what the
+            // new one needs (the last fetch on it was waited for).
+            *buffer = None;
+            *buffer = self.shared_buffer(wanted).map(|(b, data)| (b, data as usize, wanted));
+        } else if let Some((b, data)) = self.shared_buffer(wanted) {
+            // A refused smaller one leaves the old one, still usable.
+            *buffer = Some((b, data as usize, wanted));
+        }
+        *large_at = now;
     }
 
     /// [`relay`], on the thread that lands flights: for the plans of the
@@ -5899,6 +6009,12 @@ impl Host {
         // The sends these flights ran behind, all a fetch on the copy queue
         // is known to have run behind.
         let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
+        if let Some(f) = fetch.as_mut() {
+            // The preceding fetch and its merge finished on this same relay
+            // thread before this call; nothing refers to the old mapping now.
+            // From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
+            self.resize_fetch(&mut f.buffer, &mut f.buffer_large_at, total);
+        }
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
@@ -5912,10 +6028,6 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
-        }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
         };
@@ -6132,6 +6244,8 @@ impl Host {
                     // (Belobug e942896), not when the lists are recycled.
                     for detached in &mut flight.lists {
                         detached.release_tables();
+                        // From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
+                        detached.release_scratch();
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -6237,11 +6351,11 @@ impl Host {
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
         }
         let mut written = vec![0usize; plan.ranges.len()];
+        // Serialized by CARD_WORK and the submission lock; the previous copy
+        // and its merge were waited for before that call returned.
+        // From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
+        self.resize_fetch(&mut work.fetched, &mut work.fetched_large_at, total);
         if !pieces.is_empty() {
-            if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
-            }
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
@@ -6616,6 +6730,8 @@ impl Host {
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
+                            // From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
+                            detached.release_scratch();
                         }
                         landed.push((flight.lists, flight.order));
                     }
@@ -7788,6 +7904,27 @@ impl HostList {
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
 
+    /// Its submission has landed: the card read its scratch chunks for the
+    /// last time, so the next lists may take them now ([`spare_what_fits`])
+    /// rather than at its reset after the bury lag ([`bury_lag`]), or, with
+    /// [`lists_back_early`], after [`retire`]'s lag through
+    /// [`HostList::take_held`] (which then finds only what the spare pool did
+    /// not take: the chunks move, nothing is given twice). Only with shared
+    /// chunks ([`scratch_pool`]); `VICTORY_SCRATCH_AT_LANDING=0`: as before.
+    // From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
+    pub(crate) fn release_scratch(&self) {
+        if !scratch_pool() || !scratch_at_landing() {
+            return;
+        }
+        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if scratch.chunks.is_empty() {
+            return;
+        }
+        (scratch.current, scratch.used) = (0, 0);
+        let chunks = std::mem::take(&mut scratch.chunks);
+        scratch.chunks = spare_what_fits(chunks);
+    }
+
     /// Its prelude to [`PRELUDES`] (or gone, past [`PRELUDES_KEPT`]), with
     /// [`prelude_pool`]. Only after the list's last submission finished.
     pub(crate) fn give_prelude(&self) {
@@ -8275,7 +8412,8 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the card
             // holds of that one is done with before the first upload into this one.
-            if crate::pool::on() && *first_upload {
+            // From foxhound cdacce26b / ReVIctory da9a8083d: only one cut from a block.
+            if *first_upload && crate::pool::aliasable(&copy.texture) {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
