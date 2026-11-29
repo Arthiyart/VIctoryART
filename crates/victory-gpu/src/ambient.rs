@@ -1021,7 +1021,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
         return false;
     }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+    // The air's bound works with the constant too: the light around (the
+    // cells) is kept in both forms, and the points seen are gathered for it
+    // below (and it needs a frame's light kept). Without the bound the air
+    // held the sky's light indoors: orange clouds in the prison's cells and a
+    // brown veil in its halls. // From edsuuu/VIctory 557d2f038
+    if role == Role::Air && (air() == 0.0 || !KEPT.load(Ordering::Relaxed) || (constant > 0.0 && !GATHERED.load(Ordering::Relaxed))) {
         return false;
     }
     if role == Role::Miss {
@@ -1096,7 +1101,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 {
+                // (With the constant, only for the air's bound. // From
+                // edsuuu/VIctory 557d2f038)
+                if constant == 0.0 || air() > 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                     GATHERED.store(true, Ordering::Relaxed);
