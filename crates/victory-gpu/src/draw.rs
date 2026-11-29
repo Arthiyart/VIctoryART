@@ -3812,7 +3812,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, DEPTH, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3821,7 +3821,9 @@ impl State {
         }
         let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
         let at = match role {
-            Role::Resolve => LIGHT,
+            // (The checkerboard variants' light is at LIGHT_CB.) // From
+            // ReTerryDavis/ReVIctory b1d65e8bd
+            Role::Resolve { cb } => crate::ambient::light_at(cb),
             Role::Radiance => RADIANCE,
             Role::Air | Role::Miss => AIR,
         };
@@ -3833,8 +3835,9 @@ impl State {
         // of the image's size. The other roles had the written image's view
         // bound in its place, which is not one (the debug layer's message
         // 646). (Hand-ported from megafork commit c05b44b3, Jeremy Goldberg.)
+        let resolve = matches!(role, Role::Resolve { .. });
         let depth = match role {
-            Role::Resolve => {
+            Role::Resolve { .. } => {
                 // The depth plane, not the stencil's view the resolve has at
                 // DEPTH (VICTORY_AMBIENT_TRUE_DEPTH); found nowhere, the view
                 // at DEPTH as before. // From TaynanGT/Vice-Tay 292adb5,
@@ -3861,7 +3864,7 @@ impl State {
             Role::Radiance | Role::Air | Role::Miss => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
@@ -3870,7 +3873,7 @@ impl State {
         // The stencil plane, for the ambient key's words that look at what is
         // inside a room (`crate::ambient::key_needs_stencil`). // From
         // edsuuu/VIctory 783b2e11d
-        let stencil = if role == Role::Resolve && crate::ambient::key_needs_stencil() {
+        let stencil = if resolve && crate::ambient::key_needs_stencil() {
             let found = self.ambient_stencil(t);
             if found.is_none() {
                 once!(?role, "ambient key: no view of the stencil plane in the resolve; its words inside/room act on the whole screen or not at all");
