@@ -125,6 +125,10 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             // Comparison samplers' reduction (Vice-Tay 037c531).
             "VICTORY_CMP_REDUCTION",
+            // Inactive-lane EXEC rules of DPP and ds_swizzle, and the divergent
+            // pixel quad refusal (ScarlettPort ae74ee5f4).
+            "VICTORY_DPP_EXEC",
+            "VICTORY_QUAD_DIVERGENT_REFUSE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

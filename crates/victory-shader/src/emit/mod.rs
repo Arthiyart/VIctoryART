@@ -89,6 +89,8 @@ pub(crate) mod container_sig {
     pub(crate) use super::container::{SigElement, signature};
 }
 #[cfg(all(test, windows))]
+mod crosslane_tests;
+#[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
