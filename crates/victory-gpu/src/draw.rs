@@ -3793,6 +3793,12 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        // The water's tiled light, left out in frames without water
+        // (`VICTORY_WATER_LIGHT`). From edsuuu/VI-BR-PORT 8cb9a0d74.
+        if crate::pipeline::skips_water_light(self.pipeline as This) {
+            once!("the water's tiled light is left out in frames that draw no water (VICTORY_WATER_LIGHT=1 always runs it)");
+            return;
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5405,6 +5411,10 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            return false;
+        }
+        // From edsuuu/VI-BR-PORT 8cb9a0d74.
+        if crate::pipeline::skips_water_light(self.pipeline as This) {
             return false;
         }
         const DRAW: u32 = 0;
