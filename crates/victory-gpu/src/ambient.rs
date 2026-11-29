@@ -26,7 +26,35 @@
 //! `VICTORY_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
+//! - `estimate:<share>:<least>`: the same, never under the constant
+//!   `<least>`. (From edsuuu/VIctory a071066b1.)
 //! - `constant:<level>`: the constant, as beloooo's fork has it.
+//! - `constant:<level>:<share>`: the constant, or that share of the light
+//!   around (the slow mean of what is on screen) where that is more: by day
+//!   outdoors a constant fit for a night indoors leaves what the sun does
+//!   not reach black (the boat of the first open-world mission). (From
+//!   edsuuu/VIctory 031d6e7f2.)
+//!
+//! The estimate fails when the screen shows little of what lights the place:
+//! out of doors, looking down at the road, the screen is dark asphalt and the
+//! estimate falls to a fraction of the sky's light, which the title's probes
+//! hold whichever way the camera looks; bounding that by four times the
+//! estimate made car, road and trucks nearly black. `VICTORY_AMBIENT_TYPICAL`
+//! (on unless `0`; estimate mode only) lets the title's own light decide:
+//! each frame its resolve's output is tallied at the 160x90 points (four
+//! places each, not the sky, not the magenta leftover) and its median taken,
+//! its typical light (about 0 indoors, where it leaves black; the sky's light
+//! out of doors). Then what it left counts up to `most` times the estimate or
+//! its typical light, whichever is more; the estimate is raised by the share
+//! of it the typical light does not give (all of it indoors) and at pixels
+//! far below the typical light (blocks it left black); the air's bound and
+//! the reflections' are never below their multiple of it. Indoors (typical
+//! light 0) every pass gives what it gave before. (Hand-ported from
+//! ReTerryDavis/ReVIctory 8236863be, with de114c989's quantile,
+//! GPL-3.0-or-later.)
+//!
+//! `VICTORY_AMBIENT_KEY=<mean>:<most gain>` (unset: off) raises the stand-in
+//! in scenes darker than a key: see [`key`]. (From edsuuu/VIctory 7656395dd.)
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //!
@@ -132,17 +160,44 @@ pub(crate) const MISS_ALPHA: u32 = 1;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
     Off,
-    Estimate(f32),
-    Constant(f32),
+    /// The share of the estimate, and the least light it gives (0: none).
+    /// // From edsuuu/VIctory a071066b1
+    Estimate(f32, f32),
+    /// The level, and the share of the light around that takes its place
+    /// where that is more (0: none). // From edsuuu/VIctory 031d6e7f2
+    Constant(f32, f32),
 }
 
 fn parse(set: &str) -> Set {
     let set = set.trim();
     let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
-    match set.strip_prefix("constant:") {
-        Some(level) => number(level).map_or(Set::Off, Set::Constant),
-        None => number(set).map_or(Set::Off, Set::Estimate),
+    let pair = |rest: &str| {
+        let (a, b) = rest.split_once(':').unwrap_or((rest, ""));
+        (number(a), number(b).unwrap_or(0.0))
+    };
+    if let Some(rest) = set.strip_prefix("constant:") {
+        let (level, share) = pair(rest);
+        return level.map_or(Set::Off, |level| Set::Constant(level, share));
     }
+    // `estimate:<share>:<least>`: the estimate, never under the constant
+    // `<least>` (a room the estimate finds dark keeps the night constant).
+    // (From edsuuu/VIctory a071066b1.)
+    if let Some(rest) = set.strip_prefix("estimate:") {
+        let (level, least) = pair(rest);
+        return level.map_or(Set::Off, |level| Set::Estimate(level, least));
+    }
+    number(set).map_or(Set::Off, |level| Set::Estimate(level, 0.0))
+}
+
+/// `VICTORY_AMBIENT_CELLS=full`: the light around is averaged over every
+/// texel of each of the 64x36 cells of the kept radiance (10x10 at 640x360),
+/// not 5x5 of them: a fluorescent tube one or two texels thin is then counted
+/// in every frame, not only when a sample falls on it (which made the
+/// estimate flicker as the camera turned). Unset: 5x5, as before. (From
+/// edsuuu/VIctory a071066b1.)
+fn full_cells() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_CELLS").is_ok_and(|v| v.trim() == "full"))
 }
 
 fn set() -> Set {
@@ -348,6 +403,21 @@ const NEAR_AIR: u32 = 1;
 const LEFTOVER: u32 = 2;
 const SHEEN_LEFTOVER: u32 = 4;
 const DROP_VIOLET: u32 = 8;
+const FULL_CELLS: u32 = 16;
+/// The key's words (`key_bits`).
+const KEY_INSIDE: u32 = 32;
+const KEY_AIR: u32 = 64;
+const KEY_GEO: u32 = 128;
+const KEY_ROOM: u32 = 256;
+const TYPICAL: u32 = 512;
+
+/// `VICTORY_AMBIENT_TYPICAL` (on unless `0`): the title's own typical light
+/// (the median of what its diffuse resolve left) bounds and gates the
+/// estimate (module docs). Only in the estimate mode: the constant replaces
+/// the title's light outright. // From ReTerryDavis/ReVIctory 8236863be
+fn typical_on() -> bool {
+    crate::toggled!("VICTORY_AMBIENT_TYPICAL") && matches!(set(), Set::Estimate(..))
+}
 
 /// `VICTORY_AMBIENT_AIR_NEAR` (on unless `0`): near the camera the air is
 /// bound by the lesser of the room's mean light and the surface seen in that
@@ -387,7 +457,145 @@ fn flags() -> u32 {
     if crate::toggled!("VICTORY_AMBIENT_DROP_VIOLET") {
         flags |= DROP_VIOLET;
     }
+    if full_cells() {
+        flags |= FULL_CELLS;
+    }
+    if typical_on() {
+        flags |= TYPICAL;
+    }
     flags
+}
+
+/// `VICTORY_AMBIENT_KEY=<mean>:<most gain>`: the stand-in is raised by the
+/// ratio of `<mean>` to the slow mean of what visible surfaces send out,
+/// when that is lower, by at most `<most gain>` (default 8). Unset: no
+/// raising. What is raised: the constant of `constant:` (and its share of
+/// the light around), the least light of `estimate:<share>:<least>` (as
+/// upstream), and, in the plain estimate mode (`VICTORY_AMBIENT=<share>`,
+/// our launcher's), the estimate itself (an addition here: upstream raises
+/// nothing in that mode). The title's own leftover stays bounded by the
+/// estimate before the gain.
+///
+/// Why: the title's exposure in the prison's halls is pinned at its upper
+/// bound (EV -5.5, the same in the lit corridor, the cell and the common
+/// room: `PS_CalculateExposure`, its average luminance 41 in the corridor
+/// and 5.7 in the common room, edsuuu's capture prisao-d-alvos2), so a room
+/// that gets less light than the console's traced light would give it (the
+/// common room is lit there by its fluorescent tubes) stays that much darker
+/// on screen. The corridor, right with the constant 0.1, has a mean of about
+/// 0.19 in the kept radiance; the common room 0.075. The light itself raises
+/// the mean, so the gain settles below the ratio it starts at. (From
+/// edsuuu/VIctory 7656395dd.)
+fn key() -> [f32; 2] {
+    static SET: OnceLock<[f32; 2]> = OnceLock::new();
+    *SET.get_or_init(|| key_of(&std::env::var("VICTORY_AMBIENT_KEY").unwrap_or_default()))
+}
+
+/// [`key`] as `set` says it: the key and the most gain (no key: 0 and 1).
+fn key_of(set: &str) -> [f32; 2] {
+    let mut parts = set.split(':').take(2).map(|v| v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0));
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(key), most) => [key, most.unwrap_or(8.0)],
+        _ => [0.0, 1.0],
+    }
+}
+
+/// Words after the key's two numbers (`VICTORY_AMBIENT_KEY=0.2:8:inside:air`):
+/// `inside` raises only texels the stencil plane marks inside a room (bit 3;
+/// an exterior night, and what a window shows, keep their light); `air`
+/// keeps the bound on what the air scatters (`VICTORY_AMBIENT_AIR`) where it
+/// was without the key (the slow mean it follows includes the added light),
+/// so the fog of a hall does not rise with its walls (with the key at 0.2
+/// the common room read better but the fog still lay over it: edsuuu's run
+/// prisao-s-amb-t8). (From edsuuu/VIctory 783b2e11d; its depth part is
+/// `VICTORY_AMBIENT_TRUE_DEPTH` here.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+///
+/// `geo` divides the key by the slow log-average of the cells' luminance
+/// instead of their mean: a few bright windows and tubes pull the mean of a
+/// dark hall above a plain corridor's (edsuuu's run prisao-s-amb-t10: the
+/// corridor got a gain of 2.1-2.6, the dark common room almost none), as
+/// they would fool an exposure meter; the log-average's ratio between the
+/// two (0.099 against 0.016) is close to the title's own meter's. (From
+/// edsuuu/VIctory 0e4b8ee36.)
+///
+/// `room` (implies `inside`): the key is measured on the cells the stencil
+/// plane marks inside a room only, and the air's hold of `air` acts as much
+/// as the screen is inside (the slow share of such cells). A scene with
+/// nothing inside then gets nothing of the key: the opening's night street
+/// (edsuuu's run intro-s-cand: gain 8 measured on the street, the fog held
+/// to an eighth everywhere, the halo of its lamps gone) keeps its fog, while
+/// the prison's rooms (about 98% inside) are raised as before. Without a
+/// stencil plane found in the resolve, `room` gives no gain. (From
+/// edsuuu/VIctory 249c9b577; its `tint` word, 44a4582f8, is not ported.)
+struct KeyWords {
+    inside: bool,
+    air: bool,
+    geo: bool,
+    room: bool,
+}
+
+fn key_words(set: &str) -> KeyWords {
+    let words: Vec<&str> = set.split(':').skip(2).map(str::trim).collect();
+    let room = words.contains(&"room");
+    KeyWords {
+        inside: room || words.contains(&"inside"),
+        air: words.contains(&"air"),
+        geo: words.contains(&"geo"),
+        room,
+    }
+}
+
+/// What of a gain acts on what is not per texel (`room`): as much as the
+/// screen is inside. The passes' `gain_whole` does the same.
+fn whole_gain(gain: f32, share: f32) -> f32 {
+    1.0 + (gain - 1.0) * share.clamp(0.0, 1.0)
+}
+
+fn key_flags() -> KeyWords {
+    static SET: OnceLock<KeyWords> = OnceLock::new();
+    *SET.get_or_init(|| key_words(&std::env::var("VICTORY_AMBIENT_KEY").unwrap_or_default()))
+}
+
+/// The key's gain for a measured light: the ratio of the key to it, from 1
+/// up to `most` (no key: 1). The passes' `gain_of` does the same.
+fn key_gain(key: f32, most: f32, measured: f32) -> f32 {
+    if key <= 0.0 {
+        return 1.0;
+    }
+    (key / measured.max(1e-4)).clamp(1.0, most.max(1.0))
+}
+
+/// Whether the key's words look at what the stencil plane marks inside a
+/// room: `draw.rs` then finds the resolve's view of it.
+pub(crate) fn key_needs_stencil() -> bool {
+    key()[0] > 0.0 && key_flags().inside
+}
+
+/// The `flags` bits of the key's words, for a pass that has (`stencil`) the
+/// stencil plane or not: without it `inside` cannot be told and the whole
+/// screen is raised.
+fn key_bits(stencil: bool) -> u32 {
+    if key()[0] <= 0.0 {
+        return 0;
+    }
+    let words = key_flags();
+    let mut bits = 0;
+    if words.inside && stencil {
+        bits |= KEY_INSIDE;
+    }
+    if words.air {
+        bits |= KEY_AIR;
+    }
+    if words.geo {
+        bits |= KEY_GEO;
+    }
+    // (Read by every pass, the air's too, which has no stencil plane: it
+    // reads what the resolve measured.)
+    if words.room {
+        bits |= KEY_ROOM;
+    }
+    bits
 }
 
 /// Strength and radius of the creases' shade.
@@ -406,12 +614,27 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+// After the cells' places: the slow log-average of their luminance (x, and
+// its log in y). (VICTORY_AMBIENT_KEY's `geo`.)
+#define GEO (2 * CELLS + 1)
+// Then, of the cells inside a room (the stencil plane's bit 3 at their
+// centre; VICTORY_AMBIENT_KEY's `room`): the slow log-average of their
+// luminance (x, and its log in y), the slow share of the screen they are
+// (z); and their slow mean luminance (x of the next).
+#define INSIDE (2 * CELLS + 2)
+#define INSIDE_MEAN (2 * CELLS + 3)
 #define PX 160
 #define PY 90
+// Where in `stats` the title's own light is tallied, in how many octaves,
+// and where its median is (VICTORY_AMBIENT_TYPICAL; past the light probe's
+// sums, bytes 0 to 15).
+#define TALLY 64
+#define BINS 32
+#define TITLE_AT 192
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -419,13 +642,30 @@ cbuffer Set : register(b0) {
     float jump; float fresh; float dt;
     // Which of the switches read at run time are on (`flags()`).
     uint flags;
+    // `constant:<level>:<share>`: the share of the light around that takes
+    // the constant's place where it is more (0: none).
+    float around;
+    // `estimate:<share>:<least>`: the least light the estimate gives.
+    float least;
+    // VICTORY_AMBIENT_KEY: the key (0: none) and the most gain.
+    float key; float most_gain;
 };
 // `flags` bits.
 #define NEAR_AIR 1u
 #define LEFTOVER 2u
 #define SHEEN_LEFTOVER 4u
 #define DROP_VIOLET 8u
+#define FULL_CELLS 16u
+#define KEY_INSIDE 32u
+#define KEY_AIR 64u
+#define KEY_GEO 128u
+#define KEY_ROOM 256u
+#define TYPICAL 512u
 Texture2D<float> depth : register(t0);
+// The scene's stencil plane (the resolve's view of plane 1): bit 3 "inside
+// a room" in its second channel. Bound only with KEY_INSIDE (and the rooms'
+// measure, later).
+Texture2D<uint2> stencil : register(t1);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are.
 RWStructuredBuffer<float4> cells : register(u1);
@@ -435,6 +675,76 @@ RWStructuredBuffer<float4> points : register(u2);
 // what the title's resolve left, what was found and what was written.
 RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+float3 unpack(uint v) {
+    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+}
+
+// Magenta (green far below red and blue) is what the probes' memory held,
+// not light.
+bool garbage(float3 c) {
+    return c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02;
+}
+
+// (VICTORY_AMBIENT_TYPICAL) The title's own light, as its last diffuse
+// resolve left it: the median on the surfaces seen (0 indoors, where it
+// leaves black; out of doors the sky's light, whichever way the camera
+// looks). 0 with the switch off. (From ReTerryDavis/ReVIctory 8236863be.)
+float title_light() {
+    if ((flags & TYPICAL) == 0) return 0.0;
+    float t = asfloat(stats.Load(TITLE_AT));
+    return t > 0.0 && t < 65504.0 ? t : 0.0;
+}
+
+// The octave of a brightness among BINS (0: black, below 2^-16).
+uint octave(float l) {
+    return l < exp2(-16.0) ? 0 : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
+}
+
+// How much the stand-in is raised so that a scene whose surfaces send out
+// less than `key` on the mean (the slow mean of the kept radiance) gets
+// closer to it: the ratio, from 1 up to `most_gain` (no key: 1).
+// (VICTORY_AMBIENT_KEY; from edsuuu/VIctory 7656395dd.)
+float gain_of(float measured) {
+    return clamp(key / max(measured, 1e-4), 1.0, max(most_gain, 1.0));
+}
+float gain_to_key(float4 mean_now) {
+    if (key <= 0.0 || mean_now.a <= 0.0) return 1.0;
+    // (`room`: measured on the cells inside a room only; none yet: no gain.
+    // From edsuuu/VIctory 249c9b577.)
+    if ((flags & KEY_ROOM) != 0) {
+        float4 in_room = cells[INSIDE];
+        if (in_room.a <= 0.0) return 1.0;
+        return gain_of((flags & KEY_GEO) != 0 ? in_room.x : cells[INSIDE_MEAN].x);
+    }
+    // (`geo`: the log-average instead of the mean. From edsuuu/VIctory
+    // 0e4b8ee36.)
+    float measured = dot(mean_now.rgb, LUMA);
+    if ((flags & KEY_GEO) != 0) {
+        float4 geo = cells[GEO];
+        if (geo.a <= 0.0) return 1.0;
+        measured = geo.x;
+    }
+    return gain_of(measured);
+}
+// The gain for what is not per texel (the air's hold): with `room`, as much
+// of it as the screen is inside (none on a night street).
+float gain_whole(float4 mean_now) {
+    float g = gain_to_key(mean_now);
+    if ((flags & KEY_ROOM) != 0) {
+        float4 in_room = cells[INSIDE];
+        g = lerp(1.0, g, in_room.a > 0.0 ? saturate(in_room.z) : 0.0);
+    }
+    return g;
+}
+// The same at a texel of the screen: with KEY_INSIDE, 1 where the stencil
+// plane does not mark the texel inside a room (an exterior night keeps its
+// light; what a window shows of the outside too). (From edsuuu/VIctory
+// 783b2e11d.)
+float gain_at(float4 mean_now, int2 p) {
+    if ((flags & KEY_INSIDE) != 0 && (stencil.Load(int3(p, 0)).y & 8u) == 0u) return 1.0;
+    return gain_to_key(mean_now);
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -452,20 +762,30 @@ void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
-    for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
-        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
+    // 5x5 samples of the cell, or (VICTORY_AMBIENT_CELLS=full) every texel
+    // of it. (From edsuuu/VIctory a071066b1.)
+    uint2 n = (flags & FULL_CELLS) != 0 ? max(uint2(w / CX, h / CY), uint2(1, 1)) : uint2(5, 5);
+    for (uint y = 0; y < n.y; y++) for (uint x = 0; x < n.x; x++) {
+        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / float2(n)) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    cells[at.y * CX + at.x] = float4(sum / float(n.x * n.y), 1.0);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
+    // One read of each cell for the mean and the log-average of the
+    // luminance (edsuuu/VIctory 0e4b8ee36, 91bc9b2f5).
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    float logs = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float3 c = cells[i].rgb;
+        sum += c;
+        logs += log(dot(c, LUMA) + 1e-3);
+    }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     // (`jump` > 0: a change of more than that factor either way is
@@ -476,6 +796,14 @@ void mean() {
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+    // The log-average (geometric mean) of the cells' luminance: it follows
+    // the bulk of the picture, not a few windows and tubes (as the title's
+    // own meter, a histogram, does), followed slowly in the log (at once
+    // where the mean jumped).
+    float4 geo_was = cells[GEO];
+    float geo_now = logs / CELLS;
+    float geo_log = geo_was.a > 0.0 ? lerp(geo_was.y, geo_now, jumped ? 1.0 : follow) : geo_now;
+    cells[GEO] = float4(max(exp(geo_log) - 1e-3, 0.0), geo_log, 0.0, 1.0);
 }
 #endif
 
@@ -486,6 +814,91 @@ void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+}
+// (VICTORY_AMBIENT_KEY's `room`) The cells inside a room, by the stencil
+// plane at their centre: their slow log-average and mean luminance, and the
+// slow share of the screen they are. With none inside the measures keep
+// what they were (the next room starts from them) and the share goes to 0.
+// (From edsuuu/VIctory 249c9b577.)
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void inside_share() {
+    float n = 0, logs = 0, sum = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        int2 p = int2((float2(i % CX, i / CX) + 0.5) * float2(width, height) / float2(CX, CY));
+        if ((stencil.Load(int3(p, 0)).y & 8u) == 0u) continue;
+        float l = dot(cells[i].rgb, LUMA);
+        n += 1;
+        logs += log(l + 1e-3);
+        sum += l;
+    }
+    float4 was = cells[INSIDE];
+    float4 mean_was = cells[INSIDE_MEAN];
+    float share_now = n / float(CELLS);
+    float share = was.a > 0.0 ? lerp(was.z, share_now, follow) : share_now;
+    float geo_log = was.y;
+    float mean_luma = mean_was.x;
+    if (n > 0) {
+        geo_log = was.a > 0.0 ? lerp(was.y, logs / n, follow) : logs / n;
+        mean_luma = was.a > 0.0 ? lerp(mean_was.x, sum / n, follow) : sum / n;
+    }
+    // (Valid once a room has been seen: before that the key gives nothing.)
+    float seen_one = was.a > 0.0 || n > 0 ? 1.0 : 0.0;
+    cells[INSIDE] = float4(max(exp(geo_log) - 1e-3, 0.0), geo_log, share, seen_one);
+    cells[INSIDE_MEAN] = float4(mean_luma, 0.0, 0.0, seen_one);
+}
+#endif
+
+#ifdef TITLE
+// (VICTORY_AMBIENT_TYPICAL) The title's own light: what its resolve left,
+// tallied by octaves of brightness at four places around each of the 160x90
+// points (not the sky, not the leftover magenta), in `stats` from TALLY;
+// then its median at TITLE_AT, with how many places were tallied, and the
+// tally cleared for the next frame. (From ReTerryDavis/ReVIctory 8236863be,
+// the quantile as de114c989 has it.)
+RWTexture2D<uint> light : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 2, 1)]
+void tally(uint3 at : SV_DispatchThreadID) {
+    float2 size = float2(width, height);
+    float2 cell = size / float2(PX, PY);
+    for (uint k = 0; k < 4; k++) {
+        int2 p = int2((float2(at.xy) + float2(k & 1, k >> 1) * 0.5 + 0.25) * cell);
+        if (seen(p, size).z > 900.0) continue;
+        float3 c = unpack(light[p]);
+        if (garbage(c)) continue;
+        uint ignored;
+        stats.InterlockedAdd(TALLY + 4 * octave(dot(c, LUMA)), 1, ignored);
+    }
+}
+// The brightness below which that share of what was tallied by octaves
+// is, within the octave by the share below it (the lowest is black).
+float quantile(uint bins[BINS], float share) {
+    uint all = 0;
+    for (uint i = 0; i < BINS; i++) all += bins[i];
+    float middle = float(all) * share, before = 0.0;
+    for (uint j = 0; j < BINS; j++) {
+        float n = float(bins[j]);
+        if (n > 0.0 && before + n >= middle) {
+            return j == 0 ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / n));
+        }
+        before += n;
+    }
+    return 0.0;
+}
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void typical() {
+    uint bins[BINS];
+    uint all = 0;
+    for (uint i = 0; i < BINS; i++) {
+        bins[i] = stats.Load(TALLY + 4 * i);
+        all += bins[i];
+    }
+    // (Fewer than 64 places: the view is sky, or nothing is known.)
+    float t = all >= 64 ? quantile(bins, 0.5) : 0.0;
+    stats.Store2(TITLE_AT, uint2(asuint(t), all));
+    for (uint k = 0; k < BINS; k++) stats.Store(TALLY + 4 * k, 0);
 }
 #endif
 
@@ -551,6 +964,16 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float near_luma = (flags & NEAR_AIR) != 0 ? min(max(mean_luma, 0.0), seen_luma) : mean_luma;
     float far = float(at.z) / float(d);
     float cap = air * lerp(near_luma, (flags & NEAR_AIR) != 0 ? seen_luma : dot(seen_there, LUMA), far);
+    // (VICTORY_AMBIENT_KEY's word `air`) The light the key adds to surfaces
+    // does not raise what the air may scatter: the slow mean includes the
+    // added light, so it is taken back out by the gain. (From edsuuu/VIctory
+    // 783b2e11d.)
+    // (`room`: as much as the screen is inside.)
+    if ((flags & KEY_AIR) != 0) cap /= gain_whole(cells[CELLS]);
+    // (VICTORY_AMBIENT_TYPICAL) Nor less than a multiple of the title's own
+    // light: out of doors the sky's, which the screen may not show (0
+    // indoors). (From ReTerryDavis/ReVIctory 8236863be.)
+    cap = max(cap, air * title_light());
     float4 c = scattered[at];
     // A NaN or infinity in the air is summed along every view ray through
     // it: black or white patches, a black sun (no comparison with a NaN
@@ -627,7 +1050,9 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    // (VICTORY_AMBIENT_TYPICAL: the sky kept up to the title's own typical
+    // light too, if more. From ReTerryDavis/ReVIctory 8236863be.)
+    was *= min(1.0, max(dot(found, LUMA), title_light()) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
 // The same where the miss program is given no depth (its place holds a
@@ -666,20 +1091,17 @@ void reflect_flat(uint3 at : SV_DispatchThreadID) {
         // is while no more than `most` times the light around, as outdoors;
         // the further above, the less of it and the more of the estimate (a
         // room's glass: all estimate).
-        float k = min(1.0, most * dot(found, LUMA) / max(has, 1e-6));
+        float k = min(1.0, most * max(dot(found, LUMA), title_light()) / max(has, 1e-6));
         reflected[at.xy] = lerp(found, was * k, k);
         return;
     }
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    was *= min(1.0, max(dot(found, LUMA), title_light()) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
 #endif
 
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
-float3 unpack(uint v) {
-    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
-}
 uint pack(float3 c) {
     c = clamp(c, 0.0, 65408.0);
     float top = max(c.r, max(c.g, c.b));
@@ -721,7 +1143,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float3 found;
     if (constant > 0.0) {
-        found = float3(1.0, 0.98, 0.94) * constant * open;
+        found = float3(1.0, 0.98, 0.94) * constant;
+        // A share of the light around, where that is more than the constant.
+        // (From edsuuu/VIctory 031d6e7f2.)
+        float4 mean_now = cells[CELLS];
+        float3 part = around * mean_now.rgb;
+        if (around > 0.0 && mean_now.a > 0.0 && dot(part, LUMA) > dot(found, LUMA)) found = part;
+        found *= open * gain_at(mean_now, p);
         light[p] = pack(found);
         return;
     }
@@ -747,11 +1175,17 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // Never under the least light asked for (estimate:<share>:<least>).
+    // (From edsuuu/VIctory a071066b1.)
+    // (VICTORY_AMBIENT_KEY: the floor raised in darker scenes; without a
+    // floor, the estimate itself, below.)
+    float gain = gain_at(cells[CELLS], p);
+    float3 floor_light = float3(1.0, 0.98, 0.94) * least * open * gain;
+    if (dot(found, LUMA) < dot(floor_light, LUMA)) found = floor_light;
     // (VICTORY_AMBIENT_LEFTOVER=0) What the resolve left is not read: the
     // estimate alone. (From edsuuu/VIctory 48177f6a0.)
     float3 was = (flags & LEFTOVER) != 0 ? unpack(light[p]) : float3(0.0, 0.0, 0.0);
-    // Magenta (green far below red and blue) is what the probes' memory held, not light.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (garbage(was)) was = 0.0;
     // (VICTORY_AMBIENT_DROP_VIOLET) And the bluer kind the line above leaves
     // as a faint violet. (From nvidiart 4abf99d17, edsuuu 86e24c640.)
     if ((flags & DROP_VIOLET) != 0 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
@@ -761,11 +1195,30 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // For `fresh` seconds after the light around jumped (a new room) the
     // title's leftover counts for no more than the estimate, then up to
     // `most` times it again: its history holds the place before.
-    float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
-    float top = max(dot(found, LUMA) * bound, 1e-6);
+    float ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
+    float bound = fresh > 0.0 ? lerp(1.0, most, ramp) : most;
+    float estimate = max(dot(found, LUMA), 1e-6);
+    // (VICTORY_AMBIENT_TYPICAL) The title's own typical light, counted for
+    // as much as it can be true (not at first after a jump: its history
+    // holds the place before). What it left counts up to `most` times the
+    // estimate or that light, whichever is more: out of doors its light is
+    // the sky's whichever way the camera looks, while the estimate is only
+    // what the screen shows (dark asphalt when looking down). 0 indoors or
+    // with the switch off: as before. (From ReTerryDavis/ReVIctory
+    // 8236863be.)
+    float typical = title_light() * ramp;
+    float top = max(estimate * bound, typical * most);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    float3 written = max(was, found);
+    // Raised only where the title's light is missing: by the share of the
+    // estimate its typical light does not give (all of it indoors), and at
+    // pixels far below its typical light (blocks it left black).
+    float lack = saturate(1.0 - typical / estimate);
+    float hole = typical > 0.0 ? 1.0 - smoothstep(0.05, 0.25, has / typical) : 1.0;
+    // (VICTORY_AMBIENT_KEY in the plain estimate mode: the estimate raised by
+    // the key's gain; what the title left stays bounded by the estimate
+    // before it.)
+    float3 written = max(was, (least > 0.0 ? found : found * gain) * max(lack, hole));
     light[p] = pack(written);
     if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
@@ -780,8 +1233,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 4) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
+/// The passes' root constants, in words (the `Set` buffer).
+const WORDS: usize = 20;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
@@ -791,13 +1246,19 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    tally: ID3D12PipelineState,
+    typical: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     reflect_flat: ID3D12PipelineState,
+    inside: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
+    /// Where the slow mean is copied for the key's log line
+    /// ([`report_mean`]).
+    readback: ID3D12Resource,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -825,21 +1286,54 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    let tally = pipeline("TITLE", s!("tally"))?;
+    let typical = pipeline("TITLE", s!("typical"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let reflect_flat = pipeline("REFLECT", s!("reflect_flat"))?;
+    let inside = pipeline("PLACE", s!("inside_share"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
+    let readback = {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a small read-back buffer.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut readback,
+            )?;
+        }
+        readback.ok_or_else(windows::core::Error::empty)?
+    };
     Ok(Pass {
+        readback,
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
         mean,
         place,
         gather,
+        tally,
+        typical,
         raise,
         air,
         reflect,
         reflect_flat,
+        inside,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         stats: made(256)?,
@@ -891,6 +1385,9 @@ pub(crate) struct Views {
     /// (the debug layer's message 646). (Hand-ported from megafork commit
     /// c05b44b3, Jeremy Goldberg.)
     pub(crate) depth: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// The scene's stencil plane, for [`Role::Resolve`] when the key's
+    /// words need it and the program has one (`draw.rs` `ambient_stencil`).
+    pub(crate) stencil: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -1005,12 +1502,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept).
-    let (level, constant) = match (role, set(), specular()) {
-        (Role::Miss, _, Some(s)) => (s.share, s.sky),
+    // (`around`: the constant's share of the light around; `least`: the
+    // estimate's least light.)
+    let (level, constant, around, least) = match (role, set(), specular()) {
+        (Role::Miss, _, Some(s)) => (s.share, s.sky, 0.0f32, 0.0f32),
         (Role::Miss, _, None) => return false,
         (_, Set::Off, _) => return false,
-        (_, Set::Estimate(level), _) => (level, 0.0f32),
-        (_, Set::Constant(level), _) => (0.0, level),
+        (_, Set::Estimate(level, least), _) => (level, 0.0f32, 0.0, least),
+        (_, Set::Constant(level, around), _) => (0.0, level, around, 0.0),
     };
     // (Reflections take the estimate with the constant set too: the light
     // is kept for either.)
@@ -1021,7 +1520,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
         return false;
     }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+    // The air's bound works with the constant too: the light around (the
+    // cells) is kept in both forms, and the points seen are gathered for it
+    // below (and it needs a frame's light kept). Without the bound the air
+    // held the sky's light indoors: orange clouds in the prison's cells and a
+    // brown veil in its halls. // From edsuuu/VIctory 557d2f038
+    if role == Role::Air && (air() == 0.0 || !KEPT.load(Ordering::Relaxed) || (constant > 0.0 && !GATHERED.load(Ordering::Relaxed))) {
         return false;
     }
     if role == Role::Miss {
@@ -1054,7 +1558,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 16];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -1067,7 +1571,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
-    words[15] = flags();
+    words[15] = flags() | key_bits(views.stencil.is_some());
+    words[16] = around.to_bits();
+    words[17] = least.to_bits();
+    let [key, most_gain] = key();
+    words[18] = key.to_bits();
+    words[19] = most_gain.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1078,6 +1587,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
+        }
+        if let Some(stencil) = views.stencil {
+            l.SetComputeRootDescriptorTable(6, stencil);
         }
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1093,13 +1605,28 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
+                if key > 0.0 {
+                    report_mean(list, pass);
+                }
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 {
+                // (With the constant, only for the air's bound. // From
+                // edsuuu/VIctory 557d2f038)
+                if constant == 0.0 || air() > 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                     GATHERED.store(true, Ordering::Relaxed);
+                }
+                // (VICTORY_AMBIENT_TYPICAL: the title's own light, before the
+                // raise writes over it.)
+                if constant == 0.0 && typical_on() {
+                    run(&pass.tally, 20, 45, 1);
+                    run(&pass.typical, 1, 1, 1);
+                }
+                // (VICTORY_AMBIENT_KEY's `room`: the rooms on screen measured.)
+                if key > 0.0 && key_flags().room && views.stencil.is_some() {
+                    run(&pass.inside, 1, 1, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -1115,6 +1642,86 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     }
     true
+}
+
+/// Every 5 s with the key set: a log line with the slow mean of the light
+/// around (as the last copy left it, 5 s old) and the gain the key gives for
+/// it, then a new copy of the mean (recorded in `list`, after the pass that
+/// made it). (From edsuuu/VIctory 783b2e11d.)
+fn report_mean(list: &HostList, pass: &Pass) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static COPIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed().as_secs_f32() < 5.0) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    if COPIED.load(Relaxed) {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy was recorded 5 s ago and has run; the 256 bytes
+        // of the buffer mapped, 16 read.
+        unsafe {
+            if pass.readback.Map(0, None, Some(&mut data)).is_ok() {
+                let m = std::slice::from_raw_parts(data.cast::<f32>(), 16).to_vec();
+                pass.readback.Unmap(0, None);
+                let luma = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
+                let [key, most] = key();
+                let words = key_flags();
+                let geo = m[4];
+                // (`room`: the cells inside a room, and their share.)
+                let (room_geo, room_share, room_mean, room_seen) = (m[8], m[10], m[12], m[11] > 0.0);
+                let (measured, valid) = match (words.room, words.geo) {
+                    (true, true) => (room_geo, room_seen),
+                    (true, false) => (room_mean, room_seen),
+                    (false, true) => (geo, m[7] > 0.0),
+                    (false, false) => (luma, m[3] > 0.0),
+                };
+                let gain = if valid { key_gain(key, most, measured) } else { 1.0 };
+                let air_gain = if words.room { whole_gain(gain, if room_seen { room_share } else { 0.0 }) } else { gain };
+                tracing::info!(
+                    mean = ?[m[0], m[1], m[2]],
+                    luma,
+                    geo,
+                    key,
+                    gain,
+                    air_gain,
+                    room_share,
+                    room_geo,
+                    room_mean,
+                    inside_only = words.inside,
+                    air_hold = words.air,
+                    by_geo = words.geo,
+                    by_room = words.room,
+                    "the indirect light's stand-in: slow mean of the light around and the key's gain (VICTORY_AMBIENT_KEY)"
+                );
+            }
+        }
+    }
+    list.keep(&pass.readback);
+    let l = &list.list;
+    // SAFETY: an open list; the mean pass just wrote the cells (promoted to
+    // unordered access in this list), the read-back buffer stays a copy
+    // destination.
+    unsafe {
+        l.ResourceBarrier(&[crate::host::transition(
+            &pass.cells,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        l.CopyBufferRegion(&pass.readback, 0, &pass.cells, CELLS * 16, 16);
+        l.CopyBufferRegion(&pass.readback, 16, &pass.cells, (2 * CELLS + 1) * 16, 16);
+        // (The rooms' measures and share, and their mean.)
+        l.CopyBufferRegion(&pass.readback, 32, &pass.cells, (2 * CELLS + 2) * 16, 32);
+        l.ResourceBarrier(&[crate::host::transition(
+            &pass.cells,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+    }
+    COPIED.store(true, Relaxed);
 }
 
 #[cfg(test)]
@@ -1149,10 +1756,10 @@ mod tests {
     /// without it.
     #[test]
     fn reflections_stand_in_is_on_with_the_ambient_one() {
-        let on = Set::Estimate(0.8);
+        let on = Set::Estimate(0.8, 0.0);
         assert_eq!(specular_of(None, on), Some(Specular { share: 1.0, sky: 0.0 }));
         assert_eq!(specular_of(Some(" "), on), Some(Specular { share: 1.0, sky: 0.0 }));
-        assert_eq!(specular_of(None, Set::Constant(0.3)), Some(Specular { share: 1.0, sky: 0.0 }));
+        assert_eq!(specular_of(None, Set::Constant(0.3, 0.0)), Some(Specular { share: 1.0, sky: 0.0 }));
         assert_eq!(specular_of(Some("0"), on), None);
         assert_eq!(specular_of(Some(" off "), on), None);
         assert_eq!(specular_of(Some("0.5,0.2"), on), Some(Specular { share: 0.5, sky: 0.2 }));
@@ -1175,8 +1782,13 @@ mod tests {
         assert_eq!(parse(""), Set::Off);
         assert_eq!(parse("off"), Set::Off);
         assert_eq!(parse("0"), Set::Off);
-        assert_eq!(parse("0.8"), Set::Estimate(0.8));
-        assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
+        assert_eq!(parse("0.8"), Set::Estimate(0.8, 0.0));
+        assert_eq!(parse("estimate:0.8:0.1"), Set::Estimate(0.8, 0.1));
+        assert_eq!(parse("estimate:0.8"), Set::Estimate(0.8, 0.0));
+        assert_eq!(parse("estimate:x:0.1"), Set::Off);
+        assert_eq!(parse("constant:0.3"), Set::Constant(0.3, 0.0));
+        assert_eq!(parse("constant:0.1:0.5"), Set::Constant(0.1, 0.5));
+        assert_eq!(parse("constant:0.1:x"), Set::Constant(0.1, 0.0));
         assert_eq!(parse("constant:nan"), Set::Off);
     }
 
@@ -1203,6 +1815,38 @@ mod tests {
         assert!((air_cap(1.5, 0.03, 2.0, 0.0) - 0.045).abs() < 1e-6);
         assert!((air_cap(1.5, 0.03, 2.0, 1.0) - 3.0).abs() < 1e-6);
         assert!(air_cap(1.5, 0.03, 2.0, 0.5) < air_cap(1.5, 0.03, 2.0, 1.0));
+    }
+
+    /// `VICTORY_AMBIENT_KEY=<mean>[:<most gain>][:words]`. (After edsuuu/
+    /// VIctory 7656395dd.)
+    #[test]
+    fn key_settings() {
+        assert_eq!(key_of(""), [0.0, 1.0]);
+        assert_eq!(key_of("0"), [0.0, 1.0]);
+        assert_eq!(key_of("x:4"), [0.0, 1.0]);
+        assert_eq!(key_of("0.2"), [0.2, 8.0]);
+        assert_eq!(key_of("0.2:4"), [0.2, 4.0]);
+        assert_eq!(key_of(" 0.2 : 8 :room:air:geo"), [0.2, 8.0]);
+    }
+
+    /// The key's words and gain. (After edsuuu/VIctory 249c9b577's test.)
+    #[test]
+    fn key_words_and_gains() {
+        assert_eq!(key_words("0.2:8"), KeyWords::default());
+        let prison = key_words("0.2:8:inside:air:geo");
+        assert!(prison.inside && prison.air && prison.geo && !prison.room);
+        // `room` implies `inside`.
+        let room = key_words("0.2:8:room:air:geo");
+        assert!(room.room && room.inside && room.air && room.geo);
+        assert_eq!(key_gain(0.0, 8.0, 0.01), 1.0);
+        assert_eq!(key_gain(0.2, 8.0, 0.4), 1.0);
+        assert_eq!(key_gain(0.2, 8.0, 0.1), 2.0);
+        assert_eq!(key_gain(0.2, 8.0, 0.0002), 8.0);
+        // Nothing inside (the opening's street): none of the key on the air.
+        assert_eq!(whole_gain(8.0, 0.0), 1.0);
+        // A room filling the screen: all of it, as without `room`.
+        assert_eq!(whole_gain(8.0, 1.0), 8.0);
+        assert_eq!(whole_gain(3.0, 0.5), 2.0);
     }
 
     #[test]
@@ -1246,7 +1890,10 @@ mod tests {
             ("KEEP", s!("keep")),
             ("KEEP", s!("mean")),
             ("PLACE", s!("place")),
+            ("PLACE", s!("inside_share")),
             ("GATHER", s!("gather")),
+            ("TITLE", s!("tally")),
+            ("TITLE", s!("typical")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
@@ -1255,6 +1902,44 @@ mod tests {
             crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("{part}: {e}"));
         }
+        // The title's own light is tallied and kept past the light probe's
+        // sums (bytes 0 to 15), within the 256 bytes of `stats`.
+        assert!(SOURCE.contains("#define TALLY 64\n#define BINS 32\n#define TITLE_AT 192\n"));
+        const { assert!(64 >= 16 && 64 + 4 * 32 <= 192 && 192 + 8 <= 256) };
+    }
+
+    /// `raise`'s rule with the title's typical light (VICTORY_AMBIENT_TYPICAL):
+    /// the luminance written for the title's leftover `has`, the estimate and
+    /// the typical light, `most` 4, no `fresh`.
+    fn raised(has: f32, estimate: f32, typical: f32) -> f32 {
+        let top = (estimate * 4.0).max(typical * 4.0);
+        let was = has.min(top);
+        let lack = (1.0 - typical / estimate).clamp(0.0, 1.0);
+        let hole = if typical > 0.0 {
+            let t = ((has / typical - 0.05) / 0.2).clamp(0.0, 1.0);
+            1.0 - t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
+        was.max(estimate * lack.max(hole))
+    }
+
+    /// Indoors (typical light 0) as before; out of doors looking down at the
+    /// road (estimate a tenth of the sky's light the title holds) the title's
+    /// light is kept, not cut to four times the estimate; blocks it left
+    /// black are still raised. (After ReTerryDavis/ReVIctory 8236863be.)
+    #[test]
+    fn the_title_s_typical_light_decides_out_of_doors() {
+        // Indoors: max(min(has, 4 e), e).
+        assert_eq!(raised(0.0, 0.05, 0.0), 0.05);
+        assert_eq!(raised(1.0, 0.05, 0.0), 0.2);
+        // Looking down at the road: the sky's light 1.4, the estimate 0.14.
+        assert_eq!(raised(1.4, 0.14, 1.4), 1.4);
+        assert!(raised(1.4, 0.14, 0.0) < 0.6);
+        // A block left black there: the estimate.
+        assert!((raised(0.0, 0.14, 1.4) - 0.14).abs() < 1e-6);
+        // Garbage far above both: still bounded.
+        assert_eq!(raised(100.0, 0.14, 1.4), 5.6);
     }
 
     /// The passes compile with the system's compiler and the host takes them.
