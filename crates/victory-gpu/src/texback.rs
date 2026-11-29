@@ -25,6 +25,15 @@
 //! fxceless's fork, commit b3694a2 ("texback: keep read-back buffers and use
 //! them again", issue #1340); `VICTORY_READBACK_POOL=0` restores making one
 //! per copy, `VICTORY_READBACK_POOL_MB` caps the bytes kept spare (256).
+//!
+//! Copies and resolves into textures the title fills go back the same way
+//! (`VICTORY_COPY_BACK`, on unless `0`: they stay on the host, as before).
+//! The title streams the small levels of people's textures into memory by a
+//! copy on the card, then samples them through a view it places over that
+//! memory, which is filled from title memory: clothes showed whatever lay
+//! there before (shorts, a jumpsuit, a striped shirt). Only the subresources
+//! a copy wrote go back, and only the 4 KiB pages of them that changed.
+//! From voidopcode/vilocity ee93826c8 (issue 13).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -65,6 +74,13 @@ pub(crate) fn wanted(resource: This) -> bool {
         && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
 }
 
+/// Whether copies and resolves into textures the title fills go back into
+/// title memory (`VICTORY_COPY_BACK=0`: not, as before).
+// From voidopcode/vilocity ee93826c8
+pub(crate) fn copies_back() -> bool {
+    crate::toggled!("VICTORY_COPY_BACK")
+}
+
 /// An outstanding write to a specific allocation. Mapping and resource
 /// changes invalidate only the writes that could touch the replaced memory.
 struct Ticket {
@@ -72,13 +88,20 @@ struct Ticket {
     at: usize,
     end: usize,
     valid: AtomicBool,
+    /// The write of a copy or resolve: the console's copy writes the memory
+    /// whatever resource or view the title makes there or lets go after it,
+    /// so only a change of mapping stops it; and only its changed pages are
+    /// written (vilocity ee93826c8).
+    copy: bool,
+    /// The subresources that go back, a bit each (all: every bit).
+    subs: AtomicU64,
 }
 
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
-fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+fn track(owner: usize, at: usize, end: usize, copy: bool, subs: u64) -> Arc<Ticket> {
+    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true), copy, subs: AtomicU64::new(subs) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
@@ -100,11 +123,11 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
 }
 
 pub(crate) fn released(owner: usize) {
-    invalidate(|ticket| ticket.owner == owner);
+    invalidate(|ticket| !ticket.copy && ticket.owner == owner);
 }
 
 pub(crate) fn replaced(at: usize) {
-    invalidate(|ticket| ticket.at == at);
+    invalidate(|ticket| !ticket.copy && ticket.at == at);
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
@@ -118,15 +141,54 @@ pub(crate) struct Target {
     ticket: Arc<Ticket>,
 }
 
+/// The bit of subresource `sub` (all: `None`, or one past the 64th).
+fn sub_bits(sub: Option<u32>) -> u64 {
+    sub.and_then(|s| 1u64.checked_shl(s)).unwrap_or(u64::MAX)
+}
+
+/// Whether subresource `i` is one of `subs` ([`Ticket::subs`]).
+fn has(subs: u64, i: usize) -> bool {
+    u32::try_from(i).ok().and_then(|i| 1u64.checked_shl(i)).is_none_or(|bit| subs & bit != 0)
+}
+
 impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
+        Self::make(resource, false, u64::MAX)
+    }
+
+    /// For a copy or resolve into `resource` that wrote subresource `sub`
+    /// (all of them: `None`). From voidopcode/vilocity ee93826c8.
+    pub(crate) fn copied(resource: This, sub: Option<u32>) -> Option<Self> {
+        if !copies_back() {
+            return None;
+        }
+        Self::make(resource, true, sub_bits(sub))
+    }
+
+    /// The list also wrote subresource `sub` of it (all: `None`).
+    pub(crate) fn also(&self, sub: Option<u32>) {
+        self.ticket.subs.fetch_or(sub_bits(sub), Ordering::Relaxed);
+    }
+
+    fn make(resource: This, copy: bool, subs: u64) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
-        let copy = crate::resource::host_copy(resource)?;
+        let host = crate::resource::host_copy(resource)?;
+        // A host copy from a later level than the title's has subresources
+        // that are not the title's (vilocity ee93826c8).
+        if copy && host.base != 0 {
+            return None;
+        }
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
-        let ticket = track(resource as usize, at, end);
-        Some(Self { copy, layout, ticket })
+        let ticket = track(resource as usize, at, end, copy, subs);
+        Some(Self { copy: host, layout, ticket })
+    }
+
+    /// What `other` (stale, of the same texture) was to send back goes back
+    /// with this one too (a shader-write target: every subresource).
+    pub(crate) fn merge(&self, other: &Target) {
+        self.ticket.subs.fetch_or(other.ticket.subs.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
@@ -276,7 +338,15 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
     let (buffer, pooled) = read_back_buffer(host, total)?;
+    // Only the subresources written (vilocity ee93826c8).
+    let subs = target.ticket.subs.load(Ordering::Relaxed);
+    let mut read = 0u64;
     for (i, footprint) in footprints.iter().enumerate() {
+        if !has(subs, i) {
+            continue;
+        }
+        let f = footprint.Footprint;
+        read += u64::from(f.RowPitch) * u64::from(rows[i]) * u64::from(f.Depth);
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(&buffer) },
@@ -291,6 +361,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         };
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    }
+    if target.ticket.copy {
+        crate::land::count(crate::land::stat::TB_COPY_READ, read);
     }
     Some(Back { buffer, pooled, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
@@ -431,7 +504,14 @@ fn write<'a>(
         return;
     }
     let Some(data) = texels() else { return };
+    // Only the subresources written, and for a copy only the pages that
+    // change (vilocity ee93826c8): what title memory held, to compare.
+    let subs = ticket.subs.load(Ordering::Relaxed);
+    let before = ticket.copy.then(|| tiled.clone());
     for (i, (footprint, &rows)) in footprints.iter().zip(rows).enumerate() {
+        if !has(subs, i) {
+            continue;
+        }
         let (mip, slice) = (i as u32 % mips, i as u32 / mips);
         let f = footprint.Footprint;
         let pitch = f.RowPitch as usize;
@@ -442,6 +522,18 @@ fn write<'a>(
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             return;
         }
+    }
+    if let Some(before) = before {
+        let mut pages = 0u64;
+        for (start, end) in changed_pages(&before, &tiled) {
+            crate::host::copy_mapped((at + start) as *mut u8, tiled[start..].as_ptr(), end - start, true);
+            crate::host::upcheck::wrote("a copy into a title texture", 0, 0, at + start, &tiled[start..end], None);
+            pages += (end - start).div_ceil(PAGE) as u64;
+        }
+        spent(stat::TB_WORK, working);
+        count(stat::TB_COPY_BACKS, 1);
+        count(stat::TB_COPY_PAGES, pages);
+        return;
     }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     crate::host::upcheck::wrote("a texture read-back", 0, 0, at, &tiled[..size.min(tiled.len())], None);
@@ -457,6 +549,25 @@ fn write<'a>(
             "texture readback landed"
         );
     }
+}
+
+const PAGE: usize = 4096;
+
+/// The runs of 4 KiB pages in which `new` differs from `old` (same length),
+/// as byte ranges. From voidopcode/vilocity ee93826c8.
+fn changed_pages(old: &[u8], new: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, (a, b)) in old.chunks(PAGE).zip(new.chunks(PAGE)).enumerate() {
+        if a == b {
+            continue;
+        }
+        let (start, end) = (i * PAGE, i * PAGE + b.len());
+        match runs.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => runs.push((start, end)),
+        }
+    }
+    runs
 }
 
 /// The most bytes of texels that wait for [`writer`] (16 GB machines): with
@@ -515,7 +626,10 @@ struct Writer {
 
 impl Writer {
     fn send(&self, landing: Landing) {
-        let at = landing.ticket.at;
+        // A copy's read-back holds only the subresources it wrote: a newer
+        // one of the same allocation does not take its place (its own key,
+        // the ticket's heap address, never a title allocation's).
+        let at = if landing.ticket.copy { Arc::as_ptr(&landing.ticket) as usize } else { landing.ticket.at };
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         while waiting.full(at, PENDING_MOST) {
             waiting = self.less.wait(waiting).unwrap_or_else(|e| e.into_inner());
@@ -570,9 +684,9 @@ mod tests {
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {
-        let first = track(91, 0x1000, 0x2000);
-        let next = track(92, 0x2000, 0x3000);
-        let far = track(93, 0x4000, 0x5000);
+        let first = track(91, 0x1000, 0x2000, false, u64::MAX);
+        let next = track(92, 0x2000, 0x3000, false, u64::MAX);
+        let far = track(93, 0x4000, 0x5000, false, u64::MAX);
 
         remapped(0x0f00, 0x200);
         assert!(!first.valid.load(Ordering::Acquire));
@@ -583,7 +697,37 @@ mod tests {
 
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
-        assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+        assert!(track(94, 0x2000, 0x3000, false, u64::MAX).valid.load(Ordering::Acquire));
+    }
+
+    // From voidopcode/vilocity ee93826c8.
+    #[test]
+    fn a_copy_goes_back_whatever_is_made_or_let_go_there_but_not_after_a_remap() {
+        let copy = track(95, 0x8000, 0x9000, true, 1);
+        released(95);
+        replaced(0x8000);
+        assert!(copy.valid.load(Ordering::Acquire));
+        remapped(0x8800, 0x100);
+        assert!(!copy.valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn only_changed_pages_go_back() {
+        let old = vec![0u8; 4096 * 5 + 100];
+        let mut new = old.clone();
+        new[4096 + 7] = 1;
+        new[4096 * 2] = 1;
+        new[4096 * 5 + 99] = 1;
+        assert_eq!(changed_pages(&old, &new), vec![(4096, 4096 * 3), (4096 * 5, 4096 * 5 + 100)]);
+        assert!(changed_pages(&old, &old).is_empty());
+    }
+
+    #[test]
+    fn subresource_bits() {
+        assert!(has(sub_bits(Some(3)), 3) && !has(sub_bits(Some(3)), 2));
+        assert!(has(sub_bits(None), 0) && has(sub_bits(Some(70)), 5));
+        // Past the 64th, every subresource goes back.
+        assert!(has(sub_bits(Some(1)), 80));
     }
 
     #[test]

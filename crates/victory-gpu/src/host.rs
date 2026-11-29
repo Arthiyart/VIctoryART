@@ -7865,7 +7865,32 @@ impl HostList {
                 }
             }
             None => deferred.back_wanted.extend(crate::texback::Target::new(resource)),
-            Some(_) => {}
+            // One a copy made: every subresource now (vilocity ee93826c8).
+            Some(entry) => entry.also(None),
+        }
+    }
+
+    /// A copy or resolve was recorded into title texture `resource`, one the
+    /// title fills, writing subresource `sub` (all of them: `None`): the list
+    /// copies what it wrote back into title memory when it closes
+    /// ([`crate::texback`], `VICTORY_COPY_BACK`). From voidopcode/vilocity
+    /// ee93826c8.
+    pub(crate) fn texture_copied(&self, resource: crate::object::This, sub: Option<u32>) {
+        if !crate::texback::copies_back() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        match deferred.back_wanted.iter_mut().find(|target| target.owner() == resource as usize) {
+            Some(entry) if entry.fresh() => entry.also(sub),
+            // Stale (memory reused or remapped since): made again, for the
+            // memory it is in now, with what it held to go back.
+            Some(entry) => {
+                if let Some(target) = crate::texback::Target::copied(resource, sub) {
+                    target.merge(entry);
+                    *entry = target;
+                }
+            }
+            None => deferred.back_wanted.extend(crate::texback::Target::copied(resource, sub)),
         }
     }
 
