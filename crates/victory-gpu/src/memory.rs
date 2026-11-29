@@ -389,11 +389,36 @@ impl Memory {
     }
 
     /// Another arena's pages.
+    ///
+    /// With [`arena_backoff`], after one that could not be made no other is
+    /// tried before the next frame (from edsuuu/VI-BR-PORT ea3518362).
     fn another(&mut self) -> bool {
+        let frame = crate::frame::current();
+        if arena_backoff() && !ARENA_FAILED.may_try(frame) {
+            return false;
+        }
+        let arenas = self.arenas.len();
+        let failed = |why: usize| {
+            if arena_backoff() {
+                ARENA_FAILED.failed(frame);
+            }
+            let times = ARENA_FAILED.count(why);
+            if times.is_power_of_two() {
+                tracing::warn!(
+                    arenas,
+                    times,
+                    backoff = arena_backoff(),
+                    "title memory by address: no other arena ({}; VICTORY_ARENA_BACKOFF=1 tries none again in the frame)",
+                    ["the address range has no room for one", "its copy could not be made"][why]
+                );
+            }
+        };
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
+            failed(0);
             return false;
         };
         let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+            failed(1);
             return false;
         };
         self.arenas.push((n, at));
@@ -792,6 +817,54 @@ impl Memory {
         self.stats.from = Some((now, self.frame));
     }
 }
+
+/// Whether, after an arena could not be made ([`Memory::another`]), none is
+/// tried again in the same frame (`VICTORY_ARENA_BACKOFF=1`; off: at every
+/// ask, as before).
+///
+/// The builder asks for arenas at every dispatch while the spare pages are
+/// few, thousands of times a frame, and each ask searched the address range
+/// below 2^37 in the kernel again once it was full (30 s frames on an RTX
+/// 4090 upstream). With it the frame goes on with the pages it has; their
+/// lack is the same, found once. From edsuuu/VI-BR-PORT ea3518362 (after
+/// neverresetbr/ICONIC-GDK-NVIDIA).
+fn arena_backoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_BACKOFF"))
+}
+
+/// [`Memory::another`]'s failures: the frame of the last one (with
+/// [`arena_backoff`]) and how many there were of each kind, for the log.
+struct ArenaFailed {
+    frame: std::sync::atomic::AtomicU64,
+    times: [std::sync::atomic::AtomicU64; 2],
+}
+
+impl ArenaFailed {
+    const fn new() -> ArenaFailed {
+        ArenaFailed {
+            frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            times: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+        }
+    }
+
+    /// Whether an arena may be tried in `frame`: none failed in it.
+    fn may_try(&self, frame: u64) -> bool {
+        self.frame.load(std::sync::atomic::Ordering::Relaxed) != frame
+    }
+
+    /// One failed in `frame`.
+    fn failed(&self, frame: u64) {
+        self.frame.store(frame, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Counts a failure of kind `why`: how many there were of it.
+    fn count(&self, why: usize) -> u64 {
+        self.times[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+}
+
+static ARENA_FAILED: ArenaFailed = ArenaFailed::new();
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
 const SIZES: usize = usize::MAX - (9 << 33);
@@ -1276,6 +1349,21 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a failure no arena is tried again in that frame, and is in the
+    /// next; the failures of each kind are counted apart (from
+    /// edsuuu/VI-BR-PORT ea3518362).
+    #[test]
+    fn a_failed_arena_waits_for_the_next_frame() {
+        let failed = ArenaFailed::new();
+        assert!(failed.may_try(0) && failed.may_try(7));
+        failed.failed(7);
+        assert!(!failed.may_try(7));
+        assert!(failed.may_try(8));
+        failed.failed(8);
+        assert!(!failed.may_try(8) && failed.may_try(9));
+        assert_eq!((failed.count(0), failed.count(0), failed.count(1)), (1, 2, 1));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {
