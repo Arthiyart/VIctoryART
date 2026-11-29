@@ -112,6 +112,14 @@ pub(crate) fn nan_scrub() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_SIGNED_SCC=0` leaves SCC unset after `s_add_i32`, `s_addk_i32`
+/// and `s_sub_i32` (a program reading it is then refused), as before the port
+/// of ZigZagBoi1/ScarlettPort 12c892fd7. On by default.
+pub(crate) fn signed_scc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SIGNED_SCC").is_none_or(|v| v != "0"))
+}
+
 fn counted_in_threads(parts: &Parts) -> bool {
     let crate::native::StageIo::Cs(cs) = &parts.native.io else {
         return false;
@@ -1933,6 +1941,27 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     partners
 }
 
+/// An instruction whose effect a simulated whole-wave section would lose
+/// (from ZigZagBoi1/ScarlettPort 983c5d233).
+fn whole_wave_side_effect(inst: &Inst) -> bool {
+    let name = inst.name();
+    matches!(inst.fields, Fields::Exp { .. } | Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. })
+        || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
+        || name.contains("store")
+        || name.contains("atomic")
+        || name == "s_barrier"
+        || matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_read") || name.starts_with("ds_swizzle") || name.contains("permute"))
+}
+
+/// `VICTORY_WHOLE_WAVE_EFFECTS=0` lets a side effect inside a simulated
+/// whole-wave section through (where it is dropped) instead of refusing the
+/// program, as before the port of ScarlettPort 983c5d233. On by default.
+fn whole_wave_effects_refused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WHOLE_WAVE_EFFECTS").is_none_or(|v| v != "0"))
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -3043,6 +3072,13 @@ impl<'a> Lower<'a> {
                 self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
+                        // From ZigZagBoi1/ScarlettPort 983c5d233 (trustno1-coder/VIctory-NVIDIA
+                        // 9f8ccb5d): the simulation keeps only the values a
+                        // section leaves; a side effect in it would be dropped.
+                        let inst = &p.blocks[b].insts[j];
+                        if whole_wave_effects_refused() && whole_wave_side_effect(inst) {
+                            return Err(unsupported(inst.machine.offset, "a side effect in a whole-wave section"));
+                        }
                         self.section_inst(b, j, i);
                     }
                     i = end;
@@ -4986,18 +5022,27 @@ impl<'a> Lower<'a> {
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
     /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() {
-            return self.lane_index();
-        }
         if let Some(v) = self.clane {
             return v;
         }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
-        let f = self.console_thread();
-        let _ = i32t;
-        let k63 = self.s.m.i32(63);
-        let cl = self.s.m.bin(e, Bin::And, f, k63);
-        self.s.flags |= flags::WAVE_OPS;
+        // From ZigZagBoi1/ScarlettPort 818182917 (trustno1-coder/VIctory-NVIDIA
+        // e99e1e1f): the host lane is emitted in the entry block too, since
+        // callers reference it from earlier blocks (a forward reference
+        // outside a phi panicked).
+        let cl = if self.exchange.is_none() {
+            if self.s.mesh.is_some() {
+                self.lane_index()
+            } else {
+                self.s.flags |= flags::WAVE_OPS;
+                self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[])
+            }
+        } else {
+            let f = self.console_thread();
+            let k63 = self.s.m.i32(63);
+            self.s.flags |= flags::WAVE_OPS;
+            self.s.m.bin(e, Bin::And, f, k63)
+        };
         self.clane = Some(cl);
         cl
     }
@@ -5437,41 +5482,11 @@ impl<'a> Lower<'a> {
         }
         let [x, y, _] = self.s.threads.expect("compute");
         let e = self.s.entry;
-        let i32t = self.s.t.i32;
-        if self.halves.is_some() {
-            let f = self.console_thread();
-            self.s.flags |= flags::WAVE_OPS;
-            let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
-            return Val::I32(match c {
-                0 => self.s.m.bin(e, Bin::URem, f, xk),
-                1 => {
-                    let t = self.s.m.bin(e, Bin::UDiv, f, xk);
-                    self.s.m.bin(e, Bin::URem, t, yk)
-                }
-                _ => self.s.m.bin(e, Bin::UDiv, f, xy),
-            });
-        }
-        let flat = self.s.op(
-            e,
-            "flattenedThreadIdInGroup.i32",
-            Attr::ReadNone,
-            i32t,
-            96,
-            &[],
-        );
-        let first = self.s.op(
-            e,
-            "waveReadLaneFirst.i32",
-            Attr::NoUnwind,
-            i32t,
-            118,
-            &[flat],
-        );
-        let wave = self.s.wave_size.expect("set with console lanes");
-        let mask = self.s.m.i32(!(wave - 1));
-        let base = self.s.m.bin(e, Bin::And, first, mask);
-        let lane = self.lane_index();
-        let f = self.s.m.bin(e, Bin::Add, base, lane);
+        // From ZigZagBoi1/ScarlettPort 818182917: `console_thread` emits the
+        // lane index in the entry block, where the sum is made (the lane
+        // index used to be emitted in the current block: a forward
+        // reference).
+        let f = self.console_thread();
         self.s.flags |= flags::WAVE_OPS;
         let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
         Val::I32(match c {
@@ -6837,6 +6852,15 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.bin(c, Bin::Add, a, b);
                 let carry = if name == "s_add_u32" {
                     Some(self.s.m.cmp(c, pred::IULT, r, a))
+                } else if signed_scc() {
+                    // From ZigZagBoi1/ScarlettPort 12c892fd7 (trustno1-coder/VIctory-NVIDIA
+                    // 9790ba0c): SCC is the signed overflow, the sum's sign
+                    // differing from both inputs'.
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let br = self.s.m.bin(c, Bin::Xor, b, r);
+                    let signs = self.s.m.bin(c, Bin::And, ar, br);
+                    let zero = self.s.m.i32(0);
+                    Some(self.s.m.cmp(c, pred::SLT, signs, zero))
                 } else {
                     None
                 };
@@ -6845,7 +6869,20 @@ impl<'a> Lower<'a> {
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
+                let carry = if name == "s_sub_u32" {
+                    Some(self.s.m.cmp(c, pred::IULT, a, b))
+                } else if signed_scc() {
+                    // From ZigZagBoi1/ScarlettPort 12c892fd7: signed overflow,
+                    // the operands differing in sign and the difference
+                    // flipping a's.
+                    let ab = self.s.m.bin(c, Bin::Xor, a, b);
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let signs = self.s.m.bin(c, Bin::And, ab, ar);
+                    let zero = self.s.m.i32(0);
+                    Some(self.s.m.cmp(c, pred::SLT, signs, zero))
+                } else {
+                    None
+                };
                 (r, carry)
             }
             "s_addc_u32" | "s_subb_u32" => {
@@ -14006,6 +14043,10 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
     })
 }
 
+// From ZigZagBoi1/ScarlettPort 983c5d233.
+#[cfg(test)]
+mod whole_wave_effect_tests;
+
 #[cfg(test)]
 mod tests {
     use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
@@ -14377,7 +14418,7 @@ mod tests {
     /// Lowers a one-thread compute program that copies four root constants
     /// (s0..s3) into v1..v4, runs `body`, and stores v0 to a raw buffer from a
     /// descriptor table, so the vector instructions in `body` have an effect.
-    fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
+    pub(super) fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
         let mut words = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
