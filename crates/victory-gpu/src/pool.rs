@@ -41,6 +41,15 @@ const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+/// The same with `crate::trim::trim_idle` (From ReTerryDavis/ReVIctory
+/// a64e9586c): 14 blocks (896 MB) stood upstream for 74 MB of staging alive
+/// and what rested (some 85 MB uploaded a second).
+const STAGING_TRIMMED: usize = 4;
+
+/// How many empty blocks of staging buffers are kept.
+fn staging_kept() -> usize {
+    if crate::trim::trim_idle() { STAGING_TRIMMED } else { STAGING_KEPT }
+}
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -738,6 +747,7 @@ pub(crate) fn staging(
     let taken = {
         let mut pool = lock(&STAGING);
         pool.cap = staging_cap_blocks();
+        pool.most = staging_kept();
         pool.finished = crate::host::submissions().1;
         let taken = pool.take(bytes, 512, now(), || {
             // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index

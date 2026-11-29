@@ -106,6 +106,8 @@ pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
+mod trim;
+#[cfg(windows)]
 mod upload;
 #[cfg(windows)]
 mod upstat;

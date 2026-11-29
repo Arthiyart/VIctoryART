@@ -180,6 +180,9 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 struct Through {
+    /// When a copy through it was last recorded (`crate::host::moment`).
+    used: std::sync::atomic::AtomicU64,
+    bytes: u64,
     buffer: ID3D12Resource,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -197,6 +200,35 @@ unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+
+/// Lets go of the buffers of [`alias`] no copy was recorded through for a
+/// while (`crate::trim::trim_idle`); the next copy makes one again. 59 of
+/// them held 257 MB of the card's memory upstream, one for each view ever
+/// read so. (From ReTerryDavis/ReVIctory a64e9586c.)
+pub(crate) fn trim_through() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::trim::trim_idle() {
+        return;
+    }
+    let gone: Vec<Arc<Through>> = {
+        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_mut() else { return };
+        // (Held by the table alone: no thread is recording a copy through it;
+        // the lists that have hold its buffer.)
+        let idle: Vec<usize> = map
+            .iter()
+            .filter(|(_, t)| {
+                Arc::strong_count(t) == 1 && crate::host::long_ago(t.used.load(Relaxed), crate::trim::TRIM_AFTER_MS, 60)
+            })
+            .map(|(&placed, _)| placed)
+            .collect();
+        idle.iter().filter_map(|placed| map.remove(placed)).collect()
+    };
+    for through in gone {
+        crate::trim::TRIMMED[0].fetch_add(through.bytes, Relaxed);
+        crate::host::retire(through);
+    }
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -299,6 +331,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 );
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
+                    used: std::sync::atomic::AtomicU64::new(0),
+                    bytes: bytes[0],
                     buffer,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
@@ -307,6 +341,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    through.used.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
     let first = list.first_use(placed as usize);
     // From fxceless/VIctory 19a45d192 (fork PR #1241): an upload of this
     // view from title memory earlier in the list has taken its first use,

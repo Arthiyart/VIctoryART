@@ -136,6 +136,27 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
+/// PCs with 20 GiB of RAM or less, the launcher's line for its capped-host
+/// switches (`Play-VIctory.cmd`), read whatever `VICTORY_RESIDENCY` says.
+/// Windows lets a card share at most half of the RAM, and our own caches
+/// add up past what is left for the title there. Defaults sized by it keep
+/// their switch; RAM that cannot be read is not small. (After
+/// trustno1-coder/VIctory-NVIDIA 158d3177a, whose line is 24 GiB.)
+pub(crate) fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 20 * GIB))
+}
+
+/// The default of an on/off switch that follows [`small_host_ram`]: the
+/// value set decides (`0` off, anything else on), else on for a small host.
+pub(crate) fn on_small_host(name: &str) -> bool {
+    on_small_host_with(small_host_ram(), std::env::var_os(name).as_deref())
+}
+
+fn on_small_host_with(small: bool, set: Option<&std::ffi::OsStr>) -> bool {
+    set.map_or(small, |v| v != "0")
+}
+
 #[cfg(test)]
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     next_pressure_for_host(was, physical, commit, 0)
@@ -271,6 +292,15 @@ mod tests {
         assert!(next_pressure_for_host(true, GIB, 5 * GIB, 16 * GIB));
         assert!(!next_pressure_for_host(true, 1280 * MIB, 3 * GIB, 16 * GIB));
         assert!(next_pressure_for_host(true, 4 * GIB, 5 * GIB, 64 * GIB));
+    }
+
+    #[test]
+    fn a_small_host_switch_is_on_by_host_size_unless_set() {
+        use std::ffi::OsStr;
+        assert!(on_small_host_with(true, None));
+        assert!(!on_small_host_with(false, None));
+        assert!(!on_small_host_with(true, Some(OsStr::new("0"))));
+        assert!(on_small_host_with(false, Some(OsStr::new("1"))));
     }
 
     #[test]

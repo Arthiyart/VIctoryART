@@ -141,6 +141,8 @@ struct Part {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// When its submission came back (`crate::host::now_ms`).
+    used: u64,
 }
 
 /// Memory a submission's sends come from: one part, or more when they
@@ -237,16 +239,38 @@ fn part(host: &Host, size: u64) -> Option<Part> {
         buffer,
         data: data as usize,
         size,
+        used: 0,
     })
 }
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
+    let now = super::now_ms();
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.extend(memory.0);
+    spare.extend(memory.0.into_iter().map(|mut p| {
+        p.used = now;
+        p
+    }));
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
     while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
         spare.remove(0);
+    }
+}
+
+/// Lets go of memory no submission used for a while, past 64 MB of it
+/// (`crate::trim::trim_idle`): a submission that sent much leaves a large
+/// part behind, kept for the run before.
+// From ReTerryDavis/ReVIctory a64e9586c
+pub(super) fn trim() {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = super::now_ms();
+    let things: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, now.saturating_sub(m.used))).collect();
+    let mut go = crate::trim::idle_beyond(&things, 64 << 20);
+    go.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
+    for i in go {
+        // (Not in use: its submission ran.)
+        let gone = spare.remove(i);
+        crate::trim::TRIMMED[usize::from(!on_card())].fetch_add(gone.size, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

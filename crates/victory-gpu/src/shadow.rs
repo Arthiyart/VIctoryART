@@ -3993,6 +3993,8 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
+        // From ReTerryDavis/ReVIctory a64e9586c (`VICTORY_WINDOW_IDLE_S`).
+        let idle_ms = window_idle_ms(idle_ms, map.values().map(|s| s.len).sum(), window_idle_s());
         let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -4029,6 +4031,43 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+}
+
+/// With more than this many bytes of windows, those unused for
+/// [`window_idle_s`] go.
+pub(crate) const WINDOWS_MANY: u64 = 4 << 30;
+
+/// How long a window must have been unused to go while there are more than
+/// [`WINDOWS_MANY`] bytes of them, in seconds (`VICTORY_WINDOW_IDLE_S`; 0: by
+/// free memory alone, as before). Unset: 60 with 20 GiB of RAM or less
+/// ([`crate::residency::small_host_ram`]), else 0. Upstream, with 12 GB of
+/// the PC's memory free, none of 1,815 windows (8,368 MB) went in four
+/// minutes. (From ReTerryDavis/ReVIctory a64e9586c.)
+pub(crate) fn window_idle_s() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(if crate::residency::small_host_ram() { 60 } else { 0 })
+    })
+}
+
+/// The idle time of windows (ms) with `bytes` of them, by free memory
+/// `by_ram` and [`window_idle_s`] `set`.
+fn window_idle_ms(by_ram: u64, bytes: u64, set: u64) -> u64 {
+    if set == 0 || bytes <= WINDOWS_MANY { by_ram } else { by_ram.min(set.saturating_mul(1000)) }
+}
+
+#[test]
+fn windows_go_sooner_once_there_are_many() {
+    // By free memory (five minutes with plenty of it) while they are few.
+    assert_eq!(window_idle_ms(300_000, WINDOWS_MANY, 60), 300_000);
+    // Many: after a minute, or sooner if memory is short.
+    assert_eq!(window_idle_ms(300_000, WINDOWS_MANY + 1, 60), 60_000);
+    assert_eq!(window_idle_ms(2_000, 8_368 << 20, 60), 2_000);
+    // Off.
+    assert_eq!(window_idle_ms(300_000, 8_368 << 20, 0), 300_000);
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
