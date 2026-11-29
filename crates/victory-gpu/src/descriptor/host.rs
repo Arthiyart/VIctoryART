@@ -663,6 +663,39 @@ fn record_key(handle: u64) -> u64 {
     if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
 }
 
+/// The view recorded at `handle` and the key of that record (0: none), read
+/// together from one read of the record: the upload of that view and the
+/// flip that shows it later ([`HostHeap::texture_slot_flip`]) refer to this
+/// key, not to a record the title wrote to the slot meanwhile.
+/// From Vice-Tay 4d6a744.
+pub(crate) fn view_and_key(handle: u64) -> (Option<View>, u64) {
+    if handle == 0 {
+        return (None, 0);
+    }
+    // SAFETY: the handle is a descriptor slot in title memory.
+    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    if tag != VIEW_TAG {
+        return (None, 0);
+    }
+    (view_at(i, generation), u64::from(generation) << 32 | u64::from(i))
+}
+
+/// Whether a slot flip carries the record key read with the view the texture
+/// pass uploaded (`VICTORY_FLIP_KEY`, on; 0: the key is read again when the
+/// flip is queued, as before). A record the title wrote to the slot in
+/// between (a descriptor slot reused for another texture) was queued with
+/// the replaced record's upload, and the slot could show the new texture
+/// before any of its levels had been filled. From Vice-Tay 4d6a744.
+fn flip_key() -> bool {
+    crate::toggled!("VICTORY_FLIP_KEY")
+}
+
+/// The key a flip of the record at `handle` is queued with: `key`, read with
+/// the view uploaded ([`flip_key`]), or the record's key now.
+fn key_for_flip(handle: u64, key: u64) -> u64 {
+    if flip_key() { key } else { record_key(handle) }
+}
+
 /// Levels on demand (`crate::tiles`): where the placed textures start
 /// whose last upload left a held level without tiles (the card had no
 /// room, or no heap could be had), and when (`crate::host::moment`). A
@@ -758,8 +791,16 @@ pub(crate) enum Rule {
     /// bytes (or the older within its own). No two textures share the
     /// block of their smallest levels. A view that only reaches into the
     /// address range of an older texture's larger levels says nothing.
+    /// A texture shorter than [`HEAD`] has no head past its end
+    /// ([`heads_meet`]): the next one may start right after it. A view
+    /// at address 0 describes no memory and is not looked at.
+    /// (From trustno1 71add4c99 and ReVIctory 6a5eb5672.)
     #[default]
     Start,
+    /// [`Rule::Start`] without [`heads_meet`]: any start within [`HEAD`]
+    /// bytes of the older one's (`VICTORY_STALE_TEXTURES=head`, the rule
+    /// until 2026-11-28). From ReVIctory 6a5eb5672.
+    Head,
     /// Whenever their spans at full size overlap (the rule until run
     /// 188, where it made null the slots of textures packed as above:
     /// each view written took its neighbours out of the queue and off the
@@ -775,6 +816,17 @@ pub(crate) enum Rule {
 /// pairs of overlapping neighbours in the listings of runs 188 and 189,
 /// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
+
+/// Whether one of two spans starts inside the other's head: its first
+/// [`HEAD`] bytes, or all of it where it is shorter than that. The title
+/// packs its smallest textures back to back (colour tables of 256 bytes,
+/// sixteen to a 4 KiB block): they start well within [`HEAD`] of one
+/// another and share no byte, and each one written made its neighbours
+/// null (far buildings came out black). From trustno1 71add4c99.
+fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
+    let (low, low_end, high) = if a <= b { (a, a_end, b) } else { (b, b_end, a) };
+    high < low.saturating_add(HEAD.min(low_end.saturating_sub(low)))
+}
 
 impl Spans {
     /// The bytes of title memory a placed texture with the resource
@@ -813,17 +865,20 @@ impl Spans {
             return Vec::new();
         }
         self.forget(index);
-        if end <= start {
+        // A view at address 0 describes no memory (the title writes views of
+        // nothing, each with its own size): nothing can be there with it,
+        // and it takes no other view's place (108,157 of a run's 139,485
+        // stale views were these). From trustno1 71add4c99 and ReVIctory
+        // 6a5eb5672.
+        if end <= start || start == 0 {
             return Vec::new();
         }
         let rule = self.rule;
         // The spans the view cannot be there with.
+        let near = self.by_start.range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD));
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
-                .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
-                .collect(),
+            Rule::Start => near.filter(|&(&at, span)| heads_meet(at, span.0, start, end)).map(|(at, _)| *at).collect(),
+            Rule::Head => near.map(|(at, _)| *at).collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
@@ -1004,15 +1059,16 @@ pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// When a view the title writes makes older views of other memory stale
-/// ([`Rule`]): where it starts in the block of their smallest levels, by
-/// default; `VICTORY_STALE_TEXTURES=0`: never, as before;
-/// `VICTORY_STALE_TEXTURES=overlap`: wherever their spans overlap, the rule
-/// until run 188.
+/// ([`Rule`]): where it starts in the head of theirs or they in its
+/// ([`heads_meet`]), by default; `VICTORY_STALE_TEXTURES=head`: wherever it
+/// starts within [`HEAD`] bytes of theirs, the rule until 2026-11-28; `=0`: never, as before; `=overlap`: wherever their
+/// spans overlap, the rule until run 188.
 fn stale_rule() -> Rule {
     static RULE: std::sync::OnceLock<Rule> = std::sync::OnceLock::new();
     *RULE.get_or_init(|| match std::env::var("VICTORY_STALE_TEXTURES").as_deref() {
         Ok("0") => Rule::Never,
         Ok("overlap") => Rule::Overlap,
+        Ok("head") => Rule::Head,
         _ => Rule::Start,
     })
 }
@@ -2850,24 +2906,26 @@ impl HostHeap {
     /// when `list`, which holds the upload of what that view shows, has run:
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
-    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        self.flip(list, index, handle, None);
+    /// `key`: the record the upload was made for ([`view_and_key`]).
+    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+        self.flip(list, index, handle, key_for_flip(handle, key), None);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
     /// `handle` views, or something else: until then it shows the neutral
     /// texture ([`show_after`]).
-    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        if self.show_later(index, handle) {
-            self.flip(list, index, handle, Some(crate::frame::current()));
+    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+        let key = key_for_flip(handle, key);
+        if self.show_later(index, handle, key) {
+            self.flip(list, index, handle, key, Some(crate::frame::current()));
         }
     }
 
-    /// What slot `index` shows until the texture the record at `handle` views
-    /// is shown. False: it shows it, or there is none.
-    fn show_later(&self, index: u32, handle: u64) -> bool {
+    /// What slot `index` shows until the texture of record `key` is shown.
+    /// False: it shows it, there is none, or the title has written another
+    /// record to `handle` since `key` was read (From Vice-Tay 4d6a744).
+    fn show_later(&self, index: u32, handle: u64, key: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let key = record_key(handle);
         let view = view_at(key as u32, (key >> 32) as u32);
         let (true, Some(view)) = (key != 0, view) else {
             return false;
@@ -2877,7 +2935,7 @@ impl HostHeap {
             let Some(shown) = self.made.get(index) else {
                 return false;
             };
-            if shown == key {
+            if shown == key || (flip_key() && record_key(handle) != key) {
                 return false;
             }
             // (As `mirror`.)
@@ -2909,11 +2967,12 @@ impl HostHeap {
 
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
     /// makes: shown when that has run.
-    pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64) {
-        if !self.show_later(index, handle) {
+    pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64, key: u64) {
+        let key = key_for_flip(handle, key);
+        if !self.show_later(index, handle, key) {
             return;
         }
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let heap = std::ptr::from_ref(self) as usize;
         let late = Some(crate::frame::current());
         let asked = crate::host::now_ms();
         job.then(move |ran| {
@@ -2929,19 +2988,19 @@ impl HostHeap {
         if show_after()
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
-            && let Some(view) = super::view(handle)
+            && let (Some(view), key) = view_and_key(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
             && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
-            return self.texture_slot_show_after(list, index, handle);
+            return self.texture_slot_show_after(list, index, handle, key);
         }
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>) {
+        let heap = std::ptr::from_ref(self) as usize;
         let asked = crate::host::now_ms();
         list.defer_host(move || {
             let after = crate::host::submissions().0;
@@ -6231,6 +6290,30 @@ mod tests {
         assert_eq!(constant_bytes(u32::MAX), 64 << 10);
     }
 
+    /// The title writes another record to a slot while the upload of the
+    /// first one's texture is under way: the flip that upload asks for keeps
+    /// the first record's key, and a slot that would show nothing until then
+    /// is not touched for the replaced record. From Vice-Tay 4d6a744.
+    #[test]
+    fn an_upload_cannot_publish_a_replacement_slot_record() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let record = |address| {
+            let [index, generation] = crate::descriptor::constant_words(address, 256).unwrap();
+            [VIEW_TAG, index, generation]
+        };
+        let slot = std::cell::Cell::new(record(0x10000));
+        let handle = slot.as_ptr() as u64;
+        let (view, uploaded) = view_and_key(handle);
+        assert!(view.is_some() && uploaded != 0);
+        assert_eq!(key_for_flip(handle, uploaded), uploaded);
+        slot.set(record(0x20000));
+        assert_ne!(record_key(handle), uploaded);
+        assert_eq!(key_for_flip(handle, uploaded), uploaded, "the key read with the view");
+        assert!(!heap.show_later(0, handle, uploaded));
+    }
+
     /// A null 3D UAV made on the real device leaves it alive.
     #[test]
     fn null_3d_uav_is_accepted_by_the_device() {
@@ -6577,6 +6660,77 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// Textures smaller than the 4 KiB head, back to back: the colour tables
+    /// far buildings take their walls' tint from are 256 bytes each. Writing
+    /// any of them leaves the others; one written where another lies still
+    /// takes its place. From trustno1 71add4c99.
+    #[test]
+    fn small_neighbours_stay() {
+        let mut spans = Spans::default();
+        assert_eq!(spans.rule, Rule::Start);
+        let at = 0xc_042b_e000u64;
+        let table = |from: u64| (at + from, at + from + 0x100);
+        let (a, b, c) = (table(0), table(0x100), table(0xa00));
+        assert!(spans.note(76_523, a.0, a.1, true).is_empty());
+        assert!(spans.note(97_420, b.0, b.1, true).is_empty());
+        assert!(spans.note(127_320, c.0, c.1, true).is_empty());
+        assert!(spans.note(76_523, a.0, a.1, true).is_empty());
+        assert_eq!(spans.slots_at(a.0), vec![76_523]);
+        assert_eq!(spans.slots_at(b.0), vec![97_420]);
+        // Inside another's bytes: that one is stale, its neighbour is not.
+        assert_eq!(spans.note(5, a.0 + 0x80, a.0 + 0x180, true), vec![76_523, 97_420]);
+        assert_eq!(spans.slots_at(c.0), vec![127_320]);
+        // At the same start with another length, as before.
+        assert_eq!(spans.note(6, c.0, c.0 + 0x400, true), vec![127_320]);
+        // A larger texture's head is its first 4 KiB, as before.
+        let big = 0xb_86bf_8000u64;
+        assert!(spans.note(7, big, big + 0x2c000, true).is_empty());
+        assert_eq!(spans.note(8, big + 0x800, big + 0x800 + 0x2c000, true), vec![7]);
+        assert!(spans.note(9, big + 0x2800, big + 0x2800 + 0x2c000, true).is_empty());
+    }
+
+    /// Small textures packed side by side in a block (0x300 bytes each,
+    /// 0xd00 apart): under the old rule (`VICTORY_STALE_TEXTURES=head`) each
+    /// made the other stale. From ReVIctory 6a5eb5672.
+    #[test]
+    fn small_textures_beside_one_another_in_a_block_stay() {
+        let (a, b) = (0xb_4945_e300u64, 0xb_4945_f000u64);
+        let mut spans = Spans::default();
+        for _ in 0..3 {
+            assert!(spans.note(11_863, a, a + 0x300, true).is_empty());
+            assert!(spans.note(11_931, b, b + 0x300, true).is_empty());
+        }
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        assert_eq!(all, [11_863, 11_931]);
+        // One that does overlap the first still replaces it.
+        assert_eq!(spans.note(7, a + 0x100, a + 0x400, true), [11_863]);
+        let mut head = Spans { rule: Rule::Head, ..Default::default() };
+        assert!(head.note(11_863, a, a + 0x300, true).is_empty());
+        assert_eq!(head.note(11_931, b, b + 0x300, true), [11_863]);
+        assert_eq!(head.note(11_863, a, a + 0x300, true), [11_931]);
+    }
+
+    /// Views at address 0 describe no memory: the title writes them one
+    /// after the other, each of its own size, and none makes another stale
+    /// (108,157 of a run's 139,485 stale views were these). From trustno1
+    /// 71add4c99 and ReVIctory 6a5eb5672.
+    #[test]
+    fn views_of_no_memory_take_no_place() {
+        for rule in [Rule::Start, Rule::Head, Rule::Overlap] {
+            let mut spans = Spans { rule, ..Default::default() };
+            assert!(spans.note(11_680, 0, 0x1000, true).is_empty());
+            assert!(spans.note(11_681, 0, 0x4000, true).is_empty());
+            assert!(spans.note(11_682, 0, 0xc0_0000, true).is_empty());
+            assert!(spans.slots_at(0).is_empty(), "{rule:?}");
+            // One that had memory and is written with none is forgotten there.
+            let at = 0xc_042b_e000u64;
+            assert!(spans.note(3, at, at + 0x100, true).is_empty());
+            assert!(spans.note(3, 0, 0x100, true).is_empty());
+            assert!(spans.slots_at(at).is_empty(), "{rule:?}");
+        }
     }
 
     /// Textures of which only the smallest levels are held, packed into
