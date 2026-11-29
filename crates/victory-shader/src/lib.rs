@@ -35,7 +35,10 @@ pub mod structure;
 /// (5: SCC of signed scalar add/sub, merged ES-GS user data in title memory,
 /// lane index in the entry block, ScarlettPort 12c892fd7, ae9ff0de3, 818182917;
 /// side effects in whole-wave sections refused, 983c5d233.)
-pub const TRANSLATOR_VERSION: u32 = 5;
+/// (6: POPS collision wave id, f16 inline floats in wave sections, root
+/// constants as no base, ScarlettPort 78975dd92; inactive-lane EXEC rules of
+/// DPP and ds_swizzle, ae74ee5f4, `VICTORY_DPP_EXEC`.)
+pub const TRANSLATOR_VERSION: u32 = 6;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

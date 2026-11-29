@@ -6,6 +6,7 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
@@ -215,7 +216,7 @@ fn ordered_section(p: &Program) -> HashSet<Site> {
 
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
-fn inline_f16(c: u8) -> u32 {
+pub(super) fn inline_f16(c: u8) -> u32 {
     [
         0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118,
     ][usize::from(c - 240)]
@@ -324,6 +325,12 @@ struct Lower<'a> {
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
+    // From ZigZagBoi1/ScarlettPort b53e1751d (trustno1-coder/VIctory-NVIDIA 7cc0d153)
+    /// Values a scalar or vector instruction or a phi reads, made on first use
+    /// ([`Self::read_as_number`]).
+    numbers: OnceCell<HashSet<Value>>,
+    /// The instructions reading each value, made on first use ([`Self::computed_with`]).
+    readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -1672,6 +1679,26 @@ pub(super) fn quad_pick_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_PICK").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_DPP_EXEC` (on unless `0`): DPP16, DPP8 (without fetch-inactive)
+/// and `ds_swizzle_b32` take nothing from a source lane outside EXEC (0, or
+/// no write where bound_ctrl is clear), and DPP row masks pick rows by the
+/// console lane ([`Lower::src_lane_active`]; from ZigZagBoi1/ScarlettPort
+/// ae74ee5f4, port of Marvisak#1582). `0`: read as the host gives it.
+pub(super) fn dpp_exec() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DPP_EXEC").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_QUAD_DIVERGENT_REFUSE` (off unless `1`): a pixel quad read
+/// (quad DPP, quad `ds_swizzle_b32`) outside the blocks every lane reaches is
+/// refused, as ScarlettPort ae74ee5f4 does: the host's quad operations are
+/// undefined in divergent control flow. Off: translated as before (refusing
+/// drops the draw).
+pub(super) fn quad_divergent_refuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_DIVERGENT_REFUSE").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_STRICT_MASKS` (on unless `0`): cross-lane code in a compute program not set up
 /// with the console's lanes is refused instead of translated ([`Lower::cross_lane`]).
 pub(super) fn strict_masks() -> bool {
@@ -2297,6 +2324,8 @@ impl<'a> Lower<'a> {
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
+            numbers: OnceCell::new(),
+            readers: OnceCell::new(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -3157,8 +3186,17 @@ impl<'a> Lower<'a> {
                     // paths only seem to allow it before any save: the lane of a VGPR
                     // nobody wrote, and VGPRs nobody set read as zero.
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
-                    // No wave overlaps this one (see `ordered_section`).
-                    None if self.pops_collision(v) => Val::I32(self.s.m.i32(0)),
+                    // From ZigZagBoi1/ScarlettPort 78975dd92 (trustno1-coder/VIctory-NVIDIA 43687439).
+                    // The ordered section's collision id (overlap bit 31 clear,
+                    // wave id 1 in bits 16..25, collision id 0 in bits 0..9)
+                    // and (`operand`) the exiting wave id (0): wave id !=
+                    // collision id so `wave_id + ~collision_id` is 0 rather
+                    // than 0xffff_ffff and the wrap-around wait test
+                    // (`s_cmp_lt_u32 s5, s0`) exits immediately even if an
+                    // inactive lane falls through `s_cbranch_vccnz`; the host's
+                    // rasterizer-ordered views order the accesses instead
+                    // (see `ordered_section`).
+                    None if self.pops_collision(v) => Val::I32(self.s.m.i32(1 << 16)),
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
@@ -3641,13 +3679,20 @@ impl<'a> Lower<'a> {
     /// Whether some instruction reads `v` as a number (or may, through a
     /// join), rather than in a descriptor operand.
     fn read_as_number(&self, v: Value) -> bool {
-        self.x.p.blocks.iter().any(|b| {
-            b.phis.iter().any(|p| p.args.contains(&v))
-                || b.insts.iter().any(|i| {
-                    matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
-                        && i.reads.iter().any(|r| r.1 == v)
-                })
-        })
+        // From ZigZagBoi1/ScarlettPort b53e1751d: indexed once per lowering.
+        let numbers = self.numbers.get_or_init(|| {
+            let mut read = HashSet::new();
+            for b in &self.x.p.blocks {
+                read.extend(b.phis.iter().flat_map(|p| p.args.iter().copied()));
+                for i in &b.insts {
+                    if matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_)) {
+                        read.extend(i.reads.iter().map(|r| r.1));
+                    }
+                }
+            }
+            read
+        });
+        numbers.contains(&v)
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -3656,10 +3701,22 @@ impl<'a> Lower<'a> {
     /// waterfall loop keeps a descriptor's dwords per lane, reads the first
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
-        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            if !i.reads.iter().any(|r| r.1 == v) {
-                return false;
+        // From ZigZagBoi1/ScarlettPort b53e1751d: indexed. A scan of the whole
+        // program per call, again for each move it follows, took
+        // 39f0e9aeb156a61c (13890 blocks, 2453 descriptor loads) 25-45 s.
+        let readers = self.readers.get_or_init(|| {
+            let mut readers: HashMap<Value, Vec<&'a Inst>> = HashMap::new();
+            for i in self.x.p.blocks.iter().flat_map(|b| &b.insts) {
+                for r in &i.reads {
+                    let at = readers.entry(r.1).or_default();
+                    if !at.last().is_some_and(|&l| std::ptr::eq(l, i)) {
+                        at.push(i);
+                    }
+                }
             }
+            readers
+        });
+        readers.get(&v).into_iter().flatten().any(|i| {
             let name = i.name();
             let moves = matches!(
                 name,
@@ -5455,6 +5512,14 @@ impl<'a> Lower<'a> {
             // memory if mesh programs turn out to need these.
             return Err("a cross-lane operation in a mesh shader");
         }
+        // From ZigZagBoi1/ScarlettPort ae74ee5f4 (`VICTORY_QUAD_DIVERGENT_REFUSE=1` only).
+        if self.s.pixel
+            && quad
+            && quad_divergent_refuse()
+            && !all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+        {
+            return Err("a pixel quad read inside divergent control flow");
+        }
         if self.s.threads.is_none() && !(quad && self.s.pixel) {
             return Err("a cross-lane operation outside compute");
         }
@@ -5813,6 +5878,77 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Bit `lane` (host wave lane index 0..63) of the host ballot `lo`, `hi`.
+    /// From ZigZagBoi1/ScarlettPort ae74ee5f4 (trustno1-coder/VIctory-NVIDIA 16d9c75c).
+    fn lane_bit_of(&mut self, at: usize, lane: V, lo: V, hi: V) -> V {
+        let (k31, k32, one, z) = (
+            self.s.m.i32(31),
+            self.s.m.i32(32),
+            self.s.m.i32(1),
+            self.s.m.i32(0),
+        );
+        let low = self.s.m.cmp(at, pred::IULT, lane, k32);
+        let word = self.s.m.select(at, low, lo, hi);
+        let sh = self.s.m.bin(at, Bin::And, lane, k31);
+        let t = self.s.m.bin(at, Bin::LShr, word, sh);
+        let t = self.s.m.bin(at, Bin::And, t, one);
+        self.s.m.cmp(at, pred::NE, t, z)
+    }
+
+    /// Whether source lane `src` is active under the current `EXEC` mask
+    /// (`guard` for straight-line narrowing, plus the host wave's live lanes
+    /// for branch-structurised control flow): the console's DPP16, DPP8
+    /// (without fetch-inactive) and `ds_swizzle_b32` read nothing from a
+    /// lane outside EXEC. In a pixel program `None` when `guard` is `None`,
+    /// so WQM helper lanes stay sources (`waveActiveBallot` leaves helper
+    /// lanes out). `None` too with `VICTORY_DPP_EXEC=0` (as before).
+    /// From ZigZagBoi1/ScarlettPort ae74ee5f4 (port of Marvisak#1582).
+    fn src_lane_active(
+        &mut self,
+        src: V,
+        guard: Option<V>,
+        mesh_quad: bool,
+        quad_lanes: Option<[u8; 4]>,
+    ) -> Option<V> {
+        if !dpp_exec() {
+            return None;
+        }
+        let c = self.cur;
+        if self.s.pixel {
+            let g = guard?;
+            let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+            let active_i32 = self.s.m.select(c, g, one, zero);
+            let picked = match quad_lanes {
+                Some(lanes) => self.quad_read(active_i32, lanes),
+                None => self.quad_pick(active_i32, src, None),
+            };
+            return Some(self.s.m.cmp(c, pred::NE, picked, zero));
+        }
+        let bit = guard.unwrap_or_else(|| self.s.m.bool(true));
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = self
+            .s
+            .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        self.s.flags |= flags::WAVE_OPS;
+        let (lo, hi) = (
+            self.s.m.extract(c, ballot, 0),
+            self.s.m.extract(c, ballot, 1),
+        );
+        let ballot_lane = if mesh_quad {
+            let host_lane = self
+                .s
+                .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
+            let base = self.s.m.bin(c, Bin::And, host_lane, not3);
+            let q = self.s.m.bin(c, Bin::And, src, three);
+            self.s.m.bin(c, Bin::Or, base, q)
+        } else {
+            src
+        };
+        Some(self.lane_bit_of(c, ballot_lane, lo, hi))
+    }
+
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {
@@ -5897,18 +6033,31 @@ impl<'a> Lower<'a> {
                 let t = self.s.m.bin(c, Bin::Or, t, or);
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
-            let r = if mesh_quad {
-                self.quad_pick(x, src, (offset & 0x8000 != 0).then_some(offset as u8))
-            } else if self.helpers_read(quad) {
-                let lanes = if offset & 0x8000 != 0 {
+            let quad_lanes = self.helpers_read(quad).then(|| {
+                if offset & 0x8000 != 0 {
                     [0, 1, 2, 3].map(|i| (offset >> (2 * i) & 3) as u8)
                 } else {
                     [0, 1, 2, 3].map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
-                };
+                }
+            });
+            // From ZigZagBoi1/ScarlettPort ae74ee5f4: a source lane outside
+            // EXEC gives 0.
+            let src_ok = self.src_lane_active(src, guard, mesh_quad, quad_lanes);
+            let mut r = if mesh_quad {
+                self.quad_pick(x, src, (offset & 0x8000 != 0).then_some(offset as u8))
+            } else if let Some(lanes) = quad_lanes {
                 self.quad_read(x, lanes)
             } else {
-                self.read_lane(x, src)
+                let safe_src = match src_ok {
+                    Some(ok) => self.s.m.select(c, ok, src, lane),
+                    None => src,
+                };
+                self.read_lane(x, safe_src)
             };
+            if let Some(ok) = src_ok {
+                let zero = k(self, 0);
+                r = self.s.m.select(c, ok, r, zero);
+            }
             let reg = dst_reg.ok_or("a swizzle result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
@@ -8959,7 +9108,7 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -8973,7 +9122,9 @@ impl<'a> Lower<'a> {
 
     /// DPP: src0 as read from another lane, and which lanes write their
     /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    /// `guard`: the lanes in EXEC by straight-line narrowing (a source lane
+    /// outside EXEC is no valid source; ScarlettPort ae74ee5f4).
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, guard: Option<V>) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -9003,9 +9154,11 @@ impl<'a> Lower<'a> {
         let (sixteen_mask, low) = (k(self, !15), k(self, 15));
         let row = self.s.m.bin(c, Bin::And, lane, sixteen_mask);
         let pos = self.s.m.bin(c, Bin::And, lane, low);
-        // Source lane, and whether it lies in the row.
-        let (src, inside, masks, zero) = match dpp {
-            Dpp::Lanes { sel, .. } => {
+        // Source lane, whether it lies in the row, destination masks, whether
+        // invalid sources yield 0 (vs disabling the write), and fetch-inactive
+        // (from ZigZagBoi1/ScarlettPort ae74ee5f4).
+        let (src, inside, masks, zero, fi) = match dpp {
+            Dpp::Lanes { sel, fi } => {
                 let (seven, not7, three) = (k(self, 7), k(self, !7), k(self, 3));
                 let p = self.s.m.bin(c, Bin::And, lane, seven);
                 let sh = self.s.m.bin(c, Bin::Mul, p, three);
@@ -9013,14 +9166,14 @@ impl<'a> Lower<'a> {
                 let pick = self.s.m.bin(c, Bin::LShr, sel, sh);
                 let pick = self.s.m.bin(c, Bin::And, pick, seven);
                 let base = self.s.m.bin(c, Bin::And, lane, not7);
-                (self.s.m.bin(c, Bin::Or, base, pick), None, None, false)
+                (self.s.m.bin(c, Bin::Or, base, pick), None, None, true, fi)
             }
             Dpp::Row {
                 ctrl,
                 row_mask,
                 bank_mask,
                 bound_ctrl,
-                ..
+                fi,
             } => {
                 let n = u32::from(ctrl & 15);
                 let (src, inside) = match ctrl {
@@ -9069,8 +9222,25 @@ impl<'a> Lower<'a> {
                     _ => return Err("a DPP lane pattern"),
                 };
                 let masks = (row_mask != 0xF || bank_mask != 0xF).then_some((row_mask, bank_mask));
-                (src, inside, masks, bound_ctrl)
+                (src, inside, masks, bound_ctrl, fi)
             }
+        };
+        let quad_lanes = match dpp {
+            Dpp::Row { ctrl, .. } if self.helpers_read(quad) => {
+                Some([0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+            }
+            _ => None,
+        };
+        // From ZigZagBoi1/ScarlettPort ae74ee5f4: without fetch-inactive, a
+        // source lane outside EXEC is invalid as one outside the row is.
+        let src_active = if fi {
+            None
+        } else {
+            self.src_lane_active(src, guard, mesh_quad, quad_lanes)
+        };
+        let valid = match (inside, src_active) {
+            (Some(in_b), Some(act)) => Some(self.s.m.bin(c, Bin::And, in_b, act)),
+            (a, b) => a.or(b),
         };
         let mut r = if mesh_quad || pixel_dpp8 {
             let pattern = match dpp {
@@ -9078,26 +9248,32 @@ impl<'a> Lower<'a> {
                 Dpp::Lanes { .. } => None,
             };
             self.quad_pick(x, src, pattern)
-        } else if let Dpp::Row { ctrl, .. } = dpp
-            && self.helpers_read(quad)
-        {
-            self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+        } else if let Some(lanes) = quad_lanes {
+            self.quad_read(x, lanes)
         } else {
-            self.read_lane(x, src)
+            let safe_src = match valid {
+                Some(ok) => self.s.m.select(c, ok, src, lane),
+                None => src,
+            };
+            self.read_lane(x, safe_src)
         };
         let mut enable = None;
-        if let Some(inside) = inside {
+        if let Some(ok) = valid {
             if zero {
                 let z = k(self, 0);
-                r = self.s.m.select(c, inside, r, z);
+                r = self.s.m.select(c, ok, r, z);
             } else {
-                enable = Some(inside);
+                enable = Some(ok);
             }
         }
         if let Some((rows, banks)) = masks {
             // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // The console lane (0..63) picks the row, so wave64 halves map
+            // lanes 32..63 to rows 2..3 rather than aliasing rows 0..1
+            // (ScarlettPort ae74ee5f4; the host lane with `VICTORY_DPP_EXEC=0`).
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let row_lane = if dpp_exec() { self.console_lane() } else { lane };
+            let ri = self.s.m.bin(c, Bin::LShr, row_lane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
             let bi = self.s.m.bin(c, Bin::LShr, lane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
@@ -14851,5 +15027,181 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
+        use super::super::HostShader;
+        use super::super::container::SigElement;
+        use super::super::host::{Draw, Host};
+        use super::super::validator::Validator;
+        use crate::native::{Usage, VsInput};
+
+        let _one = super::super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(true) else {
+            return;
+        };
+        let pos_sig = |name: &str, kind: u8, interp: u8| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let to_host = |native: &NativeProgram, inputs: Vec<SigElement>, outputs: Vec<SigElement>| {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+            let st = structure::structure(&p).expect("structure");
+            let res =
+                resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+            let io = io::raise(&p, native).expect("io");
+            let l = lower(&Parts {
+                native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs,
+                outputs,
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+                let mut copy = l.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+            HostShader {
+                stage: native.stage,
+                dxil: l.dxil,
+                user_data: l.user_data,
+                samplers: l.samplers,
+                static_samplers: Vec::new(),
+                root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(),
+            }
+        };
+
+        // Pass-through full-screen vertex shader (attributes in v4..v7; v0..v3 hold hardware ids).
+        let vs_code: [u32; 3] = [
+            0xF800_08CF,
+            0x0706_0504, // exp pos0, v4, v5, v6, v7 done
+            S_ENDPGM,
+        ];
+        let vs_native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: true,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Vs {
+                inputs: vec![VsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0xF,
+                    vgpr: 4,
+                }],
+                outputs: Vec::new(),
+            },
+            code: vs_code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let vs = to_host(
+            &vs_native,
+            vec![pos_sig("POSITION", 0, 0)],
+            vec![pos_sig("SV_Position", 3, 4)],
+        );
+
+        // Pixel shader with narrowed EXEC before the title's wrap-around POPS wait
+        // loop: lanes with SV_Position.x >= 2.0 have EXEC cleared at s_cbranch_vccnz
+        // so they fall into the wait loop, then restore EXEC and export the loop
+        // iteration count in s12. If the collision id has wave_id == collision_id
+        // (0 == 0), wave_id + ~collision_id is 0xffff_ffff so `s_cmp_lt_u32 s5, s0`
+        // never holds and the loop runs to the pixel loop cap (1 << 7) instead of
+        // exiting after one pass.
+        let ps_code: [u32; 32] = [
+            0xBE8C_0380, // s_mov_b32 s12, 0
+            0xBE94_047E, // s_mov_b64 s[20:21], exec
+            0x7C28_00F4, // v_cmpx_gt_f32 exec, 2.0, v0  (active for x < 2.0)
+            0x9390_FF09,
+            0x0002_001C, // s_bfe_u32 s16, s9, lit(0x0002001c) (packer)
+            0x9382_FF09,
+            0x000A_0000, // s_bfe_u32 s2, s9, lit(0x000a0000) (collision id)
+            0x9385_FF09,
+            0x000A_0010, // s_bfe_u32 s5, s9, lit(0x000a0010) (wave id)
+            0xBE84_0702, // s_not_b32 s4, s2
+            0x9000_9F09, // s_lshr_b32 s0, s9, 31 (overlap bit)
+            0x8105_0405, // s_add_i32 s5, s5, s4
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xB990_1019, // s_setreg_b32 hwreg(HW_REG_POPS_PACKER, 0, 3), s16
+            0x8580_807E, // s_cselect_b64 s[0:1], exec, 0
+            0x8102_04EF, // s_add_i32 s2, src_pops_exiting_wave_id, s4
+            0xBF08_0502, // s_cmp_gt_u32 s2, s5
+            0x8582_807E, // s_cselect_b64 s[2:3], exec, 0
+            0x8880_0200, // s_or_b64 s[0:1], s[0:1], s[2:3]
+            0x87EA_007E, // s_and_b64 vcc, exec, s[0:1]
+            0xBF87_0005, // s_cbranch_vccnz +5
+            0xBF8E_FFFF, // s_sleep 0xffff
+            0x810C_810C, // s_add_i32 s12, s12, 1
+            0x8100_04EF, // s_add_i32 s0, src_pops_exiting_wave_id, s4
+            0xBF0A_0005, // s_cmp_lt_u32 s5, s0
+            0xBF84_FFFB, // s_cbranch_scc0 -5
+            0xBF90_0007, // s_sendmsg sendmsg(MSG_ORDERED_PS_DONE)
+            0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+            0x7E08_0C0C, // v_cvt_f32_u32 v4, s12
+            0xF800_180F,
+            0x0404_0404, // exp mrt0, v4, v4, v4, v4 done vm
+            S_ENDPGM,
+        ];
+        let ps_native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: true,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 1 << 8, // SV_Position.x in v0
+                db_shader_control: 1 << 16,
+                patches: Vec::new(),
+            },
+            code: ps_code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let ps = to_host(
+            &ps_native,
+            vec![pos_sig("SV_Position", 3, 4)],
+            vec![pos_sig("SV_Target", 16, 0)],
+        );
+
+        let (root, pso) = host.pipeline(&vs, &ps).expect("pipeline");
+        let pixels = host
+            .draw(
+                &root,
+                &pso,
+                &Draw {
+                    roots: Vec::new(),
+                    textures: &[],
+                    samplers: &[],
+                    vertices: &[
+                        -1.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0,
+                    ],
+                    stride: 16,
+                    size: (4, 1),
+                    mesh_groups: 0,
+                },
+            )
+            .expect("draw");
+        // Active pixels (x < 2.0) skip the wait loop (0 iterations); inactive
+        // pixels (x >= 2.0) fall through once and exit immediately (1 iteration),
+        // never spinning to the pixel loop cap.
+        assert_eq!(pixels, vec![[0.0; 4], [0.0; 4], [1.0; 4], [1.0; 4]]);
     }
 }
