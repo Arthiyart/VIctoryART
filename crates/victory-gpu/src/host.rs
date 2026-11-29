@@ -11273,6 +11273,8 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        // From trustno1-coder/VIctory-NVIDIA 62ddb99d9 (`VICTORY_HELD_FRAME_MS`).
+        crate::pipeline::presented();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
