@@ -3755,6 +3755,55 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// A flight writes back by title address, so a page-mapping copy can send
+/// its bytes to a different physical page if it runs before the landing.
+/// With `VICTORY_LAND_BEFORE_REMAP=1`, wait for writes in flight over the
+/// batch's destinations before mapping them. The caller holds neither the
+/// mapping nor the submission lock. Work still in the queue's preparing
+/// line is covered by `VICTORY_MAP_IN_ORDER=1` instead.
+///
+/// Adapted from VIctory-NVIDIA e80187fd0. Use the ranges the batch actually
+/// maps, and include explicit read-backs and bottom-of-pipe writes, which
+/// are kept outside the joined shader and texture write ranges.
+pub(crate) fn land_before_remap(mappings: &[(u64, u64, u64)]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_LAND_BEFORE_REMAP")) || mappings.is_empty() || !late() {
+        return;
+    }
+    let hits = |from: usize, to: usize| {
+        from < to
+            && mappings.iter().any(|&(at, _, len)| len != 0 && from < at.saturating_add(len) as usize && (at as usize) < to)
+    };
+    let pending = |line: &Line| {
+        // A settle takes flights and writes out of the line before putting
+        // their bytes into title memory. Check again when it gives them back.
+        line.settling
+            || mappings.iter().any(|&(at, _, len)| touches(&line.written, at as usize, at.saturating_add(len) as usize))
+            || line.line.iter().any(|item| match item {
+                Late::Write(at, _, bytes) => hits(*at, at.saturating_add(*bytes)),
+                Late::Run(flight) => flight.order.iter().any(|&i| {
+                    flight.lists[i].host().deferred().backs.iter().any(|&(_, at, [row, rows, pitch])| {
+                        rows != 0 && hits(at, at.saturating_add((rows - 1).saturating_mul(pitch)).saturating_add(row))
+                    })
+                }),
+                Late::Signal(..) => false,
+            })
+    };
+    if !pending(&line()) {
+        return;
+    }
+    static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(n, ranges = mappings.len(), "page-mapping batches met pending landings (VICTORY_LAND_BEFORE_REMAP=1)");
+    }
+    if relay() {
+        relay_wait(WHY_SYNC, |line| !pending(line));
+    } else {
+        settle_now(WHY_SYNC);
+    }
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
