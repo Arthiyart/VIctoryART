@@ -5417,17 +5417,38 @@ impl Host {
                     list.SetComputeRootSignature(&shared.root);
                     list.SetPipelineState(&shared.pso);
                     list.SetComputeRootUnorderedAccessView(3, shared.differs.0.GetGPUVirtualAddress());
+                    // From edsuuu 2f59f1df: ranges of one copy whose pieces
+                    // and result places follow each other, in one mode, go
+                    // in one pass (`VICTORY_CARD_COMPARE_JOIN=1`; off: a pass
+                    // each).
+                    let join = compare_join();
+                    let mut pending: Option<ComparePass> = None;
+                    let flush = |p: Option<ComparePass>| {
+                        if let Some((buffer, before, size, span, at, mode)) = p {
+                            list.SetComputeRootShaderResourceView(1, buffer);
+                            list.SetComputeRootUnorderedAccessView(2, before);
+                            card_pass(list, &span, size, at, mode);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                    };
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
                         };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        let (buffer, before_at) = (r.shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress());
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        let mode = if flown && !r.picked { 2 } else { 1 };
+                        let next = (buffer, before_at, size as u32, r.span, r.at, mode);
+                        if join && let Some(last) = pending.as_mut() && compare_joins(last, &next) {
+                            last.3.pieces += r.span.pieces;
+                            last.3.to = r.span.to;
+                            continue;
+                        }
+                        flush(pending.take());
+                        pending = Some(next);
                     }
+                    flush(pending.take());
                     list.Close()?;
                     list.cast()
                 })()
@@ -9981,6 +10002,35 @@ impl Batch {
     }
 }
 
+// From edsuuu 2f59f1df.
+/// Whether the compares of ranges of one copy in the card's memory whose
+/// pieces and result places follow each other go in one pass
+/// (`VICTORY_CARD_COMPARE_JOIN=1`; off by default: a pass each). Some 390
+/// compare passes a frame walking in the prison, each one dispatch.
+fn compare_join() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_COMPARE_JOIN"))
+}
+
+/// A compare pass: the copy's address, its hashes' address, the hash size,
+/// the span, the first result place and the mode.
+type ComparePass = (u64, u64, u32, crate::shadow::CardSpan, u32, u32);
+
+/// Whether compare pass `next` can go in pass `last`: the same copy,
+/// hashes, size, skew and mode, its pieces and result places right after
+/// `last`'s.
+fn compare_joins(last: &ComparePass, next: &ComparePass) -> bool {
+    let &(b, h, s, span, at, m) = last;
+    let &(nb, nh, ns, nspan, nat, nm) = next;
+    b == nb
+        && h == nh
+        && s == ns
+        && m == nm
+        && span.skew == nspan.skew
+        && span.first + span.pieces == nspan.first
+        && at + span.pieces == nat
+}
+
 // From AnyXboxX c9c9a6425 (idea: JMAN730/victory b975c652, fever308).
 /// Copies of at least this many bytes are cut into pieces for the kept
 /// threads of [`crate::shadow::wide_run`] (`VICTORY_WIDE_COPY=1`; off by
@@ -12858,5 +12908,30 @@ mod piece_copy_tests {
         let mut dst = vec![0u8; len];
         copy_pieces(dst.as_mut_ptr(), src.as_ptr(), len, false);
         assert!(dst == src, "the pieces did not copy the same bytes");
+    }
+}
+
+#[cfg(test)]
+mod compare_join_tests {
+    use super::compare_joins;
+    use crate::shadow::CardSpan;
+
+    fn span(first: u32, pieces: u32) -> CardSpan {
+        CardSpan { from: 0, to: 0, first, pieces, skew: 3 }
+    }
+
+    /// Ranges whose pieces and result places follow each other join; a gap
+    /// in either, another copy, mode or skew does not.
+    #[test]
+    fn only_following_ranges_of_one_copy_join() {
+        let last = (1, 2, 64, span(10, 4), 100, 1);
+        assert!(compare_joins(&last, &(1, 2, 64, span(14, 2), 104, 1)));
+        assert!(!compare_joins(&last, &(1, 2, 64, span(15, 2), 104, 1)));
+        assert!(!compare_joins(&last, &(1, 2, 64, span(14, 2), 105, 1)));
+        assert!(!compare_joins(&last, &(9, 2, 64, span(14, 2), 104, 1)));
+        assert!(!compare_joins(&last, &(1, 2, 64, span(14, 2), 104, 2)));
+        let mut skewed = span(14, 2);
+        skewed.skew = 0;
+        assert!(!compare_joins(&last, &(1, 2, 64, skewed, 104, 1)));
     }
 }
