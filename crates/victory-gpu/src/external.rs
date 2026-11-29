@@ -39,6 +39,19 @@ impl Recording<'_> {
         Some(())
     }
 
+    /// After an upscaling the provider recorded: its depth and motion vectors
+    /// (host textures in the states given, left in them) and camera, for FSR 3
+    /// frame generation at the next present ([`crate::framegen`]); nothing
+    /// unless it is on. From readmet3xt-lab/foxhound 7e587454e.
+    pub fn note_framegen(
+        &self,
+        depth: (&ID3D12Resource, u32),
+        motion: (&ID3D12Resource, u32),
+        camera: crate::framegen::Camera,
+    ) {
+        crate::framegen::note(self.0, depth, motion, camera);
+    }
+
     /// Access flushes any pending host barriers before the provider runs.
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list

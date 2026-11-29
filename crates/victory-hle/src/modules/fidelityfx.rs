@@ -24,7 +24,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_gpu::object::Object;
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 use windows::core::Interface;
 
 use crate::{HleModule, hle_export};
@@ -641,6 +641,8 @@ fn record_dispatch(
     let output = dispatch.resources[6].resource.cast::<Object>();
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
+    // Each resource's host texture and state (for FSR 3 frame generation).
+    let mut hosted: [Option<(ID3D12Resource, u32)>; 7] = Default::default();
     let mut backing_extents = [None; 7];
     for (index, r) in dispatch.resources.iter_mut().enumerate() {
         if r.resource.is_null() {
@@ -688,6 +690,7 @@ fn record_dispatch(
             return PARAMETER;
         }
         r.resource = texture.as_raw();
+        hosted[index] = wanted.map(|w| (texture.clone(), w));
         textures.push(texture);
     }
     once!(info, formats = ?textures.iter().map(|t| {
@@ -699,6 +702,13 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        // FSR 3 frame generation takes this upscaling's depth and motion
+        // vectors at the next present (readmet3xt-lab/foxhound 7e587454e).
+        if victory_gpu::framegen::noting()
+            && let (Some(depth), Some(motion)) = (&hosted[1], &hosted[2])
+        {
+            list.note_framegen((&depth.0, depth.1), (&motion.0, motion.1), framegen_camera(dispatch, ctx));
+        }
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
@@ -712,6 +722,40 @@ fn record_dispatch(
         );
     }
     code
+}
+
+/// What an upscaling tells FSR 3 frame generation: jitter, motion-vector
+/// scale, sizes, and from its settings (sharpening, sharpness, frame time,
+/// pre-exposure, reset, near, far, vertical field of view, metres, flags)
+/// the frame time, reset and camera; the context's creation flags.
+fn framegen_camera(dispatch: &DispatchUpscale, ctx: &Context) -> victory_gpu::framegen::Camera {
+    let s = dispatch.settings;
+    let float = |i: usize| f32::from_bits(s[i]);
+    victory_gpu::framegen::Camera {
+        jitter: dispatch.jitter,
+        motion_scale: dispatch.motion_scale,
+        render: dispatch.render_size,
+        output: dispatch.upscale_size,
+        near: float(5),
+        far: float(6),
+        fov_y: float(7),
+        // (A C bool: its first byte.)
+        reset: s[4] & 0xff != 0,
+        frame_ms: float(2),
+        flags: ctx.creation.description.flags,
+    }
+}
+
+/// `VICTORY_FSR_FRAMEGEN`: loads AMD's frame generation DLLs from `dir`
+/// (the folder `VICTORY_FIDELITYFX_DIR` names) before the swap chain is
+/// made; `Ok(None)` if it is not asked for. From readmet3xt-lab/foxhound
+/// 7e587454e.
+pub fn use_framegen_dir(dir: Option<&Path>) -> Result<Option<String>, String> {
+    let Some(mode) = victory_gpu::framegen::asked() else {
+        return Ok(None);
+    };
+    let dir = dir.ok_or("VICTORY_FSR_FRAMEGEN needs VICTORY_FIDELITYFX_DIR (or [paths].fidelityfx_dir): the folder of AMD's frame generation DLLs")?;
+    victory_gpu::framegen::init(dir, mode).map(|what| Some(format!("{what}, inputs {mode:?}")))
 }
 
 pub(crate) fn module() -> HleModule {
