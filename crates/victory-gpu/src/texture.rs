@@ -308,6 +308,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
     };
     let first = list.first_use(placed as usize);
+    // From fxceless/VIctory 19a45d192 (fork PR #1241): an upload of this
+    // view from title memory earlier in the list has taken its first use,
+    // and with no change of the source's state the copy was skipped: the
+    // shader read the uploaded bytes (a light buffer written as R32_UINT
+    // and read as R9G9B9E5 read back zero). Only a copy from the same
+    // card-written source satisfies the read: the list remembers the last
+    // source copied into each view (`VICTORY_ALIAS_RECOPY=0` for before).
+    let first = if crate::toggled!("VICTORY_ALIAS_RECOPY") {
+        list.alias_source_changed(to, from)
+    } else {
+        first
+    };
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.

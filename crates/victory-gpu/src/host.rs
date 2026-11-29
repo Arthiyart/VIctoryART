@@ -3018,6 +3018,9 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Last card-written source copied into each aliased view in this list
+    /// ([`HostList::alias_source_changed`]). From fxceless/VIctory 19a45d192.
+    texture_aliases: std::collections::HashMap<usize, usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -3074,6 +3077,7 @@ impl Deferred {
             gpu_written,
             filled,
             textures,
+            texture_aliases,
             writes,
             backs,
             back_wanted,
@@ -3090,6 +3094,7 @@ impl Deferred {
         gpu_written.clear();
         filled.clear();
         textures.clear();
+        texture_aliases.clear();
         writes.clear();
         backs.clear();
         back_wanted.clear();
@@ -9035,6 +9040,18 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// Whether `source` is not the texture last copied into the aliased
+    /// `view` in this list (and notes it as the last). An upload of `view`
+    /// from title memory earlier in the list takes its first use
+    /// ([`HostList::first_use`]); only a copy from the same card-written
+    /// source satisfies a later read of it. From fxceless/VIctory 19a45d192
+    /// (fork PR #1241).
+    pub(crate) fn alias_source_changed(&self, view: &ID3D12Resource, source: &ID3D12Resource) -> bool {
+        let view = view.as_raw() as usize;
+        let source = source.as_raw() as usize;
+        self.deferred().texture_aliases.insert(view, source) != Some(source)
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
