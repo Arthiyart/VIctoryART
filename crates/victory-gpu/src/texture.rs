@@ -120,6 +120,31 @@ struct Last {
     watched: bool,
 }
 
+impl Last {
+    /// A read of a partly mapped texture: `Some(its digest)`, now noted, when
+    /// it is to be detiled. From Vice-Tay 26aeded: a sparse read can consist
+    /// entirely of zero-filled holes; it no longer replaces the digest of the
+    /// texels actually staged, or the next read that found those same texels
+    /// again detiled and uploaded them a second time.
+    /// `VICTORY_SPARSE_ZERO_KEEPS_DIGEST=0`: the digest is noted first (as before).
+    fn accept_partial(&mut self, bytes: &[u8]) -> Option<Digest> {
+        self.accept_partial_with(bytes, crate::toggled!("VICTORY_SPARSE_ZERO_KEEPS_DIGEST"))
+    }
+
+    fn accept_partial_with(&mut self, bytes: &[u8], keep: bool) -> Option<Digest> {
+        let hash = digest(bytes);
+        if self.hash == Some(hash) {
+            return None;
+        }
+        let zero = bytes.iter().all(|&b| b == 0);
+        if zero && keep {
+            return None;
+        }
+        self.hash = Some(hash);
+        (!zero).then_some(hash)
+    }
+}
+
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
@@ -1756,14 +1781,9 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = digest(read);
-                if last.hash == Some(hash) {
+                let Some(hash) = last.accept_partial(read) else {
                     return false;
-                }
-                last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
-                    return false;
-                }
+                };
                 if self.held_already(hash) {
                     return false;
                 }
@@ -2472,6 +2492,23 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    /// From Vice-Tay 26aeded.
+    #[test]
+    fn a_zero_sparse_read_keeps_the_digest_of_the_staged_texels() {
+        use super::{Last, digest};
+        let mut last = Last::default();
+        let missing = [0; 128];
+        let visible = [0x7a; 128];
+
+        assert!(last.accept_partial_with(&missing, true).is_none());
+        assert_eq!(last.hash, None, "an empty first read must remain eligible for another upload");
+        assert_eq!(last.accept_partial_with(&visible, true), Some(digest(&visible)));
+        assert!(last.accept_partial_with(&missing, true).is_none());
+        assert_eq!(last.hash, Some(digest(&visible)));
+        assert_ne!(last.hash, Some(digest(&missing)), "a later complete zero texture still needs detiling");
+        assert!(last.accept_partial_with(&visible, true).is_none());
+    }
 
     /// An upload staged from a level on names no larger level as held
     /// ([`super::upload_held`]): what the title holds below it by the time
