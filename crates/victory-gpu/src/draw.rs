@@ -2525,6 +2525,14 @@ impl State {
         if !list.first_use(if per_heap { gpu as usize | 1 } else { ONCE }) {
             return Some(gpu);
         }
+        // From ReTerryDavis/ReVIctory b2a3e09a1: the refreshes of the pass go
+        // to the first such list submitted in a frame, whichever began it
+        // (`VICTORY_SWEEP_FIRST`). Before the frame's test below: a list that
+        // finds the pass begun (or only makes the textures written since,
+        // `VICTORY_TEXTURES_AT_ONCE`) picks all the same.
+        if !per_heap && crate::host::aside::on() && crate::host::aside::sweep_first() {
+            list.picks_from(std::ptr::from_ref(heap) as usize);
+        }
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
@@ -2554,7 +2562,7 @@ impl State {
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
-            list.refreshes_coming(move || {
+            list.refreshes_coming(at, move || {
                 crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
