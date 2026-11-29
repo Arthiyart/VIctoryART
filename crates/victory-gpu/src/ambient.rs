@@ -35,6 +35,24 @@
 //!   not reach black (the boat of the first open-world mission). (From
 //!   edsuuu/VIctory 031d6e7f2.)
 //!
+//! The estimate fails when the screen shows little of what lights the place:
+//! out of doors, looking down at the road, the screen is dark asphalt and the
+//! estimate falls to a fraction of the sky's light, which the title's probes
+//! hold whichever way the camera looks; bounding that by four times the
+//! estimate made car, road and trucks nearly black. `VICTORY_AMBIENT_TYPICAL`
+//! (on unless `0`; estimate mode only) lets the title's own light decide:
+//! each frame its resolve's output is tallied at the 160x90 points (four
+//! places each, not the sky, not the magenta leftover) and its median taken,
+//! its typical light (about 0 indoors, where it leaves black; the sky's light
+//! out of doors). Then what it left counts up to `most` times the estimate or
+//! its typical light, whichever is more; the estimate is raised by the share
+//! of it the typical light does not give (all of it indoors) and at pixels
+//! far below the typical light (blocks it left black); the air's bound and
+//! the reflections' are never below their multiple of it. Indoors (typical
+//! light 0) every pass gives what it gave before. (Hand-ported from
+//! ReTerryDavis/ReVIctory 8236863be, with de114c989's quantile,
+//! GPL-3.0-or-later.)
+//!
 //! `VICTORY_AMBIENT_KEY=<mean>:<most gain>` (unset: off) raises the stand-in
 //! in scenes darker than a key: see [`key`]. (From edsuuu/VIctory 7656395dd.)
 //!
@@ -391,6 +409,15 @@ const KEY_INSIDE: u32 = 32;
 const KEY_AIR: u32 = 64;
 const KEY_GEO: u32 = 128;
 const KEY_ROOM: u32 = 256;
+const TYPICAL: u32 = 512;
+
+/// `VICTORY_AMBIENT_TYPICAL` (on unless `0`): the title's own typical light
+/// (the median of what its diffuse resolve left) bounds and gates the
+/// estimate (module docs). Only in the estimate mode: the constant replaces
+/// the title's light outright. // From ReTerryDavis/ReVIctory 8236863be
+fn typical_on() -> bool {
+    crate::toggled!("VICTORY_AMBIENT_TYPICAL") && matches!(set(), Set::Estimate(..))
+}
 
 /// `VICTORY_AMBIENT_AIR_NEAR` (on unless `0`): near the camera the air is
 /// bound by the lesser of the room's mean light and the surface seen in that
@@ -432,6 +459,9 @@ fn flags() -> u32 {
     }
     if full_cells() {
         flags |= FULL_CELLS;
+    }
+    if typical_on() {
+        flags |= TYPICAL;
     }
     flags
 }
@@ -599,6 +629,12 @@ const SOURCE: &str = r#"
 #define INSIDE_MEAN (2 * CELLS + 3)
 #define PX 160
 #define PY 90
+// Where in `stats` the title's own light is tallied, in how many octaves,
+// and where its median is (VICTORY_AMBIENT_TYPICAL; past the light probe's
+// sums, bytes 0 to 15).
+#define TALLY 64
+#define BINS 32
+#define TITLE_AT 192
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -624,6 +660,7 @@ cbuffer Set : register(b0) {
 #define KEY_AIR 64u
 #define KEY_GEO 128u
 #define KEY_ROOM 256u
+#define TYPICAL 512u
 Texture2D<float> depth : register(t0);
 // The scene's stencil plane (the resolve's view of plane 1): bit 3 "inside
 // a room" in its second channel. Bound only with KEY_INSIDE (and the rooms'
@@ -638,6 +675,31 @@ RWStructuredBuffer<float4> points : register(u2);
 // what the title's resolve left, what was found and what was written.
 RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+float3 unpack(uint v) {
+    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+}
+
+// Magenta (green far below red and blue) is what the probes' memory held,
+// not light.
+bool garbage(float3 c) {
+    return c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02;
+}
+
+// (VICTORY_AMBIENT_TYPICAL) The title's own light, as its last diffuse
+// resolve left it: the median on the surfaces seen (0 indoors, where it
+// leaves black; out of doors the sky's light, whichever way the camera
+// looks). 0 with the switch off. (From ReTerryDavis/ReVIctory 8236863be.)
+float title_light() {
+    if ((flags & TYPICAL) == 0) return 0.0;
+    float t = asfloat(stats.Load(TITLE_AT));
+    return t > 0.0 && t < 65504.0 ? t : 0.0;
+}
+
+// The octave of a brightness among BINS (0: black, below 2^-16).
+uint octave(float l) {
+    return l < exp2(-16.0) ? 0 : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
+}
 
 // How much the stand-in is raised so that a scene whose surfaces send out
 // less than `key` on the mean (the slow mean of the kept radiance) gets
@@ -787,6 +849,59 @@ void inside_share() {
 }
 #endif
 
+#ifdef TITLE
+// (VICTORY_AMBIENT_TYPICAL) The title's own light: what its resolve left,
+// tallied by octaves of brightness at four places around each of the 160x90
+// points (not the sky, not the leftover magenta), in `stats` from TALLY;
+// then its median at TITLE_AT, with how many places were tallied, and the
+// tally cleared for the next frame. (From ReTerryDavis/ReVIctory 8236863be,
+// the quantile as de114c989 has it.)
+RWTexture2D<uint> light : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 2, 1)]
+void tally(uint3 at : SV_DispatchThreadID) {
+    float2 size = float2(width, height);
+    float2 cell = size / float2(PX, PY);
+    for (uint k = 0; k < 4; k++) {
+        int2 p = int2((float2(at.xy) + float2(k & 1, k >> 1) * 0.5 + 0.25) * cell);
+        if (seen(p, size).z > 900.0) continue;
+        float3 c = unpack(light[p]);
+        if (garbage(c)) continue;
+        uint ignored;
+        stats.InterlockedAdd(TALLY + 4 * octave(dot(c, LUMA)), 1, ignored);
+    }
+}
+// The brightness below which that share of what was tallied by octaves
+// is, within the octave by the share below it (the lowest is black).
+float quantile(uint bins[BINS], float share) {
+    uint all = 0;
+    for (uint i = 0; i < BINS; i++) all += bins[i];
+    float middle = float(all) * share, before = 0.0;
+    for (uint j = 0; j < BINS; j++) {
+        float n = float(bins[j]);
+        if (n > 0.0 && before + n >= middle) {
+            return j == 0 ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / n));
+        }
+        before += n;
+    }
+    return 0.0;
+}
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void typical() {
+    uint bins[BINS];
+    uint all = 0;
+    for (uint i = 0; i < BINS; i++) {
+        bins[i] = stats.Load(TALLY + 4 * i);
+        all += bins[i];
+    }
+    // (Fewer than 64 places: the view is sky, or nothing is known.)
+    float t = all >= 64 ? quantile(bins, 0.5) : 0.0;
+    stats.Store2(TITLE_AT, uint2(asuint(t), all));
+    for (uint k = 0; k < BINS; k++) stats.Store(TALLY + 4 * k, 0);
+}
+#endif
+
 #ifdef GATHER
 [RootSignature(RS)]
 [numthreads(8, 2, 1)]
@@ -855,6 +970,10 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     // 783b2e11d.)
     // (`room`: as much as the screen is inside.)
     if ((flags & KEY_AIR) != 0) cap /= gain_whole(cells[CELLS]);
+    // (VICTORY_AMBIENT_TYPICAL) Nor less than a multiple of the title's own
+    // light: out of doors the sky's, which the screen may not show (0
+    // indoors). (From ReTerryDavis/ReVIctory 8236863be.)
+    cap = max(cap, air * title_light());
     float4 c = scattered[at];
     // A NaN or infinity in the air is summed along every view ray through
     // it: black or white patches, a black sun (no comparison with a NaN
@@ -931,7 +1050,9 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    // (VICTORY_AMBIENT_TYPICAL: the sky kept up to the title's own typical
+    // light too, if more. From ReTerryDavis/ReVIctory 8236863be.)
+    was *= min(1.0, max(dot(found, LUMA), title_light()) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
 // The same where the miss program is given no depth (its place holds a
@@ -970,20 +1091,17 @@ void reflect_flat(uint3 at : SV_DispatchThreadID) {
         // is while no more than `most` times the light around, as outdoors;
         // the further above, the less of it and the more of the estimate (a
         // room's glass: all estimate).
-        float k = min(1.0, most * dot(found, LUMA) / max(has, 1e-6));
+        float k = min(1.0, most * max(dot(found, LUMA), title_light()) / max(has, 1e-6));
         reflected[at.xy] = lerp(found, was * k, k);
         return;
     }
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    was *= min(1.0, max(dot(found, LUMA), title_light()) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
 #endif
 
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
-float3 unpack(uint v) {
-    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
-}
 uint pack(float3 c) {
     c = clamp(c, 0.0, 65408.0);
     float top = max(c.r, max(c.g, c.b));
@@ -1067,8 +1185,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // (VICTORY_AMBIENT_LEFTOVER=0) What the resolve left is not read: the
     // estimate alone. (From edsuuu/VIctory 48177f6a0.)
     float3 was = (flags & LEFTOVER) != 0 ? unpack(light[p]) : float3(0.0, 0.0, 0.0);
-    // Magenta (green far below red and blue) is what the probes' memory held, not light.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (garbage(was)) was = 0.0;
     // (VICTORY_AMBIENT_DROP_VIOLET) And the bluer kind the line above leaves
     // as a faint violet. (From nvidiart 4abf99d17, edsuuu 86e24c640.)
     if ((flags & DROP_VIOLET) != 0 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
@@ -1078,14 +1195,30 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // For `fresh` seconds after the light around jumped (a new room) the
     // title's leftover counts for no more than the estimate, then up to
     // `most` times it again: its history holds the place before.
-    float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
-    float top = max(dot(found, LUMA) * bound, 1e-6);
+    float ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
+    float bound = fresh > 0.0 ? lerp(1.0, most, ramp) : most;
+    float estimate = max(dot(found, LUMA), 1e-6);
+    // (VICTORY_AMBIENT_TYPICAL) The title's own typical light, counted for
+    // as much as it can be true (not at first after a jump: its history
+    // holds the place before). What it left counts up to `most` times the
+    // estimate or that light, whichever is more: out of doors its light is
+    // the sky's whichever way the camera looks, while the estimate is only
+    // what the screen shows (dark asphalt when looking down). 0 indoors or
+    // with the switch off: as before. (From ReTerryDavis/ReVIctory
+    // 8236863be.)
+    float typical = title_light() * ramp;
+    float top = max(estimate * bound, typical * most);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
+    // Raised only where the title's light is missing: by the share of the
+    // estimate its typical light does not give (all of it indoors), and at
+    // pixels far below its typical light (blocks it left black).
+    float lack = saturate(1.0 - typical / estimate);
+    float hole = typical > 0.0 ? 1.0 - smoothstep(0.05, 0.25, has / typical) : 1.0;
     // (VICTORY_AMBIENT_KEY in the plain estimate mode: the estimate raised by
     // the key's gain; what the title left stays bounded by the estimate
     // before it.)
-    float3 written = max(was, least > 0.0 ? found : found * gain);
+    float3 written = max(was, (least > 0.0 ? found : found * gain) * max(lack, hole));
     light[p] = pack(written);
     if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
@@ -1113,6 +1246,8 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    tally: ID3D12PipelineState,
+    typical: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
@@ -1151,6 +1286,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    let tally = pipeline("TITLE", s!("tally"))?;
+    let typical = pipeline("TITLE", s!("typical"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -1190,6 +1327,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        tally,
+        typical,
         raise,
         air,
         reflect,
@@ -1479,6 +1618,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, 20, 45, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
+                // (VICTORY_AMBIENT_TYPICAL: the title's own light, before the
+                // raise writes over it.)
+                if constant == 0.0 && typical_on() {
+                    run(&pass.tally, 20, 45, 1);
+                    run(&pass.typical, 1, 1, 1);
+                }
                 // (VICTORY_AMBIENT_KEY's `room`: the rooms on screen measured.)
                 if key > 0.0 && key_flags().room && views.stencil.is_some() {
                     run(&pass.inside, 1, 1, 1);
@@ -1747,6 +1892,8 @@ mod tests {
             ("PLACE", s!("place")),
             ("PLACE", s!("inside_share")),
             ("GATHER", s!("gather")),
+            ("TITLE", s!("tally")),
+            ("TITLE", s!("typical")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
@@ -1755,6 +1902,44 @@ mod tests {
             crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("{part}: {e}"));
         }
+        // The title's own light is tallied and kept past the light probe's
+        // sums (bytes 0 to 15), within the 256 bytes of `stats`.
+        assert!(SOURCE.contains("#define TALLY 64\n#define BINS 32\n#define TITLE_AT 192\n"));
+        const { assert!(64 >= 16 && 64 + 4 * 32 <= 192 && 192 + 8 <= 256) };
+    }
+
+    /// `raise`'s rule with the title's typical light (VICTORY_AMBIENT_TYPICAL):
+    /// the luminance written for the title's leftover `has`, the estimate and
+    /// the typical light, `most` 4, no `fresh`.
+    fn raised(has: f32, estimate: f32, typical: f32) -> f32 {
+        let top = (estimate * 4.0).max(typical * 4.0);
+        let was = has.min(top);
+        let lack = (1.0 - typical / estimate).clamp(0.0, 1.0);
+        let hole = if typical > 0.0 {
+            let t = ((has / typical - 0.05) / 0.2).clamp(0.0, 1.0);
+            1.0 - t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
+        was.max(estimate * lack.max(hole))
+    }
+
+    /// Indoors (typical light 0) as before; out of doors looking down at the
+    /// road (estimate a tenth of the sky's light the title holds) the title's
+    /// light is kept, not cut to four times the estimate; blocks it left
+    /// black are still raised. (After ReTerryDavis/ReVIctory 8236863be.)
+    #[test]
+    fn the_title_s_typical_light_decides_out_of_doors() {
+        // Indoors: max(min(has, 4 e), e).
+        assert_eq!(raised(0.0, 0.05, 0.0), 0.05);
+        assert_eq!(raised(1.0, 0.05, 0.0), 0.2);
+        // Looking down at the road: the sky's light 1.4, the estimate 0.14.
+        assert_eq!(raised(1.4, 0.14, 1.4), 1.4);
+        assert!(raised(1.4, 0.14, 0.0) < 0.6);
+        // A block left black there: the estimate.
+        assert!((raised(0.0, 0.14, 1.4) - 0.14).abs() < 1e-6);
+        // Garbage far above both: still bounded.
+        assert_eq!(raised(100.0, 0.14, 1.4), 5.6);
     }
 
     /// The passes compile with the system's compiler and the host takes them.
