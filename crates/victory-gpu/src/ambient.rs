@@ -469,7 +469,10 @@ void gather(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef AIR
-RWTexture3D<float3> scattered : register(u0);
+// float4: the volume's fourth channel is kept (a float3 store left it
+// undefined where the cap acted, toward the sun: a black sun). (From
+// voidopcode/vilocity 59e192326.)
+RWTexture3D<float4> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
 // window the air outside may be as bright as the sky is).
@@ -484,9 +487,21 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
-    float3 c = scattered[at];
-    float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    float4 c = scattered[at];
+    // A NaN or infinity in the air is summed along every view ray through
+    // it: black or white patches, a black sun (no comparison with a NaN
+    // holds, so the cap below let it through). Cleared: no light, and the
+    // air clear (1) where what it lets through is bad. (From voidopcode/
+    // vilocity bf6894549.)
+    uint4 bits = asuint(c) & 0x7f800000u;
+    bool rgb_bad = any(bits.rgb == 0x7f800000u);
+    bool a_bad = bits.a == 0x7f800000u;
+    if (rgb_bad || a_bad) {
+        scattered[at] = float4(rgb_bad ? float3(0.0, 0.0, 0.0) : c.rgb, a_bad ? 1.0 : c.a);
+        return;
+    }
+    float has = dot(c.rgb, LUMA);
+    if (has > cap) scattered[at] = float4(c.rgb * (cap / has), c.a);
 }
 #endif
 
@@ -1114,6 +1129,25 @@ mod tests {
         assert!(has(ResourceType::Uav, LIGHT));
         assert!(has(ResourceType::Srv, DEPTH), "the stencil plane");
         assert!(has(ResourceType::Srv, TRUE_DEPTH), "the depth plane");
+    }
+
+    /// Every pass compiles with the system's compiler, no device needed.
+    /// (From ReTerryDavis/ReVIctory f7126d951.)
+    #[test]
+    fn the_passes_compile() {
+        for (part, entry) in [
+            ("KEEP", s!("keep")),
+            ("KEEP", s!("mean")),
+            ("PLACE", s!("place")),
+            ("GATHER", s!("gather")),
+            ("RAISE", s!("raise")),
+            ("AIR", s!("clear_air")),
+            ("REFLECT", s!("reflect_light")),
+            ("REFLECT", s!("reflect_flat")),
+        ] {
+            crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("{part}: {e}"));
+        }
     }
 
     /// The passes compile with the system's compiler and the host takes them.
