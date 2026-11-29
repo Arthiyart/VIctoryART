@@ -86,8 +86,10 @@ use crate::host::{HostList, host};
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Role {
-    /// Resolves the diffuse light.
-    Resolve,
+    /// Resolves the diffuse light (`CS_ScreenProbes_TemporalResolve*`;
+    /// `cb`: the checkerboard `_CB` variants, whose diffuse light is at
+    /// [`LIGHT_CB`]). // From ReTerryDavis/ReVIctory b1d65e8bd
+    Resolve { cb: bool },
     /// Keeps the light visible surfaces send out.
     Radiance,
     /// Adds the lamps' light to what the air scatters (the last program
@@ -101,8 +103,12 @@ pub(crate) enum Role {
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
-    if has(b"CS_ScreenProbes_TemporalResolve") {
-        Some(Role::Resolve)
+    // (The `_CB` names first: they hold the plain one.) // From
+    // ReTerryDavis/ReVIctory b1d65e8bd
+    if has(b"CS_ScreenProbes_TemporalResolve_CB") {
+        Some(Role::Resolve { cb: true })
+    } else if has(b"CS_ScreenProbes_TemporalResolve") {
+        Some(Role::Resolve { cb: false })
     } else if has(b"CS_CacheScreenSpaceRadiance") {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
@@ -127,6 +133,23 @@ fn is_miss(container: &[u8]) -> bool {
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
+/// Where the checkerboard resolves (`CS_ScreenProbes_TemporalResolve_CB_*`,
+/// cf76630573822d04 and its `_ReflectiveCaustics` 3b4f6eb5edb79848) write
+/// the diffuse light: their [`LIGHT`] holds another image. // From
+/// ReTerryDavis/ReVIctory b1d65e8bd
+pub(crate) const LIGHT_CB: (u8, u32) = (1, 184);
+
+/// `VICTORY_AMBIENT_LIGHT_CB` (on unless `0`): the checkerboard resolves'
+/// stand-in writes the light at [`LIGHT_CB`]. `0`: at [`LIGHT`] as before.
+/// // From ReTerryDavis/ReVIctory b1d65e8bd
+pub(crate) fn light_cb() -> bool {
+    crate::toggled!("VICTORY_AMBIENT_LIGHT_CB")
+}
+
+/// Where a resolve of `cb` writes the diffuse light.
+pub(crate) fn light_at(cb: bool) -> (u8, u32) {
+    if cb && light_cb() { LIGHT_CB } else { LIGHT }
+}
 /// Where the resolve the prison runs
 /// (`CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`, 34fb51b8a0312e82)
 /// has the depth plane's view: at [`DEPTH`] it has the stencil plane's (it
@@ -1635,7 +1658,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
-            Role::Resolve => {
+            Role::Resolve { .. } => {
                 // (With the constant, only for the air's bound. // From
                 // edsuuu/VIctory 557d2f038)
                 if constant == 0.0 || air() > 0.0 {
@@ -1876,7 +1899,16 @@ mod tests {
 
     #[test]
     fn roles_by_name() {
-        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
+        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve { cb: false }));
+        assert_eq!(
+            role(b"..CS_ScreenProbes_TemporalResolve_ReflectiveCaustics_a911b49c_Wrapped.."),
+            Some(Role::Resolve { cb: false })
+        );
+        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_CB_a1c765aa_Wrapped.."), Some(Role::Resolve { cb: true }));
+        assert_eq!(
+            role(b"..CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_a1c765aa_Wrapped.."),
+            Some(Role::Resolve { cb: true })
+        );
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"..CS_UpdateHistory_1c0ffee5_Wrapped.."), None);
