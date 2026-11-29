@@ -20,10 +20,18 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 // The process's allocator, which says so when memory runs out
 // (`victory_core::oom`); a diagnostics build has `victory-gpu`'s own, which
-// counts blocks.
-#[cfg(all(windows, not(feature = "diagnostics")))]
+// counts blocks. With the `mimalloc` feature it reports over mimalloc
+// instead of the Windows process heap: Rust's heap only, title memory and
+// our VirtualAlloc reservations are untouched (from kyokyotosh/VIctory-6700XT
+// 882eced1a).
+#[cfg(all(windows, not(feature = "diagnostics"), not(feature = "mimalloc")))]
 #[global_allocator]
-static HEAP: victory_core::oom::Reporting = victory_core::oom::Reporting;
+static HEAP: victory_core::oom::Reporting = victory_core::oom::Reporting::SYSTEM;
+
+#[cfg(all(windows, not(feature = "diagnostics"), feature = "mimalloc"))]
+#[global_allocator]
+static HEAP: victory_core::oom::Reporting<mimalloc::MiMalloc> =
+    victory_core::oom::Reporting(mimalloc::MiMalloc);
 
 #[derive(Parser)]
 #[command(

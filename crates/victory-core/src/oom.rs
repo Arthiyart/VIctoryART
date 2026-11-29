@@ -35,17 +35,23 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-/// The system's allocator, reporting allocations it cannot make (the caller
+/// An allocator (the system's by default; mimalloc with `victory`'s
+/// `mimalloc` feature) reporting allocations it cannot make (the caller
 /// then gets the null it would have: std's handler aborts, a fallible
 /// caller recovers).
-pub struct Reporting;
+pub struct Reporting<A = System>(pub A);
 
-// SAFETY: every call goes to the system's allocator unchanged; a null it
+impl Reporting {
+    /// The system's allocator, reporting.
+    pub const SYSTEM: Self = Reporting(System);
+}
+
+// SAFETY: every call goes to the inner allocator unchanged; a null it
 // returns is only reported.
-unsafe impl GlobalAlloc for Reporting {
+unsafe impl<A: GlobalAlloc> GlobalAlloc for Reporting<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { System.alloc(layout) };
+        let at = unsafe { self.0.alloc(layout) };
         if at.is_null() {
             report(layout.size());
         }
@@ -54,7 +60,7 @@ unsafe impl GlobalAlloc for Reporting {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { System.alloc_zeroed(layout) };
+        let at = unsafe { self.0.alloc_zeroed(layout) };
         if at.is_null() {
             report(layout.size());
         }
@@ -63,12 +69,12 @@ unsafe impl GlobalAlloc for Reporting {
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         // SAFETY: the caller's contract, passed on.
-        unsafe { System.dealloc(at, layout) };
+        unsafe { self.0.dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { System.realloc(at, layout, size) };
+        let moved = unsafe { self.0.realloc(at, layout, size) };
         if moved.is_null() {
             report(size);
         }
@@ -302,24 +308,24 @@ mod tests {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             count();
             // SAFETY: the caller's contract, passed on.
-            unsafe { Reporting.alloc(layout) }
+            unsafe { Reporting::SYSTEM.alloc(layout) }
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             count();
             // SAFETY: the caller's contract, passed on.
-            unsafe { Reporting.alloc_zeroed(layout) }
+            unsafe { Reporting::SYSTEM.alloc_zeroed(layout) }
         }
 
         unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
             // SAFETY: the caller's contract, passed on.
-            unsafe { Reporting.dealloc(at, layout) };
+            unsafe { Reporting::SYSTEM.dealloc(at, layout) };
         }
 
         unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
             count();
             // SAFETY: the caller's contract, passed on.
-            unsafe { Reporting.realloc(at, layout, size) }
+            unsafe { Reporting::SYSTEM.realloc(at, layout, size) }
         }
     }
 
