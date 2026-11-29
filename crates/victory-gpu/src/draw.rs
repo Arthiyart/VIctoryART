@@ -2327,7 +2327,17 @@ impl State {
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
         let last = if per_heap { &host.buffer_frame } else { &FRAME };
+        // From ReTerryDavis/ReVIctory dddc21cba (adapted): slots a round of
+        // the heaps' records wrote after this frame's pass had begun are made
+        // by the next list that picks, not the next frame's
+        // (`VICTORY_TEXTURES_AT_ONCE`).
+        let fresh = crate::descriptor::host::fresh_wanted(std::ptr::from_ref(heap) as usize);
         if last.swap(frame, Ordering::Relaxed) == frame {
+            if fresh {
+                crate::descriptor::host::fresh_ran();
+                let _stage = crate::timeline::span("the heap pass: textures written since");
+                self.heap_textures(list, heap, host);
+            }
             return Some(gpu);
         }
         let started = std::time::Instant::now();

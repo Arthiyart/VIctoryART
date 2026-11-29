@@ -1181,6 +1181,82 @@ fn host_texture_left_out() {
     });
 }
 
+// From ReTerryDavis/ReVIctory dddc21cba (adapted: no texture thread here).
+/// Slots written with a view of a texture the pass makes, due now, since a
+/// round of the heaps' records last asked for a texture pass for them
+/// ([`fresh_textures`]).
+static FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The heap (its address) a round asked a texture pass of, not run yet: the
+/// next list in the frame that picks from it runs one ([`fresh_wanted`]).
+static FRESH_HEAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Since the last frame line: passes asked for by rounds, the slots they
+/// were asked for, and passes lists ran for them.
+static FRESH_ASKED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether the texture pass is asked for as soon as the slots that need it are
+/// written (`VICTORY_TEXTURES_AT_ONCE`, on; `0`: once a frame, by the first
+/// list that needs the heap, as before; A/B-able).
+///
+/// The title fills a small texture's memory, writes its view into a slot and
+/// draws with it in the same frame: the console's card reads the memory as it
+/// is. Here the slot waits for the pass, and what was written after the
+/// frame's pass had begun waited for the next frame's: in a ReVIctory
+/// recording 23,703 slots were written about 40 % into a frame and shown 26 ms
+/// later in the mean, one frame gray. Trees whose blossoms became pale cards,
+/// road decals that became gray patches.
+///
+/// ReVIctory runs the asked pass on a thread of its own and uploads through
+/// the copy queue ahead (`VICTORY_HEAP_TEXTURES_ASIDE`), which this tree does
+/// not have: here the next list of the same frame that picks from the heap
+/// runs the texture pass again (`State::heap_buffers`), within the frame's
+/// bytes of the pass, before its draw.
+pub(crate) fn textures_at_once() -> bool {
+    crate::toggled!("VICTORY_TEXTURES_AT_ONCE")
+}
+
+/// Whether a round of the heaps' records that just ended asks for a pass: how
+/// many slots wait for one.
+fn take_fresh(fresh: &std::sync::atomic::AtomicU64, on: bool) -> Option<u64> {
+    let n = fresh.swap(0, std::sync::atomic::Ordering::Relaxed);
+    (on && n > 0).then_some(n)
+}
+
+/// A round of the heaps' records is over: where it wrote slots whose textures
+/// wait, a texture pass over `heap` is asked for now ([`textures_at_once`]).
+pub(crate) fn fresh_textures(heap: impl FnOnce() -> Option<usize>) {
+    if let Some(n) = take_fresh(&FRESH, textures_at_once())
+        && let Some(heap) = heap()
+    {
+        FRESH_HEAP.store(heap, std::sync::atomic::Ordering::Release);
+        FRESH_ASKED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FRESH_ASKED[1].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether a texture pass over the heap at `heap` was asked for by a round
+/// and not run yet; if so, the caller runs it (asked of once).
+pub(crate) fn fresh_wanted(heap: usize) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+    FRESH_HEAP.load(Relaxed) == heap && FRESH_HEAP.compare_exchange(heap, 0, AcqRel, Acquire).is_ok()
+}
+
+/// A list runs a pass [`fresh_wanted`] asked of it.
+pub(crate) fn fresh_ran() {
+    FRESH_ASKED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For the frame-rate line.
+pub(crate) fn fresh_log(frames: f64) {
+    let [asked, slots, ran] = FRESH_ASKED.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if asked > 0.0 {
+        tracing::info!(
+            "texture passes asked for as slots were written (VICTORY_TEXTURES_AT_ONCE), per frame: {asked:.2}, for {slots:.1} slots; run by lists {ran:.2}"
+        );
+    }
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -3118,6 +3194,11 @@ impl HostHeap {
             } else {
                 0
             };
+            // From ReTerryDavis/ReVIctory dddc21cba: written now, due now (a
+            // table's slot waits for the draw that reads it).
+            if !seen && !lately {
+                FRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             textures.written(index, frame, due, seen);
         } else {
             textures.remove(index);
@@ -5648,6 +5729,32 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A round asks for one pass, however many slots it wrote; none where it
+    /// wrote none; and what it wrote with the switch off is not asked for
+    /// when it is on again.
+    // From ReTerryDavis/ReVIctory dddc21cba
+    #[test]
+    fn a_round_that_wrote_textures_asks_for_one_pass() {
+        let fresh = std::sync::atomic::AtomicU64::new(0);
+        assert_eq!(super::take_fresh(&fresh, true), None);
+        fresh.fetch_add(17, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(super::take_fresh(&fresh, true), Some(17));
+        assert_eq!(super::take_fresh(&fresh, true), None);
+        fresh.fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(super::take_fresh(&fresh, false), None);
+        assert_eq!(super::take_fresh(&fresh, true), None);
+    }
+
+    /// A list asked for a pass runs it once, and only for the heap it was
+    /// asked of.
+    #[test]
+    fn an_asked_pass_is_run_once_for_its_heap() {
+        FRESH_HEAP.store(0x5000, std::sync::atomic::Ordering::Release);
+        assert!(!fresh_wanted(0x6000));
+        assert!(fresh_wanted(0x5000));
+        assert!(!fresh_wanted(0x5000));
+    }
 
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
