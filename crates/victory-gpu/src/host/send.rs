@@ -592,6 +592,13 @@ impl Own {
         }
     }
 
+    /// The memory's bytes ([`Memory::bytes`]), for the frame limit.
+    // From trustno1/VIctory-NVIDIA ebcb7ce69 (a published submission's
+    // sends are counted before its plan exists).
+    pub(super) fn bytes(&self) -> u64 {
+        self.memory.bytes()
+    }
+
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
