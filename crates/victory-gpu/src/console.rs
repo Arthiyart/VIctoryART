@@ -26,11 +26,49 @@ impl Console {
         }
     }
 
+    /// The GPU's pipe configuration, which the addresses of the XOR swizzle
+    /// modes follow (textures the title's CPU reads or writes in one).
+    pub const fn pipes(self) -> victory_formats::texture::Pipes {
+        match self {
+            Console::SeriesX => victory_formats::texture::Pipes::SERIES_X,
+            Console::SeriesS => victory_formats::texture::Pipes::SERIES_S,
+        }
+    }
+
+    /// A texture layout on this console: the XOR modes addressed with its
+    /// pipes and base swizzle 0, or left without addressing (as before
+    /// they had any) with `VICTORY_XOR_SWIZZLE=0`.
+    // From cocainebunnylaboratories/cblvictoryvi 925633ccb (the switch is ours).
+    pub fn texture(
+        self,
+        desc: &victory_formats::texture::TextureDesc,
+    ) -> Result<victory_formats::texture::Texture, victory_formats::texture::Error> {
+        let mut t = victory_formats::texture::Texture::for_gpu(desc, self.pipes(), 0)?;
+        if !xor_swizzle() {
+            t.refuse_xor();
+        }
+        Ok(t)
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Console::SeriesX => "Xbox Series X",
             Console::SeriesS => "Xbox Series S",
         }
+    }
+}
+
+/// `VICTORY_XOR_SWIZZLE` (on unless `0`): textures in the pipe and bank XOR
+/// modes are detiled for upload and tiled for copy-back; off, they are
+/// refused as before.
+pub fn xor_swizzle() -> bool {
+    #[cfg(windows)]
+    {
+        crate::toggled!("VICTORY_XOR_SWIZZLE")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("VICTORY_XOR_SWIZZLE").is_none_or(|v| v != "0")
     }
 }
 

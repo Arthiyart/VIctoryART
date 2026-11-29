@@ -2386,8 +2386,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         );
         return None;
     };
-    if layout.desc.swizzle.xor() {
-        once!(?desc, "texture contents in an XOR mode not uploaded");
+    // From cocainebunnylaboratories/cblvictoryvi 925633ccb: the XOR modes
+    // have addresses for the console's pipes; with `VICTORY_XOR_SWIZZLE=0`
+    // they have none and are refused here as before.
+    if !layout.addressable() {
+        once!(?desc, "texture contents in a layout without addressing not uploaded");
         return None;
     }
     let host = host()?;
