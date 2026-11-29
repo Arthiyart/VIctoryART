@@ -33,7 +33,8 @@ pub mod structure;
 /// (4: addresses with two computed terms are lowered, trustno1 73d9691d9 /
 /// 3b8645086, `VICTORY_TWO_TERM_ADDRESSES`.)
 /// (5: SCC of signed scalar add/sub, merged ES-GS user data in title memory,
-/// lane index in the entry block, ScarlettPort 12c892fd7, ae9ff0de3, 818182917.)
+/// lane index in the entry block, ScarlettPort 12c892fd7, ae9ff0de3, 818182917;
+/// side effects in whole-wave sections refused, 983c5d233.)
 pub const TRANSLATOR_VERSION: u32 = 5;
 
 pub use dxbc::{Container, FourCC, Part};

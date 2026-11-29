@@ -1941,6 +1941,27 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     partners
 }
 
+/// An instruction whose effect a simulated whole-wave section would lose
+/// (from ZigZagBoi1/ScarlettPort 983c5d233).
+fn whole_wave_side_effect(inst: &Inst) -> bool {
+    let name = inst.name();
+    matches!(inst.fields, Fields::Exp { .. } | Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. })
+        || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
+        || name.contains("store")
+        || name.contains("atomic")
+        || name == "s_barrier"
+        || matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_read") || name.starts_with("ds_swizzle") || name.contains("permute"))
+}
+
+/// `VICTORY_WHOLE_WAVE_EFFECTS=0` lets a side effect inside a simulated
+/// whole-wave section through (where it is dropped) instead of refusing the
+/// program, as before the port of ScarlettPort 983c5d233. On by default.
+fn whole_wave_effects_refused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WHOLE_WAVE_EFFECTS").is_none_or(|v| v != "0"))
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -3051,6 +3072,13 @@ impl<'a> Lower<'a> {
                 self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
+                        // From ZigZagBoi1/ScarlettPort 983c5d233 (trustno1-coder/VIctory-NVIDIA
+                        // 9f8ccb5d): the simulation keeps only the values a
+                        // section leaves; a side effect in it would be dropped.
+                        let inst = &p.blocks[b].insts[j];
+                        if whole_wave_effects_refused() && whole_wave_side_effect(inst) {
+                            return Err(unsupported(inst.machine.offset, "a side effect in a whole-wave section"));
+                        }
                         self.section_inst(b, j, i);
                     }
                     i = end;
@@ -14015,6 +14043,10 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
     })
 }
 
+// From ZigZagBoi1/ScarlettPort 983c5d233.
+#[cfg(test)]
+mod whole_wave_effect_tests;
+
 #[cfg(test)]
 mod tests {
     use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
@@ -14386,7 +14418,7 @@ mod tests {
     /// Lowers a one-thread compute program that copies four root constants
     /// (s0..s3) into v1..v4, runs `body`, and stores v0 to a raw buffer from a
     /// descriptor table, so the vector instructions in `body` have an effect.
-    fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
+    pub(super) fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
         let mut words = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
