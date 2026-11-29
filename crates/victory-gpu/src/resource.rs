@@ -2730,6 +2730,10 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // Under the commit lines (`crate::commit`, From ReTerryDavis/ReVIctory
+    // 3a4aeb18e): every copy idle for 30 s goes (low line) or 3 s (floor),
+    // whatever room the card has.
+    let (idle_ms, most) = if crate::commit::low() { (crate::commit::card_idle_ms(idle_ms), u64::MAX) } else { (idle_ms, most) };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);

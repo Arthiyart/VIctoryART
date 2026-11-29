@@ -273,6 +273,17 @@ unsafe impl Send for Aside {}
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
+/// Whether a list's own upload buffer (`HostList::upload`, with
+/// [`card_steps`]) skips the wait for its mapping (`VICTORY_UPLOAD_NO_MAP_WAIT=1`;
+/// off by default). Only the list being recorded names it, and the system
+/// makes lists sent after its creation wait for the mapping; upstream every
+/// streamed texture copy waited, frames hitching 100-500 ms while the title
+/// streams. From ReTerryDavis/ReVIctory 3a43ef33d.
+fn upload_no_map_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_UPLOAD_NO_MAP_WAIT"))
+}
+
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
@@ -414,6 +425,11 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
+    // Under the commit floor (`crate::commit`, From ReTerryDavis/ReVIctory
+    // 3a4aeb18e): the shortest, whatever free memory says.
+    if crate::commit::pressed() {
+        return ram_idle_for(Some(0), false);
+    }
     ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
 }
 
@@ -582,13 +598,28 @@ fn sweep() {
         crate::list::trim_idle(now);
     }
     if crate::residency::pressured() && crate::residency::trims() {
-        trim_spare_chunks();
+        // A hot floor stays unless commit is critical (From
+        // trustno1-coder/VIctory-NVIDIA 158d3177a, `VICTORY_SPARE_FLOOR`).
+        trim_spare_chunks_to(spare_trim_to(spare_floor(), crate::residency::critical_commit()));
     }
+    // Under the commit floor (`crate::commit`, From ReTerryDavis/ReVIctory
+    // 3a4aeb18e): the spare things this module keeps go too. (Windows,
+    // staging buffers and host textures go by their sweeps below with
+    // shorter idle times; the empty blocks by `crate::pool::room`.)
+    crate::commit::sample();
+    crate::commit::valve(|| {
+        trim_spare_chunks();
+        trim_batch_buffers();
+        trim_preludes();
+    });
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
+    // From ReTerryDavis/ReVIctory a64e9586c (`VICTORY_TRIM_IDLE`).
+    crate::texture::trim_through();
     crate::resource::let_go_idle();
+    trim_unneeded();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -1595,7 +1626,13 @@ static SPARE_BATCH: Mutex<Vec<BatchBuf>> = Mutex::new(Vec::new());
 const SPARE_BATCH_MAX: usize = 64;
 
 fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
-    if let Some(BatchBuf(buf)) = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+    let taken = {
+        let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = spare.pop();
+        BATCH_LEFT.lock().unwrap_or_else(|e| e.into_inner()).left(spare.len());
+        taken
+    };
+    if let Some(BatchBuf(buf)) = taken {
         return Some(buf);
     }
     let made = host()?.uav_buffer(size)?;
@@ -1607,7 +1644,8 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
     if buffers.is_empty() {
         return;
     }
-    let limit = if keep_freed() { SPARE_BATCH_MAX } else { 16 };
+    // (Under the commit's low line, `crate::commit`, the fewer.)
+    let limit = if keep_freed() && !crate::commit::low() { SPARE_BATCH_MAX } else { 16 };
     let mut overflow = Vec::new();
     {
         let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -1620,6 +1658,56 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
         }
     }
     drop(overflow);
+}
+
+/// Lets go of the spare batch buffers (under the commit floor,
+/// `crate::commit`): buffers of the card's memory, which counts against the
+/// PC's commit as well. Made again when a list next batches.
+// From ReTerryDavis/ReVIctory 3a4aeb18e
+fn trim_batch_buffers() {
+    let spare = std::mem::take(&mut *SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()));
+    for BatchBuf(buffer) in spare {
+        retire_resource(buffer);
+    }
+}
+
+/// Lets go of the preludes no list holds (under the commit floor,
+/// `crate::commit`): an allocator and a list each, command memory the
+/// driver keeps. Kept ones are not executing (given back after their
+/// list's last submission finished).
+// From ReTerryDavis/ReVIctory 3a4aeb18e (adapted to `PRELUDES`)
+fn trim_preludes() {
+    let kept = std::mem::take(&mut *PRELUDES.lock().unwrap_or_else(|e| e.into_inner()));
+    PRELUDES_ALIVE.fetch_sub(kept.len() as u64, Ordering::Relaxed);
+    for prelude in kept {
+        retire(prelude);
+    }
+}
+
+/// The fewest spare batch buffers there were lately ([`trim_unneeded`]).
+static BATCH_LEFT: Mutex<crate::trim::Spare> = Mutex::new(crate::trim::Spare::new());
+
+/// Lets go of what nothing of ours needed for a while
+/// (`crate::trim::trim_idle`): the spare batch buffers never taken lately,
+/// and the buffers what goes up is sent from and through. The sweep asks.
+// From ReTerryDavis/ReVIctory a64e9586c
+fn trim_unneeded() {
+    if !crate::trim::trim_idle() {
+        return;
+    }
+    let gone: Vec<BatchBuf> = {
+        let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let n = BATCH_LEFT.lock().unwrap_or_else(|e| e.into_inner()).unneeded(spare.len(), now_ms());
+        // (The longest given back first: the list takes the latest.)
+        spare.drain(..n).collect()
+    };
+    for BatchBuf(buffer) in gone {
+        // SAFETY: a live buffer.
+        crate::trim::TRIMMED[0].fetch_add(unsafe { buffer.GetDesc() }.Width, Ordering::Relaxed);
+        retire_resource(buffer);
+    }
+    upq::trim();
+    send::trim();
 }
 
 /// A host command list and its allocator, always used together.
@@ -2728,7 +2816,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+                // (Under the commit's low line, `crate::commit`, the fewer.)
+                let keep = keep_freed() && !crate::residency::limited_host_ram() && !crate::commit::low();
+                let limit = if keep { SPARE_KEPT } else { SPARE_MOST };
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -2778,13 +2868,42 @@ fn spare_what_fits(chunks: Vec<(Chunk, u64)>) -> Vec<(Chunk, u64)> {
 /// retries once). Returns the bytes let go; zero if none were kept.
 // From trustno1 b03c8817d: public and returning the bytes freed.
 pub fn trim_spare_chunks() -> u64 {
+    trim_spare_chunks_to(0)
+}
+
+/// The few bytes of scratch chunks the pressured sweep keeps
+/// ([`spare_trim_to`]): on a 16 GB PC the pressure never clears, and wiping
+/// the spares whole at 1 Hz made each second's first lists wait for fresh
+/// allocations (From trustno1-coder/VIctory-NVIDIA 158d3177a).
+const SPARE_FLOOR: u64 = 16 << 20;
+
+/// `VICTORY_SPARE_FLOOR=0`: the pressured sweep lets go of every spare
+/// scratch chunk, as before.
+fn spare_floor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARE_FLOOR").is_none_or(|v| v != "0"))
+}
+
+/// The bytes spares are trimmed to under pressure: a hot floor, all gone
+/// when commit is critical (or the floor is off).
+fn spare_trim_to(floor: bool, critical: bool) -> u64 {
+    if floor && !critical { SPARE_FLOOR } else { 0 }
+}
+
+/// [`trim_spare_chunks`] down to `most` bytes, the chunks given last kept.
+fn trim_spare_chunks_to(most: u64) -> u64 {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
             return 0;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        let mut freed = Vec::new();
+        while spare.bytes > most && !spare.kept.is_empty() {
+            let (chunk, size) = spare.kept.remove(0);
+            spare.bytes -= size;
+            freed.push((chunk, size));
+        }
+        freed
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -9421,8 +9540,15 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        // With [`card_steps`] the card may be the one that fills it. Only
+        // this list (sent after it is made) names it: with
+        // [`upload_no_map_wait`] no wait for its mapping (each streamed
+        // texture copy waited for one). From ReTerryDavis/ReVIctory 3a43ef33d.
+        let (buffer, data) = if card_steps::stage() > 1 {
+            if upload_no_map_wait() { host.later_shared_buffer(size)? } else { host.shared_buffer(size)? }
+        } else {
+            host.upload_buffer(size)?
+        };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -11846,6 +11972,8 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        // From trustno1-coder/VIctory-NVIDIA 62ddb99d9 (`VICTORY_HELD_FRAME_MS`).
+        crate::pipeline::presented();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -12747,7 +12875,26 @@ impl Host {
     /// the common state (buffers move out of it implicitly).
     #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let who = std::panic::Location::caller();
+        self.shared_buffer_for(size, false, std::panic::Location::caller())
+    }
+
+    /// [`Host::shared_buffer`] that only lists recorded after it is made
+    /// name (an upload of a list being recorded): resident when made, and its
+    /// mapping into the card's address space is waited for by the system
+    /// before any list sent later runs, so nothing is waited for here
+    /// ([`mapped`] is for memory a slot can show to lists in flight).
+    /// From ReTerryDavis/ReVIctory 3a43ef33d.
+    #[track_caller]
+    pub(crate) fn later_shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_for(size, true, std::panic::Location::caller())
+    }
+
+    fn shared_buffer_for(
+        &self,
+        size: u64,
+        later: bool,
+        who: &'static std::panic::Location<'static>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -12777,7 +12924,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    if later { D3D12_HEAP_FLAG_NONE } else { not_resident() },
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -12785,8 +12932,10 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if !later {
+                        resident(&self.device, b)?;
+                        mapped(&self.device)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -14097,6 +14246,15 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn spares_are_trimmed_to_a_hot_floor_while_memory_is_short() {
+        use crate::host::{SPARE_FLOOR, spare_trim_to};
+        // From trustno1-coder/VIctory-NVIDIA 158d3177a.
+        assert_eq!(spare_trim_to(true, false), SPARE_FLOOR);
+        assert_eq!(spare_trim_to(true, true), 0);
+        assert_eq!(spare_trim_to(false, false), 0);
     }
 }
 

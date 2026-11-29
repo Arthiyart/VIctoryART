@@ -657,6 +657,14 @@ pub(crate) fn pipeline(
     };
     let wide = HSTRING::from(name);
     let Some(library) = library() else {
+        // The driver's compiler takes gigabytes for a big program, and where
+        // it finds no memory it ends the process: not started while the PC is
+        // short (`crate::compilemem`, `VICTORY_COMPILE_MEMORY=1`); the maker
+        // is told, and makes the pipeline again later.
+        // From trustno1-coder/VIctory-NVIDIA 60a08ef20.
+        let Some(_permit) = crate::compilemem::begin(name) else {
+            return Err(crate::memguard::refusal());
+        };
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -685,6 +693,9 @@ pub(crate) fn pipeline(
     };
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
+        let Some(_permit) = crate::compilemem::begin(name) else {
+            return Err(crate::memguard::refusal());
+        };
         let _call = call("make", name);
         create()?
     };
@@ -715,15 +726,66 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// Seconds from a switch, else `small` with 20 GiB of RAM or less
+/// ([`crate::residency::small_host_ram`]), else `large`.
+fn seconds_setting(name: &str, small: u64, large: u64) -> std::time::Duration {
+    let set = std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+    std::time::Duration::from_secs(set.unwrap_or(if crate::residency::small_host_ram() { small } else { large }))
+}
+
+/// As [`save`], from a worker while more pipelines are still queued.
+///
+/// Every save serialises the whole library (over a gigabyte once it is warm)
+/// through the PC's memory; in the middle of a burst of new pipelines (a new
+/// area, a cutscene) the write competes with texture streaming for the disk
+/// and the memory. (The handover above keeps makers from waiting for it; the
+/// write and its gigabyte remain.) Saves in a burst are kept to one every
+/// `VICTORY_LIBRARY_SAVE_BUSY_S` seconds: unset, 180 with 20 GiB of RAM or
+/// less, 20 (as before) above. The save when the queue runs dry and the one
+/// at exit are as they were.
+// From trustno1-coder/VIctory-NVIDIA a162ae7f9
+pub(crate) fn save_while_busy() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| seconds_setting("VICTORY_LIBRARY_SAVE_BUSY_S", 180, 20));
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        match *last {
+            // The first busy save of the run waits a full interval too.
+            None => {
+                *last = Some(std::time::Instant::now());
+                return;
+            }
+            Some(t) if t.elapsed() < every => return,
+            _ => *last = Some(std::time::Instant::now()),
+        }
+    }
+    save(false);
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
+///
+/// Under host memory pressure ([`crate::residency::pressured`], with
+/// `VICTORY_RESIDENCY=1`) the interval is `VICTORY_LIBRARY_SAVE_PRESSURED_S`
+/// instead (unset: 600 with 20 GiB of RAM or less, 20 as before above): the
+/// serialised library is written through the PC's memory and pushes the
+/// title's own pages out (upstream, a 32 GB PC pressured a whole session
+/// stalled on page faults). The save at exit (`now`) is unchanged.
+/// (From trustno1-coder/VIctory-NVIDIA a162ae7f9.)
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    static PRESSURED_EVERY: OnceLock<std::time::Duration> = OnceLock::new();
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        let every = if crate::residency::pressured() {
+            *PRESSURED_EVERY.get_or_init(|| seconds_setting("VICTORY_LIBRARY_SAVE_PRESSURED_S", 600, 20))
+        } else {
+            SAVE_EVERY
+        };
+        if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
         *last = Some(std::time::Instant::now());

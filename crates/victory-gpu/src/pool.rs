@@ -41,6 +41,15 @@ const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+/// The same with `crate::trim::trim_idle` (From ReTerryDavis/ReVIctory
+/// a64e9586c): 14 blocks (896 MB) stood upstream for 74 MB of staging alive
+/// and what rested (some 85 MB uploaded a second).
+const STAGING_TRIMMED: usize = 4;
+
+/// How many empty blocks of staging buffers are kept.
+fn staging_kept() -> usize {
+    if crate::trim::trim_idle() { STAGING_TRIMMED } else { STAGING_KEPT }
+}
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -48,6 +57,24 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    // Under the commit lines (`crate::commit`, From ReTerryDavis/ReVIctory
+    // 3a4aeb18e): the card's memory counts against the PC's commit as well,
+    // so empty blocks go whatever room the card has: two of textures and one
+    // of staging buffers stay under the low line, none under the floor.
+    if crate::commit::low() {
+        let pressed = crate::commit::pressed();
+        let limit = if pressed { 0 } else { SPARE };
+        SPARES.store(limit, Ordering::Relaxed);
+        let tick = now();
+        if let Ok(mut pool) = TEXTURES.try_lock() {
+            pool.reclaim(tick, limit, true);
+        }
+        if let Ok(mut pool) = STAGING.try_lock() {
+            pool.finished = crate::host::submissions().1;
+            pool.reclaim(tick, usize::from(!pressed), true);
+        }
+        return;
+    }
     if !crate::residency::on() {
         SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
         return;
@@ -875,6 +902,7 @@ pub(crate) fn staging(
     let taken = {
         let mut pool = lock(&STAGING);
         pool.cap = staging_cap_blocks();
+        pool.most = staging_kept();
         pool.finished = crate::host::submissions().1;
         let taken = pool.take(bytes, 512, now(), || {
             // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index

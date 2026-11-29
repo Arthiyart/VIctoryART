@@ -52,6 +52,8 @@ pub(super) struct Slot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     bounce: Option<(ID3D12Resource, u64)>,
+    /// When its submission came back (`crate::host::now_ms`).
+    used: u64,
 }
 
 // SAFETY: free-threaded D3D12 objects, used by one submission at a time.
@@ -114,7 +116,7 @@ fn make_slot(device: &ID3D12Device) -> Option<Slot> {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Slot { allocator, list, bounce: None })
+            Ok(Slot { allocator, list, bounce: None, used: 0 })
         })()
         .ok()
     }
@@ -210,10 +212,30 @@ pub(super) unsafe fn send(
 }
 
 /// A plan's slot, back once its submission has run.
-pub(super) fn give_back(slot: Slot) {
+pub(super) fn give_back(mut slot: Slot) {
+    slot.used = super::now_ms();
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(q)) = guard.as_mut() {
         q.free.push(slot);
+    }
+}
+
+/// Lets go of idle slots' buffers nothing sent through for a while, past 32
+/// MB of them (`crate::trim::trim_idle`): each is as big as the most a
+/// submission of its slot ever sent.
+// From ReTerryDavis/ReVIctory a64e9586c
+pub(super) fn trim() {
+    let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Some(q)) = guard.as_mut() else { return };
+    let now = super::now_ms();
+    let things: Vec<(u64, u64)> =
+        q.free.iter().map(|s| (s.bounce.as_ref().map_or(0, |b| b.1), now.saturating_sub(s.used))).collect();
+    // (Idle slots' buffers are not in use: their submissions ran.)
+    for i in crate::trim::idle_beyond(&things, 32 << 20) {
+        if let Some((buffer, gone)) = q.free[i].bounce.take() {
+            crate::trim::TRIMMED[0].fetch_add(gone, Relaxed);
+            super::retire_resource(buffer);
+        }
     }
 }
 

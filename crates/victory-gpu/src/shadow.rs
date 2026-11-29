@@ -934,8 +934,8 @@ fn window_card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
-/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
-/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
+/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; unset: 4096
+/// with 20 GiB of RAM or less, else 0, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
 /// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
 /// only writes them, as no shader is declared to write a window; if one were,
 /// its snapshot and compare would read through the bus, right but slow. In a
@@ -947,7 +947,15 @@ fn window_card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        // Unset: 4096 with 20 GiB of RAM or less, the launcher's value for
+        // such hosts, so every start path gets it (After
+        // trustno1-coder/VIctory-NVIDIA 158d3177a: Windows lets the card
+        // share half the RAM, which windows filled on a 16 GB PC); 0 above.
+        std::env::var("VICTORY_WINDOWS_BAR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(if crate::residency::small_host_ram() { 4096 } else { 0 })
+            << 20
     })
 }
 
@@ -4058,6 +4066,8 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
+        // From ReTerryDavis/ReVIctory a64e9586c (`VICTORY_WINDOW_IDLE_S`).
+        let idle_ms = window_idle_ms(idle_ms, map.values().map(|s| s.len).sum(), window_idle_s());
         let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -4094,6 +4104,43 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+}
+
+/// With more than this many bytes of windows, those unused for
+/// [`window_idle_s`] go.
+pub(crate) const WINDOWS_MANY: u64 = 4 << 30;
+
+/// How long a window must have been unused to go while there are more than
+/// [`WINDOWS_MANY`] bytes of them, in seconds (`VICTORY_WINDOW_IDLE_S`; 0: by
+/// free memory alone, as before). Unset: 60 with 20 GiB of RAM or less
+/// ([`crate::residency::small_host_ram`]), else 0. Upstream, with 12 GB of
+/// the PC's memory free, none of 1,815 windows (8,368 MB) went in four
+/// minutes. (From ReTerryDavis/ReVIctory a64e9586c.)
+pub(crate) fn window_idle_s() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(if crate::residency::small_host_ram() { 60 } else { 0 })
+    })
+}
+
+/// The idle time of windows (ms) with `bytes` of them, by free memory
+/// `by_ram` and [`window_idle_s`] `set`.
+fn window_idle_ms(by_ram: u64, bytes: u64, set: u64) -> u64 {
+    if set == 0 || bytes <= WINDOWS_MANY { by_ram } else { by_ram.min(set.saturating_mul(1000)) }
+}
+
+#[test]
+fn windows_go_sooner_once_there_are_many() {
+    // By free memory (five minutes with plenty of it) while they are few.
+    assert_eq!(window_idle_ms(300_000, WINDOWS_MANY, 60), 300_000);
+    // Many: after a minute, or sooner if memory is short.
+    assert_eq!(window_idle_ms(300_000, WINDOWS_MANY + 1, 60), 60_000);
+    assert_eq!(window_idle_ms(2_000, 8_368 << 20, 60), 2_000);
+    // Off.
+    assert_eq!(window_idle_ms(300_000, 8_368 << 20, 0), 300_000);
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -5178,11 +5225,13 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            // (The notes in a list this thread keeps: `watch::notes_kept`,
+            // From edsuuu/VI-BR-PORT ca53e8401.)
+            let refreshed = crate::watch::writes_with(from, to, true, |now, written| {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written);
+                let copied = self.copy_stale(from, to, now, written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -5190,6 +5239,9 @@ impl Shadow {
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                 }
+                copied
+            });
+            if let Some(copied) = refreshed {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
