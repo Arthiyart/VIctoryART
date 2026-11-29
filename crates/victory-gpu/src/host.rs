@@ -598,7 +598,9 @@ fn sweep() {
         crate::list::trim_idle(now);
     }
     if crate::residency::pressured() && crate::residency::trims() {
-        trim_spare_chunks();
+        // A hot floor stays unless commit is critical (From
+        // trustno1-coder/VIctory-NVIDIA 158d3177a, `VICTORY_SPARE_FLOOR`).
+        trim_spare_chunks_to(spare_trim_to(spare_floor(), crate::residency::critical_commit()));
     }
     // Under the commit floor (`crate::commit`, From ReTerryDavis/ReVIctory
     // 3a4aeb18e): the spare things this module keeps go too. (Windows,
@@ -2746,13 +2748,42 @@ fn spare_what_fits(chunks: Vec<(Chunk, u64)>) -> Vec<(Chunk, u64)> {
 /// retries once). Returns the bytes let go; zero if none were kept.
 // From trustno1 b03c8817d: public and returning the bytes freed.
 pub fn trim_spare_chunks() -> u64 {
+    trim_spare_chunks_to(0)
+}
+
+/// The few bytes of scratch chunks the pressured sweep keeps
+/// ([`spare_trim_to`]): on a 16 GB PC the pressure never clears, and wiping
+/// the spares whole at 1 Hz made each second's first lists wait for fresh
+/// allocations (From trustno1-coder/VIctory-NVIDIA 158d3177a).
+const SPARE_FLOOR: u64 = 16 << 20;
+
+/// `VICTORY_SPARE_FLOOR=0`: the pressured sweep lets go of every spare
+/// scratch chunk, as before.
+fn spare_floor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARE_FLOOR").is_none_or(|v| v != "0"))
+}
+
+/// The bytes spares are trimmed to under pressure: a hot floor, all gone
+/// when commit is critical (or the floor is off).
+fn spare_trim_to(floor: bool, critical: bool) -> u64 {
+    if floor && !critical { SPARE_FLOOR } else { 0 }
+}
+
+/// [`trim_spare_chunks`] down to `most` bytes, the chunks given last kept.
+fn trim_spare_chunks_to(most: u64) -> u64 {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
             return 0;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        let mut freed = Vec::new();
+        while spare.bytes > most && !spare.kept.is_empty() {
+            let (chunk, size) = spare.kept.remove(0);
+            spare.bytes -= size;
+            freed.push((chunk, size));
+        }
+        freed
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -13510,6 +13541,15 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn spares_are_trimmed_to_a_hot_floor_while_memory_is_short() {
+        use crate::host::{SPARE_FLOOR, spare_trim_to};
+        // From trustno1-coder/VIctory-NVIDIA 158d3177a.
+        assert_eq!(spare_trim_to(true, false), SPARE_FLOOR);
+        assert_eq!(spare_trim_to(true, true), 0);
+        assert_eq!(spare_trim_to(false, false), 0);
     }
 }
 

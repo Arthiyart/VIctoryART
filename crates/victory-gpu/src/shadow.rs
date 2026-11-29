@@ -934,8 +934,8 @@ fn window_card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
-/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
-/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
+/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; unset: 4096
+/// with 20 GiB of RAM or less, else 0, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
 /// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
 /// only writes them, as no shader is declared to write a window; if one were,
 /// its snapshot and compare would read through the bus, right but slow. In a
@@ -947,7 +947,15 @@ fn window_card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        // Unset: 4096 with 20 GiB of RAM or less, the launcher's value for
+        // such hosts, so every start path gets it (After
+        // trustno1-coder/VIctory-NVIDIA 158d3177a: Windows lets the card
+        // share half the RAM, which windows filled on a 16 GB PC); 0 above.
+        std::env::var("VICTORY_WINDOWS_BAR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(if crate::residency::small_host_ram() { 4096 } else { 0 })
+            << 20
     })
 }
 
