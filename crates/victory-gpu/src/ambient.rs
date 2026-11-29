@@ -343,6 +343,23 @@ fn frame_ms(role: Role) -> f32 {
     dt
 }
 
+/// The passes' `flags` word: the switches read at run time.
+const NEAR_AIR: u32 = 1;
+
+/// `VICTORY_AMBIENT_AIR_NEAR` (on unless `0`): near the camera the air is
+/// bound by the lesser of the room's mean light and the surface seen in that
+/// direction, not by the room's mean alone (which a menu's text, a lamp or
+/// the outdoors of the last seconds raise: a milky veil in dark interiors).
+/// (From edsuuu/VIctory 3efc9d44a, a port of trustno1-coder/VIctory-NVIDIA
+/// 23e8243c3; there without a switch.)
+fn flags() -> u32 {
+    let mut flags = 0;
+    if crate::toggled!("VICTORY_AMBIENT_AIR_NEAR") {
+        flags |= NEAR_AIR;
+    }
+    flags
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -359,7 +376,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -370,7 +387,11 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt;
+    // Which of the switches read at run time are on (`flags()`).
+    uint flags;
 };
+// `flags` bits.
+#define NEAR_AIR 1u
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are.
@@ -475,7 +496,8 @@ void gather(uint3 at : SV_DispatchThreadID) {
 RWTexture3D<float4> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is).
+// window the air outside may be as bright as the sky is). Near the camera,
+// no more than the surface seen in that direction (`NEAR_AIR`).
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -485,8 +507,17 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    // (VICTORY_AMBIENT_AIR_NEAR) Near the camera no more than the surface
+    // seen there either: the room's mean is raised by a menu's text, a lamp
+    // or the outdoors of the last seconds, and the probes' sky light filled
+    // dark interiors with a milky veil (trustno1-coder/VIctory-NVIDIA#1395).
+    // Towards a bright window it goes from the room's light to the window's
+    // as `far` grows. (From edsuuu/VIctory 3efc9d44a.)
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float mean_luma = dot(cells[CELLS].rgb, LUMA);
+    float near_luma = (flags & NEAR_AIR) != 0 ? min(max(mean_luma, 0.0), seen_luma) : mean_luma;
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = air * lerp(near_luma, (flags & NEAR_AIR) != 0 ? seen_luma : dot(seen_there, LUMA), far);
     float4 c = scattered[at];
     // A NaN or infinity in the air is summed along every view ray through
     // it: black or white patches, a black sun (no comparison with a NaN
@@ -973,7 +1004,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 15];
+    let mut words = [0u32; 16];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -986,6 +1017,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
+    words[15] = flags();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -993,7 +1025,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
@@ -1096,6 +1128,31 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    /// `clear_air`'s bound with the near air bound by the surface seen
+    /// (`air * lerp(near, seen, far)`), from the light of the room's mean and
+    /// of the surface seen in that direction, both as luminance.
+    fn air_cap(air: f32, mean: f32, seen: f32, far: f32) -> f32 {
+        let near = mean.max(0.0).min(seen.max(0.0));
+        air * (near + (seen.max(0.0) - near) * far)
+    }
+
+    /// Near the camera the air is no brighter than the surface seen there,
+    /// however bright the room's mean (trustno1-coder/VIctory-NVIDIA#1395: a
+    /// menu's text or a lamp raised it, and dark interiors got a milky veil);
+    /// towards a bright window the bound goes from the room's to the
+    /// window's. (From edsuuu/VIctory 3efc9d44a.)
+    #[test]
+    fn the_near_air_is_bound_by_the_surface_seen() {
+        // A white menu over a dark wall: the wall's light, near and far.
+        assert!((air_cap(1.5, 0.8, 0.01, 0.0) - 0.015).abs() < 1e-6);
+        assert!((air_cap(1.5, 0.8, 0.01, 1.0) - 0.015).abs() < 1e-6);
+        // A dark room looking out of a bright window: the room's light near,
+        // the window's far.
+        assert!((air_cap(1.5, 0.03, 2.0, 0.0) - 0.045).abs() < 1e-6);
+        assert!((air_cap(1.5, 0.03, 2.0, 1.0) - 3.0).abs() < 1e-6);
+        assert!(air_cap(1.5, 0.03, 2.0, 0.5) < air_cap(1.5, 0.03, 2.0, 1.0));
     }
 
     #[test]
