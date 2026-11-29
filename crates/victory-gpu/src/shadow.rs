@@ -2882,6 +2882,16 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
     runs
 }
 
+/// Adds `[from, to)`, which starts at or after the last of `runs`, joined
+/// with it where they meet or touch ([`Shadow::take`]; from
+/// edsuuu/VI-BR-PORT 09dbc5647).
+fn join_run(runs: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    match runs.last_mut() {
+        Some(last) if from <= last.1 => last.1 = last.1.max(to),
+        _ => runs.push((from, to)),
+    }
+}
+
 /// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
 /// 12 MB this way and finds 80,000 runs.
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
@@ -3334,7 +3344,62 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PAGE, PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_put};
+    use super::{PAGE, PIECE, back_piece, changed_runs, dword_runs, join_run, put_changed, word_runs, word_runs_put};
+
+    /// What `Shadow::take` tells the card's side, joined over its pages
+    /// and told once, is what it told page by page before (each page's
+    /// dword runs, joined into the dirty list as `card_changed_runs` joins
+    /// them). From edsuuu/VI-BR-PORT 09dbc5647.
+    #[test]
+    fn runs_joined_over_pages_are_the_dirty_list_of_before() {
+        let mut seed = 11u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        for round in 0..40 {
+            let len = 3 * PAGE + 4 * (random() as usize % 1000);
+            let was: Vec<u8> = (0..len).map(|_| random() as u8).collect();
+            let mut now = was.clone();
+            for _ in 0..random() % 300 {
+                let at = random() as usize % len;
+                let n = (random() as usize % 40).min(len - at);
+                for b in &mut now[at..at + n] {
+                    *b = b.wrapping_add(1 + random() as u8 % 255);
+                }
+            }
+            if round % 2 == 0 {
+                for b in &mut now[PAGE - 6..PAGE + 6] {
+                    *b = !*b;
+                }
+            }
+            let (base, from) = (0x10_0000, 4 * (random() as usize % 64));
+            let (mut before, mut after) = (Vec::<(usize, usize)>::new(), Vec::new());
+            let mut at = base + from;
+            while at < base + len {
+                let n = (PAGE - at % PAGE).min(base + len - at);
+                let (title, held) = (&now[at - base..at - base + n], &was[at - base..at - base + n]);
+                for (a, l) in dword_runs(at, held, title, 0) {
+                    let (lo, hi) = (at - base + a, at - base + a + l);
+                    match before.last_mut() {
+                        Some(last) if lo <= last.1 && hi >= last.0 => *last = (last.0.min(lo), last.1.max(hi)),
+                        _ => before.push((lo, hi)),
+                    }
+                }
+                for (a, l) in word_runs(at, title, held) {
+                    join_run(&mut after, at - base + a, at - base + a + l);
+                }
+                at += n;
+            }
+            assert_eq!(after, before, "round {round}");
+        }
+        let mut runs = Vec::new();
+        join_run(&mut runs, 0, 4);
+        join_run(&mut runs, 4, 8);
+        join_run(&mut runs, 6, 7);
+        join_run(&mut runs, 12, 16);
+        assert_eq!(runs, vec![(0, 8), (12, 16)]);
+    }
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -5397,6 +5462,12 @@ impl Shadow {
         }
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
+            // What goes up, in the copy's offsets, in order and joined: told
+            // to the card's side once for the range instead of a lock of its
+            // dirty list per page; pages compared with AVX2 where it can be
+            // ([`word_runs`], the same runs as `dword_runs`). From
+            // edsuuu/VI-BR-PORT 09dbc5647.
+            let mut sent: Vec<(usize, usize)> = Vec::new();
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
@@ -5409,12 +5480,12 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::noting(self.id, at - start, n).then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, title, held) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
+                    join_run(&mut sent, at - start + a, at - start + a + len);
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note_runs(self.id, at - start, &was, held, &runs, false);
                 }
@@ -5426,6 +5497,7 @@ impl Shadow {
                 SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
+            self.card_changed_runs(sent.into_iter());
         });
         to - from
     }
