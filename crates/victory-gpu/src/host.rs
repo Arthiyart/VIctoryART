@@ -11149,12 +11149,20 @@ impl Batch {
         const FEW: usize = 256;
         let mut spans = spans;
         // (Renderer port #6: on the threads beside, whatever their number.)
-        let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4;
+        // VICTORY_NEW_BATCH: all of them here, the journal read once
+        // (from trustno1-coder/VIctory-NVIDIA c2121de9b).
+        let batch = crate::shadow::new_batch();
+        let many = !batch && (spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4);
         if !many {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if batch {
+                let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
+                spans.retain(|_| !same.next().unwrap_or(false));
+            } else {
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
             // Nothing left: no asking, no thread woken (trustno1-coder/
@@ -11337,12 +11345,20 @@ impl Batch {
         const FEW: usize = 256;
         let light = crate::watch::light();
         // Renderer port #6: looked at on the threads beside, below.
-        let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
-        if light && self.refreshes.len() <= FEW && !beside {
+        // VICTORY_NEW_BATCH: all of them here, the journal read once
+        // (from trustno1-coder/VIctory-NVIDIA c2121de9b).
+        let batch = crate::shadow::new_batch();
+        let beside = !batch && light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
+        if light && (batch || self.refreshes.len() <= FEW && !beside) {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if batch {
+                let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
+                self.refreshes.retain(|_| !same.next().unwrap_or(false));
+            } else {
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
@@ -11374,7 +11390,7 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                    if !batch && (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
@@ -13991,7 +14007,12 @@ mod refresh_tests {
                 let mut known = false;
                 for _ in 0..100 {
                     crate::watch::ask_once(&[(at, at + len), (region + 7 * PAGE, region + 8 * PAGE)]);
+                    // The journal read once for many (VICTORY_NEW_BATCH)
+                    // answers as each on its own.
+                    let batched = crate::shadow::nothing_new_all(std::iter::once((&*copy, at, at + len)))[0];
                     known = copy.nothing_new(at, len);
+                    assert!(expected || !batched, "view {view}: {what} (batched)");
+                    known &= batched;
                     if known || !expected {
                         break;
                     }

@@ -1513,6 +1513,37 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
 }
 
+/// [`nothing_new`] of many ranges, each `(start, end, taken, ranged)` with
+/// `taken` the asking after which each of its pages was taken (cut to the
+/// range's pages): the bits of all of them first, then the journal read
+/// once for all (`VICTORY_NEW_BATCH`, `crate::shadow::nothing_new_all`).
+/// From trustno1-coder/VIctory-NVIDIA c2121de9b.
+pub(crate) fn nothing_new_all(looks: &[(usize, usize, Vec<u64>, u64)]) -> Vec<bool> {
+    let known: Vec<bool> = looks
+        .iter()
+        .map(|&(start, end, ..)| {
+            let known = published(start, end);
+            #[cfg(feature = "diagnostics")]
+            if known {
+                crate::faultbook::note(crate::faultbook::What::Known, start / PAGE, end.div_ceil(PAGE), 1);
+            }
+            known
+        })
+        .collect();
+    let j = journal();
+    looks
+        .iter()
+        .zip(known)
+        .map(|((start, end, taken, ranged), known)| {
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            (known || j.ahead.holds(first, last))
+                && taken.len() == last - first
+                && (*ranged != 0 || taken.iter().all(|&at| at != 0))
+                && j.notes.each(first, last, |page, write| write <= taken[page - first].max(*ranged))
+        })
+        .collect()
+}
+
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.
