@@ -5115,6 +5115,12 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            // A null description's view (`create_cbv`): the caller writes a
+            // null view, with no window of title memory at 0 asked for.
+            // From trustno1-coder/VIctory-NVIDIA 42fe996ec.
+            if address == 0 && super::null_cbv() {
+                return None;
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if crate::port_cbv::on() {

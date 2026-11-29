@@ -1696,12 +1696,30 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
 }
 
+/// Whether a null constant buffer view description writes a null view
+/// ([`create_cbv`]). On by default; `VICTORY_NULL_CBV=0` leaves the slot as
+/// it was, as before.
+/// From trustno1-coder/VIctory-NVIDIA 42fe996ec.
+fn null_cbv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_CBV").is_none_or(|v| v != "0"))
+}
+
 /// Device method.
+///
+/// A null `desc` writes a null constant buffer view (`Constant(0, 0)`, which
+/// the host makes as a null view: the shadow lookup of address 0 finds
+/// nothing, and `null_for` writes the null view), as D3D12's
+/// `CreateConstantBufferView` does. It left the slot as it was, so the view
+/// written there before stayed live (makmatvey's fix, Marvisak/VIctory#2449).
+/// From trustno1-coder/VIctory-NVIDIA 42fe996ec.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    if let Some([lo, hi, size, _]) = words(desc) {
-        let address = u64::from(lo) | u64::from(hi) << 32;
-        record(handle, View::Constant(address, size));
-    }
+    let view = match words(desc) {
+        Some([lo, hi, size, _]) => View::Constant(u64::from(lo) | u64::from(hi) << 32, size),
+        None if null_cbv() => View::Constant(0, 0),
+        None => return,
+    };
+    record(handle, view);
 }
 
 /// Device method.
@@ -2360,6 +2378,27 @@ mod tests {
             views.entry_kept(placed(n), 0);
         }
         assert_eq!(views.index.len(), 1 + 4 + 20);
+    }
+
+    /// A null constant buffer view description writes a null view over the
+    /// slot, as D3D12 does: the view there before is not read again.
+    /// From trustno1-coder/VIctory-NVIDIA 42fe996ec.
+    #[test]
+    fn a_null_cbv_clears_the_view_there_before() {
+        if !null_cbv() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 2 * 4];
+        let at = slots.as_ptr() as u64;
+        create_cbv(null, &[0x1000, 1, 256, 0], at);
+        assert_eq!(view(at), Some(View::Constant(0x1_0000_1000, 256)));
+        create_cbv(null, std::ptr::null(), at);
+        assert_eq!(view(at), Some(View::Constant(0, 0)));
+        create_srv(null, null, std::ptr::null(), at);
+        assert_eq!(view(at), Some(View::Shader(0, None)));
+        create_cbv(null, std::ptr::null(), at);
+        assert_eq!(view(at), Some(View::Constant(0, 0)));
     }
 
     /// The leak of 2026-11-28: descriptions made on the title's stack, with
