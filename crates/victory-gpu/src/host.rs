@@ -626,6 +626,8 @@ fn bury_lag() -> u64 {
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
+    let aside = bury_aside();
+    let mut all: Vec<(u64, Retired)> = Vec::new();
     for part in &RETIRED {
         let done: Vec<(u64, Retired)> = {
             let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
@@ -635,8 +637,110 @@ fn bury(finished: u64) {
             }
             retired.drain(..n).collect()
         };
-        drop(done);
+        if aside.is_some() {
+            all.extend(done);
+        } else {
+            drop(done);
+        }
     }
+    if let Some(aside) = aside
+        && !all.is_empty()
+    {
+        aside.give(all);
+    }
+}
+
+/// The thread [`bury`] hands what it lets go of to, and the objects handed
+/// and not dropped yet.
+// From ScarlettPort 5328982ae (SCARLETT_BURY_ASIDE), bounded as
+// readmet3xt-lab/foxhound 4349ab56e (BURY_MOST).
+struct BuryAside {
+    sender: Mutex<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>,
+    waiting: std::sync::atomic::AtomicU64,
+    /// The most objects that waited at once, and the times the caller
+    /// dropped its own because [`bury_most`] waited.
+    seen: [std::sync::atomic::AtomicU64; 2],
+}
+
+impl BuryAside {
+    /// Hands `done` to the thread, or drops it here while more than
+    /// [`bury_most`] objects wait for the thread (or if it is gone).
+    fn give(&self, done: Vec<(u64, Retired)>) {
+        let n = done.len() as u64;
+        if !bury_room(self.waiting.load(Ordering::Relaxed), bury_most()) {
+            let times = self.seen[1].fetch_add(1, Ordering::Relaxed) + 1;
+            if times == 1 || times.is_multiple_of(1000) {
+                tracing::info!(
+                    times,
+                    waiting = self.waiting.load(Ordering::Relaxed),
+                    most_waiting = self.seen[0].load(Ordering::Relaxed),
+                    "retired objects dropped by the caller: the thread that drops them is behind (VICTORY_BURY_ASIDE, VICTORY_BURY_MOST)"
+                );
+            }
+            drop(done);
+            return;
+        }
+        let waiting = self.waiting.fetch_add(n, Ordering::Relaxed) + n;
+        self.seen[0].fetch_max(waiting, Ordering::Relaxed);
+        if let Err(back) = self.sender.lock().unwrap_or_else(|e| e.into_inner()).send(done) {
+            self.waiting.fetch_sub(n, Ordering::Relaxed);
+            drop(back.0);
+        }
+    }
+}
+
+/// Whether more may be handed to the bury thread while `waiting` objects
+/// wait for it, at most `most`.
+fn bury_room(waiting: u64, most: u64) -> bool {
+    waiting < most
+}
+
+/// The most retired objects that wait for the bury thread before [`bury`]'s
+/// caller drops its own again (`VICTORY_BURY_MOST`, 100,000 unless set).
+/// What waits there holds memory, the card's too: foxhound's first try
+/// unbounded stood at the card's budget with 12,000 textures waiting, and
+/// bounded it at 1,000,000 objects (some fifty frames of the ~20,000 slot
+/// references a frame retires). On 16 GB some five frames' worth.
+fn bury_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_BURY_MOST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100_000))
+}
+
+/// The thread [`bury`] hands what it lets go of to (`VICTORY_BURY_ASIDE`, on
+/// unless `0`; `0`, or no thread: dropped by the caller, as before). Letting
+/// go of a heap or a texture is work of the driver's, and a shot's change
+/// lets go of hundreds at once on the thread that lands flights and tells
+/// the title the card is done: on ScarlettPort's RX 9070 XT, one landing
+/// stood 543 ms on it in the opening cutscene; with the thread the mean
+/// frame went from 177.2 to 154.6 ms there, the p99 from 380 to 212 ms.
+/// Dropped later is as safe as dropped now ([`bury_lag`] has passed), but
+/// not much later: what waits is bounded ([`bury_most`]).
+// From ScarlettPort 5328982ae
+fn bury_aside() -> Option<&'static BuryAside> {
+    if !crate::toggled!("VICTORY_BURY_ASIDE") {
+        return None;
+    }
+    static ASIDE: OnceLock<Option<&'static BuryAside>> = OnceLock::new();
+    *ASIDE.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        let aside: &'static BuryAside = Box::leak(Box::new(BuryAside {
+            sender: Mutex::new(sender),
+            waiting: std::sync::atomic::AtomicU64::new(0),
+            seen: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+        }));
+        std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(move || {
+                for gone in receiver {
+                    let _dropping = crate::timeline::span("retired objects dropped aside");
+                    let n = gone.len() as u64;
+                    drop(gone);
+                    aside.waiting.fetch_sub(n, Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| aside)
+    })
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -659,7 +763,7 @@ mod bury_tests {
     /// What a landed list held (`HostList::take_held`, retired whole while
     /// the list is used again: `VICTORY_LISTS_BACK_EARLY`) is not dropped
     /// before `bury_lag` more submissions have finished, and is dropped
-    /// then.
+    /// then, here or on the bury thread (`VICTORY_BURY_ASIDE`).
     #[test]
     fn what_a_landed_list_held_waits_the_bury_lag() {
         let lag = super::bury_lag();
@@ -681,6 +785,15 @@ mod bury_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(gone.load(Ordering::Acquire), "not dropped after the lag");
+    }
+
+    /// The bury thread takes more only while fewer than the bound wait.
+    #[test]
+    fn the_bury_thread_takes_at_most_its_bound() {
+        assert!(super::bury_room(0, 100_000));
+        assert!(super::bury_room(99_999, 100_000));
+        assert!(!super::bury_room(100_000, 100_000));
+        assert!(!super::bury_room(1, 0));
     }
 }
 
