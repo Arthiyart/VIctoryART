@@ -925,6 +925,42 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// [`constant_slot`] for each of `slots` (title heap, slot, `gpu`, `size`),
+/// all of `buffer`: the heaps' lock is taken once for some slots at a time,
+/// and the host heap looked for once for a run of slots of the same heap.
+#[cfg(windows)]
+pub(crate) fn constant_slots(
+    slots: &[(usize, u32, u64, u32)],
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    // From edsuuu/VI-BR-PORT 6b2ca466f
+    // (Not the whole lot under one taking: a heap made or dropped meanwhile
+    // waits for it, and the threads that look for heaps behind that.)
+    for part in slots.chunks(256) {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut last: Option<(usize, Option<&host::HostHeap>)> = None;
+        for &(heap, index, gpu, size) in part {
+            let host = match last {
+                Some((at, host)) if at == heap => host,
+                _ => {
+                    let host = heaps
+                        .iter()
+                        .any(|&(_, _, h)| h == heap)
+                        // SAFETY: registered heaps are live (removed when
+                        // dropped, under the lock held here).
+                        .then(|| unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref))
+                        .flatten();
+                    last = Some((heap, host));
+                    host
+                }
+            };
+            if let Some(host) = host {
+                host.constant_at(index, buffer, gpu, size);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
