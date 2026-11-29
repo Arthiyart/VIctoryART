@@ -1074,6 +1074,31 @@ impl PreludeUpload {
     /// must record the upload into `self.copy.texture`.
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        // From trustno1 3f6ba0116: the host wrote the texture (a bake's copy
+        // into it) after this list was recorded, on another recording thread
+        // (VICTORY_THIN): its title memory holds what it held before, often
+        // another texture's bytes, and copying it over the host's contents
+        // left them there for good (no later list uploads a host-written
+        // texture): a character's baked skin drawn as coloured specks or a
+        // blue face for a whole scene, in about half the runs.
+        // `VICTORY_PRELUDE_RECHECK=0`: not checked again at submission.
+        if crate::toggled!("VICTORY_PRELUDE_RECHECK") && host_wrote(self.resource) {
+            static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                // SAFETY: a live texture.
+                let desc = unsafe { self.copy.texture.GetDesc() };
+                tracing::warn!(
+                    n,
+                    resource = format_args!("{:#x}", self.resource),
+                    width = desc.Width,
+                    height = desc.Height,
+                    format = desc.Format.0,
+                    "prelude upload left out: the host wrote the texture after the list that samples it was recorded"
+                );
+            }
+            return None;
+        }
         // The card holds these bytes by an upload submitted before this one.
         // (Or by one of this very submission, finished a moment ago.)
         if self.staging.same.load(Relaxed) || self.staging.held_by_now() {
