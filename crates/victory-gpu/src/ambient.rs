@@ -624,6 +624,9 @@ const SOURCE: &str = r#"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+// A room cell counts at most this many times the room's slow log-average
+// (lamps in view do not move the key's gain).
+#define LAMP_CAP 4.0
 // After the cells' places: the slow log-average of their luminance (x, and
 // its log in y). (VICTORY_AMBIENT_KEY's `geo`.)
 #define GEO (2 * CELLS + 1)
@@ -841,6 +844,22 @@ void inside_share() {
     float4 was = cells[INSIDE];
     float4 mean_was = cells[INSIDE_MEAN];
     float share_now = n / float(CELLS);
+    // Lamps in view (a few cells far above the room's light) no longer move
+    // the measure, and with it the key's gain: each cell counts at most
+    // LAMP_CAP times the slow log-average kept so far (the camera turning past
+    // the ceiling's tubes pumped like a nervous auto exposure, 2026-11-29).
+    if (was.a > 0.0 && n > 0) {
+        float top = LAMP_CAP * max(exp(was.y) - 1e-3, 1e-3);
+        n = 0; logs = 0; sum = 0;
+        for (uint j = 0; j < CELLS; j++) {
+            int2 q = int2((float2(j % CX, j / CX) + 0.5) * float2(width, height) / float2(CX, CY));
+            if ((stencil.Load(int3(q, 0)).y & 8u) == 0u) continue;
+            float l = min(dot(cells[j].rgb, LUMA), top);
+            n += 1;
+            logs += log(l + 1e-3);
+            sum += l;
+        }
+    }
     float share = was.a > 0.0 ? lerp(was.z, share_now, follow) : share_now;
     float geo_log = was.y;
     float mean_luma = mean_was.x;
