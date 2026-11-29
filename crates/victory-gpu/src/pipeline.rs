@@ -1073,8 +1073,17 @@ pub(crate) struct StreamDesc {
 
 /// A subobject type's size (type included), and the stage it is if it is a
 /// shader. The console numbers amplification and mesh shaders 23 and 24
-/// (PC: 24 and 25); its own types from 25 on are not sized yet.
+/// (PC: 24 and 25); its own types 25 to 29 (pixel shader options, depth
+/// stencil options, graphics shader limits, tessellation parameters,
+/// compute shader limits; sized from the GDK's gen9 header, data at +4)
+/// are skipped: hardware hints, except the depth stencil options' back face
+/// stencil masks and references, not taken yet. 100 to 102 (depth stencil
+/// 2, rasterizer 1 and 2) have no sizes in the header.
+/// `VICTORY_CONSOLE_SUBOBJECTS=0`: types from 25 on end the stream, as before.
+// From ReVIctory 7cb177af3
 fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
+    static CONSOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let console = *CONSOLE.get_or_init(|| std::env::var_os("VICTORY_CONSOLE_SUBOBJECTS").is_none_or(|v| v != "0"));
     let stage = |name| Some((24, Some(name)));
     match kind {
         1 => stage("vertex"),
@@ -1095,6 +1104,10 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         21 => Some((64, None)),
         22 => Some((32, None)),
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
+        25 if console => Some((40, None)),
+        26 | 29 if console => Some((32, None)),
+        27 if console => Some((64, None)),
+        28 if console => Some((16, None)),
         _ => None,
     }
 }
@@ -1208,6 +1221,17 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    /// The console's own subobjects (type then 4-byte aligned data, padded
+    /// to 8) are stepped over instead of ending the stream.
+    // From ReVIctory 7cb177af3
+    #[test]
+    fn console_subobjects_have_sizes() {
+        for (kind, size) in [(25, 40), (26, 32), (27, 64), (28, 16), (29, 32)] {
+            assert_eq!(super::subobject(kind), Some((size, None)), "type {kind}");
+        }
+        assert_eq!(super::subobject(100), None);
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
