@@ -57,6 +57,24 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    // Under the commit lines (`crate::commit`, From ReTerryDavis/ReVIctory
+    // 3a4aeb18e): the card's memory counts against the PC's commit as well,
+    // so empty blocks go whatever room the card has: two of textures and one
+    // of staging buffers stay under the low line, none under the floor.
+    if crate::commit::low() {
+        let pressed = crate::commit::pressed();
+        let limit = if pressed { 0 } else { SPARE };
+        SPARES.store(limit, Ordering::Relaxed);
+        let tick = now();
+        if let Ok(mut pool) = TEXTURES.try_lock() {
+            pool.reclaim(tick, limit, true);
+        }
+        if let Ok(mut pool) = STAGING.try_lock() {
+            pool.finished = crate::host::submissions().1;
+            pool.reclaim(tick, usize::from(!pressed), true);
+        }
+        return;
+    }
     if !crate::residency::on() {
         SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
         return;

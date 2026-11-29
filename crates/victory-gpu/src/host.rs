@@ -414,6 +414,11 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
+    // Under the commit floor (`crate::commit`, From ReTerryDavis/ReVIctory
+    // 3a4aeb18e): the shortest, whatever free memory says.
+    if crate::commit::pressed() {
+        return ram_idle_for(Some(0), false);
+    }
     ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
 }
 
@@ -584,6 +589,16 @@ fn sweep() {
     if crate::residency::pressured() && crate::residency::trims() {
         trim_spare_chunks();
     }
+    // Under the commit floor (`crate::commit`, From ReTerryDavis/ReVIctory
+    // 3a4aeb18e): the spare things this module keeps go too. (Windows,
+    // staging buffers and host textures go by their sweeps below with
+    // shorter idle times; the empty blocks by `crate::pool::room`.)
+    crate::commit::sample();
+    crate::commit::valve(|| {
+        trim_spare_chunks();
+        trim_batch_buffers();
+        trim_preludes();
+    });
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -1558,7 +1573,8 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
     if buffers.is_empty() {
         return;
     }
-    let limit = if keep_freed() { SPARE_BATCH_MAX } else { 16 };
+    // (Under the commit's low line, `crate::commit`, the fewer.)
+    let limit = if keep_freed() && !crate::commit::low() { SPARE_BATCH_MAX } else { 16 };
     let mut overflow = Vec::new();
     {
         let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -1571,6 +1587,30 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
         }
     }
     drop(overflow);
+}
+
+/// Lets go of the spare batch buffers (under the commit floor,
+/// `crate::commit`): buffers of the card's memory, which counts against the
+/// PC's commit as well. Made again when a list next batches.
+// From ReTerryDavis/ReVIctory 3a4aeb18e
+fn trim_batch_buffers() {
+    let spare = std::mem::take(&mut *SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()));
+    for BatchBuf(buffer) in spare {
+        retire_resource(buffer);
+    }
+}
+
+/// Lets go of the preludes no list holds (under the commit floor,
+/// `crate::commit`): an allocator and a list each, command memory the
+/// driver keeps. Kept ones are not executing (given back after their
+/// list's last submission finished).
+// From ReTerryDavis/ReVIctory 3a4aeb18e (adapted to `PRELUDES`)
+fn trim_preludes() {
+    let kept = std::mem::take(&mut *PRELUDES.lock().unwrap_or_else(|e| e.into_inner()));
+    PRELUDES_ALIVE.fetch_sub(kept.len() as u64, Ordering::Relaxed);
+    for prelude in kept {
+        retire(prelude);
+    }
 }
 
 /// The fewest spare batch buffers there were lately ([`trim_unneeded`]).
@@ -2643,7 +2683,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+                // (Under the commit's low line, `crate::commit`, the fewer.)
+                let keep = keep_freed() && !crate::residency::limited_host_ram() && !crate::commit::low();
+                let limit = if keep { SPARE_KEPT } else { SPARE_MOST };
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
