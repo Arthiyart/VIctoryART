@@ -986,9 +986,38 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
+/// The private data of a texture cut from a block ([`give_back_with`]).
+const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` was cut from a block (a placed resource), not an
+/// allocation of its own (a texture over half a block, or one the pool
+/// turned down): only those may get an aliasing barrier. (One whose private
+/// data was refused is never given back, so nothing else lies where it does.)
+// From foxhound cdacce26b (readmet3xt-lab) / ReVIctory da9a8083d
+pub(crate) fn pooled(texture: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a size query of private data, nothing written but `size`.
+    unsafe { texture.GetPrivateData(&KEY, &mut size, None) }.is_ok()
+}
+
+/// Whether the first upload into `texture` gets an aliasing barrier: a
+/// texture cut from a block may lie where another did. With
+/// `VICTORY_ALIAS_BLOCK_ONLY` (on unless `0`) only one cut from a block
+/// ([`pooled`]): the runtime refuses the barrier on an allocation of its own,
+/// with E_INVALIDARG, and the whole state prelude with it (foxhound's runs
+/// pre5-test6 and exp1-vram, 16 MB blocks: every texture over 8 MB). `0`: any
+/// texture while the pool is on, as before.
+// From foxhound cdacce26b (readmet3xt-lab) / ReVIctory da9a8083d
+pub(crate) fn aliasable(texture: &ID3D12Resource) -> bool {
+    if crate::toggled!("VICTORY_ALIAS_BLOCK_ONLY") {
+        on() && pooled(texture)
+    } else {
+        on()
+    }
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -1358,6 +1387,19 @@ mod tests {
         // SAFETY: a valid description.
         let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
+        // From foxhound cdacce26b: cut from a block, it may get an aliasing
+        // barrier; an allocation of its own may not (the runtime refuses it).
+        assert!(pooled(&t) && aliasable(&t), "cut from a block: may get an aliasing barrier");
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut own: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut own)
+        }
+        .unwrap();
+        let own = own.unwrap();
+        assert!(!pooled(&own) && !aliasable(&own), "an allocation of its own");
+        drop(own);
         let resting = || lock(&TEXTURES).resting.len();
         let before = resting();
         let other = t.clone();
