@@ -25,8 +25,13 @@
 //! fxceless's fork, commit b3694a2 ("texback: keep read-back buffers and use
 //! them again", issue #1340); `VICTORY_READBACK_POOL=0` restores making one
 //! per copy, `VICTORY_READBACK_POOL_MB` caps the bytes kept spare (256).
+//!
+//! A landing writes the texture's whole range, so it goes only where title
+//! memory still holds what it held when the list was prepared, or what our
+//! last landing there left: memory the title has taken for something else
+//! since is left alone ([`check`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -116,6 +121,9 @@ pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    /// The title's bytes of the range while the list is prepared (with
+    /// [`check`]; empty without).
+    before: Vec<u8>,
 }
 
 impl Target {
@@ -125,8 +133,16 @@ impl Target {
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        // From kyokyotosh/VIctory-6700XT cdb1b9ac2
+        let mut before = Vec::new();
+        if check() {
+            before = vec![0u8; size];
+            if !crate::host::read_into(at as *const u8, &mut before) {
+                return None;
+            }
+        }
         let ticket = track(resource as usize, at, end);
-        Some(Self { copy, layout, ticket })
+        Some(Self { copy, layout, ticket, before })
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
@@ -215,6 +231,8 @@ pub(crate) struct Back {
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    /// [`Target`]'s snapshot of the range.
+    before: Arc<Vec<u8>>,
 }
 
 /// A list keeps its copies back until it is reset, which is after its last
@@ -292,7 +310,52 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, pooled, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back {
+        buffer,
+        pooled,
+        footprints,
+        rows,
+        mips,
+        layout: target.layout,
+        ticket: target.ticket,
+        before: Arc::new(target.before),
+    })
+}
+
+/// Whether a texture read-back lands only where title memory still holds, in
+/// every 8-byte piece, what it held while the list was prepared or what our
+/// last landing there left (`VICTORY_TEXBACK_CHECK`, on unless `0`; `0`:
+/// always, as before). On kyokyotosh's tree the title's fence-wait list read
+/// a fence record of all zeros in the first boat mission, 14 minutes in
+/// (title+0x4e9b578), while read-backs rewrote whole 32-256 KiB ranges ~80
+/// times a second, on water only: one crash, one dump, likely but not proven.
+///
+/// shortcut: a write of ours to the range in between (a shadow's copy-back)
+/// counts as the title's and the landing is left out; with
+/// `VICTORY_TEXBACK_HAZARDS` (on) shadows' stale bytes are not copied over a
+/// range whose read-back is out. With `VICTORY_TEXBACK_ASYNC=1` the look is
+/// made by the writer thread, just before it writes.
+// From kyokyotosh/VIctory-6700XT cdb1b9ac2
+fn check() -> bool {
+    crate::toggled!("VICTORY_TEXBACK_CHECK")
+}
+
+/// What our last landing left in each range, by its start, for the next
+/// landing's look ([`untouched`]). Few ranges are ever copied back (the
+/// ocean's); past [`LANDED_MOST`] of them the record starts over (64 here,
+/// 256 upstream: up to 512 KiB each, on 16 GB).
+static LANDED: Mutex<Option<HashMap<usize, Vec<u8>>>> = Mutex::new(None);
+const LANDED_MOST: usize = 64;
+
+/// Whether title memory (`now`) holds, in every 8-byte piece, what it held
+/// while the list was prepared (`before`) or what our last landing there left
+/// (`ours`): no one else has written it since.
+fn untouched(now: &[u8], before: &[u8], ours: Option<&[u8]>) -> bool {
+    now.len() == before.len()
+        && (now == before
+            || now.chunks(8).zip(before.chunks(8)).enumerate().all(|(i, (n, b))| {
+                n == b || ours.is_some_and(|o| o.get(i * 8..i * 8 + n.len()) == Some(n))
+            }))
 }
 
 /// Whether texture read-backs are written into title memory by a thread of
@@ -331,6 +394,8 @@ struct Landing {
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    /// [`Target`]'s snapshot of the range.
+    before: Arc<Vec<u8>>,
     /// The read-back buffer's bytes, from 0 to the end of its last subresource.
     data: Vec<u8>,
 }
@@ -345,7 +410,7 @@ pub(crate) fn land(back: &Back) {
         // SAFETY: our read-back buffer, written by the list that has run;
         // it holds every footprint to its pitched end ([`record`]).
         unsafe {
-            write(&back.footprints, &back.rows, back.mips, &back.layout, &back.ticket, || {
+            write(&back.footprints, &back.rows, back.mips, &back.layout, &back.ticket, &back.before, || {
                 if back.buffer.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
                     return None;
                 }
@@ -379,6 +444,7 @@ pub(crate) fn land(back: &Back) {
         mips: back.mips,
         layout: back.layout.clone(),
         ticket: back.ticket.clone(),
+        before: back.before.clone(),
         data,
     });
 }
@@ -411,6 +477,7 @@ fn write<'a>(
     mips: u32,
     layout: &victory_formats::texture::Layout,
     ticket: &Ticket,
+    before: &[u8],
     texels: impl FnOnce() -> Option<&'a [u8]>,
 ) {
     use crate::land::{count, spent, stat};
@@ -430,6 +497,28 @@ fn write<'a>(
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
     }
+    // From kyokyotosh/VIctory-6700XT cdb1b9ac2: not over memory the title
+    // took for something else since the list was prepared.
+    // (No snapshot: the target was made with the look off, a live A/B.)
+    let check = check() && !before.is_empty();
+    let mut landed = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+    if check {
+        let landed = landed.get_or_insert_with(HashMap::new);
+        let ours = landed.get(&at).map(Vec::as_slice).filter(|o| o.len() == size);
+        if !untouched(&tiled, before, ours) {
+            static TAKEN: AtomicU64 = AtomicU64::new(0);
+            let skipped = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
+            if skipped.is_power_of_two() {
+                tracing::warn!(
+                    skipped,
+                    at = format_args!("{at:#x}"),
+                    bytes = size,
+                    "a texture read-back left out: the title wrote its memory after the list was prepared (VICTORY_TEXBACK_CHECK)"
+                );
+            }
+            return;
+        }
+    }
     let Some(data) = texels() else { return };
     for (i, (footprint, &rows)) in footprints.iter().zip(rows).enumerate() {
         let (mip, slice) = (i as u32 % mips, i as u32 / mips);
@@ -445,6 +534,16 @@ fn write<'a>(
     }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     crate::host::upcheck::wrote("a texture read-back", 0, 0, at, &tiled[..size.min(tiled.len())], None);
+    if check {
+        let landed = landed.get_or_insert_with(HashMap::new);
+        if landed.len() >= LANDED_MOST && !landed.contains_key(&at) {
+            landed.clear();
+        }
+        if landed.insert(at, tiled).is_none() {
+            tracing::info!(at = format_args!("{at:#x}"), bytes = size, "a texture read-back range");
+        }
+    }
+    drop(landed);
     spent(stat::TB_WORK, working);
     count(stat::TB_WRITTEN, 1);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -546,7 +645,7 @@ fn writer() -> Option<&'static Writer> {
                 };
                 writer.less.notify_all();
                 for l in &batch {
-                    write(&l.footprints, &l.rows, l.mips, &l.layout, &l.ticket, || Some(&l.data));
+                    write(&l.footprints, &l.rows, l.mips, &l.layout, &l.ticket, &l.before, || Some(&l.data));
                 }
             }
         });
@@ -617,6 +716,26 @@ mod tests {
         assert_eq!(pending.bytes, 120);
         pending.take();
         assert!(!pending.full(0x3000, 100));
+    }
+
+    /// Memory the title took for something else after the list was prepared
+    /// is not landed on; what our own last landing left there is not someone
+    /// else's write (kyokyotosh/VIctory-6700XT cdb1b9ac2).
+    #[test]
+    fn a_landing_goes_only_where_no_one_else_wrote() {
+        let before = vec![1u8; 64];
+        let mut now = before.clone();
+        assert!(untouched(&now, &before, None));
+        // Our last landing changed the second piece: still ours to land on.
+        now[8..16].fill(7);
+        let ours = now.clone();
+        assert!(untouched(&now, &before, Some(&ours)));
+        assert!(!untouched(&now, &before, None));
+        // The title then zeroed a record in the last piece.
+        now[56..64].fill(0);
+        assert!(!untouched(&now, &before, Some(&ours)));
+        // No snapshot of the range's size: not landed.
+        assert!(!untouched(&now, &[], Some(&ours)));
     }
 
     #[test]
