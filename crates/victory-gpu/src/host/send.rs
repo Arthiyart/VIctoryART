@@ -150,6 +150,12 @@ pub(super) struct Memory(Vec<Part>);
 // SAFETY: D3D12 objects (free-threaded) and their mappings, with one owner.
 unsafe impl Send for Part {}
 
+impl Memory {
+    pub(super) fn bytes(&self) -> u64 {
+        self.0.iter().map(|p| p.size).sum()
+    }
+}
+
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Part>> = Mutex::new(Vec::new());
 

@@ -42,6 +42,8 @@ pub(crate) struct Host {
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
+    /// Limits on unfinished render work, updated under the submission lock.
+    pending_frames: Mutex<flight_limit::Pending>,
     event: HANDLE,
     rtvs: ID3D12DescriptorHeap,
     rtv_size: u32,
@@ -1150,6 +1152,7 @@ fn create() -> windows::core::Result<Host> {
             queue,
             fence,
             submitted: Mutex::new(0),
+            pending_frames: Mutex::new(flight_limit::Pending::default()),
             event,
             rtvs,
             rtv_size,
@@ -4345,6 +4348,7 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 mod cross;
+mod flight_limit;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -5991,6 +5995,9 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        if flight_limit::limit().is_some() {
+            self.pending_frames.lock().unwrap_or_else(|e| e.into_inner()).presented(number, self.video_memory());
+        }
         {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -6232,6 +6239,21 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let bounded = late.then(flight_limit::limit).flatten();
+        if let Some(frames) = bounded {
+            let mut pending = self.pending_frames.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                pending.retire(FINISHED.load(Ordering::Acquire));
+                let Some(through) = pending.wait_through(frames, late_most()) else {
+                    break;
+                };
+                if relay() {
+                    relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= through);
+                } else {
+                    self.settle(&mut submitted, WHY_MOST);
+                }
+            }
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -6558,6 +6580,16 @@ impl Host {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
+            if bounded.is_some() {
+                let list_bytes: u64 = runs.iter().map(|list| {
+                    let scratch = list.scratch_kept();
+                    let deferred = list.deferred();
+                    scratch + deferred.upload_bytes
+                }).sum();
+                let send_bytes = card.as_ref().and_then(|card| card.sends.as_ref()).map_or(0, send::Memory::bytes);
+                self.pending_frames.lock().unwrap_or_else(|e| e.into_inner())
+                    .submitted(this_submission, list_bytes + send_bytes);
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
