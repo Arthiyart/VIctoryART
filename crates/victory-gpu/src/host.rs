@@ -1979,6 +1979,68 @@ fn plane_pass() -> Option<&'static PlanePass> {
     .as_ref()
 }
 
+/// The composer for two planes in `format`, made on a thread of ours so that
+/// the present thread never waits in the driver for its pipeline
+/// ([`composer_aside_on`]): `None` while it is being made (the first plane is
+/// shown alone meanwhile), then what was made, once. From
+/// readmet3xt-lab/foxhound c04095252 (port of VIctory-NVIDIA 5dde8828, 101Leafy).
+fn composer_aside(format: DXGI_FORMAT) -> Option<Result<crate::compose::Composer, String>> {
+    type Slot = Option<(i32, Option<Result<crate::compose::Composer, String>>)>;
+    static SLOT: Mutex<Slot> = Mutex::new(None);
+    let make = move || {
+        let made = host()
+            .ok_or_else(|| "no host".to_string())
+            .and_then(|host| crate::compose::Composer::new(host, format).map_err(|e| e.to_string()));
+        let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((f, kept)) = slot.as_mut()
+            && *f == format.0
+            && kept.is_none()
+        {
+            *kept = Some(made);
+        }
+    };
+    let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.as_mut() {
+        Some((f, kept)) if *f == format.0 => {
+            let made = kept.take();
+            if made.is_some() {
+                *slot = None;
+            }
+            made
+        }
+        _ => {
+            *slot = Some((format.0, None));
+            drop(slot);
+            let _ = std::thread::Builder::new().name("victory-composer".into()).spawn(make);
+            None
+        }
+    }
+}
+
+/// Whether the two-plane composer is made aside ([`composer_aside`]):
+/// `VICTORY_COMPOSER_ASIDE=1` yes, `=0` no; unset: with FSR 3 frame
+/// generation's swap chain, whose presents a pipeline made on the present
+/// thread held at 14 fps in VIctory-NVIDIA's measures (and foxhound's
+/// launcher logs of 2026-11-29: the present call ~67 ms a frame). Unset
+/// without frame generation, the composer is made here as before.
+fn composer_aside_on() -> bool {
+    match std::env::var("VICTORY_COMPOSER_ASIDE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::framegen::active(),
+    }
+}
+
+/// The two-plane composer for `format`: made aside ([`composer_aside_on`],
+/// `None` while it is being made) or here.
+fn composer_for(host: &Host, format: DXGI_FORMAT) -> Option<Result<crate::compose::Composer, String>> {
+    if composer_aside_on() {
+        composer_aside(format)
+    } else {
+        Some(crate::compose::Composer::new(host, format).map_err(|e| e.to_string()))
+    }
+}
+
 /// Compiles function `entry` of `source` for `target` with the system's
 /// compiler, as the indirect-argument clamp is (`crate::indirect`).
 pub(crate) fn compile(
@@ -11583,7 +11645,12 @@ impl Host {
         let state_u32 = state;
         let p = presenter.as_mut()?;
         if planes.is_some() && p.composer.is_none() {
-            match crate::compose::Composer::new(self, format) {
+            let Some(made) = composer_for(self, format) else {
+                // Being made aside: the first plane alone meanwhile.
+                drop(presenter);
+                return self.present_planes(texture, state_u32, None, frame);
+            };
+            match made {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
@@ -11624,7 +11691,11 @@ impl Host {
             }
         }
         if planes.is_some() && p.composer.is_none() {
-            match crate::compose::Composer::new(self, format) {
+            let Some(made) = composer_for(self, format) else {
+                drop(presenter);
+                return self.present_planes(texture, state_u32, None, frame);
+            };
+            match made {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
