@@ -389,6 +389,7 @@ const FULL_CELLS: u32 = 16;
 /// The key's words (`key_bits`).
 const KEY_INSIDE: u32 = 32;
 const KEY_AIR: u32 = 64;
+const KEY_GEO: u32 = 128;
 
 /// `VICTORY_AMBIENT_AIR_NEAR` (on unless `0`): near the camera the air is
 /// bound by the lesser of the room's mean light and the surface seen in that
@@ -478,14 +479,23 @@ fn key_of(set: &str) -> [f32; 2] {
 /// prisao-s-amb-t8). (From edsuuu/VIctory 783b2e11d; its depth part is
 /// `VICTORY_AMBIENT_TRUE_DEPTH` here.)
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+///
+/// `geo` divides the key by the slow log-average of the cells' luminance
+/// instead of their mean: a few bright windows and tubes pull the mean of a
+/// dark hall above a plain corridor's (edsuuu's run prisao-s-amb-t10: the
+/// corridor got a gain of 2.1-2.6, the dark common room almost none), as
+/// they would fool an exposure meter; the log-average's ratio between the
+/// two (0.099 against 0.016) is close to the title's own meter's. (From
+/// edsuuu/VIctory 0e4b8ee36.)
 struct KeyWords {
     inside: bool,
     air: bool,
+    geo: bool,
 }
 
 fn key_words(set: &str) -> KeyWords {
     let words: Vec<&str> = set.split(':').skip(2).map(str::trim).collect();
-    KeyWords { inside: words.contains(&"inside"), air: words.contains(&"air") }
+    KeyWords { inside: words.contains(&"inside"), air: words.contains(&"air"), geo: words.contains(&"geo") }
 }
 
 fn key_flags() -> KeyWords {
@@ -523,6 +533,9 @@ fn key_bits(stencil: bool) -> u32 {
     if words.air {
         bits |= KEY_AIR;
     }
+    if words.geo {
+        bits |= KEY_GEO;
+    }
     bits
 }
 
@@ -546,6 +559,9 @@ const SOURCE: &str = r#"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+// After the cells' places: the slow log-average of their luminance (x, and
+// its log in y). (VICTORY_AMBIENT_KEY's `geo`.)
+#define GEO (2 * CELLS + 1)
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
@@ -571,6 +587,7 @@ cbuffer Set : register(b0) {
 #define FULL_CELLS 16u
 #define KEY_INSIDE 32u
 #define KEY_AIR 64u
+#define KEY_GEO 128u
 Texture2D<float> depth : register(t0);
 // The scene's stencil plane (the resolve's view of plane 1): bit 3 "inside
 // a room" in its second channel. Bound only with KEY_INSIDE (and the rooms'
@@ -595,7 +612,15 @@ float gain_of(float measured) {
 }
 float gain_to_key(float4 mean_now) {
     if (key <= 0.0 || mean_now.a <= 0.0) return 1.0;
-    return gain_of(dot(mean_now.rgb, LUMA));
+    // (`geo`: the log-average instead of the mean. From edsuuu/VIctory
+    // 0e4b8ee36.)
+    float measured = dot(mean_now.rgb, LUMA);
+    if ((flags & KEY_GEO) != 0) {
+        float4 geo = cells[GEO];
+        if (geo.a <= 0.0) return 1.0;
+        measured = geo.x;
+    }
+    return gain_of(measured);
 }
 // The same at a texel of the screen: with KEY_INSIDE, 1 where the stencil
 // plane does not mark the texel inside a room (an exterior night keeps its
@@ -637,8 +662,15 @@ void keep(uint3 at : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
+    // One read of each cell for the mean and the log-average of the
+    // luminance (edsuuu/VIctory 0e4b8ee36, 91bc9b2f5).
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    float logs = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float3 c = cells[i].rgb;
+        sum += c;
+        logs += log(dot(c, LUMA) + 1e-3);
+    }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     // (`jump` > 0: a change of more than that factor either way is
@@ -649,6 +681,14 @@ void mean() {
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+    // The log-average (geometric mean) of the cells' luminance: it follows
+    // the bulk of the picture, not a few windows and tubes (as the title's
+    // own meter, a histogram, does), followed slowly in the log (at once
+    // where the mean jumped).
+    float4 geo_was = cells[GEO];
+    float geo_now = logs / CELLS;
+    float geo_log = geo_was.a > 0.0 ? lerp(geo_was.y, geo_now, jumped ? 1.0 : follow) : geo_now;
+    cells[GEO] = float4(max(exp(geo_log) - 1e-3, 0.0), geo_log, 0.0, 1.0);
 }
 #endif
 
@@ -974,7 +1014,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// The passes' root constants, in words (the `Set` buffer).
 const WORDS: usize = 20;
@@ -1387,19 +1427,23 @@ fn report_mean(list: &HostList, pass: &Pass) {
         // of the buffer mapped, 16 read.
         unsafe {
             if pass.readback.Map(0, None, Some(&mut data)).is_ok() {
-                let m = std::slice::from_raw_parts(data.cast::<f32>(), 4).to_vec();
+                let m = std::slice::from_raw_parts(data.cast::<f32>(), 8).to_vec();
                 pass.readback.Unmap(0, None);
                 let luma = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
                 let [key, most] = key();
-                let gain = if m[3] > 0.0 { key_gain(key, most, luma) } else { 1.0 };
                 let words = key_flags();
+                let geo = m[4];
+                let (measured, valid) = if words.geo { (geo, m[7] > 0.0) } else { (luma, m[3] > 0.0) };
+                let gain = if valid { key_gain(key, most, measured) } else { 1.0 };
                 tracing::info!(
                     mean = ?[m[0], m[1], m[2]],
                     luma,
+                    geo,
                     key,
                     gain,
                     inside_only = words.inside,
                     air_hold = words.air,
+                    by_geo = words.geo,
                     "the indirect light's stand-in: slow mean of the light around and the key's gain (VICTORY_AMBIENT_KEY)"
                 );
             }
@@ -1417,6 +1461,7 @@ fn report_mean(list: &HostList, pass: &Pass) {
             D3D12_RESOURCE_STATE_COPY_SOURCE,
         )]);
         l.CopyBufferRegion(&pass.readback, 0, &pass.cells, CELLS * 16, 16);
+        l.CopyBufferRegion(&pass.readback, 16, &pass.cells, (2 * CELLS + 1) * 16, 16);
         l.ResourceBarrier(&[crate::host::transition(
             &pass.cells,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1535,8 +1580,8 @@ mod tests {
     #[test]
     fn key_words_and_gains() {
         assert_eq!(key_words("0.2:8"), KeyWords::default());
-        let prison = key_words("0.2:8:inside:air");
-        assert!(prison.inside && prison.air);
+        let prison = key_words("0.2:8:inside:air:geo");
+        assert!(prison.inside && prison.air && prison.geo);
         assert_eq!(key_gain(0.0, 8.0, 0.01), 1.0);
         assert_eq!(key_gain(0.2, 8.0, 0.4), 1.0);
         assert_eq!(key_gain(0.2, 8.0, 0.1), 2.0);
