@@ -657,6 +657,23 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// Where the bound targets were last made render targets and the depth
+    /// target given its state ([`State::bind`]): the host list, its
+    /// [`HostList::state_moves`] after that, and the depth state asked.
+    /// While the list's tracked states have not moved since, asking again
+    /// would record nothing. `None` after `set_targets` or a reset.
+    targets_synced: Option<(usize, u64, u32)>,
+}
+
+/// Whether [`State::bind`] skips asking for the targets' states when the
+/// list's tracked states have not moved since it last asked
+/// (`VICTORY_TARGET_SYNC_CACHE=0`: asks for every draw, as before).
+/// After trustno1-coder/VIctory-NVIDIA d30ce3609, keyed by the list's state
+/// moves rather than by barriers, so twin copies and depth plane passes
+/// recorded between draws are seen.
+fn target_sync_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TARGET_SYNC_CACHE").as_deref() != Ok("0"))
 }
 
 impl Drop for State {
@@ -1249,8 +1266,36 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
-        self.pipeline = pipeline as usize;
+        // As `*self = State::default()`, keeping the allocations of the
+        // collections a list fills again (after trustno1-coder/VIctory-NVIDIA
+        // d30ce3609). Every other field is the default's.
+        for (heap, id, first, n) in self.dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, id, first, n);
+        }
+        let mut fresh = State::default();
+        macro_rules! reuse {
+            ($($field:ident),*) => {$(
+                fresh.$field = std::mem::take(&mut self.$field);
+                fresh.$field.clear();
+            )*};
+        }
+        reuse!(
+            graphics,
+            compute,
+            targets,
+            target_handles,
+            viewports,
+            scissors,
+            ambient_tables,
+            fresh_tables,
+            dynamic,
+            root_srv_slots,
+            root_uav_slots
+        );
+        #[cfg(feature = "diagnostics")]
+        reuse!(user);
+        fresh.pipeline = pipeline as usize;
+        *self = fresh;
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -1357,6 +1402,7 @@ impl State {
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
+        self.targets_synced = None;
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
@@ -1755,9 +1801,17 @@ impl State {
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
         const RENDER_TARGET: u32 = 0x4;
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
+        let list_key = std::ptr::from_ref(list) as usize;
+        let moves = list.state_moves();
+        let synced = self
+            .targets_synced
+            .filter(|&(l, m, _)| target_sync_cache() && l == list_key && m == moves);
+        if synced.is_none() {
+            for &t in &self.targets {
+                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            }
         }
+        let mut depth_asked = 0;
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(self.depth as This, false, true);
@@ -1776,8 +1830,13 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            crate::list::ensure_state(list, self.depth as This, state);
+            // (`twin_use` may have moved it: then the moves differ.)
+            if synced.is_none_or(|(_, m, asked)| asked != state || list.state_moves() != m) {
+                crate::list::ensure_state(list, self.depth as This, state);
+            }
+            depth_asked = state;
         }
+        self.targets_synced = Some((list_key, list.state_moves(), depth_asked));
         true
     }
 

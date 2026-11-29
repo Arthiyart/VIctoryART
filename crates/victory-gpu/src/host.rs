@@ -1435,6 +1435,9 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Moves on each time a texture state the list tracks (`states`)
+    /// changes ([`HostList::state_moves`]).
+    state_moves: std::sync::atomic::AtomicU64,
     /// With `srv_cache`: [`HostList::epoch`], but for the first use of a
     /// texture in read-only states, which leaves what earlier draws brought
     /// up to date as it was ([`HostList::write_epoch`]).
@@ -4846,6 +4849,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                state_moves: std::sync::atomic::AtomicU64::new(0),
                 write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 plane_recorded: std::sync::atomic::AtomicBool::new(false),
                 left_open: std::sync::atomic::AtomicU64::new(0),
@@ -7301,6 +7305,7 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.deferred().clear();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.state_moves.fetch_add(1, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_twins.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7390,6 +7395,14 @@ impl HostList {
         self.epoch.load(Ordering::Relaxed)
     }
 
+    /// A number that moves on whenever a texture state the list tracks
+    /// changes (or the list is reset): while it stands still, every texture
+    /// is in the state it was last moved to, and asking for that state
+    /// again records nothing (`crate::draw::State::bind`'s targets).
+    pub(crate) fn state_moves(&self) -> u64 {
+        self.state_moves.load(Ordering::Relaxed)
+    }
+
     /// What the caches of a list's draws go by ([`HostList::epoch`]): with
     /// `srv_cache`, a number that the first use of a texture in read-only
     /// states (shader resource, depth read) does not move on. Such a use
@@ -7424,6 +7437,7 @@ impl HostList {
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
+                self.state_moves.fetch_add(1, Ordering::Relaxed);
                 // DEPTH_READ, NON_PIXEL_SHADER_RESOURCE, PIXEL_SHADER_RESOURCE.
                 const READ_ONLY: u32 = 0x20 | 0x40 | 0x80;
                 if srv_cache() && wanted != 0 && wanted & !READ_ONLY == 0 {
@@ -7437,6 +7451,7 @@ impl HostList {
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
+                    self.state_moves.fetch_add(1, Ordering::Relaxed);
                     self.changed_something();
                 }
                 (before != wanted).then_some((texture, before))
@@ -7455,10 +7470,14 @@ impl HostList {
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
+                self.state_moves.fetch_add(1, Ordering::Relaxed);
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                if before != wanted {
+                    self.state_moves.fetch_add(1, Ordering::Relaxed);
+                }
                 (before != wanted).then_some(before)
             }
         };
