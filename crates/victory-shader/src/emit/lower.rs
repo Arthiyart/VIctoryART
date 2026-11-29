@@ -1656,6 +1656,13 @@ pub(super) fn bpermute_half() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BPERMUTE_HALF").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_SMINMAX_SCC` (on unless `0`): `s_min_*` / `s_max_*` set SCC to the operand
+/// comparison (first operand wins), as RDNA 2 does (From Vice-Tay 3c83a33).
+pub(super) fn sminmax_scc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SMINMAX_SCC").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_WAVE_COUNTER` (on unless `0`): console-lane programs with groups of more than
 /// one row number their host waves' threads by an LDS counter (`Lower::wave_base`).
 pub(super) fn wave_counter() -> bool {
@@ -6838,8 +6845,11 @@ impl<'a> Lower<'a> {
                     "s_min_i32" => pred::SLT,
                     _ => pred::SGT,
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                // SCC is the comparison: the first operand wins (From Vice-Tay 3c83a33,
+                // `VICTORY_SMINMAX_SCC`).
+                let first_wins = self.s.m.cmp(c, p, a, b);
+                let scc = sminmax_scc().then_some(first_wins);
+                (self.s.m.select(c, first_wins, a, b), scc)
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
