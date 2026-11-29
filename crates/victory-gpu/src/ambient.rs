@@ -390,6 +390,7 @@ const FULL_CELLS: u32 = 16;
 const KEY_INSIDE: u32 = 32;
 const KEY_AIR: u32 = 64;
 const KEY_GEO: u32 = 128;
+const KEY_ROOM: u32 = 256;
 
 /// `VICTORY_AMBIENT_AIR_NEAR` (on unless `0`): near the camera the air is
 /// bound by the lesser of the room's mean light and the surface seen in that
@@ -487,15 +488,38 @@ fn key_of(set: &str) -> [f32; 2] {
 /// they would fool an exposure meter; the log-average's ratio between the
 /// two (0.099 against 0.016) is close to the title's own meter's. (From
 /// edsuuu/VIctory 0e4b8ee36.)
+///
+/// `room` (implies `inside`): the key is measured on the cells the stencil
+/// plane marks inside a room only, and the air's hold of `air` acts as much
+/// as the screen is inside (the slow share of such cells). A scene with
+/// nothing inside then gets nothing of the key: the opening's night street
+/// (edsuuu's run intro-s-cand: gain 8 measured on the street, the fog held
+/// to an eighth everywhere, the halo of its lamps gone) keeps its fog, while
+/// the prison's rooms (about 98% inside) are raised as before. Without a
+/// stencil plane found in the resolve, `room` gives no gain. (From
+/// edsuuu/VIctory 249c9b577; its `tint` word, 44a4582f8, is not ported.)
 struct KeyWords {
     inside: bool,
     air: bool,
     geo: bool,
+    room: bool,
 }
 
 fn key_words(set: &str) -> KeyWords {
     let words: Vec<&str> = set.split(':').skip(2).map(str::trim).collect();
-    KeyWords { inside: words.contains(&"inside"), air: words.contains(&"air"), geo: words.contains(&"geo") }
+    let room = words.contains(&"room");
+    KeyWords {
+        inside: room || words.contains(&"inside"),
+        air: words.contains(&"air"),
+        geo: words.contains(&"geo"),
+        room,
+    }
+}
+
+/// What of a gain acts on what is not per texel (`room`): as much as the
+/// screen is inside. The passes' `gain_whole` does the same.
+fn whole_gain(gain: f32, share: f32) -> f32 {
+    1.0 + (gain - 1.0) * share.clamp(0.0, 1.0)
 }
 
 fn key_flags() -> KeyWords {
@@ -536,6 +560,11 @@ fn key_bits(stencil: bool) -> u32 {
     if words.geo {
         bits |= KEY_GEO;
     }
+    // (Read by every pass, the air's too, which has no stencil plane: it
+    // reads what the resolve measured.)
+    if words.room {
+        bits |= KEY_ROOM;
+    }
     bits
 }
 
@@ -562,6 +591,12 @@ const SOURCE: &str = r#"
 // After the cells' places: the slow log-average of their luminance (x, and
 // its log in y). (VICTORY_AMBIENT_KEY's `geo`.)
 #define GEO (2 * CELLS + 1)
+// Then, of the cells inside a room (the stencil plane's bit 3 at their
+// centre; VICTORY_AMBIENT_KEY's `room`): the slow log-average of their
+// luminance (x, and its log in y), the slow share of the screen they are
+// (z); and their slow mean luminance (x of the next).
+#define INSIDE (2 * CELLS + 2)
+#define INSIDE_MEAN (2 * CELLS + 3)
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
@@ -588,6 +623,7 @@ cbuffer Set : register(b0) {
 #define KEY_INSIDE 32u
 #define KEY_AIR 64u
 #define KEY_GEO 128u
+#define KEY_ROOM 256u
 Texture2D<float> depth : register(t0);
 // The scene's stencil plane (the resolve's view of plane 1): bit 3 "inside
 // a room" in its second channel. Bound only with KEY_INSIDE (and the rooms'
@@ -612,6 +648,13 @@ float gain_of(float measured) {
 }
 float gain_to_key(float4 mean_now) {
     if (key <= 0.0 || mean_now.a <= 0.0) return 1.0;
+    // (`room`: measured on the cells inside a room only; none yet: no gain.
+    // From edsuuu/VIctory 249c9b577.)
+    if ((flags & KEY_ROOM) != 0) {
+        float4 in_room = cells[INSIDE];
+        if (in_room.a <= 0.0) return 1.0;
+        return gain_of((flags & KEY_GEO) != 0 ? in_room.x : cells[INSIDE_MEAN].x);
+    }
     // (`geo`: the log-average instead of the mean. From edsuuu/VIctory
     // 0e4b8ee36.)
     float measured = dot(mean_now.rgb, LUMA);
@@ -621,6 +664,16 @@ float gain_to_key(float4 mean_now) {
         measured = geo.x;
     }
     return gain_of(measured);
+}
+// The gain for what is not per texel (the air's hold): with `room`, as much
+// of it as the screen is inside (none on a night street).
+float gain_whole(float4 mean_now) {
+    float g = gain_to_key(mean_now);
+    if ((flags & KEY_ROOM) != 0) {
+        float4 in_room = cells[INSIDE];
+        g = lerp(1.0, g, in_room.a > 0.0 ? saturate(in_room.z) : 0.0);
+    }
+    return g;
 }
 // The same at a texel of the screen: with KEY_INSIDE, 1 where the stencil
 // plane does not mark the texel inside a room (an exterior night keeps its
@@ -700,6 +753,38 @@ void place(uint3 at : SV_DispatchThreadID) {
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
 }
+// (VICTORY_AMBIENT_KEY's `room`) The cells inside a room, by the stencil
+// plane at their centre: their slow log-average and mean luminance, and the
+// slow share of the screen they are. With none inside the measures keep
+// what they were (the next room starts from them) and the share goes to 0.
+// (From edsuuu/VIctory 249c9b577.)
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void inside_share() {
+    float n = 0, logs = 0, sum = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        int2 p = int2((float2(i % CX, i / CX) + 0.5) * float2(width, height) / float2(CX, CY));
+        if ((stencil.Load(int3(p, 0)).y & 8u) == 0u) continue;
+        float l = dot(cells[i].rgb, LUMA);
+        n += 1;
+        logs += log(l + 1e-3);
+        sum += l;
+    }
+    float4 was = cells[INSIDE];
+    float4 mean_was = cells[INSIDE_MEAN];
+    float share_now = n / float(CELLS);
+    float share = was.a > 0.0 ? lerp(was.z, share_now, follow) : share_now;
+    float geo_log = was.y;
+    float mean_luma = mean_was.x;
+    if (n > 0) {
+        geo_log = was.a > 0.0 ? lerp(was.y, logs / n, follow) : logs / n;
+        mean_luma = was.a > 0.0 ? lerp(mean_was.x, sum / n, follow) : sum / n;
+    }
+    // (Valid once a room has been seen: before that the key gives nothing.)
+    float seen_one = was.a > 0.0 || n > 0 ? 1.0 : 0.0;
+    cells[INSIDE] = float4(max(exp(geo_log) - 1e-3, 0.0), geo_log, share, seen_one);
+    cells[INSIDE_MEAN] = float4(mean_luma, 0.0, 0.0, seen_one);
+}
 #endif
 
 #ifdef GATHER
@@ -768,7 +853,8 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     // does not raise what the air may scatter: the slow mean includes the
     // added light, so it is taken back out by the gain. (From edsuuu/VIctory
     // 783b2e11d.)
-    if ((flags & KEY_AIR) != 0) cap /= gain_to_key(cells[CELLS]);
+    // (`room`: as much as the screen is inside.)
+    if ((flags & KEY_AIR) != 0) cap /= gain_whole(cells[CELLS]);
     float4 c = scattered[at];
     // A NaN or infinity in the air is summed along every view ray through
     // it: black or white patches, a black sun (no comparison with a NaN
@@ -1014,7 +1100,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 2) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 4) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// The passes' root constants, in words (the `Set` buffer).
 const WORDS: usize = 20;
@@ -1031,6 +1117,7 @@ struct Pass {
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     reflect_flat: ID3D12PipelineState,
+    inside: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
@@ -1068,6 +1155,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let reflect_flat = pipeline("REFLECT", s!("reflect_flat"))?;
+    let inside = pipeline("PLACE", s!("inside_share"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     let readback = {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
@@ -1106,6 +1194,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         air,
         reflect,
         reflect_flat,
+        inside,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         stats: made(256)?,
@@ -1390,6 +1479,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, 20, 45, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
+                // (VICTORY_AMBIENT_KEY's `room`: the rooms on screen measured.)
+                if key > 0.0 && key_flags().room && views.stencil.is_some() {
+                    run(&pass.inside, 1, 1, 1);
+                }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss if views.depth.is_some() => {
@@ -1427,23 +1520,36 @@ fn report_mean(list: &HostList, pass: &Pass) {
         // of the buffer mapped, 16 read.
         unsafe {
             if pass.readback.Map(0, None, Some(&mut data)).is_ok() {
-                let m = std::slice::from_raw_parts(data.cast::<f32>(), 8).to_vec();
+                let m = std::slice::from_raw_parts(data.cast::<f32>(), 16).to_vec();
                 pass.readback.Unmap(0, None);
                 let luma = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
                 let [key, most] = key();
                 let words = key_flags();
                 let geo = m[4];
-                let (measured, valid) = if words.geo { (geo, m[7] > 0.0) } else { (luma, m[3] > 0.0) };
+                // (`room`: the cells inside a room, and their share.)
+                let (room_geo, room_share, room_mean, room_seen) = (m[8], m[10], m[12], m[11] > 0.0);
+                let (measured, valid) = match (words.room, words.geo) {
+                    (true, true) => (room_geo, room_seen),
+                    (true, false) => (room_mean, room_seen),
+                    (false, true) => (geo, m[7] > 0.0),
+                    (false, false) => (luma, m[3] > 0.0),
+                };
                 let gain = if valid { key_gain(key, most, measured) } else { 1.0 };
+                let air_gain = if words.room { whole_gain(gain, if room_seen { room_share } else { 0.0 }) } else { gain };
                 tracing::info!(
                     mean = ?[m[0], m[1], m[2]],
                     luma,
                     geo,
                     key,
                     gain,
+                    air_gain,
+                    room_share,
+                    room_geo,
+                    room_mean,
                     inside_only = words.inside,
                     air_hold = words.air,
                     by_geo = words.geo,
+                    by_room = words.room,
                     "the indirect light's stand-in: slow mean of the light around and the key's gain (VICTORY_AMBIENT_KEY)"
                 );
             }
@@ -1462,6 +1568,8 @@ fn report_mean(list: &HostList, pass: &Pass) {
         )]);
         l.CopyBufferRegion(&pass.readback, 0, &pass.cells, CELLS * 16, 16);
         l.CopyBufferRegion(&pass.readback, 16, &pass.cells, (2 * CELLS + 1) * 16, 16);
+        // (The rooms' measures and share, and their mean.)
+        l.CopyBufferRegion(&pass.readback, 32, &pass.cells, (2 * CELLS + 2) * 16, 32);
         l.ResourceBarrier(&[crate::host::transition(
             &pass.cells,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1581,11 +1689,19 @@ mod tests {
     fn key_words_and_gains() {
         assert_eq!(key_words("0.2:8"), KeyWords::default());
         let prison = key_words("0.2:8:inside:air:geo");
-        assert!(prison.inside && prison.air && prison.geo);
+        assert!(prison.inside && prison.air && prison.geo && !prison.room);
+        // `room` implies `inside`.
+        let room = key_words("0.2:8:room:air:geo");
+        assert!(room.room && room.inside && room.air && room.geo);
         assert_eq!(key_gain(0.0, 8.0, 0.01), 1.0);
         assert_eq!(key_gain(0.2, 8.0, 0.4), 1.0);
         assert_eq!(key_gain(0.2, 8.0, 0.1), 2.0);
         assert_eq!(key_gain(0.2, 8.0, 0.0002), 8.0);
+        // Nothing inside (the opening's street): none of the key on the air.
+        assert_eq!(whole_gain(8.0, 0.0), 1.0);
+        // A room filling the screen: all of it, as without `room`.
+        assert_eq!(whole_gain(8.0, 1.0), 8.0);
+        assert_eq!(whole_gain(3.0, 0.5), 2.0);
     }
 
     #[test]
@@ -1629,6 +1745,7 @@ mod tests {
             ("KEEP", s!("keep")),
             ("KEEP", s!("mean")),
             ("PLACE", s!("place")),
+            ("PLACE", s!("inside_share")),
             ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
