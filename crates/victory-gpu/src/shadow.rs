@@ -1541,9 +1541,47 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
     out
 }
 
+/// [`outside`] for `skip` in order and joined ([`joined`]): `[from, to)`
+/// without them, as offsets from `from`, into `out`. The first range that
+/// reaches past `from` is found by a binary search, not by a pass over all
+/// (trustno1-coder/VIctory-NVIDIA 225cba4e6).
+fn outside_sorted_into(from: usize, to: usize, skip: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let mut at = from;
+    let first = skip.partition_point(|&(_, b)| b <= from);
+    for &(a, b) in &skip[first..] {
+        if a >= to {
+            break;
+        }
+        if a > at {
+            out.push((at - from, a - from));
+        }
+        at = at.max(b);
+    }
+    if at < to {
+        out.push((at - from, to - from));
+    }
+}
+
 #[cfg(test)]
 mod relay_tests {
-    use super::{Flights, changed_runs, merge_piece, outside};
+    use super::{Flights, changed_runs, joined, merge_piece, outside, outside_sorted_into};
+
+    /// Over joined ranges, the same parts as [`outside`].
+    #[test]
+    fn outside_sorted_into_matches_outside() {
+        let raw = vec![(150, 200), (50, 120), (110, 140), (260, 300), (20, 40)];
+        let sorted = joined(raw.clone());
+        let mut out = Vec::new();
+        for (from, to) in [(0, 320), (40, 260), (100, 210), (140, 150), (300, 400), (120, 121)] {
+            outside_sorted_into(from, to, &sorted, &mut out);
+            let expected: Vec<(usize, usize)> =
+                outside(from, to, raw.clone()).into_iter().map(|(a, b)| (a - from, b - from)).collect();
+            assert_eq!(out, expected, "range {from}..{to}");
+        }
+        outside_sorted_into(64, 128, &[], &mut out);
+        assert_eq!(out, vec![(0, 64)]);
+    }
 
     /// A range two flights declared is free only when both are done, in
     /// either order; a submission that declares it many times counts once.
@@ -2864,7 +2902,12 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
-        _ => runs.push((from, len)),
+        _ => {
+            if runs.is_empty() {
+                runs.reserve(128);
+            }
+            runs.push((from, len));
+        }
     };
     let n = title.len();
     let mut i = 0;
@@ -5923,18 +5966,28 @@ impl Shadow {
             sent.near(fetched_after, from, to, &mut skip);
             skip
         };
+        // Without `card_writes_held`: `skip` in order and joined once, and
+        // each piece's parts found from where it starts
+        // ([`outside_sorted_into`]), not by a pass over all of it per piece.
+        // (With it, as before: what it keeps is added piece by piece.)
+        let held = card_writes_held();
+        let skip = if held || skip.is_empty() { skip } else { joined(skip) };
+        let mut parts: Vec<(usize, usize)> = Vec::new();
         let mut put = 0;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
-            let mut near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            if card_writes_held() {
+            if held {
+                let mut near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
                 // SAFETY: the caller's: `hi - lo` fetched bytes.
                 let gpu = unsafe { std::slice::from_raw_parts(now as *const u8, hi - lo) };
                 held_back_kept(self.id, self.start as usize, lo, hi, fetched_after, gpu, &mut near);
+                parts.clear();
+                parts.extend(outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)));
+            } else {
+                outside_sorted_into(lo, hi, &skip, &mut parts);
             }
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
