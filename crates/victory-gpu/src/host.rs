@@ -9516,11 +9516,21 @@ impl Batch {
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            // Nothing left: no asking, no thread woken (trustno1-coder/
+            // VIctory-NVIDIA acc6df7d4).
+            if spans.is_empty() && due.is_empty() {
+                PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                return;
+            }
         }
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            crate::watch::ask_ahead(&ranges);
+            if !ranges.is_empty() {
+                crate::watch::ask_ahead(&ranges);
+            }
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -9571,7 +9581,7 @@ impl Batch {
                 });
             }
         }
-        let due: Vec<_> = written_spans(touches.into_iter())
+        let mut due: Vec<_> = written_spans(touches.into_iter())
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
@@ -9581,10 +9591,28 @@ impl Batch {
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
+        // As in `refresh_spans`: few, those known to copy nothing are said
+        // so here, and with none left no thread is woken (trustno1-coder/
+        // VIctory-NVIDIA acc6df7d4); many, or renderer port #6's planning,
+        // on the threads beside.
+        const FEW: usize = 256;
+        let many = due.len() > FEW || crate::watch::port_guard_plan() && due.len() >= 4;
+        if !many {
+            due.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if due.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                {
+                    let ns = began.elapsed().as_nanos() as u64;
+                    SPLIT[6].fetch_add(ns, Ordering::Relaxed);
+                    SPLIT[9].fetch_add(ns, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
         let before = PREPARING[0].load(Ordering::Relaxed);
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
+            if !many || !shadow.nothing_new(*from, *to - *from) {
                 Self::update(shadow, *from, *to);
             }
         });
