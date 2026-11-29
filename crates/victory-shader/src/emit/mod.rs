@@ -165,6 +165,15 @@ pub fn helper_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Whether a comparison sampler replaces the reduction its words carry
+/// (`StaticSampler::make_comparison`) rather than OR-ing the comparison bit
+/// into it; on unless `VICTORY_CMP_REDUCTION=0`. Part of the translation:
+/// the shader cache keys on it. From rayane-creato1r/Vice-Tay 037c531.
+pub fn cmp_replaces_reduction() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CMP_REDUCTION").is_none_or(|v| v != "0"))
+}
+
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
 /// depth and stencil tests (and the depth write) run before the program, as
 /// HLSL's `[earlydepthstencil]` asks.
@@ -1014,7 +1023,10 @@ fn emit_program(
             .map(|(n, &w)| {
                 let mut s = StaticSampler::from_words(w);
                 if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
+                    // From rayane-creato1r/Vice-Tay 037c531: the comparison
+                    // replaces the reduction (a minimum one stayed no
+                    // maximum one).
+                    s.make_comparison();
                 }
                 s
             })
@@ -1820,10 +1832,8 @@ mod tests {
         let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
 
         let sampler = StaticSampler::from_words([0; 4]);
-        let comparison = StaticSampler {
-            filter: sampler.filter | 0x80,
-            ..sampler
-        };
+        let mut comparison = sampler;
+        comparison.make_comparison();
         assert_eq!(out.samplers, [[0; 4]; 2]);
         assert_eq!(out.static_samplers, [sampler, comparison]);
         #[cfg(windows)]

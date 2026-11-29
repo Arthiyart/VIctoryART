@@ -123,6 +123,8 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            // Comparison samplers' reduction (Vice-Tay 037c531).
+            "VICTORY_CMP_REDUCTION",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

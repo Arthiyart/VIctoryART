@@ -28,7 +28,7 @@ pub mod structure;
 /// how many came out different: if any did, the bump was due.
 /// (2: flat global stores/atomics fence UAVs at `s_barrier`, trustno1 788fe236f.)
 /// (3: picked slots read as constant buffers only when marked, ScarlettPort
-/// be92523.)
+/// be92523; comparison samplers replace the reduction, Vice-Tay 037c531.)
 pub const TRANSLATOR_VERSION: u32 = 3;
 
 pub use dxbc::{Container, FourCC, Part};

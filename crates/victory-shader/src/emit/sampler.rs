@@ -46,6 +46,20 @@ impl StaticSampler {
         }
     }
 
+    /// Makes this a comparison sampler. D3D12 keeps the reduction in filter
+    /// bits 7-8 (0 standard, 1 comparison, 2 minimum, 3 maximum), so the
+    /// comparison replaces whatever reduction the words carried: OR-ing
+    /// 0x80 in would turn a minimum sampler (0x100) into a maximum one
+    /// (0x180). From rayane-creato1r/Vice-Tay 037c531.
+    /// `VICTORY_CMP_REDUCTION=0`: OR-ed in, as before.
+    pub fn make_comparison(&mut self) {
+        if super::cmp_replaces_reduction() {
+            self.filter = self.filter & !0x180 | 0x80;
+        } else {
+            self.filter |= 0x80;
+        }
+    }
+
     /// Decodes the four sampler words.
     pub fn from_words(w: [u32; 4]) -> Self {
         let bits = |word: u32, at: u32, n: u32| word >> at & ((1 << n) - 1);
@@ -168,6 +182,25 @@ mod tests {
                     if mip == 0 { (0.0, 0.0) } else { (1.0, 5.25) }
                 );
             }
+        }
+    }
+
+    /// From rayane-creato1r/Vice-Tay 037c531.
+    #[test]
+    fn comparison_replaces_the_reduction() {
+        // (decoded filter, after make_comparison): standard, minimum and
+        // maximum reductions, with point, linear and anisotropic filters.
+        for (filter, want) in [
+            (0x00, 0x80),
+            (0x14, 0x94),
+            (0x115, 0x95),
+            (0x1D5, 0xD5),
+            (0x95, 0x95),
+        ] {
+            let mut s = StaticSampler::from_words([0, 0, 0, 0]);
+            s.filter = filter;
+            s.make_comparison();
+            assert_eq!(s.filter, want, "filter {filter:#x}");
         }
     }
 
