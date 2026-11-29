@@ -632,6 +632,8 @@ fn bury_lag() -> u64 {
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
+    let aside = bury_aside();
+    let mut all: Vec<(u64, Retired)> = Vec::new();
     for part in &RETIRED {
         let done: Vec<(u64, Retired)> = {
             let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
@@ -641,13 +643,165 @@ fn bury(finished: u64) {
             }
             retired.drain(..n).collect()
         };
-        drop(done);
+        if aside.is_some() {
+            all.extend(done);
+        } else {
+            drop(done);
+        }
     }
+    if let Some(aside) = aside
+        && !all.is_empty()
+    {
+        aside.give(all);
+    }
+}
+
+/// The thread [`bury`] hands what it lets go of to, and the objects handed
+/// and not dropped yet.
+// From ScarlettPort 5328982ae (SCARLETT_BURY_ASIDE), bounded as
+// readmet3xt-lab/foxhound 4349ab56e (BURY_MOST).
+struct BuryAside {
+    sender: Mutex<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>,
+    waiting: std::sync::atomic::AtomicU64,
+    /// The most objects that waited at once, and the times the caller
+    /// dropped its own because [`bury_most`] waited.
+    seen: [std::sync::atomic::AtomicU64; 2],
+}
+
+impl BuryAside {
+    /// Hands `done` to the thread, or drops it here while more than
+    /// [`bury_most`] objects wait for the thread (or if it is gone).
+    fn give(&self, done: Vec<(u64, Retired)>) {
+        let n = done.len() as u64;
+        if !bury_room(self.waiting.load(Ordering::Relaxed), bury_most()) {
+            let times = self.seen[1].fetch_add(1, Ordering::Relaxed) + 1;
+            if times == 1 || times.is_multiple_of(1000) {
+                tracing::info!(
+                    times,
+                    waiting = self.waiting.load(Ordering::Relaxed),
+                    most_waiting = self.seen[0].load(Ordering::Relaxed),
+                    "retired objects dropped by the caller: the thread that drops them is behind (VICTORY_BURY_ASIDE, VICTORY_BURY_MOST)"
+                );
+            }
+            drop(done);
+            return;
+        }
+        let waiting = self.waiting.fetch_add(n, Ordering::Relaxed) + n;
+        self.seen[0].fetch_max(waiting, Ordering::Relaxed);
+        if let Err(back) = self.sender.lock().unwrap_or_else(|e| e.into_inner()).send(done) {
+            self.waiting.fetch_sub(n, Ordering::Relaxed);
+            drop(back.0);
+        }
+    }
+}
+
+/// Whether more may be handed to the bury thread while `waiting` objects
+/// wait for it, at most `most`.
+fn bury_room(waiting: u64, most: u64) -> bool {
+    waiting < most
+}
+
+/// The most retired objects that wait for the bury thread before [`bury`]'s
+/// caller drops its own again (`VICTORY_BURY_MOST`, 100,000 unless set).
+/// What waits there holds memory, the card's too: foxhound's first try
+/// unbounded stood at the card's budget with 12,000 textures waiting, and
+/// bounded it at 1,000,000 objects (some fifty frames of the ~20,000 slot
+/// references a frame retires). On 16 GB some five frames' worth.
+fn bury_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_BURY_MOST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100_000))
+}
+
+/// The thread [`bury`] hands what it lets go of to (`VICTORY_BURY_ASIDE`, on
+/// unless `0`; `0`, or no thread: dropped by the caller, as before). Letting
+/// go of a heap or a texture is work of the driver's, and a shot's change
+/// lets go of hundreds at once on the thread that lands flights and tells
+/// the title the card is done: on ScarlettPort's RX 9070 XT, one landing
+/// stood 543 ms on it in the opening cutscene; with the thread the mean
+/// frame went from 177.2 to 154.6 ms there, the p99 from 380 to 212 ms.
+/// Dropped later is as safe as dropped now ([`bury_lag`] has passed), but
+/// not much later: what waits is bounded ([`bury_most`]).
+// From ScarlettPort 5328982ae
+fn bury_aside() -> Option<&'static BuryAside> {
+    if !crate::toggled!("VICTORY_BURY_ASIDE") {
+        return None;
+    }
+    static ASIDE: OnceLock<Option<&'static BuryAside>> = OnceLock::new();
+    *ASIDE.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        let aside: &'static BuryAside = Box::leak(Box::new(BuryAside {
+            sender: Mutex::new(sender),
+            waiting: std::sync::atomic::AtomicU64::new(0),
+            seen: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+        }));
+        std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(move || {
+                for gone in receiver {
+                    let _dropping = crate::timeline::span("retired objects dropped aside");
+                    let n = gone.len() as u64;
+                    drop(gone);
+                    aside.waiting.fetch_sub(n, Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| aside)
+    })
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+mod bury_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Sets its flag when dropped.
+    struct Flag(Arc<AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// What a landed list held (`HostList::take_held`, retired whole while
+    /// the list is used again: `VICTORY_LISTS_BACK_EARLY`) is not dropped
+    /// before `bury_lag` more submissions have finished, and is dropped
+    /// then, here or on the bury thread (`VICTORY_BURY_ASIDE`).
+    #[test]
+    fn what_a_landed_list_held_waits_the_bury_lag() {
+        let lag = super::bury_lag();
+        if lag == 0 {
+            return;
+        }
+        // As `retire` queues it, at a submission number past the start
+        // (where `bury`'s lag saturates and any number buries it).
+        let (started, _) = super::submissions();
+        let at = started + crate::queue::queued() + 1_000;
+        let gone = Arc::new(AtomicBool::new(false));
+        super::retired().push_back((at, super::Retired::Any(Box::new((Flag(gone.clone()), vec![0u8; 16])))));
+        super::bury(at + lag - 1);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!gone.load(Ordering::Acquire), "dropped before the lag");
+        super::bury(at + lag);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !gone.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(gone.load(Ordering::Acquire), "not dropped after the lag");
+    }
+
+    /// The bury thread takes more only while fewer than the bound wait.
+    #[test]
+    fn the_bury_thread_takes_at_most_its_bound() {
+        assert!(super::bury_room(0, 100_000));
+        assert!(super::bury_room(99_999, 100_000));
+        assert!(!super::bury_room(100_000, 100_000));
+        assert!(!super::bury_room(1, 0));
+    }
+}
 
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline library calls, saves and trims): said
@@ -1646,6 +1800,55 @@ type Note = (String, Option<(u64, u64)>);
 /// list's twins, the textures it and the submission bring up to date and the
 /// root view slots were the last per-draw tables on the standard SipHash.)
 type States = ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+
+/// What a host list that ran still held for its commands
+/// ([`HostList::take_held`]), kept through [`retire`] while the list and its
+/// allocator are used again at once ([`land`], `VICTORY_LISTS_BACK_EARLY`).
+// From kyokyotosh/VIctory-6700XT f1733477d (more fields here: the scratch
+// chunks and the indirect batches' buffers its draws read).
+pub(crate) struct Held {
+    /// Upload buffers, read-back buffers (buffer and texture), objects the
+    /// commands name (pipelines, root signatures, heaps), deferred steps.
+    _deferred: Deferred,
+    /// The host textures it names.
+    _states: States,
+    /// The depth textures and twins it names.
+    _twins: ByCopy<TwinUse>,
+    /// Refreshes still being found.
+    _coming: Option<(usize, std::sync::Arc<aside::Coming>)>,
+    /// Its scratch chunks (with [`scratch_pool`]; back to the pool when this
+    /// goes, through `Scratch`'s drop).
+    _scratch: Scratch,
+    /// Its indirect batches' buffers (back to the pool when this goes).
+    _batches: HeldBatches,
+}
+
+/// The indirect batches' buffers of a list that ran, given to the pool when
+/// dropped if they were left in the common state ([`HostList::reset`]).
+struct HeldBatches(Vec<ID3D12Resource>, bool);
+
+impl Drop for HeldBatches {
+    fn drop(&mut self) {
+        let buffers = std::mem::take(&mut self.0);
+        if self.1 {
+            give_batch_buffers(buffers);
+        }
+    }
+}
+
+/// Whether the host lists of landed flights go back to the pool at once,
+/// what their commands named waiting [`bury_lag`] submissions through
+/// [`retire`] (`VICTORY_LISTS_BACK_EARLY`, on unless `0`; `0`: the newest
+/// `bury_lag()` flights of lists are kept whole, as before). Kept whole, a
+/// flight is all of its host lists with their allocators' command memory:
+/// some 700 lists at the first world load on kyokyotosh's RX 6700 XT, whose
+/// 2 GB aperture ran full and lost the device; here ~1,500 host lists alive
+/// (about 0.9 MB of the driver's memory each, shared with the card) were the
+/// largest cost no census of ours counted, on 16 GB.
+// From kyokyotosh/VIctory-6700XT f1733477d
+fn lists_back_early() -> bool {
+    crate::toggled!("VICTORY_LISTS_BACK_EARLY")
+}
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -4032,8 +4235,19 @@ pub(crate) fn land_before_remap(mappings: &[(u64, u64, u64)]) {
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
-/// a queue does for the lists it ran (`crate::list::recycle`).
+/// a queue does for the lists it ran (`crate::list::recycle`). With
+/// [`lists_back_early`] (`crate::list::recycle_landed`): what their commands
+/// named waits [`bury_lag`] submissions more ([`retire`]); the lists and
+/// their allocators are used again at once.
 fn land() {
+    // From kyokyotosh/VIctory-6700XT f1733477d
+    if lists_back_early() {
+        let landed = std::mem::take(&mut line().landed);
+        for (lists, order) in landed {
+            crate::list::recycle_landed(lists, &order);
+        }
+        return;
+    }
     let landed: Vec<_> = {
         let mut line = line();
         let n = line.landed.len().saturating_sub(bury_lag() as usize);
@@ -7473,6 +7687,43 @@ impl HostList {
         // SAFETY: our list, open; what went into it goes with the reset.
         let _ = unsafe { self.list.Close() };
         false
+    }
+
+    /// What the list holds for the commands it recorded, taken out to be kept
+    /// through [`retire`] while the list itself is reset and used again
+    /// ([`land`]); [`HostList::reset`] then finds it empty. Only after the
+    /// list's last submission finished.
+    ///
+    /// Of the rest, nothing its commands named goes with the reset: its
+    /// prelude (an allocator and a list, which ran) goes to the pool;
+    /// the pipelines' names, indirect notes and marker texts are ours alone;
+    /// the indirect budget and argument buffers stay with the list. The
+    /// slots `crate::descriptor` keeps (`HostHeap::keep_ref`) are retired by
+    /// the heap, not held by lists.
+    // From kyokyotosh/VIctory-6700XT f1733477d
+    pub(crate) fn take_held(&self) -> Held {
+        let scratch = {
+            let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            // Without the pool the list keeps its chunks, as at a reset.
+            let chunks = if scratch_pool() { std::mem::take(&mut scratch.chunks) } else { Vec::new() };
+            if !chunks.is_empty() {
+                (scratch.current, scratch.used) = (0, 0);
+            }
+            Scratch { chunks, current: 0, used: 0 }
+        };
+        let batches = {
+            let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+            let left = std::mem::take(&mut args.1);
+            HeldBatches(std::mem::take(&mut args.0), left == 0)
+        };
+        Held {
+            _deferred: std::mem::take(&mut *self.deferred()),
+            _states: std::mem::take(&mut *self.states.lock().unwrap_or_else(|e| e.into_inner())),
+            _twins: std::mem::take(&mut *self.twins.lock().unwrap_or_else(|e| e.into_inner())),
+            _coming: self.coming.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            _scratch: scratch,
+            _batches: batches,
+        }
     }
 
     /// Only after the list's last submission finished (every one is waited

@@ -307,6 +307,48 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     }
 }
 
+/// [`recycle`] for lists sent ahead whose flight has landed
+/// (`crate::host::land`, `VICTORY_LISTS_BACK_EARLY`): what their commands
+/// named (descriptor slots, upload memory, the host textures, twins,
+/// read-back buffers, scratch chunks and refreshes they held:
+/// `HostList::take_held`) waits `crate::host::retire`'s lag, and the lists
+/// go back to the pool at once.
+///
+/// Held in the line of landed flights for that lag instead, 64 flights of
+/// lists (some 700 at the first world load) kept their allocators' command
+/// memory, and lists for new recordings were made meanwhile: on an RX 6700
+/// XT in a 32 GB PC the driver's 2 GB segment for that memory ran full and
+/// the device was removed. A list that is not kept (not run, the pool full
+/// or off) is retired whole: its own buffers (indirect budget and arguments)
+/// were named by its commands too.
+// From kyokyotosh/VIctory-6700XT f1733477d
+#[cfg(windows)]
+pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
+    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+        crate::host::retire((_state, _uploads, host.take_held()));
+        if !pools() || !ran.contains(&i) {
+            crate::host::retire(host);
+            continue;
+        }
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+            // Its prelude serves another list (`VICTORY_PRELUDE_POOL`).
+            host.give_prelude();
+            crate::host::retire(host);
+            continue;
+        }
+        host.reset();
+        let bytes = host.scratch_kept();
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.0.push(Idle(host, bytes));
+            idle.1 += bytes;
+        } else {
+            drop(idle);
+            crate::host::retire(host);
+        }
+    }
+}
+
 /// A wait for a memory value recorded into list `this`, with waits cut
 /// into lists (`crate::queue::cuts`). On the console the queue runs the
 /// list up to the wait, stands there until the value is in memory, and
