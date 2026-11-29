@@ -1469,7 +1469,18 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
+        // (D3D12 binds at most 8 render targets: on the stack.)
+        let mut stack = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+        let heap_rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>;
+        let rtvs: &[D3D12_CPU_DESCRIPTOR_HANDLE] = if views.len() <= stack.len() {
+            for (to, (texture, desc)) in stack.iter_mut().zip(views.iter()) {
+                *to = host.rtv(*texture, desc.as_ref());
+            }
+            &stack[..views.len()]
+        } else {
+            heap_rtvs = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
+            &heap_rtvs
+        };
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
