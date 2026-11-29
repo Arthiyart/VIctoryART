@@ -273,6 +273,17 @@ unsafe impl Send for Aside {}
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
+/// Whether a list's own upload buffer (`HostList::upload`, with
+/// [`card_steps`]) skips the wait for its mapping (`VICTORY_UPLOAD_NO_MAP_WAIT=1`;
+/// off by default). Only the list being recorded names it, and the system
+/// makes lists sent after its creation wait for the mapping; upstream every
+/// streamed texture copy waited, frames hitching 100-500 ms while the title
+/// streams. From ReTerryDavis/ReVIctory 3a43ef33d.
+fn upload_no_map_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_UPLOAD_NO_MAP_WAIT"))
+}
+
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
@@ -8856,8 +8867,15 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        // With [`card_steps`] the card may be the one that fills it. Only
+        // this list (sent after it is made) names it: with
+        // [`upload_no_map_wait`] no wait for its mapping (each streamed
+        // texture copy waited for one). From ReTerryDavis/ReVIctory 3a43ef33d.
+        let (buffer, data) = if card_steps::stage() > 1 {
+            if upload_no_map_wait() { host.later_shared_buffer(size)? } else { host.shared_buffer(size)? }
+        } else {
+            host.upload_buffer(size)?
+        };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -12119,7 +12137,26 @@ impl Host {
     /// the common state (buffers move out of it implicitly).
     #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let who = std::panic::Location::caller();
+        self.shared_buffer_for(size, false, std::panic::Location::caller())
+    }
+
+    /// [`Host::shared_buffer`] that only lists recorded after it is made
+    /// name (an upload of a list being recorded): resident when made, and its
+    /// mapping into the card's address space is waited for by the system
+    /// before any list sent later runs, so nothing is waited for here
+    /// ([`mapped`] is for memory a slot can show to lists in flight).
+    /// From ReTerryDavis/ReVIctory 3a43ef33d.
+    #[track_caller]
+    pub(crate) fn later_shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_for(size, true, std::panic::Location::caller())
+    }
+
+    fn shared_buffer_for(
+        &self,
+        size: u64,
+        later: bool,
+        who: &'static std::panic::Location<'static>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -12149,7 +12186,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    if later { D3D12_HEAP_FLAG_NONE } else { not_resident() },
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -12157,8 +12194,10 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if !later {
+                        resident(&self.device, b)?;
+                        mapped(&self.device)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
