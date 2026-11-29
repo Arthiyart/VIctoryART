@@ -1756,6 +1756,19 @@ fn view_bytes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_BYTES").is_none_or(|v| v != "0"))
 }
 
+/// Whether constant buffer views off 256 bytes get a copy of their own bytes
+/// (`VICTORY_CBV_EXACT=1`, with [`view_bytes`]; off: left null, as before).
+/// From ScarlettPort f20a46c7f.
+///
+/// Off by default here: in the prologue (runs rb1-rb6, 2026-11-29) every
+/// heap pass looked every constant buffer view up ([`buffer_copy`]) and the
+/// exact copies were made again and again (114,297 against 517): the heap
+/// pass took 86-106 ms a frame against 8.5, 6 fps against 23.
+fn cbv_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| view_bytes() && crate::switch::on("VICTORY_CBV_EXACT"))
+}
+
 /// The copy the buffer view of `[start, start + len)` is made on: `shadow`, the one
 /// its buffer has, or one of the view's own bytes ([`off_elements`]).
 fn view_home(
@@ -4612,7 +4625,7 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     // ([`constant_home`]): nothing else brings that one up to date.
     // From ScarlettPort f20a46c7f.
     if let &View::Constant(address, size) = view {
-        if address == 0 || crate::port_cbv::on() {
+        if address == 0 || crate::port_cbv::on() || !cbv_exact() {
             return None;
         }
         let (home, _) = constant_home(address, size)?;
@@ -5232,7 +5245,7 @@ fn constant_home(address: u64, size: u32) -> Option<(std::sync::Arc<crate::shado
     if constant_placed(gpu) {
         return Some((shadow, gpu));
     }
-    let own = view_bytes()
+    let own = cbv_exact()
         .then(|| crate::shadow::exact(address, constant_own_bytes(size)))
         .flatten()
         .map(|own| {
@@ -6405,6 +6418,9 @@ mod tests {
     /// From ScarlettPort f20a46c7f.
     #[test]
     fn a_constant_buffer_view_off_256_bytes_is_made() {
+        if !cbv_exact() {
+            return; // VICTORY_CBV_EXACT=1 runs it
+        }
         let Some(host) = host() else {
             return; // no host GPU here
         };
