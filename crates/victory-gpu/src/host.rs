@@ -3660,10 +3660,30 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        // From trustno1-coder/VIctory-NVIDIA 1da999c40: the texels a list's
+        // shaders wrote land in title memory after it ran too.
+        if texback_hazards() {
+            written.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+        }
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
     blocked_by(&joined, next, false).is_none()
+}
+
+/// Whether title memory a texture read-back ([`crate::texback`]) has yet to
+/// write is treated as written: a part is not joined with one ahead whose
+/// read-back it reads ([`joinable`]), and no shadow's stale bytes are copied
+/// over it while the flight is out (`card_steps::writers`). On by default;
+/// `VICTORY_TEXBACK_HAZARDS=0`: neither, as before.
+///
+/// shortcut: with `VICTORY_TEXBACK_ASYNC=1` the read-back is written after
+/// its flight has landed and left the line, so `card_steps::writers` no
+/// longer sees it in that gap.
+// From trustno1-coder/VIctory-NVIDIA 1da999c40
+pub(crate) fn texback_hazards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXBACK_HAZARDS").is_none_or(|v| v != "0"))
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
