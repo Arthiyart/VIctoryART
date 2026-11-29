@@ -27,6 +27,11 @@
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
 //! - `constant:<level>`: the constant, as beloooo's fork has it.
+//! - `constant:<level>:<share>`: the constant, or that share of the light
+//!   around (the slow mean of what is on screen) where that is more: by day
+//!   outdoors a constant fit for a night indoors leaves what the sun does
+//!   not reach black (the boat of the first open-world mission). (From
+//!   edsuuu/VIctory 031d6e7f2.)
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //!
@@ -133,14 +138,19 @@ pub(crate) const MISS_ALPHA: u32 = 1;
 enum Set {
     Off,
     Estimate(f32),
-    Constant(f32),
+    /// The level, and the share of the light around that takes its place
+    /// where that is more (0: none). // From edsuuu/VIctory 031d6e7f2
+    Constant(f32, f32),
 }
 
 fn parse(set: &str) -> Set {
     let set = set.trim();
     let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
     match set.strip_prefix("constant:") {
-        Some(level) => number(level).map_or(Set::Off, Set::Constant),
+        Some(rest) => {
+            let (level, share) = rest.split_once(':').unwrap_or((rest, ""));
+            number(level).map_or(Set::Off, |level| Set::Constant(level, number(share).unwrap_or(0.0)))
+        }
         None => number(set).map_or(Set::Off, Set::Estimate),
     }
 }
@@ -406,7 +416,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -419,6 +429,9 @@ cbuffer Set : register(b0) {
     float jump; float fresh; float dt;
     // Which of the switches read at run time are on (`flags()`).
     uint flags;
+    // `constant:<level>:<share>`: the share of the light around that takes
+    // the constant's place where it is more (0: none).
+    float around;
 };
 // `flags` bits.
 #define NEAR_AIR 1u
@@ -721,7 +734,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float3 found;
     if (constant > 0.0) {
-        found = float3(1.0, 0.98, 0.94) * constant * open;
+        found = float3(1.0, 0.98, 0.94) * constant;
+        // A share of the light around, where that is more than the constant.
+        // (From edsuuu/VIctory 031d6e7f2.)
+        float4 mean_now = cells[CELLS];
+        float3 part = around * mean_now.rgb;
+        if (around > 0.0 && mean_now.a > 0.0 && dot(part, LUMA) > dot(found, LUMA)) found = part;
+        found *= open;
         light[p] = pack(found);
         return;
     }
@@ -782,6 +801,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
+/// The passes' root constants, in words (the `Set` buffer).
+const WORDS: usize = 17;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
@@ -1005,12 +1026,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept).
-    let (level, constant) = match (role, set(), specular()) {
-        (Role::Miss, _, Some(s)) => (s.share, s.sky),
+    let (level, constant, around) = match (role, set(), specular()) {
+        (Role::Miss, _, Some(s)) => (s.share, s.sky, 0.0f32),
         (Role::Miss, _, None) => return false,
         (_, Set::Off, _) => return false,
-        (_, Set::Estimate(level), _) => (level, 0.0f32),
-        (_, Set::Constant(level), _) => (0.0, level),
+        (_, Set::Estimate(level), _) => (level, 0.0f32, 0.0),
+        (_, Set::Constant(level, around), _) => (0.0, level, around),
     };
     // (Reflections take the estimate with the constant set too: the light
     // is kept for either.)
@@ -1059,7 +1080,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 16];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -1073,6 +1094,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
     words[15] = flags();
+    words[16] = around.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1159,7 +1181,7 @@ mod tests {
         let on = Set::Estimate(0.8);
         assert_eq!(specular_of(None, on), Some(Specular { share: 1.0, sky: 0.0 }));
         assert_eq!(specular_of(Some(" "), on), Some(Specular { share: 1.0, sky: 0.0 }));
-        assert_eq!(specular_of(None, Set::Constant(0.3)), Some(Specular { share: 1.0, sky: 0.0 }));
+        assert_eq!(specular_of(None, Set::Constant(0.3, 0.0)), Some(Specular { share: 1.0, sky: 0.0 }));
         assert_eq!(specular_of(Some("0"), on), None);
         assert_eq!(specular_of(Some(" off "), on), None);
         assert_eq!(specular_of(Some("0.5,0.2"), on), Some(Specular { share: 0.5, sky: 0.2 }));
@@ -1183,7 +1205,9 @@ mod tests {
         assert_eq!(parse("off"), Set::Off);
         assert_eq!(parse("0"), Set::Off);
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
-        assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
+        assert_eq!(parse("constant:0.3"), Set::Constant(0.3, 0.0));
+        assert_eq!(parse("constant:0.1:0.5"), Set::Constant(0.1, 0.5));
+        assert_eq!(parse("constant:0.1:x"), Set::Constant(0.1, 0.0));
         assert_eq!(parse("constant:nan"), Set::Off);
     }
 
