@@ -1663,6 +1663,13 @@ pub(super) fn sminmax_scc() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SMINMAX_SCC").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_FMAC_ACC_MODS` (on unless `0`): VOP3 `v_fmac_f32` / `v_mac_f32` /
+/// `v_mac_legacy_f32` apply abs and neg bit 2 to their accumulator (From Vice-Tay 8fe3ccd).
+pub(super) fn fmac_acc_mods() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FMAC_ACC_MODS").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_WAVE_COUNTER` (on unless `0`): console-lane programs with groups of more than
 /// one row number their host waves' threads by an LDS counter (`Lower::wave_base`).
 pub(super) fn wave_counter() -> bool {
@@ -9387,13 +9394,25 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
-                let acc = match self.floats.get(&acc) {
+                let mut acc = match self.floats.get(&acc) {
                     Some(&x) => x,
                     None => {
                         let x = self.i32_of(acc)?;
                         self.as_float(x)
                     }
                 };
+                // VOP3: bit 2 of abs and neg names the accumulator (the destination); RDNA 2
+                // computes fma(a, b, -d) and fma(a, b, |d|) with them (From Vice-Tay 8fe3ccd,
+                // `VICTORY_FMAC_ACC_MODS`).
+                if fmac_acc_mods() {
+                    if v.abs >> 2 & 1 != 0 {
+                        acc = self.unary(6, acc);
+                    }
+                    if v.neg >> 2 & 1 != 0 {
+                        let z = self.s.m.f32(0x8000_0000);
+                        acc = self.s.m.bin(c, Bin::Sub, z, acc);
+                    }
+                }
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
