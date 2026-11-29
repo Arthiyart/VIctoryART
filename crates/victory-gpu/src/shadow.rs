@@ -1232,8 +1232,8 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         if from >= to {
             continue;
         }
-        let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+        // From edsuuu/VI-BR-PORT 8f09bda62: no lock when no range is declared.
+        let busy = shadow.pending_in(from, to);
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -2882,6 +2882,16 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
     runs
 }
 
+/// Adds `[from, to)`, which starts at or after the last of `runs`, joined
+/// with it where they meet or touch ([`Shadow::take`]; from
+/// edsuuu/VI-BR-PORT 09dbc5647).
+fn join_run(runs: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    match runs.last_mut() {
+        Some(last) if from <= last.1 => last.1 = last.1.max(to),
+        _ => runs.push((from, to)),
+    }
+}
+
 /// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
 /// 12 MB this way and finds 80,000 runs.
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
@@ -3334,7 +3344,62 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PAGE, PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_put};
+    use super::{PAGE, PIECE, back_piece, changed_runs, dword_runs, join_run, put_changed, word_runs, word_runs_put};
+
+    /// What `Shadow::take` tells the card's side, joined over its pages
+    /// and told once, is what it told page by page before (each page's
+    /// dword runs, joined into the dirty list as `card_changed_runs` joins
+    /// them). From edsuuu/VI-BR-PORT 09dbc5647.
+    #[test]
+    fn runs_joined_over_pages_are_the_dirty_list_of_before() {
+        let mut seed = 11u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        for round in 0..40 {
+            let len = 3 * PAGE + 4 * (random() as usize % 1000);
+            let was: Vec<u8> = (0..len).map(|_| random() as u8).collect();
+            let mut now = was.clone();
+            for _ in 0..random() % 300 {
+                let at = random() as usize % len;
+                let n = (random() as usize % 40).min(len - at);
+                for b in &mut now[at..at + n] {
+                    *b = b.wrapping_add(1 + random() as u8 % 255);
+                }
+            }
+            if round % 2 == 0 {
+                for b in &mut now[PAGE - 6..PAGE + 6] {
+                    *b = !*b;
+                }
+            }
+            let (base, from) = (0x10_0000, 4 * (random() as usize % 64));
+            let (mut before, mut after) = (Vec::<(usize, usize)>::new(), Vec::new());
+            let mut at = base + from;
+            while at < base + len {
+                let n = (PAGE - at % PAGE).min(base + len - at);
+                let (title, held) = (&now[at - base..at - base + n], &was[at - base..at - base + n]);
+                for (a, l) in dword_runs(at, held, title, 0) {
+                    let (lo, hi) = (at - base + a, at - base + a + l);
+                    match before.last_mut() {
+                        Some(last) if lo <= last.1 && hi >= last.0 => *last = (last.0.min(lo), last.1.max(hi)),
+                        _ => before.push((lo, hi)),
+                    }
+                }
+                for (a, l) in word_runs(at, title, held) {
+                    join_run(&mut after, at - base + a, at - base + a + l);
+                }
+                at += n;
+            }
+            assert_eq!(after, before, "round {round}");
+        }
+        let mut runs = Vec::new();
+        join_run(&mut runs, 0, 4);
+        join_run(&mut runs, 4, 8);
+        join_run(&mut runs, 6, 7);
+        join_run(&mut runs, 12, 16);
+        assert_eq!(runs, vec![(0, 8), (12, 16)]);
+    }
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -4702,6 +4767,16 @@ impl Shadow {
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
+    /// The ranges shaders may be writing ([`Shadow::writing`]) that meet
+    /// `[from, to)`, in the order declared; without the lock when there is
+    /// none (from edsuuu/VI-BR-PORT 8f09bda62).
+    fn pending_in(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if !self.writes_pending() {
+            return Vec::new();
+        }
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, e)| a < to && e > from).collect()
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
     /// title bytes behind: a range shaders may be writing holds a page the
     /// title wrote since the copy last took it. The answer comes from the
@@ -4719,14 +4794,8 @@ impl Shadow {
         if from >= to {
             return false;
         }
-        let busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect();
+        // From edsuuu/VI-BR-PORT 8f09bda62: no lock when no range is declared.
+        let busy: Vec<(usize, usize)> = self.pending_in(from, to).into_iter().map(|(a, e)| (a.max(from), e.min(to))).collect();
         if busy.is_empty() {
             return false;
         }
@@ -4763,14 +4832,8 @@ impl Shadow {
         if from >= to {
             return false;
         }
-        let busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect();
+        // From edsuuu/VI-BR-PORT 8f09bda62: no lock when no range is declared.
+        let busy: Vec<(usize, usize)> = self.pending_in(from, to).into_iter().map(|(a, e)| (a.max(from), e.min(to))).collect();
         if busy.is_empty() {
             return false;
         }
@@ -5059,14 +5122,8 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        // From edsuuu/VI-BR-PORT 8f09bda62: no lock when no range is declared.
+        let mut busy = self.pending_in(from, to);
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -5103,9 +5160,7 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
-        {
+        if self.writes_pending_in(from, to) {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -5407,6 +5462,12 @@ impl Shadow {
         }
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
+            // What goes up, in the copy's offsets, in order and joined: told
+            // to the card's side once for the range instead of a lock of its
+            // dirty list per page; pages compared with AVX2 where it can be
+            // ([`word_runs`], the same runs as `dword_runs`). From
+            // edsuuu/VI-BR-PORT 09dbc5647.
+            let mut sent: Vec<(usize, usize)> = Vec::new();
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
@@ -5419,12 +5480,12 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::noting(self.id, at - start, n).then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, title, held) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
+                    join_run(&mut sent, at - start + a, at - start + a + len);
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note_runs(self.id, at - start, &was, held, &runs, false);
                 }
@@ -5436,6 +5497,7 @@ impl Shadow {
                 SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
+            self.card_changed_runs(sent.into_iter());
         });
         to - from
     }
@@ -6125,6 +6187,35 @@ mod land_tests {
             size: len as u64,
         });
         Some(shadow)
+    }
+
+    /// Whether shaders may be writing a copy is answered without the lock
+    /// as it was with it (from edsuuu/VI-BR-PORT 8f09bda62).
+    #[test]
+    fn ranges_shaders_write_are_known_without_the_lock() {
+        const LEN: usize = 4 * PIECE;
+        let title = memory(LEN, false);
+        let Some(shadow) = copy_of(title, LEN) else {
+            return; // no host GPU
+        };
+        assert!(!shadow.writes_pending());
+        assert!(shadow.pending_in(title, title + LEN).is_empty());
+        let (one, two) = ((title, title + PIECE), (title + 2 * PIECE, title + 3 * PIECE));
+        shadow.writing(one.0, PIECE);
+        shadow.writing(two.0, PIECE);
+        shadow.writing(one.0, PIECE);
+        assert!(shadow.writes_pending());
+        assert!(shadow.writes_pending_in(title + PIECE - 1, title + PIECE));
+        assert!(!shadow.writes_pending_in(title + PIECE, title + 2 * PIECE));
+        assert_eq!(shadow.pending_in(title, title + LEN), vec![one, two]);
+        assert_eq!(shadow.pending_in(title + 2 * PIECE, title + LEN), vec![two]);
+        shadow.copy_back_done(&[one]);
+        assert!(shadow.writes_pending());
+        assert_eq!(shadow.pending_in(title, title + LEN), vec![two]);
+        shadow.copy_back_done(&[two]);
+        assert!(!shadow.writes_pending());
+        assert!(!shadow.writes_pending_in(title, title + LEN));
+        assert!(shadow.pending_in(title, title + LEN).is_empty());
     }
 
     /// Memory that stays (`crate::watch` knows its addresses): private, or a

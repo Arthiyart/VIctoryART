@@ -236,20 +236,92 @@ struct Ripe {
     started: u64,
     finished: u64,
     ahead: usize,
+    /// Only a block that holds textures already gives a piece, and none is
+    /// made ([`in_gaps`]).
+    gaps_only: bool,
 }
 
 impl Ripe {
-    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0 };
+    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0, gaps_only: false };
 
     fn now() -> Ripe {
         let (started, finished) = crate::host::submissions();
         // Not more than are kept ([`room`]): they would go and be made again.
-        Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)) }
+        Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)), gaps_only: false }
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
-        self.ahead == 0 || block.made <= self.finished
+        (self.ahead == 0 || block.made <= self.finished) && self.may_cut(block)
     }
+
+    /// Whether a piece may be cut from `block` at all: not from an empty one
+    /// with [`Ripe::gaps_only`] (from edsuuu/VI-BR-PORT c174c244b).
+    fn may_cut<B>(self, block: &Block<B>) -> bool {
+        !(self.gaps_only && block.free.whole(BLOCK))
+    }
+}
+
+thread_local! {
+    /// The texture being made on this thread may only take a free piece of
+    /// a block that holds textures already ([`in_gaps`]).
+    static GAPS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Within [`in_gaps`]: the texture was turned down for want of such a
+    /// piece.
+    static TURNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the texture pass makes a host copy the room line refuses when it
+/// fits a free piece of a texture block that holds textures already
+/// (`VICTORY_ROOM_IN_BLOCKS=1`; off by default: refused, as before).
+///
+/// The room line goes by the card's whole use against the system's budget,
+/// and the blocks count in that use whether textures fill them or not
+/// (upstream: the line said no while the blocks had 570 to 1,170 MB free).
+/// A gap in a block that holds textures is memory the card has given us
+/// already. An empty block is not used (it is what goes back to the card),
+/// nor is a new block made, nor a texture with memory of its own or a
+/// reserved one: such a texture stays refused. From edsuuu/VI-BR-PORT
+/// c174c244b (its pool gate and waits have no counterpart here: a texture
+/// turned down is told by [`in_gaps`] and not marked refused).
+pub(crate) fn room_in_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ROOM_IN_BLOCKS"))
+}
+
+/// Runs `make`, which may make a host texture: only in a free piece of a
+/// block that holds textures already ([`room_in_blocks`]), never a block or
+/// memory of its own. Returns what `make` returned and whether the texture
+/// was turned down for want of such a piece.
+pub(crate) fn in_gaps<T>(make: impl FnOnce() -> T) -> (T, bool) {
+    let was = (GAPS_ONLY.replace(true), TURNED.replace(false));
+    let made = make();
+    let turned = TURNED.get();
+    GAPS_ONLY.set(was.0);
+    TURNED.set(was.1);
+    (made, turned)
+}
+
+/// Whether the texture this thread makes may only take a gap of a block
+/// ([`in_gaps`]).
+pub(crate) fn gaps_only() -> bool {
+    GAPS_ONLY.get()
+}
+
+/// Within [`in_gaps`]: true, and the texture this thread makes counts as
+/// turned down, for a way of making it that is not a piece of a block
+/// (memory of its own, a reserved texture). False outside it.
+pub(crate) fn outside_gaps() -> bool {
+    let only = GAPS_ONLY.get();
+    if only {
+        TURNED.set(true);
+    }
+    only
+}
+
+/// Within [`in_gaps`]: whether the texture this thread makes was turned
+/// down (it is then not marked refused). False outside it.
+pub(crate) fn turned_down() -> bool {
+    GAPS_ONLY.get() && TURNED.get()
 }
 
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
@@ -378,7 +450,7 @@ impl<B: Clone> Pool<B> {
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || len > if ripe.ahead > 0 && !ripe.gaps_only { BLOCK } else { BLOCK / 2 } {
             return None;
         }
         self.rested(now);
@@ -394,20 +466,28 @@ impl<B: Clone> Pool<B> {
         }
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            let mut unripe: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| Some((b.as_ref().filter(|b| ripe.may_cut(b))?.made, i)))
+                .collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
         let (i, start) = match found {
             Some(found) => found,
             None => {
+                // Only a gap of a block there is: none is made for it.
+                if ripe.gaps_only {
+                    return None;
+                }
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
             }
         };
-        if ripe.ahead > 0 {
+        if ripe.ahead > 0 && !ripe.gaps_only {
             if !ripe.is(self.blocks[i].as_ref()?) {
                 let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
@@ -1071,8 +1151,11 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    // Only a gap of a block there is ([`in_gaps`]): no block is made, and
+    // a texture too large for a piece is turned down, not made with memory
+    // of its own.
+    let ripe = Ripe { gaps_only: GAPS_ONLY.get(), ..Ripe::now() };
+    let made = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1092,7 +1175,14 @@ pub(crate) unsafe fn texture(
             return None;
         }
         heap
-    })?;
+    });
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let Some((piece, heap, again)) = made else {
+        if ripe.gaps_only {
+            TURNED.set(true);
+        }
+        return None;
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -1304,7 +1394,7 @@ mod tests {
             made.set(made.get() + 1);
             Some(made.get())
         };
-        let at = |started, finished| Ripe { started, finished, ahead: 2 };
+        let at = |started, finished| Ripe { started, finished, ahead: 2, gaps_only: false };
         let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, make).unwrap().1;
         // Nothing runs: at once, and two are made ahead, one a time.
         assert_eq!(take(&mut pool, at(0, 0)), 1);
@@ -1327,6 +1417,50 @@ mod tests {
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
         assert_eq!(made.get(), n);
         assert!(pool.take(BLOCK, 65536, 0, make).is_none());
+    }
+
+    /// Past the room line ([`room_in_blocks`]) a texture takes a gap of a
+    /// block that holds textures, never an empty block, and no block is made
+    /// for it (from edsuuu/VI-BR-PORT c174c244b, adapted).
+    #[test]
+    fn a_texture_past_the_room_line_takes_only_a_gap_of_a_block_in_use() {
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let gaps = Ripe { gaps_only: true, ..Ripe::ALL };
+        let no_block = || -> Option<u64> { panic!("no block for a texture that takes a gap") };
+        // A block with a quarter in use, and an empty one.
+        let (held, _, _) = pool.take(BLOCK / 4, 65536, 0, || Some(1)).unwrap();
+        pool.add(2, 0);
+        // Half a block fits the gap of the first.
+        let (p, memory, _) = pool.take_ripe(BLOCK / 2, 65536, 0, gaps, no_block).unwrap();
+        assert_eq!((p.block, memory), (held.block, 1));
+        // Another half fits only the empty block: turned down.
+        assert!(pool.take_ripe(BLOCK / 2, 65536, 0, gaps, no_block).is_none());
+        assert!(pool.blocks[1].as_ref().unwrap().free.whole(BLOCK));
+        // Any other texture takes the empty block.
+        let (_, memory, _) = pool.take(BLOCK / 2, 65536, 0, no_block).unwrap();
+        assert_eq!(memory, 2);
+        // With blocks made ahead, the unripe fallback skips empty blocks too,
+        // and none is made ahead.
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        pool.add(1, 5);
+        let ahead = Ripe { finished: 0, ahead: 1, ..gaps };
+        assert!(pool.take_ripe(65536, 65536, 0, ahead, no_block).is_none());
+        // Larger than half a block is no piece at all.
+        assert!(pool.take_ripe(BLOCK / 2 + 65536, 65536, 0, ahead, no_block).is_none());
+    }
+
+    /// Only within [`in_gaps`] is a way of making a texture other than a
+    /// gap turned down ([`outside_gaps`]), and told as such.
+    #[test]
+    fn outside_gaps_turns_down_only_within_in_gaps() {
+        assert!(!gaps_only());
+        assert!(!outside_gaps());
+        assert!(!turned_down());
+        let ((only, outside, turned_in), turned) = in_gaps(|| (gaps_only(), outside_gaps(), turned_down()));
+        assert!(only && outside && turned_in && turned);
+        assert!(!gaps_only() && !turned_down());
+        let ((), turned) = in_gaps(|| ());
+        assert!(!turned);
     }
 
     /// A texture placed in a heap holds no reference to it that its count

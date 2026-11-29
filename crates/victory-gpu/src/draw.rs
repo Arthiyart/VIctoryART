@@ -1039,6 +1039,31 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// Textures the room line refused that were made in a free piece of a
+/// texture block all the same (`crate::pool::room_in_blocks`), since the
+/// start (from edsuuu/VI-BR-PORT c174c244b).
+pub(crate) static HEAP_TEXTURES_IN_GAPS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the texture title slot `index` of `heap` views had no host copy
+/// and has one made now in a free piece of a texture block that holds
+/// textures already (`crate::pool::in_gaps`), which takes no more of the
+/// card's memory. A texture with a host copy is left as the room line says;
+/// so is a view of no texture the title fills.
+#[cfg(windows)]
+fn made_in_gap(heap: &crate::descriptor::Heap, index: u32) -> bool {
+    let view = heap.handle(index).and_then(crate::descriptor::view);
+    let wanted = view.as_ref().and_then(crate::descriptor::host::placed_texture).or(view);
+    let Some(View::Shader(wanted, _)) = wanted else {
+        return false;
+    };
+    let wanted = wanted as This;
+    if !crate::resource::title_fills(wanted) || crate::resource::made_copy(wanted).is_some() {
+        return false;
+    }
+    let (made, _) = crate::pool::in_gaps(|| crate::resource::host_resource(wanted).is_some());
+    made
+}
+
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`VICTORY_FULL_CARD_PASS=0`:
 /// no, as before: they stay due, each pass looks at the same ones again
@@ -3210,7 +3235,12 @@ impl State {
             if !room && !source {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                // Nor one without a host copy whose copy is made now in a gap
+                // of a texture block that holds textures already: no more of
+                // the card's memory (`VICTORY_ROOM_IN_BLOCKS=1`; from
+                // edsuuu/VI-BR-PORT c174c244b).
+                let in_gap = !has_its_texture && crate::pool::room_in_blocks() && made_in_gap(heap, index);
+                if !(has_its_texture || in_gap) {
                     refused += 1;
                     // Grey, not black, while held back (`VICTORY_HELD_GREY`).
                     if let Some(handle) = heap.handle(index) {
@@ -3231,8 +3261,19 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
+                if in_gap {
+                    let n = HEAP_TEXTURES_IN_GAPS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            baking,
+                            "a texture past the room line is made in a free piece of a texture block that holds textures (VICTORY_ROOM_IN_BLOCKS=1)"
+                        );
+                    }
+                }
+                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(u64::from(!in_gap), Ordering::Relaxed) + 1;
+                if !in_gap && (n == 1 || n.is_multiple_of(500)) {
                     tracing::info!(
                         so_far = n,
                         slot = index,
