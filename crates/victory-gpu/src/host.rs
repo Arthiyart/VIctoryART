@@ -3666,7 +3666,7 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
-const WHY_SYNC: usize = 2;
+pub(crate) const WHY_SYNC: usize = 2;
 const WHY_CARD_DONE: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
@@ -11595,6 +11595,8 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // (FSR 3 frame generation's context goes with the buffers.)
+            crate::framegen::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -11800,6 +11802,18 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            // FSR 3 frame generation: the frame's prepare dispatch, last in
+            // the list before the Present (its own descriptor heaps);
+            // nothing unless it is on (readmet3xt-lab/foxhound 7e587454e).
+            crate::framegen::before_present(
+                &self.device,
+                &p.swap_chain,
+                list,
+                [width, height],
+                format,
+                (texture, state_u32),
+                composed,
+            );
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -11867,7 +11881,9 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let tearing = tearing(&factory);
+            // Not with FSR 3 frame generation: its swap chain paces the
+            // presents (readmet3xt-lab/foxhound 7e587454e).
+            let tearing = tearing(&factory) && !crate::framegen::wanted();
             tracing::info!(tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=1)");
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
@@ -11883,9 +11899,21 @@ impl Host {
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // FSR 3 frame generation (`VICTORY_FSR_FRAMEGEN`): FidelityFX's
+            // frame interpolation swap chain, on the same queue
+            // (readmet3xt-lab/foxhound 7e587454e).
+            let swap_chain = match crate::framegen::swap_chain(&factory, &self.queue, hwnd, &desc) {
+                Some(swap_chain) => {
+                    // Alt+Enter would take it to exclusive full screen, which
+                    // freezes it (VIctory-NVIDIA a30a8eca, as in
+                    // ZigZagBoi1/ScarlettPort d11425227).
+                    let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+                    swap_chain
+                }
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
