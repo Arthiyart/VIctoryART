@@ -26,6 +26,8 @@
 //! `VICTORY_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
+//! - `estimate:<share>:<least>`: the same, never under the constant
+//!   `<least>`. (From edsuuu/VIctory a071066b1.)
 //! - `constant:<level>`: the constant, as beloooo's fork has it.
 //! - `constant:<level>:<share>`: the constant, or that share of the light
 //!   around (the slow mean of what is on screen) where that is more: by day
@@ -137,7 +139,9 @@ pub(crate) const MISS_ALPHA: u32 = 1;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
     Off,
-    Estimate(f32),
+    /// The share of the estimate, and the least light it gives (0: none).
+    /// // From edsuuu/VIctory a071066b1
+    Estimate(f32, f32),
     /// The level, and the share of the light around that takes its place
     /// where that is more (0: none). // From edsuuu/VIctory 031d6e7f2
     Constant(f32, f32),
@@ -146,13 +150,33 @@ enum Set {
 fn parse(set: &str) -> Set {
     let set = set.trim();
     let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
-    match set.strip_prefix("constant:") {
-        Some(rest) => {
-            let (level, share) = rest.split_once(':').unwrap_or((rest, ""));
-            number(level).map_or(Set::Off, |level| Set::Constant(level, number(share).unwrap_or(0.0)))
-        }
-        None => number(set).map_or(Set::Off, Set::Estimate),
+    let pair = |rest: &str| {
+        let (a, b) = rest.split_once(':').unwrap_or((rest, ""));
+        (number(a), number(b).unwrap_or(0.0))
+    };
+    if let Some(rest) = set.strip_prefix("constant:") {
+        let (level, share) = pair(rest);
+        return level.map_or(Set::Off, |level| Set::Constant(level, share));
     }
+    // `estimate:<share>:<least>`: the estimate, never under the constant
+    // `<least>` (a room the estimate finds dark keeps the night constant).
+    // (From edsuuu/VIctory a071066b1.)
+    if let Some(rest) = set.strip_prefix("estimate:") {
+        let (level, least) = pair(rest);
+        return level.map_or(Set::Off, |level| Set::Estimate(level, least));
+    }
+    number(set).map_or(Set::Off, |level| Set::Estimate(level, 0.0))
+}
+
+/// `VICTORY_AMBIENT_CELLS=full`: the light around is averaged over every
+/// texel of each of the 64x36 cells of the kept radiance (10x10 at 640x360),
+/// not 5x5 of them: a fluorescent tube one or two texels thin is then counted
+/// in every frame, not only when a sample falls on it (which made the
+/// estimate flicker as the camera turned). Unset: 5x5, as before. (From
+/// edsuuu/VIctory a071066b1.)
+fn full_cells() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_CELLS").is_ok_and(|v| v.trim() == "full"))
 }
 
 fn set() -> Set {
@@ -358,6 +382,7 @@ const NEAR_AIR: u32 = 1;
 const LEFTOVER: u32 = 2;
 const SHEEN_LEFTOVER: u32 = 4;
 const DROP_VIOLET: u32 = 8;
+const FULL_CELLS: u32 = 16;
 
 /// `VICTORY_AMBIENT_AIR_NEAR` (on unless `0`): near the camera the air is
 /// bound by the lesser of the room's mean light and the surface seen in that
@@ -397,6 +422,9 @@ fn flags() -> u32 {
     if crate::toggled!("VICTORY_AMBIENT_DROP_VIOLET") {
         flags |= DROP_VIOLET;
     }
+    if full_cells() {
+        flags |= FULL_CELLS;
+    }
     flags
 }
 
@@ -416,7 +444,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -432,12 +460,15 @@ cbuffer Set : register(b0) {
     // `constant:<level>:<share>`: the share of the light around that takes
     // the constant's place where it is more (0: none).
     float around;
+    // `estimate:<share>:<least>`: the least light the estimate gives.
+    float least;
 };
 // `flags` bits.
 #define NEAR_AIR 1u
 #define LEFTOVER 2u
 #define SHEEN_LEFTOVER 4u
 #define DROP_VIOLET 8u
+#define FULL_CELLS 16u
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are.
@@ -465,14 +496,17 @@ void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
-    for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
-        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
+    // 5x5 samples of the cell, or (VICTORY_AMBIENT_CELLS=full) every texel
+    // of it. (From edsuuu/VIctory a071066b1.)
+    uint2 n = (flags & FULL_CELLS) != 0 ? max(uint2(w / CX, h / CY), uint2(1, 1)) : uint2(5, 5);
+    for (uint y = 0; y < n.y; y++) for (uint x = 0; x < n.x; x++) {
+        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / float2(n)) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    cells[at.y * CX + at.x] = float4(sum / float(n.x * n.y), 1.0);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -766,6 +800,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // Never under the least light asked for (estimate:<share>:<least>).
+    // (From edsuuu/VIctory a071066b1.)
+    float3 floor_light = float3(1.0, 0.98, 0.94) * least * open;
+    if (dot(found, LUMA) < dot(floor_light, LUMA)) found = floor_light;
     // (VICTORY_AMBIENT_LEFTOVER=0) What the resolve left is not read: the
     // estimate alone. (From edsuuu/VIctory 48177f6a0.)
     float3 was = (flags & LEFTOVER) != 0 ? unpack(light[p]) : float3(0.0, 0.0, 0.0);
@@ -802,7 +840,7 @@ const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// The passes' root constants, in words (the `Set` buffer).
-const WORDS: usize = 17;
+const WORDS: usize = 18;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
@@ -1026,12 +1064,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept).
-    let (level, constant, around) = match (role, set(), specular()) {
-        (Role::Miss, _, Some(s)) => (s.share, s.sky, 0.0f32),
+    // (`around`: the constant's share of the light around; `least`: the
+    // estimate's least light.)
+    let (level, constant, around, least) = match (role, set(), specular()) {
+        (Role::Miss, _, Some(s)) => (s.share, s.sky, 0.0f32, 0.0f32),
         (Role::Miss, _, None) => return false,
         (_, Set::Off, _) => return false,
-        (_, Set::Estimate(level), _) => (level, 0.0f32, 0.0),
-        (_, Set::Constant(level, around), _) => (0.0, level, around),
+        (_, Set::Estimate(level, least), _) => (level, 0.0f32, 0.0, least),
+        (_, Set::Constant(level, around), _) => (0.0, level, around, 0.0),
     };
     // (Reflections take the estimate with the constant set too: the light
     // is kept for either.)
@@ -1095,6 +1135,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[14] = (frame_ms(role) / 1000.0).to_bits();
     words[15] = flags();
     words[16] = around.to_bits();
+    words[17] = least.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1178,7 +1219,7 @@ mod tests {
     /// without it.
     #[test]
     fn reflections_stand_in_is_on_with_the_ambient_one() {
-        let on = Set::Estimate(0.8);
+        let on = Set::Estimate(0.8, 0.0);
         assert_eq!(specular_of(None, on), Some(Specular { share: 1.0, sky: 0.0 }));
         assert_eq!(specular_of(Some(" "), on), Some(Specular { share: 1.0, sky: 0.0 }));
         assert_eq!(specular_of(None, Set::Constant(0.3, 0.0)), Some(Specular { share: 1.0, sky: 0.0 }));
@@ -1204,7 +1245,10 @@ mod tests {
         assert_eq!(parse(""), Set::Off);
         assert_eq!(parse("off"), Set::Off);
         assert_eq!(parse("0"), Set::Off);
-        assert_eq!(parse("0.8"), Set::Estimate(0.8));
+        assert_eq!(parse("0.8"), Set::Estimate(0.8, 0.0));
+        assert_eq!(parse("estimate:0.8:0.1"), Set::Estimate(0.8, 0.1));
+        assert_eq!(parse("estimate:0.8"), Set::Estimate(0.8, 0.0));
+        assert_eq!(parse("estimate:x:0.1"), Set::Off);
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3, 0.0));
         assert_eq!(parse("constant:0.1:0.5"), Set::Constant(0.1, 0.5));
         assert_eq!(parse("constant:0.1:x"), Set::Constant(0.1, 0.0));
