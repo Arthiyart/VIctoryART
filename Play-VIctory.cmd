@@ -45,9 +45,9 @@ if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
 if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
 if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.8"
 rem Dark rooms lit on the console by traced light (the prologue's common
-rem room): the stand-in is raised toward a key, at most 12 times (edsuuu
+rem room): the stand-in is raised toward a key, at most 16 times (edsuuu
 rem VICTORY_AMBIENT_KEY). Set VICTORY_AMBIENT_KEY=0 to turn it off.
-if not defined VICTORY_AMBIENT_KEY set "VICTORY_AMBIENT_KEY=0.3:12:room:air:geo"
+if not defined VICTORY_AMBIENT_KEY set "VICTORY_AMBIENT_KEY=0.45:16:room:air:geo"
 if not defined VICTORY_THIN set "VICTORY_THIN=1"
 if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"

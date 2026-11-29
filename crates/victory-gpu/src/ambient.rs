@@ -411,12 +411,18 @@ const KEY_GEO: u32 = 128;
 const KEY_ROOM: u32 = 256;
 const TYPICAL: u32 = 512;
 
-/// `VICTORY_AMBIENT_TYPICAL` (on unless `0`): the title's own typical light
-/// (the median of what its diffuse resolve left) bounds and gates the
-/// estimate (module docs). Only in the estimate mode: the constant replaces
-/// the title's light outright. // From ReTerryDavis/ReVIctory 8236863be
+/// `VICTORY_AMBIENT_TYPICAL=1` (off unless set and not `0`): the title's own
+/// typical light (the median of what its diffuse resolve left) bounds and
+/// gates the estimate (module docs). Only in the estimate mode: the constant
+/// replaces the title's light outright. // From ReTerryDavis/ReVIctory 8236863be
+///
+/// Off by default here: with `VICTORY_AMBIENT_TRUE_DEPTH` it left dark,
+/// noisy, banded patches on ceilings, high walls and behind the dormitory's
+/// panel (runs dz1/dz2 against dz3, true depth off, and dz4, this off; the
+/// user's captures of 2026-11-29), and the room was darker.
 fn typical_on() -> bool {
-    crate::toggled!("VICTORY_AMBIENT_TYPICAL") && matches!(set(), Set::Estimate(..))
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_AMBIENT_TYPICAL")) && matches!(set(), Set::Estimate(..))
 }
 
 /// `VICTORY_AMBIENT_AIR_NEAR` (on unless `0`): near the camera the air is
