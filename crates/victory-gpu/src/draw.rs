@@ -3180,13 +3180,14 @@ impl State {
             // texture in place of what it showed, black until the retry.
             // (A slot made from this view already is made as before.)
             let made_later = !shows_other && !late && new_to_slot;
-            let view = heap.handle(index).and_then(|handle| {
-                if shows_other || late || made_later {
-                    crate::descriptor::view(handle)
-                } else {
-                    host.mirror(index, handle, true)
-                }
-            });
+            // The view and the record it came from are read once: a flip
+            // that shows the slot later refers to that record, not to one the
+            // title wrote to the slot meanwhile. From Vice-Tay 4d6a744.
+            let (view, upload_key) = match heap.handle(index) {
+                Some(handle) if shows_other || late || made_later => crate::descriptor::host::view_and_key(handle),
+                Some(handle) => (host.mirror(index, handle, true), 0),
+                None => (None, 0),
+            };
             let at_once = || {
                 if (late || made_later)
                     && let Some(handle) = heap.handle(index)
@@ -3252,7 +3253,7 @@ impl State {
                 // Its bytes are in, or on the way there in a list before.
                 if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
                     if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_after(list, index, handle);
+                        host.texture_slot_show_after(list, index, handle, upload_key);
                     }
                 } else {
                     at_once();
@@ -3279,7 +3280,7 @@ impl State {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 if let Some(handle) = heap.handle(index) {
-                    host.texture_slot_show_ahead(job, index, handle);
+                    host.texture_slot_show_ahead(job, index, handle, upload_key);
                 }
                 if let Taken::New(job) = ahead {
                     crate::texture::ahead::send(job);
@@ -3356,10 +3357,10 @@ impl State {
                 note(Kind::Noticed, away);
             }
             if shows_other && let Some(handle) = heap.handle(index) {
-                host.texture_slot_flip(list, index, handle);
+                host.texture_slot_flip(list, index, handle, upload_key);
             }
             if late && let Some(handle) = heap.handle(index) {
-                host.texture_slot_show_after(list, index, handle);
+                host.texture_slot_show_after(list, index, handle, upload_key);
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()

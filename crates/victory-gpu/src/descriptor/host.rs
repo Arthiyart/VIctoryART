@@ -663,6 +663,39 @@ fn record_key(handle: u64) -> u64 {
     if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
 }
 
+/// The view recorded at `handle` and the key of that record (0: none), read
+/// together from one read of the record: the upload of that view and the
+/// flip that shows it later ([`HostHeap::texture_slot_flip`]) refer to this
+/// key, not to a record the title wrote to the slot meanwhile.
+/// From Vice-Tay 4d6a744.
+pub(crate) fn view_and_key(handle: u64) -> (Option<View>, u64) {
+    if handle == 0 {
+        return (None, 0);
+    }
+    // SAFETY: the handle is a descriptor slot in title memory.
+    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    if tag != VIEW_TAG {
+        return (None, 0);
+    }
+    (view_at(i, generation), u64::from(generation) << 32 | u64::from(i))
+}
+
+/// Whether a slot flip carries the record key read with the view the texture
+/// pass uploaded (`VICTORY_FLIP_KEY`, on; 0: the key is read again when the
+/// flip is queued, as before). A record the title wrote to the slot in
+/// between (a descriptor slot reused for another texture) was queued with
+/// the replaced record's upload, and the slot could show the new texture
+/// before any of its levels had been filled. From Vice-Tay 4d6a744.
+fn flip_key() -> bool {
+    crate::toggled!("VICTORY_FLIP_KEY")
+}
+
+/// The key a flip of the record at `handle` is queued with: `key`, read with
+/// the view uploaded ([`flip_key`]), or the record's key now.
+fn key_for_flip(handle: u64, key: u64) -> u64 {
+    if flip_key() { key } else { record_key(handle) }
+}
+
 /// Levels on demand (`crate::tiles`): where the placed textures start
 /// whose last upload left a held level without tiles (the card had no
 /// room, or no heap could be had), and when (`crate::host::moment`). A
@@ -2873,24 +2906,26 @@ impl HostHeap {
     /// when `list`, which holds the upload of what that view shows, has run:
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
-    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        self.flip(list, index, handle, None);
+    /// `key`: the record the upload was made for ([`view_and_key`]).
+    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+        self.flip(list, index, handle, key_for_flip(handle, key), None);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
     /// `handle` views, or something else: until then it shows the neutral
     /// texture ([`show_after`]).
-    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        if self.show_later(index, handle) {
-            self.flip(list, index, handle, Some(crate::frame::current()));
+    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+        let key = key_for_flip(handle, key);
+        if self.show_later(index, handle, key) {
+            self.flip(list, index, handle, key, Some(crate::frame::current()));
         }
     }
 
-    /// What slot `index` shows until the texture the record at `handle` views
-    /// is shown. False: it shows it, or there is none.
-    fn show_later(&self, index: u32, handle: u64) -> bool {
+    /// What slot `index` shows until the texture of record `key` is shown.
+    /// False: it shows it, there is none, or the title has written another
+    /// record to `handle` since `key` was read (From Vice-Tay 4d6a744).
+    fn show_later(&self, index: u32, handle: u64, key: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let key = record_key(handle);
         let view = view_at(key as u32, (key >> 32) as u32);
         let (true, Some(view)) = (key != 0, view) else {
             return false;
@@ -2900,7 +2935,7 @@ impl HostHeap {
             let Some(shown) = self.made.get(index) else {
                 return false;
             };
-            if shown == key {
+            if shown == key || (flip_key() && record_key(handle) != key) {
                 return false;
             }
             // (As `mirror`.)
@@ -2932,11 +2967,12 @@ impl HostHeap {
 
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
     /// makes: shown when that has run.
-    pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64) {
-        if !self.show_later(index, handle) {
+    pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64, key: u64) {
+        let key = key_for_flip(handle, key);
+        if !self.show_later(index, handle, key) {
             return;
         }
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let heap = std::ptr::from_ref(self) as usize;
         let late = Some(crate::frame::current());
         let asked = crate::host::now_ms();
         job.then(move |ran| {
@@ -2952,19 +2988,19 @@ impl HostHeap {
         if show_after()
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
-            && let Some(view) = super::view(handle)
+            && let (Some(view), key) = view_and_key(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
             && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
-            return self.texture_slot_show_after(list, index, handle);
+            return self.texture_slot_show_after(list, index, handle, key);
         }
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>) {
+        let heap = std::ptr::from_ref(self) as usize;
         let asked = crate::host::now_ms();
         list.defer_host(move || {
             let after = crate::host::submissions().0;
@@ -6252,6 +6288,30 @@ mod tests {
         assert_eq!(constant_bytes(480), 512);
         assert_eq!(constant_bytes(64 << 10), 64 << 10);
         assert_eq!(constant_bytes(u32::MAX), 64 << 10);
+    }
+
+    /// The title writes another record to a slot while the upload of the
+    /// first one's texture is under way: the flip that upload asks for keeps
+    /// the first record's key, and a slot that would show nothing until then
+    /// is not touched for the replaced record. From Vice-Tay 4d6a744.
+    #[test]
+    fn an_upload_cannot_publish_a_replacement_slot_record() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let record = |address| {
+            let [index, generation] = crate::descriptor::constant_words(address, 256).unwrap();
+            [VIEW_TAG, index, generation]
+        };
+        let slot = std::cell::Cell::new(record(0x10000));
+        let handle = slot.as_ptr() as u64;
+        let (view, uploaded) = view_and_key(handle);
+        assert!(view.is_some() && uploaded != 0);
+        assert_eq!(key_for_flip(handle, uploaded), uploaded);
+        slot.set(record(0x20000));
+        assert_ne!(record_key(handle), uploaded);
+        assert_eq!(key_for_flip(handle, uploaded), uploaded, "the key read with the view");
+        assert!(!heap.show_later(0, handle, uploaded));
     }
 
     /// A null 3D UAV made on the real device leaves it alive.
