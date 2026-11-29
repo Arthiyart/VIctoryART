@@ -1614,6 +1614,10 @@ pub(crate) struct HostList {
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
+    /// The heap (its address) whose views its shaders pick, and the place
+    /// among its steps where the first of them comes ([`aside::given`];
+    /// `VICTORY_SWEEP_FIRST`). From ReTerryDavis/ReVIctory b2a3e09a1.
+    picks: Mutex<Option<(usize, usize)>>,
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
@@ -3018,6 +3022,9 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Last card-written source copied into each aliased view in this list
+    /// ([`HostList::alias_source_changed`]). From fxceless/VIctory 19a45d192.
+    texture_aliases: std::collections::HashMap<usize, usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -3074,6 +3081,7 @@ impl Deferred {
             gpu_written,
             filled,
             textures,
+            texture_aliases,
             writes,
             backs,
             back_wanted,
@@ -3090,6 +3098,7 @@ impl Deferred {
         gpu_written.clear();
         filled.clear();
         textures.clear();
+        texture_aliases.clear();
         writes.clear();
         backs.clear();
         back_wanted.clear();
@@ -5287,6 +5296,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
+                picks: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 state_moves: std::sync::atomic::AtomicU64::new(0),
                 write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -6836,6 +6846,14 @@ impl Host {
                 }
             }
         }
+        // From ReTerryDavis/ReVIctory b2a3e09a1: the heap pass's refreshes
+        // go to the first list submitted in a frame that picks from the heap
+        // (under the submission lock: in the order the card is given them),
+        // before anything looks at the lists' steps.
+        for list in runs {
+            list.take_given();
+            list.take_coming();
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -7731,7 +7749,11 @@ impl HostList {
         }
         self.batches_common();
         self.card_budget_out();
-        self.take_coming();
+        // A list that picks views of a heap is given the pass's refreshes as
+        // it is submitted ([`HostList::take_given`]), not here.
+        if self.picks.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            self.take_coming();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -7751,11 +7773,42 @@ impl HostList {
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
     /// place among the list's steps; they are there when the list is closed.
-    pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
+    /// `heap`: the address of the title's heap the pass is over.
+    pub(crate) fn refreshes_coming(&self, heap: usize, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
         self.take_coming();
         let at = self.deferred().copies.len();
-        let coming = aside::begin(work);
+        // From ReTerryDavis/ReVIctory b2a3e09a1: the pass is known to the
+        // submissions, which give it to the frame's first list that picks.
+        let coming = if aside::sweep_first() { aside::sweep(heap, work) } else { aside::begin(work) };
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
+    }
+
+    /// A shader of the list picks views of the heap at `heap`, from this
+    /// place among its steps on. From ReTerryDavis/ReVIctory b2a3e09a1.
+    pub(crate) fn picks_from(&self, heap: usize) {
+        let at = self.deferred().copies.len();
+        self.picks.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert((heap, at));
+    }
+
+    /// Where the list picks views of a heap: the refreshes it is given as it
+    /// is submitted ([`aside::given`]) are put among its steps, and the pass
+    /// it began is nothing apart. From ReTerryDavis/ReVIctory b2a3e09a1.
+    fn take_given(&self) {
+        let Some((heap, at)) = self.picks.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let own = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let given = aside::given(heap, own.as_ref().map(|own| &own.1));
+        self.put_refreshes(at, &given);
+    }
+
+    /// Refreshes are put among the steps, at `at`.
+    fn put_refreshes(&self, at: usize, found: &[aside::Refresh]) {
+        let mut deferred = self.deferred();
+        let at = at.min(deferred.copies.len());
+        deferred
+            .copies
+            .splice(at..at, found.iter().map(|(shadow, from, to)| Step::Refresh(shadow.clone(), *from as usize, (to - from) as usize)));
     }
 
     /// The refreshes that were still to come are put among the steps.
@@ -7764,11 +7817,7 @@ impl HostList {
             return;
         };
         let found = coming.wait();
-        let mut deferred = self.deferred();
-        let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        self.put_refreshes(at, &found);
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -7865,6 +7914,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.picks.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.deferred().clear();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.state_moves.fetch_add(1, Ordering::Relaxed);
@@ -9037,6 +9087,18 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
+    /// Whether `source` is not the texture last copied into the aliased
+    /// `view` in this list (and notes it as the last). An upload of `view`
+    /// from title memory earlier in the list takes its first use
+    /// ([`HostList::first_use`]); only a copy from the same card-written
+    /// source satisfies a later read of it. From fxceless/VIctory 19a45d192
+    /// (fork PR #1241).
+    pub(crate) fn alias_source_changed(&self, view: &ID3D12Resource, source: &ID3D12Resource) -> bool {
+        let view = view.as_raw() as usize;
+        let source = source.as_raw() as usize;
+        self.deferred().texture_aliases.insert(view, source) != Some(source)
+    }
+
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
     /// reset.
     pub(crate) fn used(&self, key: usize) -> bool {
@@ -9429,6 +9491,7 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    aside::log(frames);
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
@@ -11482,6 +11545,9 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        // The submissions from here on are the next frame's
+        // (`VICTORY_SWEEP_FIRST`, ReVIctory b2a3e09a1).
+        aside::shown();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
