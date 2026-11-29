@@ -122,6 +122,12 @@ pub use wc::title_memory_write_combined;
 pub use host::on_failure;
 #[cfg(windows)]
 pub use host::RAM_CENSUS;
+/// Lets go of the idle upload scratch chunks, giving their committed memory
+/// back to Windows; returns the bytes freed. Called before retrying a commit
+/// of title memory that failed.
+// From trustno1 b03c8817d.
+#[cfg(windows)]
+pub use host::trim_spare_chunks;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
