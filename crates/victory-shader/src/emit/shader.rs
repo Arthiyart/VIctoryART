@@ -17,7 +17,8 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
 /// [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the bytes per
-/// element of the buffer view at heap slot `i` (0: none or not a buffer).
+/// element of the buffer view at heap slot `i` (0: none or neither a buffer
+/// nor a constant buffer; [`SLOT_CONSTANTS`]: a constant buffer view).
 /// The console's descriptor holds that stride and its hardware multiplies
 /// the element index by it; the program's code does not say it, and the
 /// used-resource list only names what tables hold. A shader that has this
@@ -32,6 +33,12 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// The [`SLOT_STRIDES`] dword of a heap slot that holds a constant buffer
+/// view: a stride no buffer view has, and no format kind bits. Only such a
+/// slot is read as a constant buffer; a slot whose dword is 0 (neither a
+/// buffer nor a constant buffer view) gives zeros.
+/// From letstalkaboutdune/ScarlettPort be92523
+pub const SLOT_CONSTANTS: u32 = VIEW_STRIDE_BITS;
 /// Dwords of the [`SLOT_STRIDES`] buffer's strides: heap indices are
 /// clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;

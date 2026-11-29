@@ -27,6 +27,9 @@ pub mod structure;
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
 /// (2: flat global stores/atomics fence UAVs at `s_barrier`, trustno1 788fe236f.)
+/// (3: picked slots read as constant buffers only when marked, ScarlettPort
+/// be92523; comparison samplers replace the reduction, Vice-Tay 037c531; wave64 ds_bpermute halves, s_min/s_max SCC, v_fmac accumulator
+/// modifiers, saveexec scan, Vice-Tay 9bb7dbf, 3c83a33, 8fe3ccd, 17e3e2c.)
 pub const TRANSLATOR_VERSION: u32 = 3;
 
 pub use dxbc::{Container, FourCC, Part};
