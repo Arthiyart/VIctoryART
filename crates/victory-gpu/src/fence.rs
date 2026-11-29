@@ -44,6 +44,63 @@ fn fence<'a>(this: This) -> &'a Fence {
     unsafe { &*this.cast::<Fence>() }
 }
 
+/// Keeps a fence alive until the queue finishes using it: a wait or signal
+/// held back (a waiting queue, the behind lane, the flights in the air) would
+/// otherwise keep a bare address, and a title may release its fence right
+/// after Signal or Wait. `VICTORY_FENCE_REF=0`: the bare address, as before.
+// From Vice-Tay 2a267ad
+#[cfg(windows)]
+pub(crate) struct FenceRef {
+    this: usize,
+    /// Whether this one took a reference (the switch, read once per hold so
+    /// that the release pairs with it).
+    held: bool,
+}
+
+#[cfg(windows)]
+impl PartialEq for FenceRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.this == other.this
+    }
+}
+
+#[cfg(windows)]
+impl Eq for FenceRef {}
+
+#[cfg(windows)]
+impl FenceRef {
+    pub(crate) fn hold(this: This) -> Self {
+        let held = crate::toggled!("VICTORY_FENCE_REF");
+        if held {
+            object::add_ref(this);
+        }
+        Self { this: this as usize, held }
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.this as This
+    }
+}
+
+#[cfg(windows)]
+impl Clone for FenceRef {
+    fn clone(&self) -> Self {
+        if self.held {
+            object::add_ref(self.as_this());
+        }
+        Self { this: self.this, held: self.held }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        if self.held {
+            release(self.as_this());
+        }
+    }
+}
+
 pub(crate) extern "system" fn create(
     _: This,
     initial: u64,
@@ -177,6 +234,19 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn queued_references_keep_the_fence_alive_after_release() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let queued = FenceRef::hold(f);
+        let waiting = queued.clone();
+        assert_eq!(release(f), 2);
+        drop(waiting);
+        set(queued.as_this(), 5);
+        assert_eq!(completed(queued.as_this()), 5);
+    }
 
     #[cfg(windows)]
     #[test]
