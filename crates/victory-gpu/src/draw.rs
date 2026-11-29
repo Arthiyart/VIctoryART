@@ -1144,6 +1144,38 @@ macro_rules! once {
     }};
 }
 
+/// Whether a shader view's description (D3D12_SHADER_RESOURCE_VIEW_DESC's
+/// words, the host's formats) is of a depth-stencil texture's stencil plane:
+/// formats X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT, or a 2D view of
+/// plane 1. (Its union starts at word 4, so a 2D view's plane is word 6.)
+fn stencil_view(d: &[u32]) -> bool {
+    matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
+}
+
+/// Whether `depth` is a 2D view of the depth plane of the subresources the
+/// stencil-plane view `stencil` shows (both of one texture: the caller's
+/// check): plane 0, a format that reads that plane's depth into red
+/// (R32_FLOAT_X8X24_TYPELESS or R32_FLOAT for X32_TYPELESS_G8X24_UINT,
+/// R24_UNORM_X8_TYPELESS for X24_TYPELESS_G8_UINT), red not swizzled, the
+/// same levels. // From TaynanGT/Vice-Tay 292adb5 (`is_depth_companion`)
+fn depth_companion(stencil: &[u32; 10], depth: &[u32; 10]) -> bool {
+    const TEXTURE_2D: u32 = 4;
+    let format = |d: &[u32; 10]| crate::resource::pc_format(d[0]);
+    let reads_depth = match format(stencil) {
+        22 => matches!(format(depth), 21 | 41),
+        47 => format(depth) == 46,
+        _ => matches!(format(depth), 21 | 41 | 46),
+    };
+    stencil_view(stencil)
+        && !stencil_view(depth)
+        && reads_depth
+        && stencil[1] == TEXTURE_2D
+        && depth[1] == TEXTURE_2D
+        && depth[6] == 0
+        && depth[2] & 7 == 0
+        && stencil[4..6] == depth[4..6]
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -3751,7 +3783,20 @@ impl State {
         // 646). (Hand-ported from megafork commit c05b44b3, Jeremy Goldberg.)
         let depth = match role {
             Role::Resolve => {
-                let Some((seen, depth)) = entry(ResourceType::Srv, DEPTH) else {
+                // The depth plane, not the stencil's view the resolve has at
+                // DEPTH (VICTORY_AMBIENT_TRUE_DEPTH); found nowhere, the view
+                // at DEPTH as before. // From TaynanGT/Vice-Tay 292adb5,
+                // ReTerryDavis/ReVIctory f7126d951, edsuuu 783b2e11d
+                let found = if crate::ambient::true_depth() {
+                    let found = self.ambient_depth(t);
+                    if found.is_none() {
+                        once!(?role, "stand-in for the indirect light: no view of the depth plane found, the view at DEPTH taken");
+                    }
+                    found
+                } else {
+                    None
+                };
+                let Some((seen, depth)) = found.or_else(|| entry(ResourceType::Srv, DEPTH)) else {
                     once!(?role, "no stand-in for the indirect light: other tables (the depth read)");
                     return false;
                 };
@@ -3778,6 +3823,53 @@ impl State {
             depth_size: [of.Width as u32, of.Height],
             sky_kept: 0.0,
         })
+    }
+
+    /// The view of the scene's depth plane the diffuse resolve reads, for the
+    /// stand-in (`crate::ambient::true_depth`). The view at
+    /// `crate::ambient::DEPTH` if it is one (a variant of the program with
+    /// its depth there); if it is a view of a stencil plane (the resolve the
+    /// prison runs, 34fb51b8a0312e82: its depth plane is at
+    /// `crate::ambient::TRUE_DEPTH`), the view the program reads elsewhere of
+    /// the same texture's depth plane, that place first. Matched by texture,
+    /// format and plane rather than by place alone, since other variants
+    /// (the Series S profile's among them) may lay their tables out
+    /// otherwise. `None`: neither. (After TaynanGT/Vice-Tay 292adb5,
+    /// GPL-3.0-or-later; the place from ReTerryDavis/ReVIctory f7126d951.)
+    fn ambient_depth(&self, t: &crate::pipeline::Translated) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        use crate::ambient::{DEPTH, TRUE_DEPTH};
+        let read = |at: (u8, u32)| {
+            t.used.iter().any(|u| u.kind == ResourceType::Srv && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == at)
+        };
+        let bound = |at: (u8, u32)| -> Option<View> {
+            if !read(at) {
+                return None;
+            }
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(at.0)) else {
+                return None;
+            };
+            crate::descriptor::view(table.checked_add(u64::from(at.1) * 4)?)
+        };
+        match bound(DEPTH)? {
+            View::Shader(_, desc) if !desc.is_some_and(|d| stencil_view(&d)) => {
+                self.table_view(t, true, ResourceType::Srv, DEPTH)
+            }
+            View::Shader(texture, Some(stencil)) if texture != 0 => {
+                let others = t
+                    .used
+                    .iter()
+                    .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                    .map(|u| (u.slot, u.table_offset_dwords))
+                    .filter(|at| *at != DEPTH && *at != TRUE_DEPTH);
+                let at = std::iter::once(TRUE_DEPTH).chain(others).find(|&at| {
+                    matches!(bound(at), Some(View::Shader(r, Some(d))) if r == texture && depth_companion(&stencil, &d))
+                })?;
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!(?at, "stand-in for the indirect light: the resolve's depth plane read there"));
+                self.table_view(t, true, ResourceType::Srv, at)
+            }
+            _ => None,
+        }
     }
 
     /// The stand-in for reflections after a dispatch of the miss program `p`
@@ -3964,7 +4056,7 @@ impl State {
         };
         // (The description's words are D3D12_SHADER_RESOURCE_VIEW_DESC's: its
         // union starts at word 4, so a 2D view's plane is word 6.)
-        let stencil = |d: &[u32]| matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1);
+        let stencil = |d: &[u32]| stencil_view(d);
         let view = crate::descriptor::view(table + u64::from(offset) * 4);
         let (resource, what, stencil) = match (&view, kind) {
             (Some(View::Shader(r, d)), ResourceType::Srv) => (Some(*r as This), "view".to_owned(), d.is_some_and(|d| stencil(&d))),
@@ -5975,7 +6067,40 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{depth_companion, staging_budget_per_frame, stencil_view};
+
+    /// A stencil-plane view takes only the depth plane of the same levels as
+    /// its companion. (After TaynanGT/Vice-Tay 292adb5's test.)
+    #[test]
+    fn the_stencil_view_takes_its_matching_depth_plane() {
+        let stencil = [22, 4, 5768, 0, 0, 1, 1, 0, 0, 0];
+        assert!(stencil_view(&stencil));
+        let mut depth = stencil;
+        depth[0] = 21;
+        depth[6] = 0;
+        assert!(!stencil_view(&depth));
+        assert!(!depth_companion(&stencil, &stencil));
+        assert!(depth_companion(&stencil, &depth));
+        // R32_FLOAT reads plane 0 as well; R24_UNORM_X8 is another texture's.
+        depth[0] = 41;
+        assert!(depth_companion(&stencil, &depth));
+        depth[0] = 46;
+        assert!(!depth_companion(&stencil, &depth));
+        depth[0] = 21;
+        // Another level, another plane, or red from elsewhere: no.
+        depth[4] = 1;
+        assert!(!depth_companion(&stencil, &depth));
+        depth[4] = 0;
+        depth[6] = 1;
+        assert!(!depth_companion(&stencil, &depth));
+        depth[6] = 0;
+        depth[2] = 5768 | 1;
+        assert!(!depth_companion(&stencil, &depth));
+        // 24-bit depth (and the console's 16-bit, through pc_format).
+        let stencil = [120, 4, 5768, 0, 0, 1, 1, 0, 0, 0];
+        let depth = [119, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
+        assert!(depth_companion(&stencil, &depth));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

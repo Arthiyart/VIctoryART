@@ -99,6 +99,24 @@ fn is_miss(container: &[u8]) -> bool {
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
+/// Where the resolve the prison runs
+/// (`CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`, 34fb51b8a0312e82)
+/// has the depth plane's view: at [`DEPTH`] it has the stencil plane's (it
+/// reads its second channel), which read as depth put every point at the
+/// far plane: no normals, creases or cell places. (From ReTerryDavis/
+/// ReVIctory f7126d951 and edsuuu 783b2e11d, GPL-3.0-or-later.)
+pub(crate) const TRUE_DEPTH: (u8, u32) = (0, 688);
+
+/// `VICTORY_AMBIENT_TRUE_DEPTH` (on unless `0`): the resolve's passes read
+/// the depth plane: the view at [`DEPTH`] if it is one, else the view of the
+/// same texture's depth plane the program reads elsewhere ([`TRUE_DEPTH`]
+/// first; `draw.rs` `ambient_depth`). `0`: the view at [`DEPTH`] whatever
+/// it is, as before. (edsuuu 783b2e11d has it off while tried; Vice-Tay
+/// fa8fc1d46 + 292adb5, in cbl as d5608c83f, on: "broad areas of
+/// almost-black shade cleared" there.)
+pub(crate) fn true_depth() -> bool {
+    crate::toggled!("VICTORY_AMBIENT_TRUE_DEPTH")
+}
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
@@ -325,6 +343,53 @@ fn frame_ms(role: Role) -> f32 {
     dt
 }
 
+/// The passes' `flags` word: the switches read at run time.
+const NEAR_AIR: u32 = 1;
+const LEFTOVER: u32 = 2;
+const SHEEN_LEFTOVER: u32 = 4;
+const DROP_VIOLET: u32 = 8;
+
+/// `VICTORY_AMBIENT_AIR_NEAR` (on unless `0`): near the camera the air is
+/// bound by the lesser of the room's mean light and the surface seen in that
+/// direction, not by the room's mean alone (which a menu's text, a lamp or
+/// the outdoors of the last seconds raise: a milky veil in dark interiors).
+/// (From edsuuu/VIctory 3efc9d44a, a port of trustno1-coder/VIctory-NVIDIA
+/// 23e8243c3; there without a switch.)
+///
+/// `VICTORY_AMBIENT_LEFTOVER=0`: the raise takes only its own estimate, not
+/// what the title's resolve left (unwritten tiles can give surfaces lit
+/// mostly by the probes a magenta or violet cast for a few frames). On by
+/// default: outdoors the resolve can hold the sky's light.
+///
+/// `VICTORY_AMBIENT_SHEEN_LEFTOVER=0`: the stand-in for reflections writes
+/// its estimate alone, keeping none of the title's sky (the sky share of
+/// `VICTORY_AMBIENT_SPECULAR` and the alpha layer's bounded sky). On by
+/// default. (Both from edsuuu/VIctory 48177f6a0.)
+///
+/// `VICTORY_AMBIENT_DROP_VIOLET` (on unless `0`): besides the magenta kind
+/// (always dropped), the bluer kind of leftover in the title's light (blue
+/// over 2.5x green and over red) is dropped before the raise bounds it by
+/// luminance, which weighs blue at 0.07 and lets it through: a violet glow
+/// on a lit sheet of paper in the prison cell (Series S). The sky keeps
+/// green above 0.4x blue, sunsets keep blue low. (From Ahyildiz/nvidiart
+/// 4abf99d17 and edsuuu/VIctory 86e24c640, off there.)
+fn flags() -> u32 {
+    let mut flags = 0;
+    if crate::toggled!("VICTORY_AMBIENT_AIR_NEAR") {
+        flags |= NEAR_AIR;
+    }
+    if crate::toggled!("VICTORY_AMBIENT_LEFTOVER") {
+        flags |= LEFTOVER;
+    }
+    if crate::toggled!("VICTORY_AMBIENT_SHEEN_LEFTOVER") {
+        flags |= SHEEN_LEFTOVER;
+    }
+    if crate::toggled!("VICTORY_AMBIENT_DROP_VIOLET") {
+        flags |= DROP_VIOLET;
+    }
+    flags
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -341,7 +406,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -352,7 +417,14 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt;
+    // Which of the switches read at run time are on (`flags()`).
+    uint flags;
 };
+// `flags` bits.
+#define NEAR_AIR 1u
+#define LEFTOVER 2u
+#define SHEEN_LEFTOVER 4u
+#define DROP_VIOLET 8u
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are.
@@ -451,10 +523,14 @@ void gather(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef AIR
-RWTexture3D<float3> scattered : register(u0);
+// float4: the volume's fourth channel is kept (a float3 store left it
+// undefined where the cap acted, toward the sun: a black sun). (From
+// voidopcode/vilocity 59e192326.)
+RWTexture3D<float4> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is).
+// window the air outside may be as bright as the sky is). Near the camera,
+// no more than the surface seen in that direction (`NEAR_AIR`).
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -464,11 +540,32 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    // (VICTORY_AMBIENT_AIR_NEAR) Near the camera no more than the surface
+    // seen there either: the room's mean is raised by a menu's text, a lamp
+    // or the outdoors of the last seconds, and the probes' sky light filled
+    // dark interiors with a milky veil (trustno1-coder/VIctory-NVIDIA#1395).
+    // Towards a bright window it goes from the room's light to the window's
+    // as `far` grows. (From edsuuu/VIctory 3efc9d44a.)
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float mean_luma = dot(cells[CELLS].rgb, LUMA);
+    float near_luma = (flags & NEAR_AIR) != 0 ? min(max(mean_luma, 0.0), seen_luma) : mean_luma;
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
-    float3 c = scattered[at];
-    float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    float cap = air * lerp(near_luma, (flags & NEAR_AIR) != 0 ? seen_luma : dot(seen_there, LUMA), far);
+    float4 c = scattered[at];
+    // A NaN or infinity in the air is summed along every view ray through
+    // it: black or white patches, a black sun (no comparison with a NaN
+    // holds, so the cap below let it through). Cleared: no light, and the
+    // air clear (1) where what it lets through is bad. (From voidopcode/
+    // vilocity bf6894549.)
+    uint4 bits = asuint(c) & 0x7f800000u;
+    bool rgb_bad = any(bits.rgb == 0x7f800000u);
+    bool a_bad = bits.a == 0x7f800000u;
+    if (rgb_bad || a_bad) {
+        scattered[at] = float4(rgb_bad ? float3(0.0, 0.0, 0.0) : c.rgb, a_bad ? 1.0 : c.a);
+        return;
+    }
+    float has = dot(c.rgb, LUMA);
+    if (has > cap) scattered[at] = float4(c.rgb * (cap / has), c.a);
 }
 #endif
 
@@ -521,6 +618,12 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    // (VICTORY_AMBIENT_SHEEN_LEFTOVER=0) The estimate alone. (From
+    // edsuuu/VIctory 48177f6a0.)
+    if ((flags & SHEEN_LEFTOVER) == 0) {
+        reflected[at.xy] = found;
+        return;
+    }
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
@@ -549,6 +652,12 @@ void reflect_flat(uint3 at : SV_DispatchThreadID) {
     }
     float3 found = lerp(all, cells[CELLS].rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    // (VICTORY_AMBIENT_SHEEN_LEFTOVER=0) The estimate alone. (From
+    // edsuuu/VIctory 48177f6a0.)
+    if ((flags & SHEEN_LEFTOVER) == 0) {
+        reflected[at.xy] = found;
+        return;
+    }
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
@@ -638,9 +747,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
-    float3 was = unpack(light[p]);
+    // (VICTORY_AMBIENT_LEFTOVER=0) What the resolve left is not read: the
+    // estimate alone. (From edsuuu/VIctory 48177f6a0.)
+    float3 was = (flags & LEFTOVER) != 0 ? unpack(light[p]) : float3(0.0, 0.0, 0.0);
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // (VICTORY_AMBIENT_DROP_VIOLET) And the bluer kind the line above leaves
+    // as a faint violet. (From nvidiart 4abf99d17, edsuuu 86e24c640.)
+    if ((flags & DROP_VIOLET) != 0 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -940,7 +1054,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 15];
+    let mut words = [0u32; 16];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -953,6 +1067,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
+    words[15] = flags();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -960,7 +1075,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
@@ -1065,6 +1180,31 @@ mod tests {
         assert_eq!(parse("constant:nan"), Set::Off);
     }
 
+    /// `clear_air`'s bound with the near air bound by the surface seen
+    /// (`air * lerp(near, seen, far)`), from the light of the room's mean and
+    /// of the surface seen in that direction, both as luminance.
+    fn air_cap(air: f32, mean: f32, seen: f32, far: f32) -> f32 {
+        let near = mean.max(0.0).min(seen.max(0.0));
+        air * (near + (seen.max(0.0) - near) * far)
+    }
+
+    /// Near the camera the air is no brighter than the surface seen there,
+    /// however bright the room's mean (trustno1-coder/VIctory-NVIDIA#1395: a
+    /// menu's text or a lamp raised it, and dark interiors got a milky veil);
+    /// towards a bright window the bound goes from the room's to the
+    /// window's. (From edsuuu/VIctory 3efc9d44a.)
+    #[test]
+    fn the_near_air_is_bound_by_the_surface_seen() {
+        // A white menu over a dark wall: the wall's light, near and far.
+        assert!((air_cap(1.5, 0.8, 0.01, 0.0) - 0.015).abs() < 1e-6);
+        assert!((air_cap(1.5, 0.8, 0.01, 1.0) - 0.015).abs() < 1e-6);
+        // A dark room looking out of a bright window: the room's light near,
+        // the window's far.
+        assert!((air_cap(1.5, 0.03, 2.0, 0.0) - 0.045).abs() < 1e-6);
+        assert!((air_cap(1.5, 0.03, 2.0, 1.0) - 3.0).abs() < 1e-6);
+        assert!(air_cap(1.5, 0.03, 2.0, 0.5) < air_cap(1.5, 0.03, 2.0, 1.0));
+    }
+
     #[test]
     fn roles_by_name() {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
@@ -1075,6 +1215,46 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+    }
+
+    /// The resolve the prison runs reads the stencil plane at [`DEPTH`] and
+    /// the depth plane at [`TRUE_DEPTH`]. (From ReTerryDavis/ReVIctory
+    /// f7126d951; needs the title's containers.)
+    #[test]
+    #[ignore = "needs the title's containers"]
+    fn the_resolve_reads_both_planes() {
+        use victory_shader::{Container, FourCC, ResourceType, RootType};
+        let folder = std::env::var("VICTORY_TEST_CONTAINERS").unwrap_or_else(|_| r"C:\victory-captures\containers".into());
+        let bytes = std::fs::read(format!("{folder}\\34fb51b8a0312e82.cdxil")).expect("the container");
+        let c = Container::parse(&bytes).expect("a container");
+        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)).expect("a program");
+        let used: Vec<_> =
+            victory_shader::native_programs(part.data).expect("programs").into_iter().flat_map(|p| p.used).collect();
+        let has = |kind: ResourceType, (slot, at): (u8, u32)| {
+            used.iter().any(|u| u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, at))
+        };
+        assert!(has(ResourceType::Uav, LIGHT));
+        assert!(has(ResourceType::Srv, DEPTH), "the stencil plane");
+        assert!(has(ResourceType::Srv, TRUE_DEPTH), "the depth plane");
+    }
+
+    /// Every pass compiles with the system's compiler, no device needed.
+    /// (From ReTerryDavis/ReVIctory f7126d951.)
+    #[test]
+    fn the_passes_compile() {
+        for (part, entry) in [
+            ("KEEP", s!("keep")),
+            ("KEEP", s!("mean")),
+            ("PLACE", s!("place")),
+            ("GATHER", s!("gather")),
+            ("RAISE", s!("raise")),
+            ("AIR", s!("clear_air")),
+            ("REFLECT", s!("reflect_light")),
+            ("REFLECT", s!("reflect_flat")),
+        ] {
+            crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("{part}: {e}"));
+        }
     }
 
     /// The passes compile with the system's compiler and the host takes them.
