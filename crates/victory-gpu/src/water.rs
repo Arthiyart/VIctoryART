@@ -15,26 +15,39 @@
 //! names in [`signs`] (`VICTORY_WATER_LIGHT_SIGN`, default the water surface's
 //! resolve, `PS_ResolveWaterSurface`): bound in both recorded frames of the
 //! boat on the sea, in none of the frame recorded in the prison cell.
+//!
+//! In this tree (RX 9070 XT, 64-lane waves, where the two programs translate
+//! since the wave-counter fix) the switch acts on every host, and unset means
+//! `auto`: steady water frames are unchanged, frames without water save the
+//! two dispatches. `VICTORY_WATER_LIGHT=1` runs them always, as before this
+//! port; `0` leaves them out always (as `VICTORY_LEAVE_OUT` of their hashes
+//! does). What `auto` can change on screen: the first frame of water after
+//! more than the hold without it, if its light is recorded before its
+//! resolve (counted as `late` in the 5-second line), then a fade-in of the
+//! temporal history; and water drawn by programs not carrying a sign (e.g. a
+//! view with no water surface resolve) stays dark until a sign is added to
+//! `VICTORY_WATER_LIGHT_SIGN`.
 
 use std::sync::Mutex;
 
 /// What the switch asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
-    /// Unset, `1` or anything else not named below: they run (the default).
+    /// `1` or anything else not named below: they run.
     Run,
-    /// `0`: left out on a host of 32-lane waves.
+    /// `0`: left out.
     Off,
-    /// `auto`: on a host of 32-lane waves, left out while no water was seen.
+    /// `auto`, or unset (our default): left out while no water was seen.
     Auto,
 }
 
-/// The switch's text as a mode. Anything but `0` and `auto` keeps the
-/// meaning it had before `auto` was added: they run.
+/// The switch's text as a mode. Unset (or empty) is `auto` in this tree;
+/// anything but `0` and `auto` runs them, as before.
 pub(crate) fn mode_of(value: Option<&std::ffi::OsStr>) -> Mode {
     match value {
+        None => Mode::Auto,
+        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("auto") => Mode::Auto,
         Some(v) if v == "0" => Mode::Off,
-        Some(v) if v.eq_ignore_ascii_case("auto") => Mode::Auto,
         _ => Mode::Run,
     }
 }
@@ -177,13 +190,12 @@ fn asked() -> Mode {
 #[cfg(windows)]
 pub(crate) fn mode() -> Mode {
     static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    // Upstream acts on 32-lane hosts only; here the switch is read on every
+    // host (the programs cost us too: the boat scene runs at 10-15 fps).
     *MODE.get_or_init(|| {
-        if victory_shader::emit::host_settings()[0] != 32 {
-            // On hosts of 64-lane waves the programs translate as they are.
-            Mode::Run
-        } else {
-            asked()
-        }
+        let mode = asked();
+        tracing::info!(?mode, "the water's tiled light (VICTORY_WATER_LIGHT: unset=auto, 1=always, 0=never)");
+        mode
     })
 }
 
@@ -262,14 +274,15 @@ mod tests {
 
     #[test]
     fn the_switch_keeps_its_old_values() {
-        assert_eq!(mode_of(None), Mode::Run);
+        // In this tree unset (or empty) is `auto`.
+        assert_eq!(mode_of(None), Mode::Auto);
+        assert_eq!(mode_of(Some(OsStr::new(""))), Mode::Auto);
         assert_eq!(mode_of(Some(OsStr::new("1"))), Mode::Run);
         assert_eq!(mode_of(Some(OsStr::new("0"))), Mode::Off);
         assert_eq!(mode_of(Some(OsStr::new("auto"))), Mode::Auto);
         assert_eq!(mode_of(Some(OsStr::new("AUTO"))), Mode::Auto);
-        // As before: anything but 0 runs them.
+        // As before: anything else but 0 runs them.
         assert_eq!(mode_of(Some(OsStr::new("yes"))), Mode::Run);
-        assert_eq!(mode_of(Some(OsStr::new(""))), Mode::Run);
     }
 
     #[test]

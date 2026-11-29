@@ -3796,7 +3796,7 @@ impl State {
         // The water's tiled light, left out in frames without water
         // (`VICTORY_WATER_LIGHT`). From edsuuu/VI-BR-PORT 8cb9a0d74.
         if crate::pipeline::skips_water_light(self.pipeline as This) {
-            once!("the water's tiled light is left out in frames that draw no water (VICTORY_WATER_LIGHT=1 always runs it)");
+            once!("the water's tiled light is left out in frames that draw no water (VICTORY_WATER_LIGHT=auto, the default; =1 always runs it)");
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
