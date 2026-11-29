@@ -99,6 +99,24 @@ fn is_miss(container: &[u8]) -> bool {
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
+/// Where the resolve the prison runs
+/// (`CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`, 34fb51b8a0312e82)
+/// has the depth plane's view: at [`DEPTH`] it has the stencil plane's (it
+/// reads its second channel), which read as depth put every point at the
+/// far plane: no normals, creases or cell places. (From ReTerryDavis/
+/// ReVIctory f7126d951 and edsuuu 783b2e11d, GPL-3.0-or-later.)
+pub(crate) const TRUE_DEPTH: (u8, u32) = (0, 688);
+
+/// `VICTORY_AMBIENT_TRUE_DEPTH` (on unless `0`): the resolve's passes read
+/// the depth plane: the view at [`DEPTH`] if it is one, else the view of the
+/// same texture's depth plane the program reads elsewhere ([`TRUE_DEPTH`]
+/// first; `draw.rs` `ambient_depth`). `0`: the view at [`DEPTH`] whatever
+/// it is, as before. (edsuuu 783b2e11d has it off while tried; Vice-Tay
+/// fa8fc1d46 + 292adb5, in cbl as d5608c83f, on: "broad areas of
+/// almost-black shade cleared" there.)
+pub(crate) fn true_depth() -> bool {
+    crate::toggled!("VICTORY_AMBIENT_TRUE_DEPTH")
+}
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
@@ -1075,6 +1093,27 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+    }
+
+    /// The resolve the prison runs reads the stencil plane at [`DEPTH`] and
+    /// the depth plane at [`TRUE_DEPTH`]. (From ReTerryDavis/ReVIctory
+    /// f7126d951; needs the title's containers.)
+    #[test]
+    #[ignore = "needs the title's containers"]
+    fn the_resolve_reads_both_planes() {
+        use victory_shader::{Container, FourCC, ResourceType, RootType};
+        let folder = std::env::var("VICTORY_TEST_CONTAINERS").unwrap_or_else(|_| r"C:\victory-captures\containers".into());
+        let bytes = std::fs::read(format!("{folder}\\34fb51b8a0312e82.cdxil")).expect("the container");
+        let c = Container::parse(&bytes).expect("a container");
+        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)).expect("a program");
+        let used: Vec<_> =
+            victory_shader::native_programs(part.data).expect("programs").into_iter().flat_map(|p| p.used).collect();
+        let has = |kind: ResourceType, (slot, at): (u8, u32)| {
+            used.iter().any(|u| u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, at))
+        };
+        assert!(has(ResourceType::Uav, LIGHT));
+        assert!(has(ResourceType::Srv, DEPTH), "the stencil plane");
+        assert!(has(ResourceType::Srv, TRUE_DEPTH), "the depth plane");
     }
 
     /// The passes compile with the system's compiler and the host takes them.
