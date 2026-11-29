@@ -345,6 +345,8 @@ fn frame_ms(role: Role) -> f32 {
 
 /// The passes' `flags` word: the switches read at run time.
 const NEAR_AIR: u32 = 1;
+const LEFTOVER: u32 = 2;
+const SHEEN_LEFTOVER: u32 = 4;
 
 /// `VICTORY_AMBIENT_AIR_NEAR` (on unless `0`): near the camera the air is
 /// bound by the lesser of the room's mean light and the surface seen in that
@@ -352,10 +354,26 @@ const NEAR_AIR: u32 = 1;
 /// the outdoors of the last seconds raise: a milky veil in dark interiors).
 /// (From edsuuu/VIctory 3efc9d44a, a port of trustno1-coder/VIctory-NVIDIA
 /// 23e8243c3; there without a switch.)
+///
+/// `VICTORY_AMBIENT_LEFTOVER=0`: the raise takes only its own estimate, not
+/// what the title's resolve left (unwritten tiles can give surfaces lit
+/// mostly by the probes a magenta or violet cast for a few frames). On by
+/// default: outdoors the resolve can hold the sky's light.
+///
+/// `VICTORY_AMBIENT_SHEEN_LEFTOVER=0`: the stand-in for reflections writes
+/// its estimate alone, keeping none of the title's sky (the sky share of
+/// `VICTORY_AMBIENT_SPECULAR` and the alpha layer's bounded sky). On by
+/// default. (Both from edsuuu/VIctory 48177f6a0.)
 fn flags() -> u32 {
     let mut flags = 0;
     if crate::toggled!("VICTORY_AMBIENT_AIR_NEAR") {
         flags |= NEAR_AIR;
+    }
+    if crate::toggled!("VICTORY_AMBIENT_LEFTOVER") {
+        flags |= LEFTOVER;
+    }
+    if crate::toggled!("VICTORY_AMBIENT_SHEEN_LEFTOVER") {
+        flags |= SHEEN_LEFTOVER;
     }
     flags
 }
@@ -392,6 +410,8 @@ cbuffer Set : register(b0) {
 };
 // `flags` bits.
 #define NEAR_AIR 1u
+#define LEFTOVER 2u
+#define SHEEN_LEFTOVER 4u
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are.
@@ -585,6 +605,12 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    // (VICTORY_AMBIENT_SHEEN_LEFTOVER=0) The estimate alone. (From
+    // edsuuu/VIctory 48177f6a0.)
+    if ((flags & SHEEN_LEFTOVER) == 0) {
+        reflected[at.xy] = found;
+        return;
+    }
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
@@ -613,6 +639,12 @@ void reflect_flat(uint3 at : SV_DispatchThreadID) {
     }
     float3 found = lerp(all, cells[CELLS].rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    // (VICTORY_AMBIENT_SHEEN_LEFTOVER=0) The estimate alone. (From
+    // edsuuu/VIctory 48177f6a0.)
+    if ((flags & SHEEN_LEFTOVER) == 0) {
+        reflected[at.xy] = found;
+        return;
+    }
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
@@ -702,7 +734,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
-    float3 was = unpack(light[p]);
+    // (VICTORY_AMBIENT_LEFTOVER=0) What the resolve left is not read: the
+    // estimate alone. (From edsuuu/VIctory 48177f6a0.)
+    float3 was = (flags & LEFTOVER) != 0 ? unpack(light[p]) : float3(0.0, 0.0, 0.0);
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     float left = dot(was, LUMA);
