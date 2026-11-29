@@ -1872,7 +1872,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        // (Not when only a gap of a texture block may be had,
+        // `crate::pool::in_gaps`: tiles are memory of their own; from
+        // edsuuu/VI-BR-PORT c174c244b.)
+        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() && !crate::pool::gaps_only() {
             use crate::tiles::{Why, why};
             why(Why::Looked);
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
@@ -1937,6 +1940,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
+            // Turned down for want of a gap of a block (`crate::pool::in_gaps`):
+            // not refused, it is made as any other later.
+            if crate::pool::turned_down() {
+                return None;
+            }
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -3204,6 +3212,11 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
         return Some(t);
+    }
+    // Not one that may only take a gap of a block there is
+    // (`crate::pool::in_gaps`; from edsuuu/VI-BR-PORT c174c244b).
+    if crate::pool::outside_gaps() {
+        return None;
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
