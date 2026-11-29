@@ -769,6 +769,12 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         host.close();
     }
+    // From voidopcode/vilocity d52fdcb5f: the unused end of the list's block
+    // of table slots goes back (`VICTORY_TABLE_BLOCK`).
+    #[cfg(windows)]
+    if crate::draw::table_block() > 0 {
+        with_state(this, |_, state| state.closed());
+    }
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {

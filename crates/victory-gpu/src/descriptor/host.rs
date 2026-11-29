@@ -2209,6 +2209,22 @@ fn find_free_run(words: &[u64], lo: usize, hi: usize, n: usize) -> Option<usize>
     None
 }
 
+/// How many of the bits of `words` from `at` on are clear, up to `most`.
+fn free_after(words: &[u64], at: usize, most: usize) -> usize {
+    let mut n = 0;
+    while n < most {
+        let i = at + n;
+        let Some(&word) = words.get(i / 64) else { break };
+        let clear = (word >> (i % 64)).trailing_zeros() as usize;
+        let clear = clear.min(64 - i % 64);
+        n += clear;
+        if clear < 64 - i % 64 {
+            break;
+        }
+    }
+    n.min(most)
+}
+
 /// Sets the `n` bits of `words` from `first`.
 fn set_bits(words: &mut [u64], first: usize, n: usize) {
     if n == 0 {
@@ -2552,6 +2568,17 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        self.dynamic_run(n, n).map(|(first, _)| first)
+    }
+
+    /// [`HostHeap::dynamic`] for a list's block of tables
+    /// (`crate::draw::State::take_slots`): a free run of `want` slots if there
+    /// is one, else one of at least `n` (as long as the slots after it are
+    /// free, up to `want`): its first index and length.
+    // From voidopcode/vilocity d52fdcb5f (issue 23), on our word bitmaps: a run
+    // of `want` looked for first, then one of `n` stretched over what is free
+    // after it, in place of vilocity's longest-run scan.
+    pub(crate) fn dynamic_run(&self, n: u32, want: u32) -> Option<(u32, u32)> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -2561,21 +2588,38 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+        let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
+        let too_long = self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+        let enough = free >= n && n < too_long;
+        // A block only while that many are free and no search since slots
+        // were last given back found it missing (so a block is looked for in
+        // vain at most once until then); else a table's run, stretched.
+        let asked = want.max(n) as usize;
+        let want = if want > n && want <= free && want < too_long { want } else { n } as usize;
         let n = n as usize;
         // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
+        // k - 1 so contiguous runs crossing the cursor are not missed).
         let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
         // A run cannot wrap past the end.
-        let found = if enough {
-            find_free_run(taken, cursor, end, n).or_else(|| find_free_run(taken, 0, second_end, n))
-        } else {
-            None
+        let search = |taken: &[u64], k: usize| {
+            let second_end = cursor.saturating_add(k.saturating_sub(1)).min(end);
+            find_free_run(taken, cursor, end, k).or_else(|| find_free_run(taken, 0, second_end, k))
         };
-        let Some(first) = found else {
+        let found = if !enough {
+            None
+        } else if want > n
+            && let Some(first) = search(taken, want)
+        {
+            Some((first, want))
+        } else {
+            if want > n {
+                // Every slot was looked at: no run is that long.
+                self.too_long.fetch_min(want as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            search(taken, n).map(|first| (first, n + free_after(taken, first + n, (asked - n).min(end - first - n))))
+        };
+        let Some((first, len)) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
@@ -2584,8 +2628,12 @@ impl HostHeap {
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if times.is_power_of_two() {
-                let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
-                tracing::warn!(n, times, free, dynamic = end, "no free dynamic descriptor slots: a table is not made");
+                // (`pieces`: refusals with enough slots free, in pieces too
+                // small for the table: vilocity d52fdcb5f.)
+                static PIECES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let in_pieces = u64::from(free as usize >= n);
+                let pieces = PIECES.fetch_add(in_pieces, std::sync::atomic::Ordering::Relaxed) + in_pieces;
+                tracing::warn!(n, times, pieces, free, dynamic = end, "no free dynamic descriptor slots: a table is not made");
             }
             #[cfg(feature = "diagnostics")]
             {
@@ -2597,10 +2645,10 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        set_bits(taken, first, n);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
-        Some(self.count + first as u32)
+        set_bits(taken, first, len);
+        self.free.fetch_sub(len as u32, std::sync::atomic::Ordering::Relaxed);
+        *next = ((first + len) % end) as u32;
+        Some((self.count + first as u32, len as u32))
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -3713,6 +3761,13 @@ impl HostHeap {
             let given = clear_and_count_bits(&mut guard.1, start, end);
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            // From voidopcode/vilocity d52fdcb5f: a run given back where the
+            // next search starts (a list's block's unused end, at its Close):
+            // that search starts at the run, and the list's next block lies
+            // against the tables before it. Only with table blocks.
+            if crate::draw::table_block() > 0 && start < end && end as u32 % self.dynamic.max(1) == guard.0 {
+                guard.0 = start as u32;
+            }
         }
     }
 
@@ -7466,6 +7521,104 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    /// A block of `want` slots when one is free, else a run of `n` stretched
+    /// over what is free after it. From voidopcode/vilocity d52fdcb5f.
+    #[test]
+    fn a_run_of_a_block_or_what_is_free() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let d = heap.dynamic;
+        assert_eq!(heap.dynamic_run(1, 1024), Some((4, 1024)));
+        let rest = heap.dynamic(d - 1024 - 10).unwrap();
+        // 10 left at the end: no block, a run of 3 stretched to the 10.
+        assert_eq!(heap.dynamic_run(3, 1024), Some((rest + d - 1024 - 10, 10)));
+        heap.release(4 + 100, 5);
+        assert_eq!(heap.dynamic_run(2, 1024), Some((104, 5)));
+        assert_eq!(heap.dynamic_run(1, 1024), None);
+        free_after_counts();
+    }
+
+    fn free_after_counts() {
+        let words = [0b1111_0000u64, 0, 1];
+        assert_eq!(free_after(&words, 0, 100), 4);
+        assert_eq!(free_after(&words, 8, 1000), 56 + 64);
+        assert_eq!(free_after(&words, 8, 10), 10);
+        assert_eq!(free_after(&words, 64, 64), 64);
+        assert_eq!(free_after(&words, 128, 5), 0);
+    }
+
+    /// Eight lists recorded side by side take tables of 1 to 7 slots in turn
+    /// until the dynamic slots are all taken; then every other list runs and
+    /// gives its slots back. Table by table the free half lies in pieces of a
+    /// table, and one of 152 slots finds no room; in each list's blocks of
+    /// 1024 (`crate::draw::State::take_slots`) it does. After voidopcode/vilocity
+    /// d52fdcb5f (issue 23).
+    #[test]
+    fn tables_given_back_out_of_order_leave_room_for_a_big_one() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let size = |k: usize| 1 + (k % 7) as u32;
+        let mut held: Vec<Vec<(u32, u32)>> = vec![Vec::new(); 8];
+        for k in 0.. {
+            let Some(first) = heap.dynamic(size(k)) else { break };
+            held[k % 8].push((first, size(k)));
+        }
+        for tables in held.iter_mut().skip(1).step_by(2) {
+            for (first, n) in tables.drain(..) {
+                heap.release(first, n);
+            }
+        }
+        assert_eq!(heap.dynamic(152), None, "table by table, the free half lies in pieces");
+        for (first, n) in held.into_iter().flatten() {
+            heap.release(first, n);
+        }
+
+        // In blocks, as `State::take_slots` takes them.
+        #[derive(Default, Clone)]
+        struct List {
+            runs: Vec<(u32, u32)>,
+            block: Option<(usize, u32)>,
+        }
+        let take = |list: &mut List, n: u32| -> Option<u32> {
+            if let Some((i, next)) = list.block.take() {
+                let (first, len) = list.runs[i];
+                if next + n <= first + len {
+                    list.block = Some((i, next + n));
+                    return Some(next);
+                }
+                heap.release(next, first + len - next);
+                list.runs[i].1 = next - first;
+            }
+            let (first, len) = heap.dynamic_run(n, 1024)?;
+            if len > n {
+                list.block = Some((list.runs.len(), first + n));
+            }
+            list.runs.push((first, len));
+            Some(first)
+        };
+        let mut lists = vec![List::default(); 8];
+        for k in 0.. {
+            if take(&mut lists[k % 8], size(k)).is_none() {
+                break;
+            }
+        }
+        for list in &mut lists {
+            if let Some((i, next)) = list.block.take() {
+                let (first, len) = list.runs[i];
+                heap.release(next, first + len - next);
+                list.runs[i].1 = next - first;
+            }
+        }
+        for list in lists.iter_mut().skip(1).step_by(2) {
+            for (first, n) in list.runs.drain(..) {
+                heap.release(first, n);
+            }
+        }
+        assert!(heap.dynamic(152).is_some(), "in blocks, a list that ran gives back whole runs");
     }
 }
 
