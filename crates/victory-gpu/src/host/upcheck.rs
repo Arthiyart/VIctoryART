@@ -39,6 +39,7 @@ fn mode() -> u8 {
     *MODE.get_or_init(|| match std::env::var("VICTORY_UPCOPY_CHECK").as_deref() {
         Ok("1") => 1,
         Ok("2") => 2,
+        Ok("3") => 3,
         _ => 0,
     })
 }
@@ -82,7 +83,7 @@ pub(crate) fn full() -> bool {
 /// lay in the bytes the sends copy up (det2): the CPU's side is older than
 /// the card where pieces are refreshed, but these sends do not take it up.
 pub(crate) fn cheap() -> bool {
-    mode() == 2
+    mode() >= 2
 }
 
 /// Submissions in a row looked at with [`cheap`].
@@ -106,6 +107,12 @@ static RECORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 pub(crate) fn noting(copy: u64, at: usize, len: usize) -> bool {
     match mode() {
         1 => true,
+        // `=3`: `=2` over every piece refreshed, not only where shaders were
+        // declared to write (a write through a view nobody declared).
+        // Measured behind the dormitory door (runs u3a, u3b at stage 3,
+        // u3L with `VICTORY_LATE_WAIT_LISTS=64`, every window): 0 sends of
+        // older values in 800,000 looked at, at about 15 fps.
+        3 => SAMPLING.load(Ordering::Relaxed),
         2 => {
             SAMPLING.load(Ordering::Relaxed)
                 && KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&copy).is_some_and(|k| touches(&k.declared, at, at + len))
