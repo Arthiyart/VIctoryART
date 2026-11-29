@@ -439,7 +439,10 @@ fn write<'a>(
         let linear = &data[from..from + pitch * rows as usize * f.Depth as usize];
         if let Err(e) = layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+            // The line names the swizzle mode (cblvictoryvi 925633ccb).
+            ONCE.call_once(|| {
+                tracing::warn!(?e, mip, slice, swizzle = ?layout.desc.swizzle, "a texture copied back could not be tiled")
+            });
             return;
         }
     }
