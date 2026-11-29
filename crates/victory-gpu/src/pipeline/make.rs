@@ -56,6 +56,9 @@ pub(crate) struct Pending {
     /// How long draws and dispatches have waited for it so far while it was
     /// not made, in microseconds ([`wait_once`]).
     waited_us: AtomicU64,
+    /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
+    /// memory is not tried again (`crate::compilemem`).
+    retry_at: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -91,6 +94,7 @@ impl Pending {
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             waited_us: AtomicU64::new(0),
+            retry_at: AtomicU64::new(0),
         }
     }
 
@@ -103,6 +107,7 @@ impl Pending {
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
+            crate::memguard::take_deferred();
             let made = if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
@@ -124,11 +129,57 @@ impl Pending {
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
             };
-            let _ = self.made.set(made);
+            // A build that gave nothing because its compile was put off for
+            // memory is not recorded as refused: made again later (From
+            // trustno1-coder/VIctory-NVIDIA 60a08ef20).
+            let deferred = crate::memguard::take_deferred();
+            if !settle(&self.made, made, deferred) && self.made.get().is_none() {
+                self.defer();
+            }
         }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+    }
+}
+
+/// How long a pipeline whose compile the memory guard put off waits before it
+/// is tried again.
+const RETRY_AFTER_MS: u64 = 1000;
+
+/// Records what a build gave in `slot`, once: true if it was recorded. A build
+/// that gave nothing because the memory guard put off its compile (`deferred`)
+/// is not recorded: the pipeline is not refused, only not made yet, and the
+/// next ask makes it. (A refusal of the host's own is recorded for the run.)
+fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bool {
+    if deferred && built.is_none() {
+        return false;
+    }
+    slot.set(built).is_ok()
+}
+
+impl Pending {
+    /// Whether a compile the memory guard put off waits for its time to be
+    /// tried again.
+    fn retry_waits(&self) -> bool {
+        let at = self.retry_at.load(Ordering::Relaxed);
+        at != 0 && crate::host::now_ms() < at
+    }
+
+    /// The build was put off for the PC's low memory: queued again by the next
+    /// ask after [`RETRY_AFTER_MS`], not recorded as refused.
+    fn defer(&self) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(
+                shaders = ?self.shaders,
+                so_far = n,
+                "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
+            );
+        }
+        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
     }
 }
 
@@ -437,7 +488,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
     }
-    if p.made.get().is_none() {
+    // (A compile put off for memory is not waited for: nothing makes it
+    // until its pause is over.)
+    if p.made.get().is_none() && !p.retry_waits() {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
@@ -963,7 +1016,7 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    if p.queue_state.load(Ordering::Relaxed) >= priority {
+    if p.queue_state.load(Ordering::Relaxed) >= priority || p.retry_waits() {
         return;
     }
     if !workers() {
@@ -1060,7 +1113,8 @@ fn spawn_worker(screens_only: bool) -> bool {
                     let _compile = Compile::begin(slot, &p, screens_only);
                     p.make();
                 }
-                if p.was_slow.load(Ordering::Relaxed) {
+                // (Taken: a pipeline put off for memory is queued again.)
+                if p.was_slow.swap(false, Ordering::Relaxed) {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     queue.slow_now -= 1;
                     AVAILABLE.notify_all();
@@ -1109,6 +1163,34 @@ mod low_memory_tests {
         let mut p = Pending::new(Vec::new(), None);
         p.screen = screen;
         Arc::new(p)
+    }
+
+    /// A compile the memory guard put off is not recorded as refused: the
+    /// pipeline is made again once the pause is over (From
+    /// trustno1-coder/VIctory-NVIDIA 60a08ef20).
+    #[test]
+    fn a_compile_put_off_for_memory_is_tried_again_not_recorded() {
+        let slot: OnceLock<Option<u32>> = OnceLock::new();
+        assert!(!settle(&slot, None, true));
+        assert!(slot.get().is_none());
+        assert!(settle(&slot, Some(7), false));
+        assert_eq!(slot.get(), Some(&Some(7)));
+        assert!(!settle(&slot, Some(8), false), "recorded once");
+        let other: OnceLock<Option<u32>> = OnceLock::new();
+        assert!(settle(&other, Some(1), true));
+        let own: OnceLock<Option<u32>> = OnceLock::new();
+        assert!(settle(&own, None, false));
+        assert_eq!(own.get(), Some(&None));
+    }
+
+    #[test]
+    fn a_paused_pipeline_is_not_queued_until_its_time() {
+        let p = job(false);
+        p.defer();
+        assert!(p.retry_waits());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        p.retry_at.store(0, Ordering::Relaxed);
+        assert!(!p.retry_waits());
     }
 
     /// What a worker does once it has made `p`.

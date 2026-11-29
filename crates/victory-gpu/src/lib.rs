@@ -32,6 +32,10 @@ mod compose;
 pub mod console;
 #[cfg(windows)]
 mod commit;
+#[cfg(windows)]
+mod compilemem;
+#[cfg(windows)]
+mod memguard;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]

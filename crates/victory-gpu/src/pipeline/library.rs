@@ -657,6 +657,14 @@ pub(crate) fn pipeline(
     };
     let wide = HSTRING::from(name);
     let Some(library) = library() else {
+        // The driver's compiler takes gigabytes for a big program, and where
+        // it finds no memory it ends the process: not started while the PC is
+        // short (`crate::compilemem`, `VICTORY_COMPILE_MEMORY=1`); the maker
+        // is told, and makes the pipeline again later.
+        // From trustno1-coder/VIctory-NVIDIA 60a08ef20.
+        let Some(_permit) = crate::compilemem::begin(name) else {
+            return Err(crate::memguard::refusal());
+        };
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -685,6 +693,9 @@ pub(crate) fn pipeline(
     };
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
+        let Some(_permit) = crate::compilemem::begin(name) else {
+            return Err(crate::memguard::refusal());
+        };
         let _call = call("make", name);
         create()?
     };
