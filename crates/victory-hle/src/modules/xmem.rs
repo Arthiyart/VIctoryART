@@ -61,6 +61,65 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// The console's GPU page protection bits (`winnt.h`, GDK). Memory with a
+/// read-only one and neither writable one cannot be stored to by shaders on
+/// the console ([`note_gpu_protection`]). `PAGE_GRAPHICS_NOACCESS` comes
+/// with `PAGE_NOACCESS` on empty placeholder reservations before the title
+/// replaces their parts.
+const PAGE_GRAPHICS_NOACCESS: u32 = 0x800;
+const PAGE_GRAPHICS_READONLY: u32 = 0x1000;
+const PAGE_GRAPHICS_READWRITE: u32 = 0x2000;
+const PAGE_GRAPHICS_EXECUTE: u32 = 0x4000;
+const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x8000;
+const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x1_0000;
+const PAGE_GRAPHICS_RO_MASK: u32 = PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
+const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
+
+/// `[at, at + size)` widened to the whole 4 KiB pages the host's protection
+/// applies to.
+fn page_aligned_range(at: usize, size: usize) -> Option<(usize, usize)> {
+    const HOST_PAGE: usize = 4096;
+    if at == 0 || size == 0 {
+        return None;
+    }
+    let start = at & !(HOST_PAGE - 1);
+    let end = at.checked_add(size)?.checked_next_multiple_of(HOST_PAGE)?;
+    Some((start, end - start))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuProtection {
+    ReadOnly,
+    /// GPU-writable, or no GPU bits at all (a plain re-commit): whatever was
+    /// noted read-only there is forgotten.
+    Clear,
+    /// Only `PAGE_GRAPHICS_NOACCESS` (a placeholder): nothing changes.
+    Keep,
+}
+
+fn classify_gpu_protection(asked: u32) -> GpuProtection {
+    if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
+        GpuProtection::ReadOnly
+    } else if asked & PAGE_GRAPHICS_RW_MASK != 0 || asked & (PAGE_GRAPHICS_NOACCESS | PAGE_GRAPHICS_RO_MASK) == 0 {
+        GpuProtection::Clear
+    } else {
+        GpuProtection::Keep
+    }
+}
+
+/// Tells the GPU side which title memory shaders cannot write
+/// (`victory_gpu::title_memory_gpu_readonly`): their declared writes over it
+/// are left out (`VICTORY_GPU_RO_SKIP`).
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    let Some((at, size)) = page_aligned_range(at, size) else {
+        return;
+    };
+    match classify_gpu_protection(asked) {
+        GpuProtection::ReadOnly => victory_gpu::title_memory_gpu_readonly(at, size),
+        GpuProtection::Clear => victory_gpu::title_memory_gpu_writable(at, size),
+        GpuProtection::Keep => {}
+    }
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -114,7 +173,12 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Its GPU
+            // protection is still noted: the world's 174 MB buffer lies over
+            // parts the GPU only reads and parts it writes.
+            if !base.is_null() {
+                note_gpu_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -188,6 +252,15 @@ pub extern "system" fn XMemVirtualAlloc(
     // makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+    }
+    if !at.is_null() {
+        // A fresh reservation: nothing noted earlier at its addresses holds.
+        if kind & MEM_RESERVE != 0
+            && let Some((page_at, page_size)) = page_aligned_range(at as usize, size)
+        {
+            victory_gpu::title_memory_gpu_writable(page_at, page_size);
+        }
+        note_gpu_protection(at as usize, size, asked);
     }
     note_protection(asked, kind, flags, at as usize, size);
     // Write-combined: memory the title's CPU writes and is not meant to read
@@ -2100,7 +2173,15 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    // Joined placeholders are empty again: no GPU protection is left.
+    if ok != 0
+        && kind & MEM_COALESCE_PLACEHOLDERS != 0
+        && let Some((page_at, page_size)) = page_aligned_range(address as usize, size)
+    {
+        victory_gpu::title_memory_gpu_writable(page_at, page_size);
+    }
+    ok
 }
 
 pub(crate) fn module() -> HleModule {
@@ -2818,5 +2899,29 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn gpu_protection_covers_whole_host_pages() {
+        assert_eq!(page_aligned_range(0, 0x1000), None);
+        assert_eq!(page_aligned_range(0x1_0000, 0), None);
+        assert_eq!(page_aligned_range(0x1_0000, 0x1000), Some((0x1_0000, 0x1000)));
+        assert_eq!(page_aligned_range(0x1_0123, 1), Some((0x1_0000, 0x1000)));
+        assert_eq!(page_aligned_range(0x1_0f00, 0x200), Some((0x1_0000, 0x2000)));
+        assert_eq!(page_aligned_range(usize::MAX - 0x10, 0x100), None);
+    }
+
+    #[test]
+    fn gpu_protection_read_only_only_without_a_writable_bit() {
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_READONLY), GpuProtection::ReadOnly);
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_EXECUTE_READ), GpuProtection::ReadOnly);
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_READWRITE), GpuProtection::Clear);
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE), GpuProtection::Clear);
+        assert_eq!(
+            classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_READWRITE),
+            GpuProtection::Clear
+        );
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE), GpuProtection::Clear);
+        assert_eq!(classify_gpu_protection(PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS), GpuProtection::Keep);
     }
 }
