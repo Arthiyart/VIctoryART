@@ -1626,6 +1626,19 @@ fn view_kind(view: &View) -> u32 {
     }
 }
 
+/// The `victory_shader::emit::SLOT_STRIDES` word of a slot that holds
+/// `view`: a buffer view's stride and kind ([`view_stride`], [`view_kind`]),
+/// the mark of a constant buffer view
+/// (`victory_shader::emit::SLOT_CONSTANTS`), or 0. Only a marked slot is
+/// read as a constant buffer by a shader that picks it by index.
+/// From letstalkaboutdune/ScarlettPort be92523
+fn view_stride_word(view: &View) -> u32 {
+    match view {
+        View::Constant(..) => victory_shader::emit::SLOT_CONSTANTS,
+        _ => view_stride(view).unwrap_or(0) | view_kind(view),
+    }
+}
+
 /// A buffer view's structure stride, whether it is raw, and its format;
 /// `None` if `view` is not a buffer view.
 fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
@@ -3499,13 +3512,12 @@ impl HostHeap {
             }
         }
         let stride = view.and_then(view_stride);
-        let kind = view.map_or(0, view_kind);
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
             // SAFETY: inside the mapping; shaders read it while we write (a
             // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(view.map_or(0, view_stride_word)) };
             write_view_address(*data, index, view);
         }
         let was = if stride.is_some() {
@@ -3879,9 +3891,29 @@ impl HostHeap {
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
         }
         self.twin_made(index, twin.is_some());
+        self.mark_constants(index);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_ref(index, holds.then_some(buffer));
+    }
+
+    /// Marks slot `index` in the table of strides as one that holds a
+    /// constant buffer view (`victory_shader::emit::SLOT_CONSTANTS`): a
+    /// shader that picks it by index reads it as one, where an unmarked
+    /// slot gives zeros. From letstalkaboutdune/ScarlettPort be92523
+    fn mark_constants(&self, index: u32) {
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapping; shaders read it while we write (a
+            // dword, either value is one the slot had).
+            unsafe {
+                (*data as *mut u32)
+                    .add(index as usize)
+                    .write_volatile(victory_shader::emit::SLOT_CONSTANTS)
+            };
+            write_view_address(*data, index, None);
+        }
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -3929,6 +3961,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
+        self.mark_constants(index);
         self.keep_ref(index, Some(buffer));
         true
     }
@@ -6170,6 +6203,28 @@ mod tests {
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+    }
+
+    /// The table of strides marks constant buffer views apart from buffer
+    /// views and from slots that hold neither.
+    /// From letstalkaboutdune/ScarlettPort be92523
+    #[test]
+    fn slot_words_tell_constant_buffers_from_buffers_and_the_rest() {
+        use victory_shader::emit::{SLOT_CONSTANTS, VIEW_INTEGER};
+        assert_eq!(view_stride_word(&View::Constant(0x1_0000, 256)), SLOT_CONSTANTS);
+        // A structured buffer view of 16-byte elements: its stride.
+        let mut buffer = [0u32; 10];
+        buffer[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+        buffer[7] = 16;
+        assert_eq!(view_stride_word(&View::Shader(0, Some(buffer))), 16);
+        // A typed integer UAV: its element size and kind.
+        let uav = View::Unordered(0, 0, Some([12, 1, 0, 0, 64, 0, 0, 0, 0, 0]));
+        assert_eq!(view_stride_word(&uav), 8 | VIEW_INTEGER);
+        // A texture view and a sampler: nothing.
+        let mut texture = buffer;
+        texture[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+        assert_eq!(view_stride_word(&View::Shader(0, Some(texture))), 0);
+        assert_eq!(view_stride_word(&View::Sampler([0; 13])), 0);
     }
 
     /// What may stand for a texture that is not there yet: one of its kind in
