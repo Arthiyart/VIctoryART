@@ -19,9 +19,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
 /// Resource states without the console's own bits (compression hints from
-/// bit 25 up), which the host rejects.
+/// bit 25 up), which the host rejects. The console's PRESENT is its own bit
+/// (0x10_0000, GDK gen9 header) where the host's is 0 (common) and
+/// 0x10_0000 an internal bit the host refuses. `VICTORY_CONSOLE_PRESENT=0`:
+/// the bit is passed on, as before.
+// From ReVIctory 7cb177af3
 pub(crate) fn pc_state(state: u32) -> u32 {
-    state & 0x01ff_ffff
+    const CONSOLE_PRESENT: u32 = 0x10_0000;
+    let state = state & 0x01ff_ffff;
+    if crate::toggled!("VICTORY_CONSOLE_PRESENT") { state & !CONSOLE_PRESENT } else { state }
 }
 
 /// A console state as a host texture state: PC bits only, and none of the
@@ -1212,6 +1218,17 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// The console's PRESENT bit is the host's PRESENT (0); its other bits
+    /// are the host's, and its compression hints are dropped.
+    // From ReVIctory 7cb177af3
+    #[test]
+    fn console_states_as_host_states() {
+        assert_eq!(super::pc_state(0x10_0000), 0);
+        assert_eq!(super::pc_state(0x10_0000 | 0x80), 0x80);
+        assert_eq!(super::pc_state(0x40_0000 | 0x0200_0000), 0x40_0000);
+        assert_eq!(super::texture_state(0x10_0000 | 0x1 | 0x4), 0x4);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -2386,12 +2403,15 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 }
 
 /// Lets go of the scratch chunks kept idle, when the system is short of
-/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
-fn trim_spare_chunks() {
+/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]), or when
+/// committing title memory failed (`victory-hle` xmem `commit`, which then
+/// retries once). Returns the bytes let go; zero if none were kept.
+// From trustno1 b03c8817d: public and returning the bytes freed.
+pub fn trim_spare_chunks() -> u64 {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
-            return;
+            return 0;
         }
         spare.bytes = 0;
         std::mem::take(&mut spare.kept)
@@ -2403,6 +2423,7 @@ fn trim_spare_chunks() {
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
+    bytes
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -3328,8 +3349,8 @@ enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it.
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -3872,7 +3893,7 @@ fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2],
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     if !late() {
         return false;
     }
@@ -3880,7 +3901,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push(Late::Signal(crate::fence::FenceRef::hold(fence), value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -5906,7 +5927,7 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
-                    crate::fence::set(fence as crate::object::This, value);
+                    crate::fence::set(fence.as_this(), value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
@@ -6385,7 +6406,7 @@ impl Host {
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
                 }
             }
             if last > 0 {

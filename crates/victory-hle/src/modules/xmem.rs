@@ -1972,6 +1972,29 @@ fn commit(base: usize, len: usize) -> bool {
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         return true;
     }
+    // From trustno1 b03c8817d: at the commit limit (16 GB systems streaming
+    // core_restofworld.rpf), the title would get a null and fault on it a
+    // couple of seconds later. Let go of the spare upload scratch chunks first
+    // (committed memory Windows can hand out again) and retry once.
+    // `VICTORY_COMMIT_RETRY=0` reports the refusal at once, as before.
+    static RETRY: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_COMMIT_RETRY").is_none_or(|v| v != "0"));
+    if *RETRY {
+        let error = std::io::Error::last_os_error();
+        let freed = victory_gpu::trim_spare_chunks();
+        // SAFETY: as above.
+        if freed > 0 && !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(freed_mb = freed >> 20, "physical pages committed after the spare scratch was freed");
+            }
+            return true;
+        }
+        if freed == 0 {
+            commit_refused(len, "physical pages", error);
+            return false;
+        }
+    }
     commit_refused(len, "physical pages", std::io::Error::last_os_error());
     false
 }

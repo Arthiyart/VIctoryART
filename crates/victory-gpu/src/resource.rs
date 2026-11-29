@@ -1973,12 +1973,51 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room() + crate::pool::staging_card_bytes()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+            let credited = used.saturating_sub(crate::pool::texture_room() + crate::pool::staging_card_bytes())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept()
+                < budget / 100 * room_percent();
+            // From readmet3xt-lab/foxhound 4349ab56e: the card's memory in
+            // use as the system counts it (`VICTORY_ROOM_REAL`, on by
+            // default; `=0` as before). The room above takes what lies free
+            // in texture blocks for room, which it is only for a texture that
+            // fits a hole: foxhound saw 1.1 to 1.9 GB free in blocks with the
+            // process past its budget and "room" said all the while, ending
+            // in device hangs and "out of VRAM" at 99-100 % of the budget
+            // (foxhound #27, #29). With the switch there is no room either
+            // while what is in use is within 256 MB of the budget.
+            if credited && used + REAL_MARGIN > budget {
+                let n = ROOM_REAL.fetch_add(1, Relaxed) + 1;
+                let on = crate::toggled!("VICTORY_ROOM_REAL");
+                if n == 1 || n.is_multiple_of(20_000) {
+                    tracing::info!(
+                        times = n,
+                        in_use_mb = used >> 20,
+                        budget_mb = budget >> 20,
+                        free_in_blocks_mb = crate::pool::texture_room() >> 20,
+                        refused = on,
+                        "room for textures by what lies free in texture blocks alone: the card's memory in use is at its budget (VICTORY_ROOM_REAL, on unless =0, says no room then)"
+                    );
+                }
+                if on {
+                    return false;
+                }
+            }
+            credited
         }
         None => filled < WITHOUT_BUDGET,
     }
 }
+
+/// How near its budget the card's memory in use may come before
+/// `VICTORY_ROOM_REAL` says there is no room ([`room`]).
+// From readmet3xt-lab/foxhound 4349ab56e
+#[cfg(windows)]
+const REAL_MARGIN: u64 = 256 << 20;
+/// Since the start: askings of [`room`] that found room by the free space in
+/// texture blocks alone, with the card's memory in use at its budget.
+#[cfg(windows)]
+static ROOM_REAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
