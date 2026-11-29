@@ -554,6 +554,7 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 /// [`HostHeap::show_later`]): the title record's handle and key, the frame
 /// it was first so, why the swap that was to end it was let go, if one was,
 /// and how many times the sweep found it so already.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Holding {
     handle: u64,
     key: u64,
@@ -563,9 +564,9 @@ struct Holding {
 }
 
 /// The slots kept so, by heap (its address) and slot, and the same in the
-/// order the sweep is to look at them (the frame, heap, slot and record
-/// key): each frame's sweep takes only those whose time has come, not the
-/// whole set. A swap is made only by a flip
+/// order the sweep is to look at them (the frame, heap, slot, record key and
+/// the frame the holding began, [`Holding::since`]): each frame's sweep takes
+/// only those whose time has come, not the whole set. A swap is made only by a flip
 /// ([`HostHeap::texture_slots_flip`]), and a flip is let go when the
 /// record was written again, when the texture's memory was unmapped by
 /// then, when the host could not make the view, or never comes (a list
@@ -576,16 +577,111 @@ struct Holding {
 /// texture without its host copy, which goes on showing the other one as
 /// long as that lasts.) The prison guard's forearms showed a normal map's
 /// flat blue in some runs and the tattooed skin in others (amb-t6, amb-t8).
+#[derive(Default)]
 struct Holdings {
     by_slot: std::collections::HashMap<(usize, u32), Holding>,
-    order: std::collections::VecDeque<(u64, usize, u32, u64)>,
+    order: std::collections::VecDeque<(u64, usize, u32, u64, u64)>,
+}
+
+// From edsuuu 11c2a9c67
+impl Holdings {
+    /// Slot `index` of heap `heap` begins to show another texture than the
+    /// record `key` at `handle` views in `frame`, and the sweep looks at it
+    /// `after` frames on. Kept from the first time it was so: nothing changes
+    /// if it is held for that record already.
+    fn hold(&mut self, heap: usize, index: u32, handle: u64, key: u64, frame: u64, after: u64) {
+        if self.by_slot.get(&(heap, index)).is_some_and(|h| h.key == key) {
+            return;
+        }
+        self.by_slot.insert((heap, index), Holding { handle, key, since: frame, why: "no swap came", looks: 0 });
+        self.order.push_back((frame + after, heap, index, key, frame));
+    }
+
+    /// Takes out the holdings of heap `heap` whose time has come at `frame`
+    /// and that still show another texture by `shown` (the record key a slot
+    /// is made from, if it is a slot): those are returned, with their slot
+    /// and key. Also returns the turns looked at, and of the holdings found
+    /// at a later look ([`Holding::looks`]), those that show their own
+    /// texture by then. The turns of other heaps stay where they were.
+    ///
+    /// A turn belongs to the holding it was given for. A slot that is
+    /// rewritten every frame with the views of a few textures in turn (three
+    /// 128x72 textures of one description, in the city runs of 29/11) is held
+    /// again for a record it was held for before, and that record's old turn
+    /// then came up against the new holding: in the frame it began, a swap
+    /// "lost" after 0 frames (54 of the 73 lines in three runs), which the
+    /// sweep made at once from a texture whose upload had not run yet. With
+    /// `exact` ([`kept_sweep_exact`]) the turn must be the holding's own, by
+    /// the frame it began.
+    fn due(
+        &mut self,
+        heap: usize,
+        frame: u64,
+        exact: bool,
+        shown: impl Fn(u32) -> Option<u64>,
+    ) -> (Vec<(u32, u64, Holding)>, u64, u64) {
+        let (mut lost, mut looked, mut later) = (Vec::new(), 0u64, 0u64);
+        let mut others = Vec::new();
+        while let Some(&(at, h, index, key, since)) = self.order.front() {
+            if at > frame {
+                break;
+            }
+            self.order.pop_front();
+            looked += 1;
+            if h != heap {
+                others.push((at, h, index, key, since));
+                continue;
+            }
+            // Replaced by a later one, which has its own place in order.
+            let Some(&holding) = self.by_slot.get(&(h, index)).filter(|k| k.key == key && (!exact || k.since == since))
+            else {
+                continue;
+            };
+            self.by_slot.remove(&(h, index));
+            // Swapped, showing nothing of another texture any more, or
+            // written again (that write is in the queue).
+            let now = shown(index);
+            if now == Some(key) || now == Some(0) || record_key(holding.handle) != key {
+                if holding.looks > 0 && now == Some(key) {
+                    later += 1;
+                }
+                continue;
+            }
+            lost.push((index, key, holding));
+        }
+        // (Another heap's, put back: a title has one view heap.)
+        for other in others.into_iter().rev() {
+            self.order.push_front(other);
+        }
+        (lost, looked, later)
+    }
+
+    /// A holding the sweep found lost and left as it was (its texture had no
+    /// host copy yet): looked at again `after` frames from `frame`, unless
+    /// the slot is held anew meanwhile.
+    fn again(&mut self, heap: usize, index: u32, holding: Holding, frame: u64, after: u64) {
+        if self.by_slot.contains_key(&(heap, index)) {
+            return;
+        }
+        self.by_slot.insert((heap, index), holding);
+        self.order.push_back((frame + after, heap, index, holding.key, holding.since));
+    }
 }
 
 static HOLDING: Mutex<Option<Holdings>> = Mutex::new(None);
 
 fn with_holding<T>(f: impl FnOnce(&mut Holdings) -> T) -> T {
     let mut holding = HOLDING.lock().unwrap_or_else(|e| e.into_inner());
-    f(holding.get_or_insert_with(|| Holdings { by_slot: Default::default(), order: Default::default() }))
+    f(holding.get_or_insert_with(Holdings::default))
+}
+
+/// Whether the sweep of kept slots takes a turn for the holding it was given
+/// for alone, by the frame that holding began (`VICTORY_KEPT_SWEEP_EXACT`;
+/// on, `0`: by the record key alone, as before). See [`Holdings::due`].
+// From edsuuu 11c2a9c67
+fn kept_sweep_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEPT_SWEEP_EXACT").is_none_or(|v| v != "0"))
 }
 
 /// Since the start: slots found still showing the texture they showed
@@ -3153,14 +3249,7 @@ impl HostHeap {
     fn hold(&self, index: u32, handle: u64, key: u64) {
         let heap = std::ptr::from_ref(self) as usize;
         let since = crate::frame::current();
-        let at = since + kept_sweep().0;
-        with_holding(|kept| {
-            if kept.by_slot.get(&(heap, index)).is_some_and(|h| h.key == key) {
-                return;
-            }
-            kept.by_slot.insert((heap, index), Holding { handle, key, since, why: "no swap came", looks: 0 });
-            kept.order.push_back((at, heap, index, key));
-        });
+        with_holding(|kept| kept.hold(heap, index, handle, key, since, kept_sweep().0));
     }
 
     /// The slots of this heap kept showing another texture ([`HOLDING`])
@@ -3184,45 +3273,12 @@ impl HostHeap {
         let heap = std::ptr::from_ref(self) as usize;
         let (frames, remake) = kept_sweep();
         // (Taken out under the map's lock, looked at under each slot's.)
-        let mut lost = Vec::new();
-        let looked = with_holding(|kept| {
-            let mut looked = 0u64;
-            let mut others = Vec::new();
-            while let Some(&(at, h, index, key)) = kept.order.front() {
-                if at > frame {
-                    break;
-                }
-                kept.order.pop_front();
-                looked += 1;
-                if h != heap {
-                    others.push((at, h, index, key));
-                    continue;
-                }
-                // Replaced by a later one, which has its own place in order.
-                let Some(holding) = kept.by_slot.get(&(h, index)).filter(|k| k.key == key) else {
-                    continue;
-                };
-                let holding = (holding.handle, holding.since, holding.why, holding.looks);
-                kept.by_slot.remove(&(h, index));
-                // Swapped, showing nothing of another texture any more, or
-                // written again (that write is in the queue).
-                let shown = self.made.get(index);
-                if shown == Some(key) || shown == Some(0) || record_key(holding.0) != key {
-                    if holding.3 > 0 && shown == Some(key) {
-                        SWEPT[6].fetch_add(1, Relaxed);
-                    }
-                    continue;
-                }
-                lost.push((index, key, holding));
-            }
-            // (Another heap's, put back: a title has one view heap.)
-            for other in others.into_iter().rev() {
-                kept.order.push_front(other);
-            }
-            looked
-        });
+        let exact = kept_sweep_exact();
+        let (lost, looked, later) = with_holding(|kept| kept.due(heap, frame, exact, |index| self.made.get(index)));
+        SWEPT[6].fetch_add(later, Relaxed);
         let (mut due, mut again) = (Vec::new(), Vec::new());
-        for (index, key, (handle, since, why, looks)) in lost {
+        for (index, key, holding) in lost {
+            let Holding { handle, since, why, looks, .. } = holding;
             let _made = self.made.lock(index);
             let Some(shown) = self.made.get(index) else {
                 continue;
@@ -3283,7 +3339,7 @@ impl HostHeap {
                 if looks == 0 {
                     SWEPT[2].fetch_add(1, Relaxed);
                 }
-                again.push((index, handle, key, since, why, looks + 1));
+                again.push((index, Holding { looks: looks + 1, ..holding }));
                 due.push(index);
                 continue;
             }
@@ -3317,12 +3373,8 @@ impl HostHeap {
         }
         if !again.is_empty() {
             with_holding(|kept| {
-                for (index, handle, key, since, why, looks) in again {
-                    if kept.by_slot.contains_key(&(heap, index)) {
-                        continue;
-                    }
-                    kept.by_slot.insert((heap, index), Holding { handle, key, since, why, looks });
-                    kept.order.push_back((frame + frames, heap, index, key));
+                for (index, holding) in again {
+                    kept.again(heap, index, holding, frame, frames);
                 }
             });
         }
@@ -6158,6 +6210,86 @@ mod tests {
         assert_eq!(view(5, u32::MAX, 5.5), (2, u32::MAX, 2.5));
         // (Two levels the copy has not.)
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
+    }
+
+    /// Title records of views (tag, index, generation) at stable addresses,
+    /// and the record keys they have.
+    fn records(n: u32) -> (Vec<[u32; 3]>, Vec<u64>) {
+        let records: Vec<[u32; 3]> = (0..n).map(|i| [VIEW_TAG, 10 + i, 1]).collect();
+        let keys = records.iter().map(|r| u64::from(r[2]) << 32 | u64::from(r[1])).collect();
+        (records, keys)
+    }
+
+    /// A slot rewritten every frame with the views of three textures in turn
+    /// (the city runs' 128x72 textures) is held for each in turn; the turn of
+    /// an older holding for the same record is no lost swap of the new one.
+    #[test]
+    fn an_old_turn_is_no_lost_swap_of_a_new_holding_of_the_same_record() {
+        let (records, keys) = records(3);
+        let handle = |i: usize| records[i].as_ptr() as u64;
+        let (heap, slot, after) = (1usize, 7u32, 120u64);
+        for exact in [true, false] {
+            let mut kept = Holdings::default();
+            // Frames 0, 1, 2, ...: the slot is held for record 0, 1, 2, 0, ...
+            // and shows the record before the one held.
+            for frame in 0..=after {
+                let i = (frame % 3) as usize;
+                kept.hold(heap, slot, handle(i), keys[i], frame, after);
+            }
+            // Frame 120 held record 0 anew (120 % 3 == 0); the turn of its
+            // holding of frame 0 comes up at 120.
+            let shows = keys[2];
+            let (lost, looked, _) = kept.due(heap, after, exact, |_| Some(shows));
+            assert_eq!(looked, 1);
+            if exact {
+                assert!(lost.is_empty(), "{lost:?}");
+                // Its own turn, 120 frames on, still finds it.
+                let (lost, _, _) = kept.due(heap, 2 * after, exact, |_| Some(shows));
+                assert_eq!(lost.len(), 1);
+                assert_eq!((lost[0].0, lost[0].1, lost[0].2.since), (slot, keys[0], after));
+            } else {
+                // As before: "lost" in the frame it began.
+                assert_eq!(lost.len(), 1);
+                assert_eq!(lost[0].2.since, after);
+            }
+        }
+    }
+
+    /// A holding whose turn comes while it still shows the other texture is
+    /// lost; one swapped by then, or of a slot made null, is let go; turns
+    /// of another heap stay; a holding put back is looked at again later and
+    /// counted when it shows its own texture by then.
+    #[test]
+    fn the_sweep_takes_lost_holdings_and_leaves_the_rest() {
+        let (records, keys) = records(3);
+        let handle = |i: usize| records[i].as_ptr() as u64;
+        let mut kept = Holdings::default();
+        kept.hold(1, 0, handle(0), keys[0], 0, 10);
+        kept.hold(1, 1, handle(1), keys[1], 0, 10);
+        kept.hold(2, 2, handle(2), keys[2], 0, 10);
+        // Held again for the same record: nothing changes.
+        kept.hold(1, 0, handle(0), keys[0], 5, 10);
+        assert_eq!(kept.order.len(), 3);
+        assert!(kept.due(1, 9, true, |_| Some(99)).0.is_empty());
+        // Slot 0 still shows another texture, slot 1 its own.
+        let shown = |slot: u32| Some(if slot == 0 { 99 } else { keys[1] });
+        let (lost, looked, later) = kept.due(1, 10, true, shown);
+        assert_eq!((looked, later), (3, 0));
+        assert_eq!(lost.len(), 1);
+        assert_eq!((lost[0].0, lost[0].1, lost[0].2.since, lost[0].2.looks), (0, keys[0], 0, 0));
+        // The other heap's turn is still there.
+        assert_eq!(kept.order.len(), 1);
+        assert!(kept.by_slot.contains_key(&(2, 2)));
+        // Put back without a host copy: its turn comes 10 frames on.
+        kept.again(1, 0, Holding { looks: 1, ..lost[0].2 }, 10, 10);
+        assert!(kept.due(1, 19, true, |_| Some(99)).0.is_empty());
+        let (lost, _, later) = kept.due(1, 20, true, |_| Some(keys[0]));
+        assert!(lost.is_empty());
+        assert_eq!(later, 1);
+        // Not put back over a newer holding of the slot.
+        kept.hold(1, 0, handle(1), keys[1], 30, 10);
+        kept.again(1, 0, Holding { handle: handle(0), key: keys[0], since: 0, why: "no swap came", looks: 1 }, 30, 10);
+        assert_eq!(kept.by_slot[&(1, 0)].key, keys[1]);
     }
 
     /// 2D textures and arrays have a neutral stand-in, others a null view.
