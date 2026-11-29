@@ -102,5 +102,14 @@ rem   (FidelityFX SDK v2.4.0, Kits\FidelityFX\signedbin) in a folder of yours, t
 rem   retail 1.0.2.1 executable, and --console series-x instead of series-s below:
 rem     set "VICTORY_FIDELITYFX_DIR=D:\path\to\fidelityfx"
 rem     set "VICTORY_FSR_4K=quality"   (or balanced, performance)
+rem   AMD FSR 3 frame generation (foxhound): one frame made between two, about
+rem   twice the frames shown. Needs amd_fidelityfx_framegeneration_dx12.dll and
+rem   amd_fidelityfx_loader_dx12.dll (same SDK folder) in VICTORY_FIDELITYFX_DIR;
+rem   only AMD-signed copies are loaded. With series-s and the title's upscaler
+rem   it has no depth or motion: the frame between comes from the pictures alone
+rem   (smearing on rain and edges). Real inputs only with VICTORY_FSR_4K.
+rem     set "VICTORY_FSR_FRAMEGEN=1"
+rem   ReVIctory's raw light slot for the typical-light tally (needs both):
+rem     set "VICTORY_AMBIENT_TYPICAL=1" and set "VICTORY_RAW_LIGHT=1"
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
 exit /b %errorlevel%
