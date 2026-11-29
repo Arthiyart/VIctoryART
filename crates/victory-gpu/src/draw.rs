@@ -446,6 +446,18 @@ fn windows() -> bool {
 /// were missing for runs of frames while the camera moved (runs pop-5,
 /// pop-11 to pop-13), and with ports 1 and 5 off they were not (pop-10;
 /// POPIN.md).
+/// Whether draws under the console's sample mask (`OMSetSampleMaskX`, which
+/// the title fades between an object's levels of detail with) take the
+/// pipeline whose pixel shader discards the pixels the mask leaves out.
+/// Off unless `VICTORY_SAMPLE_MASK` is set (and not `0`): the plain pipeline
+/// draws both fading levels whole, as before. trustno1-coder/VIctory-NVIDIA
+/// turned it off by default after it shipped on (4cd064856: single objects
+/// came and went as the camera moved), to be A/B'd in game here.
+fn sample_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SAMPLE_MASK"))
+}
+
 fn in_place_order() -> bool {
     crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER")
 }
@@ -580,6 +592,10 @@ struct SrvReadable {
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
+    /// A list's Reset returns it to `None` ([`State::reset`] starts from the
+    /// default). From trustno1-coder/VIctory-NVIDIA 0938dd9b0.
+    sample_mask: Option<u64>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1384,6 +1400,22 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// `OMSetSampleMaskX(mask)`: the mask later draws are made under
+    /// ([`State::pixel_mask`]). From trustno1-coder/VIctory-NVIDIA 0938dd9b0.
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.sample_mask = (mask != u64::MAX).then_some(mask);
+    }
+
+    /// The pixels of each 2x2 quad the sample mask keeps, as the masked
+    /// pixel shaders read them (`victory_shader::emit::USER_PIXEL_MASK`):
+    /// bit `i` is sample 0 of pixel `i` (16 mask bits a pixel). `None` when
+    /// it keeps all four.
+    fn pixel_mask(&self) -> Option<u32> {
+        let mask = self.sample_mask?;
+        let pixels = (0..4).fold(0, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+        (pixels != 0xf).then_some(pixels)
+    }
+
     /// A host compute library bound its own pipeline, root signature and heaps.
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
@@ -1688,6 +1720,10 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        // Only the sample mask's twin asks for it (0938dd9b0).
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask().unwrap_or(0xf);
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -1811,7 +1847,15 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats) else {
+        // Under a sample mask that leaves pixels out (`VICTORY_SAMPLE_MASK`):
+        // the pipeline whose pixel shader discards them, once made (the plain
+        // one meanwhile). From trustno1-coder/VIctory-NVIDIA 0938dd9b0.
+        let masked = self
+            .pixel_mask()
+            .filter(|_| sample_mask_on())
+            .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This, &self.target_formats));
+        let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats))
+        else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -6086,5 +6130,32 @@ mod zero_alloc_tests {
             want.push(99);
             assert_eq!(&*few, &want[..], "{case:?} then a push");
         }
+    }
+}
+
+/// From trustno1-coder/VIctory-NVIDIA 0938dd9b0 and 4316d4649.
+#[cfg(test)]
+mod sample_mask_tests {
+    use super::State;
+
+    /// Each pixel of a quad keeps its sample 0 bit; a mask of all samples
+    /// (or of all four pixels) is no mask; a list's Reset clears it.
+    #[test]
+    fn the_sample_mask_picks_pixels_of_each_quad_and_a_reset_clears_it() {
+        let mut state = State::default();
+        assert_eq!(state.pixel_mask(), None);
+        state.set_sample_mask(0xffff_ffff_ffff_0000);
+        assert_eq!(state.pixel_mask(), Some(0b1110));
+        state.set_sample_mask(0xffff_ffff_0000_ffff);
+        assert_eq!(state.pixel_mask(), Some(0b1101));
+        state.set_sample_mask(0x0001_0000_0000_0001);
+        assert_eq!(state.pixel_mask(), Some(0b1001));
+        state.set_sample_mask(u64::MAX);
+        assert_eq!(state.pixel_mask(), None, "a mask of all samples is no mask");
+        state.set_sample_mask(0x0001_0001_0001_0001);
+        assert_eq!(state.pixel_mask(), None, "sample 0 of every pixel: all four pixels");
+        state.set_sample_mask(0x0000_0000_0000_ffff);
+        state.reset(std::ptr::null());
+        assert_eq!(state.pixel_mask(), None, "a list's Reset returns the sample mask to all samples");
     }
 }

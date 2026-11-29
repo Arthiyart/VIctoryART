@@ -73,11 +73,23 @@ pub(crate) struct Shader {
     pub(crate) bakes: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// A pixel shader translated for draws under the console's sample mask
+    /// ([`Shader::masked`]); its `hash` is the plain one's.
+    /// (From trustno1-coder/VIctory-NVIDIA 0938dd9b0.)
+    #[cfg(windows)]
+    pub(crate) masked: bool,
+    #[cfg(windows)]
+    masked_twin: OnceLock<Arc<Shader>>,
 }
 
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.stage, self.hash)
+        write!(f, "{} {}", self.stage, self.hash)?;
+        #[cfg(windows)]
+        if self.masked {
+            write!(f, " (sample mask)")?;
+        }
+        Ok(())
     }
 }
 
@@ -139,6 +151,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 bakes: stage == "pixel" && bakes(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
             })
         })
         .clone()
@@ -192,14 +208,14 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
+                    translate(&self.container, self.masked)
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
+                    let stem = format!("{}{}.{}", self.hash, if self.masked { "-mask" } else { "" }, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
@@ -232,6 +248,28 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// This pixel shader as translated for draws under the console's sample
+    /// mask (`victory_shader::emit::with_pixel_mask`): another shader to
+    /// pipelines (a key of its own in [`make::Pending`]) and to the pipeline
+    /// library (its host code differs). From trustno1-coder/VIctory-NVIDIA 0938dd9b0.
+    pub(crate) fn masked(&self) -> Arc<Shader> {
+        self.masked_twin
+            .get_or_init(|| {
+                Arc::new(Shader {
+                    stage: self.stage,
+                    hash: self.hash.clone(),
+                    container: self.container.clone(),
+                    ambient: self.ambient,
+                    probe: self.probe,
+                    bakes: self.bakes,
+                    translated: OnceLock::new(),
+                    masked: true,
+                    masked_twin: OnceLock::new(),
+                })
+            })
+            .clone()
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -242,7 +280,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -251,7 +289,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container, &programs)?;
+    let host = if masked {
+        crate::shader_cache::host_shader_masked(container)?
+    } else {
+        crate::shader_cache::host_shader(container, &programs)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -464,6 +506,11 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// The host pipeline with its pixel shader translated for the console's
+    /// sample mask, made on the first draw under one ([`host_pipeline_masked`]);
+    /// `None` without a pixel shader. (From trustno1-coder/VIctory-NVIDIA 0938dd9b0.)
+    #[cfg(windows)]
+    masked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -522,6 +569,33 @@ pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> 
         return make::for_formats(p, bound);
     }
     make::ready(p)
+}
+
+/// As [`host_pipeline_for`], for a draw under the console's sample mask: the
+/// host pipeline whose pixel shader discards the pixels the mask leaves out
+/// (`victory_shader::emit::with_pixel_mask`), for the formats `bound` as
+/// [`host_pipeline_for`] has them. `None` while it is being made (its first
+/// use queues it, nothing waits for it) or when there is none; the draw then
+/// takes [`host_pipeline_for`]. From trustno1-coder/VIctory-NVIDIA 0938dd9b0.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_masked<'a>(this: This, bound: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let masked = p
+        .masked
+        .get_or_init(|| {
+            let ps = p.shaders.iter().position(|s| s.stage == "pixel")?;
+            let mut shaders = p.shaders.clone();
+            shaders[ps] = shaders[ps].masked();
+            // (The title's state as it is: made again for its own formats.)
+            let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.with_formats(&g.formats())));
+            Some(Arc::new(make::Pending::new(shaders, graphics)))
+        })
+        .as_ref()?;
+    let differ = masked.formats != *bound && host::formats_differ(&masked.formats, bound);
+    make::made_or_start(masked, differ.then_some(bound))
 }
 
 /// Whether one of the containers of the title pipeline `this` is one `f`
@@ -660,6 +734,8 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
+        masked: OnceLock::new(),
+        #[cfg(windows)]
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -696,6 +772,7 @@ fn hand_out_shared(shaders: Vec<Arc<Shader>>, graphics: host::GraphicsState, iid
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host,
+        masked: OnceLock::new(),
         builder: false,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -862,7 +939,7 @@ pub(crate) fn deserialize_compute(
     if make_now && compute.translated().is_none() {
         // The translator's reason (translated again: `Shader::translated`
         // keeps only the outcome; this is the failing case alone).
-        let why = translate(&compute.container).err().unwrap_or_default();
+        let why = translate(&compute.container, false).err().unwrap_or_default();
         return Err(format!("{summary}: does not translate: {why}"));
     }
     #[cfg(not(windows))]
@@ -980,7 +1057,7 @@ pub(crate) fn deserialize_graphics(
     if make_now {
         for s in &shaders {
             if s.translated().is_none() {
-                let why = translate(&s.container).err().unwrap_or_default();
+                let why = translate(&s.container, s.masked).err().unwrap_or_default();
                 return Err(format!("{summary}: the {} program does not translate: {why}", s.stage));
             }
         }
