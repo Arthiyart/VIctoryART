@@ -1197,8 +1197,13 @@ static FRESH_HEAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 static FRESH_ASKED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether the texture pass is asked for as soon as the slots that need it are
-/// written (`VICTORY_TEXTURES_AT_ONCE`, on; `0`: once a frame, by the first
-/// list that needs the heap, as before; A/B-able).
+/// written (`VICTORY_TEXTURES_AT_ONCE=1`; off: once a frame, by the first
+/// list that needs the heap, as before).
+///
+/// Off by default here: in the prologue's window scene it cost ~1 ms a frame
+/// (median 44.3–44.5 ms with it, runs ab1/ab2; 43.2–43.4 without, ab3;
+/// 42.6–43.3 before the port, ab0; 2026-11-29), and gray textures had not
+/// been seen in this tree.
 ///
 /// The title fills a small texture's memory, writes its view into a slot and
 /// draws with it in the same frame: the console's card reads the memory as it
@@ -1214,7 +1219,8 @@ static FRESH_ASKED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atom
 /// runs the texture pass again (`State::heap_buffers`), within the frame's
 /// bytes of the pass, before its draw.
 pub(crate) fn textures_at_once() -> bool {
-    crate::toggled!("VICTORY_TEXTURES_AT_ONCE")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURES_AT_ONCE"))
 }
 
 /// Whether a round of the heaps' records that just ended asks for a pass: how
