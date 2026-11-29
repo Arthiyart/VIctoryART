@@ -54,5 +54,8 @@ diagnostics = [
     "windows/Win32_System_Com_StructuredStorage", "windows/Win32_System_Threading", "windows/Win32_System_Variant",
 ]
 
+# Passed on to `victory-gpu` (see `victory`'s `mimalloc` feature).
+mimalloc = ["victory-gpu/mimalloc"]
+
 [lints]
 workspace = true

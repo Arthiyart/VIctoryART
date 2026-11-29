@@ -43,6 +43,9 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# The process's allocator behind `victory`'s `mimalloc` feature (MIT; C, built
+# with the platform compiler). From kyokyotosh/VIctory-6700XT 882eced1a.
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
