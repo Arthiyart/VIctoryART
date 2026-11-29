@@ -3874,6 +3874,38 @@ mod landing_tests {
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
+
+    // From trustno1-coder/VIctory-NVIDIA f37bf0997.
+    #[test]
+    fn take_batches_dirty_runs_for_whole_and_diff_paths() {
+        use super::PAGE;
+        const PAGES: usize = 3;
+        let mut room = vec![0x11u8; (PAGES + 1) * PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(PAGE);
+        let title_off = title - room.as_ptr() as usize;
+        let mut side = vec![0u8; PAGES * PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        copy.changes_only.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        // Whole path (`known == false`, `before` unset): the entire range dirty in one run.
+        copy.take(title, title + PAGES * PAGE, false);
+        assert_eq!(copy.take_dirty(), [(0, PAGES * PAGE)]);
+        assert!(side.iter().all(|&b| b == 0x11));
+
+        // Diff path (`known == true`): two dwords changed on separate pages.
+        room[title_off + 64..title_off + 68].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        room[title_off + 2 * PAGE + 128..title_off + 2 * PAGE + 132].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        copy.take(title, title + PAGES * PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        assert_eq!(dirty, [(64, 68), (2 * PAGE + 128, 2 * PAGE + 132)]);
+        assert_eq!(&side[64..68], &0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(&side[2 * PAGE + 128..2 * PAGE + 132], &0xCAFE_BABEu32.to_le_bytes());
+
+        // Unchanged, the diff path sends nothing.
+        copy.take(title, title + PAGES * PAGE, true);
+        assert_eq!(copy.take_dirty(), []);
+    }
 }
 
 #[cfg(test)]
@@ -4801,6 +4833,27 @@ impl Shadow {
         }
     }
 
+    /// [`Shadow::changed`] of each of `runs`, under one hold of the kept
+    /// snapshot's list. From trustno1-coder/VIctory-NVIDIA f37bf0997.
+    fn changed_runs(&self, runs: impl IntoIterator<Item = (usize, usize)>) {
+        if !keeps() {
+            return;
+        }
+        let mut runs = runs.into_iter().filter(|r| r.0 < r.1).peekable();
+        if runs.peek().is_none() {
+            return;
+        }
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.0.is_empty() {
+            return;
+        }
+        for (from, to) in runs {
+            for piece in self.pieces(from, to) {
+                kept.0[piece] = false;
+            }
+        }
+    }
+
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
@@ -5229,8 +5282,13 @@ impl Shadow {
             // From edsuuu/VI-BR-PORT ca53e8401.)
             let refreshed = crate::watch::writes_with(from, to, true, |now, written| {
                 // (A range whose blocks rest after a write has no guard now.)
-                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
-                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                // From trustno1-coder/VIctory-NVIDIA f37bf0997: stored only
+                // when it changes (the line stays shared between threads).
+                let prev = self.watched.load(Ordering::Relaxed);
+                let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
+                if next != prev {
+                    self.watched.store(next, Ordering::Relaxed);
+                }
                 let copied = self.copy_stale(from, to, now, written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
@@ -5367,8 +5425,16 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        let bytes = self.take_all(runs);
+        // From trustno1-coder/VIctory-NVIDIA f37bf0997: nothing taken again,
+        // nothing to cut by parts; nothing to take, nothing taken.
+        let bytes = if runs.is_empty() {
+            0
+        } else if again_at.is_empty() {
+            self.take_all(runs)
+        } else {
+            let parts = crate::watch::parts_written(&again_at);
+            self.take_all(by_parts(runs, &again_at, &parts))
+        };
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let ranged = &mut copied.ranges;
@@ -5459,6 +5525,11 @@ impl Shadow {
                 at = next;
             }
         }
+        // From trustno1-coder/VIctory-NVIDIA f37bf0997: the pages that
+        // differ, joined, told once after the bytes are in (as `take_fused`
+        // tells the card's side), and the counters added once.
+        let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
+        let (mut echo_same, mut echo_diff) = (0u64, 0u64);
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -5477,17 +5548,30 @@ impl Shadow {
                     // holds it, and the parts of a refresh lie apart.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
                     if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        echo_same += (next - at) as u64;
                     } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        echo_diff += (next - at) as u64;
                         held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        let (lo, hi) = (at - start, next - start);
+                        match dirty_runs.last_mut() {
+                            Some((_, end)) if *end == lo => *end = hi,
+                            _ => dirty_runs.push((lo, hi)),
+                        }
                     }
                     at = next;
                 }
             }
         });
+        if echo_same != 0 {
+            ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
+        }
+        if echo_diff != 0 {
+            ECHO[1].fetch_add(echo_diff, Ordering::Relaxed);
+        }
+        if !dirty_runs.is_empty() {
+            self.changed_runs(dirty_runs.iter().copied());
+            self.card_changed_runs(dirty_runs.into_iter());
+        }
         to - from
     }
 

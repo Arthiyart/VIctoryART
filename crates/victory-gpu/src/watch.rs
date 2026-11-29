@@ -293,6 +293,10 @@ impl Held<'_> {
 /// the asking it took the page at): the parts to take again, a bit for each
 /// 4 KiB, in the same order.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+    // From trustno1-coder/VIctory-NVIDIA f37bf0997: no journal hold for nothing.
+    if pages.is_empty() {
+        return Vec::new();
+    }
     let j = journal();
     pages.iter().map(|&(page, taken)| j.notes.parts_since(page, taken)).collect()
 }
