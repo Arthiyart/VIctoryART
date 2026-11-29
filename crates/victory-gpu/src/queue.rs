@@ -943,6 +943,9 @@ impl Written {
         }
         #[cfg(windows)]
         crate::host::upcheck::wrote("a value written when a list had run", 0, 0, at as usize, &value.to_le_bytes()[..bytes.min(8)], None);
+        // A fence's value: the events waiting for it are set.
+        // From ScarlettPort 4939e7974
+        crate::fence::written(at as usize, bytes);
     }
 }
 
