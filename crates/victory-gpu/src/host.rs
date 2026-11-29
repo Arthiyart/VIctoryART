@@ -612,6 +612,10 @@ fn sweep() {
         trim_batch_buffers();
         trim_preludes();
     });
+    // From ReTerryDavis/ReVIctory 30f351de5 (`VICTORY_VRAM_RESERVE`).
+    if let Some(h) = host() {
+        h.reserve_video_memory();
+    }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -12682,6 +12686,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        self.reserve_video_memory();
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -12788,6 +12793,40 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+/// The local video memory to reserve, in bytes: what the system says may be
+/// reserved, at most `cap`; `None` when what is reserved is already within
+/// 64 MB of that and not above it. From ReTerryDavis/ReVIctory 30f351de5.
+fn reservation_target(available: u64, current: u64, cap: Option<u64>) -> Option<u64> {
+    let want = cap.map_or(available, |cap| cap.min(available));
+    if want == 0 && current == 0 {
+        return None;
+    }
+    (current == 0 || current > want || want.abs_diff(current) >= (64 << 20)).then_some(want)
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::reservation_target;
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn reservation_target_updates_when_needed() {
+        assert_eq!(reservation_target(0, 0, None), None);
+        assert_eq!(reservation_target(8000 * MB, 0, None), Some(8000 * MB));
+        // Within 64 MB and not above: no call again.
+        assert_eq!(reservation_target(8000 * MB, 7960 * MB, None), None);
+        // Above what may be reserved: down to it.
+        assert_eq!(reservation_target(7500 * MB, 8000 * MB, None), Some(7500 * MB));
+        assert_eq!(reservation_target(8200 * MB, 8000 * MB, None), Some(8200 * MB));
+        // A cap holds it under, and never above what may be reserved.
+        assert_eq!(reservation_target(8000 * MB, 0, Some(4096 * MB)), Some(4096 * MB));
+        assert_eq!(reservation_target(3000 * MB, 0, Some(4096 * MB)), Some(3000 * MB));
+        // A cap of 0 releases what was reserved.
+        assert_eq!(reservation_target(8000 * MB, 4096 * MB, Some(0)), Some(0));
+        assert_eq!(reservation_target(8000 * MB, 0, Some(0)), None);
+    }
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -12809,8 +12848,8 @@ impl Host {
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
         // the first world frame in runs 179 to 185, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // seconds later, was the first to show it. We make the swap chain
+        // once, at the start; what we reserve: `reserve_video_memory`.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -12840,7 +12879,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved ([`Self::reserve_video_memory`]).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let [own, shared] = self.query_video_memory_groups();
         let (own, shared) = (own?, shared?);
@@ -12850,13 +12889,61 @@ impl Host {
         Some([all(&own), all(&shared)])
     }
 
+    /// Reserves local video memory (`IDXGIAdapter3::SetVideoMemoryReservation`)
+    /// so that the system keeps at least that much of this process's working
+    /// set on the card when other programs press on it: what the system says
+    /// may be reserved (`AvailableForReservation`, some half of a 16 GB card),
+    /// capped by `VICTORY_VRAM_RESERVE_MB` when given. A reservation is a
+    /// floor, not a cap: the budget and what the layer may use are unchanged.
+    /// `VICTORY_VRAM_RESERVE=0`: none, as before. Asked again from the sweep;
+    /// sets it only when the target moved by 64 MB or more. Returns the
+    /// reservation in force.
+    /// From ReTerryDavis/ReVIctory 30f351de5 (cap and sweep added here).
+    pub(crate) fn reserve_video_memory(&self) -> Option<u64> {
+        use std::sync::atomic::AtomicU64;
+        if !crate::toggled!("VICTORY_VRAM_RESERVE") {
+            return None;
+        }
+        let adapter = self.adapter.as_ref()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: DXGI writes the result to the live structure.
+        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+        let cap = std::env::var("VICTORY_VRAM_RESERVE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb << 20);
+        let Some(want) = reservation_target(info.AvailableForReservation, info.CurrentReservation, cap) else {
+            return Some(info.CurrentReservation);
+        };
+        static RESERVED: AtomicU64 = AtomicU64::new(0);
+        // SAFETY: a live adapter; `want` is at most what may be reserved.
+        match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, want) } {
+            Ok(()) => {
+                let prev = RESERVED.swap(want, Ordering::Relaxed);
+                if prev == 0 || prev.abs_diff(want) >= (256 << 20) {
+                    tracing::info!(
+                        reserved_mb = want >> 20,
+                        available_mb = info.AvailableForReservation >> 20,
+                        budget_mb = info.Budget >> 20,
+                        "reserved local video memory (VICTORY_VRAM_RESERVE)"
+                    );
+                }
+                Some(want)
+            }
+            Err(e) => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(error = %e, want_mb = want >> 20, "could not reserve local video memory (VICTORY_VRAM_RESERVE)");
+                });
+                None
+            }
+        }
+    }
+
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
     pub(crate) fn log_video_memory(&self, when: &str) {
         let Some([own, shared]) = self.video_memory_groups() else {
             return;
         };
         tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved",
             when,
             own[0] >> 20,
             own[1] >> 20,
