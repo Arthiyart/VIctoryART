@@ -3859,9 +3859,22 @@ impl State {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
+        // The stencil plane, for the ambient key's words that look at what is
+        // inside a room (`crate::ambient::key_needs_stencil`). // From
+        // edsuuu/VIctory 783b2e11d
+        let stencil = if role == Role::Resolve && crate::ambient::key_needs_stencil() {
+            let found = self.ambient_stencil(t);
+            if found.is_none() {
+                once!(?role, "ambient key: no view of the stencil plane in the resolve; its words inside/room act on the whole screen or not at all");
+            }
+            found
+        } else {
+            None
+        };
         crate::ambient::after(list, role, &Views {
             image,
             depth,
+            stencil,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [of.Width as u32, of.Height],
@@ -3911,6 +3924,31 @@ impl State {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| tracing::info!(?at, "stand-in for the indirect light: the resolve's depth plane read there"));
                 self.table_view(t, true, ResourceType::Srv, at)
+            }
+            _ => None,
+        }
+    }
+
+    /// The view of the scene's stencil plane the diffuse resolve has at
+    /// `crate::ambient::DEPTH` (the resolve the prison runs, 34fb51b8a0312e82),
+    /// for the ambient key's `inside` and `room` words; `None` if the view
+    /// there is not of a stencil plane. (After edsuuu/VIctory 783b2e11d,
+    /// which takes the view there unchecked.)
+    fn ambient_stencil(&self, t: &crate::pipeline::Translated) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        use crate::ambient::DEPTH;
+        let read = t
+            .used
+            .iter()
+            .any(|u| u.kind == ResourceType::Srv && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == DEPTH);
+        if !read {
+            return None;
+        }
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(DEPTH.0)) else {
+            return None;
+        };
+        match crate::descriptor::view(table.checked_add(u64::from(DEPTH.1) * 4)?)? {
+            View::Shader(texture, Some(d)) if texture != 0 && stencil_view(&d) => {
+                self.table_view(t, true, ResourceType::Srv, DEPTH).map(|(_, handle)| handle)
             }
             _ => None,
         }
@@ -4065,6 +4103,7 @@ impl State {
         let ran = crate::ambient::after(list, Role::Miss, &Views {
             image,
             depth: depth.map(|(_, handle)| handle),
+            stencil: None,
             size: [of.Width as u32, of.Height],
             slices: 1,
             depth_size: depth.map_or([of.Width as u32, of.Height], |(d, _)| [d.Width as u32, d.Height]),

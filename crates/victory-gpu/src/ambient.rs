@@ -386,6 +386,9 @@ const LEFTOVER: u32 = 2;
 const SHEEN_LEFTOVER: u32 = 4;
 const DROP_VIOLET: u32 = 8;
 const FULL_CELLS: u32 = 16;
+/// The key's words (`key_bits`).
+const KEY_INSIDE: u32 = 32;
+const KEY_AIR: u32 = 64;
 
 /// `VICTORY_AMBIENT_AIR_NEAR` (on unless `0`): near the camera the air is
 /// bound by the lesser of the room's mean light and the surface seen in that
@@ -465,6 +468,64 @@ fn key_of(set: &str) -> [f32; 2] {
     }
 }
 
+/// Words after the key's two numbers (`VICTORY_AMBIENT_KEY=0.2:8:inside:air`):
+/// `inside` raises only texels the stencil plane marks inside a room (bit 3;
+/// an exterior night, and what a window shows, keep their light); `air`
+/// keeps the bound on what the air scatters (`VICTORY_AMBIENT_AIR`) where it
+/// was without the key (the slow mean it follows includes the added light),
+/// so the fog of a hall does not rise with its walls (with the key at 0.2
+/// the common room read better but the fog still lay over it: edsuuu's run
+/// prisao-s-amb-t8). (From edsuuu/VIctory 783b2e11d; its depth part is
+/// `VICTORY_AMBIENT_TRUE_DEPTH` here.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct KeyWords {
+    inside: bool,
+    air: bool,
+}
+
+fn key_words(set: &str) -> KeyWords {
+    let words: Vec<&str> = set.split(':').skip(2).map(str::trim).collect();
+    KeyWords { inside: words.contains(&"inside"), air: words.contains(&"air") }
+}
+
+fn key_flags() -> KeyWords {
+    static SET: OnceLock<KeyWords> = OnceLock::new();
+    *SET.get_or_init(|| key_words(&std::env::var("VICTORY_AMBIENT_KEY").unwrap_or_default()))
+}
+
+/// The key's gain for a measured light: the ratio of the key to it, from 1
+/// up to `most` (no key: 1). The passes' `gain_of` does the same.
+fn key_gain(key: f32, most: f32, measured: f32) -> f32 {
+    if key <= 0.0 {
+        return 1.0;
+    }
+    (key / measured.max(1e-4)).clamp(1.0, most.max(1.0))
+}
+
+/// Whether the key's words look at what the stencil plane marks inside a
+/// room: `draw.rs` then finds the resolve's view of it.
+pub(crate) fn key_needs_stencil() -> bool {
+    key()[0] > 0.0 && key_flags().inside
+}
+
+/// The `flags` bits of the key's words, for a pass that has (`stencil`) the
+/// stencil plane or not: without it `inside` cannot be told and the whole
+/// screen is raised.
+fn key_bits(stencil: bool) -> u32 {
+    if key()[0] <= 0.0 {
+        return 0;
+    }
+    let words = key_flags();
+    let mut bits = 0;
+    if words.inside && stencil {
+        bits |= KEY_INSIDE;
+    }
+    if words.air {
+        bits |= KEY_AIR;
+    }
+    bits
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -481,7 +542,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -508,7 +569,13 @@ cbuffer Set : register(b0) {
 #define SHEEN_LEFTOVER 4u
 #define DROP_VIOLET 8u
 #define FULL_CELLS 16u
+#define KEY_INSIDE 32u
+#define KEY_AIR 64u
 Texture2D<float> depth : register(t0);
+// The scene's stencil plane (the resolve's view of plane 1): bit 3 "inside
+// a room" in its second channel. Bound only with KEY_INSIDE (and the rooms'
+// measure, later).
+Texture2D<uint2> stencil : register(t1);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are.
 RWStructuredBuffer<float4> cells : register(u1);
@@ -529,6 +596,14 @@ float gain_of(float measured) {
 float gain_to_key(float4 mean_now) {
     if (key <= 0.0 || mean_now.a <= 0.0) return 1.0;
     return gain_of(dot(mean_now.rgb, LUMA));
+}
+// The same at a texel of the screen: with KEY_INSIDE, 1 where the stencil
+// plane does not mark the texel inside a room (an exterior night keeps its
+// light; what a window shows of the outside too). (From edsuuu/VIctory
+// 783b2e11d.)
+float gain_at(float4 mean_now, int2 p) {
+    if ((flags & KEY_INSIDE) != 0 && (stencil.Load(int3(p, 0)).y & 8u) == 0u) return 1.0;
+    return gain_to_key(mean_now);
 }
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
@@ -649,6 +724,11 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float near_luma = (flags & NEAR_AIR) != 0 ? min(max(mean_luma, 0.0), seen_luma) : mean_luma;
     float far = float(at.z) / float(d);
     float cap = air * lerp(near_luma, (flags & NEAR_AIR) != 0 ? seen_luma : dot(seen_there, LUMA), far);
+    // (VICTORY_AMBIENT_KEY's word `air`) The light the key adds to surfaces
+    // does not raise what the air may scatter: the slow mean includes the
+    // added light, so it is taken back out by the gain. (From edsuuu/VIctory
+    // 783b2e11d.)
+    if ((flags & KEY_AIR) != 0) cap /= gain_to_key(cells[CELLS]);
     float4 c = scattered[at];
     // A NaN or infinity in the air is summed along every view ray through
     // it: black or white patches, a black sun (no comparison with a NaN
@@ -825,7 +905,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float4 mean_now = cells[CELLS];
         float3 part = around * mean_now.rgb;
         if (around > 0.0 && mean_now.a > 0.0 && dot(part, LUMA) > dot(found, LUMA)) found = part;
-        found *= open * gain_to_key(mean_now);
+        found *= open * gain_at(mean_now, p);
         light[p] = pack(found);
         return;
     }
@@ -855,7 +935,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // (From edsuuu/VIctory a071066b1.)
     // (VICTORY_AMBIENT_KEY: the floor raised in darker scenes; without a
     // floor, the estimate itself, below.)
-    float gain = gain_to_key(cells[CELLS]);
+    float gain = gain_at(cells[CELLS], p);
     float3 floor_light = float3(1.0, 0.98, 0.94) * least * open * gain;
     if (dot(found, LUMA) < dot(floor_light, LUMA)) found = floor_light;
     // (VICTORY_AMBIENT_LEFTOVER=0) What the resolve left is not read: the
@@ -914,6 +994,9 @@ struct Pass {
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
+    /// Where the slow mean is copied for the key's log line
+    /// ([`report_mean`]).
+    readback: ID3D12Resource,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -946,7 +1029,34 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let reflect_flat = pipeline("REFLECT", s!("reflect_flat"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
+    let readback = {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a small read-back buffer.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut readback,
+            )?;
+        }
+        readback.ok_or_else(windows::core::Error::empty)?
+    };
     Ok(Pass {
+        readback,
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
         mean,
@@ -1007,6 +1117,9 @@ pub(crate) struct Views {
     /// (the debug layer's message 646). (Hand-ported from megafork commit
     /// c05b44b3, Jeremy Goldberg.)
     pub(crate) depth: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// The scene's stencil plane, for [`Role::Resolve`] when the key's
+    /// words need it and the program has one (`draw.rs` `ambient_stencil`).
+    pub(crate) stencil: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -1190,7 +1303,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
-    words[15] = flags();
+    words[15] = flags() | key_bits(views.stencil.is_some());
     words[16] = around.to_bits();
     words[17] = least.to_bits();
     let [key, most_gain] = key();
@@ -1207,6 +1320,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
+        if let Some(stencil) = views.stencil {
+            l.SetComputeRootDescriptorTable(6, stencil);
+        }
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
@@ -1221,6 +1337,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
+                if key > 0.0 {
+                    report_mean(list, pass);
+                }
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
@@ -1245,6 +1364,66 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     }
     true
+}
+
+/// Every 5 s with the key set: a log line with the slow mean of the light
+/// around (as the last copy left it, 5 s old) and the gain the key gives for
+/// it, then a new copy of the mean (recorded in `list`, after the pass that
+/// made it). (From edsuuu/VIctory 783b2e11d.)
+fn report_mean(list: &HostList, pass: &Pass) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static COPIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed().as_secs_f32() < 5.0) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    if COPIED.load(Relaxed) {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy was recorded 5 s ago and has run; the 256 bytes
+        // of the buffer mapped, 16 read.
+        unsafe {
+            if pass.readback.Map(0, None, Some(&mut data)).is_ok() {
+                let m = std::slice::from_raw_parts(data.cast::<f32>(), 4).to_vec();
+                pass.readback.Unmap(0, None);
+                let luma = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
+                let [key, most] = key();
+                let gain = if m[3] > 0.0 { key_gain(key, most, luma) } else { 1.0 };
+                let words = key_flags();
+                tracing::info!(
+                    mean = ?[m[0], m[1], m[2]],
+                    luma,
+                    key,
+                    gain,
+                    inside_only = words.inside,
+                    air_hold = words.air,
+                    "the indirect light's stand-in: slow mean of the light around and the key's gain (VICTORY_AMBIENT_KEY)"
+                );
+            }
+        }
+    }
+    list.keep(&pass.readback);
+    let l = &list.list;
+    // SAFETY: an open list; the mean pass just wrote the cells (promoted to
+    // unordered access in this list), the read-back buffer stays a copy
+    // destination.
+    unsafe {
+        l.ResourceBarrier(&[crate::host::transition(
+            &pass.cells,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        l.CopyBufferRegion(&pass.readback, 0, &pass.cells, CELLS * 16, 16);
+        l.ResourceBarrier(&[crate::host::transition(
+            &pass.cells,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+    }
+    COPIED.store(true, Relaxed);
 }
 
 #[cfg(test)]
@@ -1350,6 +1529,18 @@ mod tests {
         assert_eq!(key_of("0.2"), [0.2, 8.0]);
         assert_eq!(key_of("0.2:4"), [0.2, 4.0]);
         assert_eq!(key_of(" 0.2 : 8 :room:air:geo"), [0.2, 8.0]);
+    }
+
+    /// The key's words and gain. (After edsuuu/VIctory 249c9b577's test.)
+    #[test]
+    fn key_words_and_gains() {
+        assert_eq!(key_words("0.2:8"), KeyWords::default());
+        let prison = key_words("0.2:8:inside:air");
+        assert!(prison.inside && prison.air);
+        assert_eq!(key_gain(0.0, 8.0, 0.01), 1.0);
+        assert_eq!(key_gain(0.2, 8.0, 0.4), 1.0);
+        assert_eq!(key_gain(0.2, 8.0, 0.1), 2.0);
+        assert_eq!(key_gain(0.2, 8.0, 0.0002), 8.0);
     }
 
     #[test]
