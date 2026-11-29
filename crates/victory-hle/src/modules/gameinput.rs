@@ -349,7 +349,7 @@ fn fallback_now(keys: &[KeyState]) -> PadState {
         pad.left_y = stick.y;
         return pad;
     }
-    if let Some(auto) = AutoPress::from_env() {
+    if let Some(auto) = AutoPress::from_env().filter(|_| !taped::playing()) {
         pad.buttons |= auto.held(elapsed);
     }
     pad
@@ -2160,6 +2160,27 @@ mod taped {
         Some(tape)
     });
 
+    /// `VICTORY_INPUT_REPLAY_ANCHOR=<tape ms>:<file>`: the tape waits for the
+    /// file to appear (a watcher writes it when the screen shows what the
+    /// recording showed at `<tape ms>`), then plays from `<tape ms>` on.
+    /// Loading times differ by tens of seconds between runs, and a press
+    /// that came during a load was lost: the recording's own clock left
+    /// the replay elsewhere. Until then the host-less pad is fed, with
+    /// `VICTORY_AUTO_PRESS` to get through the opening screens.
+    static ANCHOR: LazyLock<Option<(u64, String)>> = LazyLock::new(|| {
+        let text = std::env::var("VICTORY_INPUT_REPLAY_ANCHOR").ok()?;
+        let (ms, file) = text.split_once(':')?;
+        Some((ms.parse().ok()?, file.to_string()))
+    });
+
+    /// When the anchor was seen; when the file was last looked for.
+    static ANCHORED: LazyLock<Mutex<(Option<Instant>, Instant)>> = LazyLock::new(|| Mutex::new((None, Instant::now())));
+
+    /// Whether the tape plays now: `VICTORY_AUTO_PRESS` presses nothing then.
+    pub(super) fn playing() -> bool {
+        REPLAY.is_some() && (ANCHOR.is_none() || ANCHORED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.is_some())
+    }
+
     fn pad_text(p: &Option<PadState>) -> String {
         match p {
             None => "-".into(),
@@ -2232,8 +2253,23 @@ mod taped {
 
     /// The host's input as read, or what the tape says now; noted when recording.
     pub(super) fn through(pads: [Option<PadState>; PADS], keys: Vec<KeyState>, mouse: Option<MouseState>) -> Frame {
-        let ms = FIRST.elapsed().as_millis() as u64;
+        let mut ms = FIRST.elapsed().as_millis() as u64;
         if let Some(tape) = REPLAY.as_ref() {
+            if let Some((tape_ms, file)) = ANCHOR.as_ref() {
+                let mut at = ANCHORED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if at.0.is_none() && at.1.elapsed().as_millis() >= 100 {
+                    at.1 = Instant::now();
+                    if std::path::Path::new(file).exists() {
+                        tracing::info!(tape_ms, "the replay's anchor is seen: the tape plays on from there (VICTORY_INPUT_REPLAY_ANCHOR)");
+                        at.0 = Some(Instant::now());
+                    }
+                }
+                match at.0 {
+                    // (Until then the host-less pad, with `VICTORY_AUTO_PRESS`.)
+                    None => return ([None; PADS], Vec::new(), None),
+                    Some(seen) => ms = tape_ms + seen.elapsed().as_millis() as u64,
+                }
+            }
             let at = tape.partition_point(|(t, _)| *t <= ms);
             if at > 0 {
                 return tape[at - 1].1.clone();
