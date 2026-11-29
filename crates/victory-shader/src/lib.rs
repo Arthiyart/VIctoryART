@@ -32,7 +32,9 @@ pub mod structure;
 /// modifiers, saveexec scan, Vice-Tay 9bb7dbf, 3c83a33, 8fe3ccd, 17e3e2c.)
 /// (4: addresses with two computed terms are lowered, trustno1 73d9691d9 /
 /// 3b8645086, `VICTORY_TWO_TERM_ADDRESSES`.)
-pub const TRANSLATOR_VERSION: u32 = 4;
+/// (5: SCC of signed scalar add/sub, merged ES-GS user data in title memory,
+/// lane index in the entry block, ScarlettPort 12c892fd7, ae9ff0de3, 818182917.)
+pub const TRANSLATOR_VERSION: u32 = 5;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

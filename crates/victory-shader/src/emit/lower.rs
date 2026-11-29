@@ -112,6 +112,14 @@ pub(crate) fn nan_scrub() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_SIGNED_SCC=0` leaves SCC unset after `s_add_i32`, `s_addk_i32`
+/// and `s_sub_i32` (a program reading it is then refused), as before the port
+/// of ZigZagBoi1/ScarlettPort 12c892fd7. On by default.
+pub(crate) fn signed_scc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SIGNED_SCC").is_none_or(|v| v != "0"))
+}
+
 fn counted_in_threads(parts: &Parts) -> bool {
     let crate::native::StageIo::Cs(cs) = &parts.native.io else {
         return false;
@@ -6837,6 +6845,15 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.bin(c, Bin::Add, a, b);
                 let carry = if name == "s_add_u32" {
                     Some(self.s.m.cmp(c, pred::IULT, r, a))
+                } else if signed_scc() {
+                    // From ZigZagBoi1/ScarlettPort 12c892fd7 (trustno1-coder/VIctory-NVIDIA
+                    // 9790ba0c): SCC is the signed overflow, the sum's sign
+                    // differing from both inputs'.
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let br = self.s.m.bin(c, Bin::Xor, b, r);
+                    let signs = self.s.m.bin(c, Bin::And, ar, br);
+                    let zero = self.s.m.i32(0);
+                    Some(self.s.m.cmp(c, pred::SLT, signs, zero))
                 } else {
                     None
                 };
@@ -6845,7 +6862,20 @@ impl<'a> Lower<'a> {
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
+                let carry = if name == "s_sub_u32" {
+                    Some(self.s.m.cmp(c, pred::IULT, a, b))
+                } else if signed_scc() {
+                    // From ZigZagBoi1/ScarlettPort 12c892fd7: signed overflow,
+                    // the operands differing in sign and the difference
+                    // flipping a's.
+                    let ab = self.s.m.bin(c, Bin::Xor, a, b);
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let signs = self.s.m.bin(c, Bin::And, ab, ar);
+                    let zero = self.s.m.i32(0);
+                    Some(self.s.m.cmp(c, pred::SLT, signs, zero))
+                } else {
+                    None
+                };
                 (r, carry)
             }
             "s_addc_u32" | "s_subb_u32" => {
