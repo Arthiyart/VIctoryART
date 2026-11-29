@@ -35,7 +35,7 @@ pub mod structure;
 /// (5: SCC of signed scalar add/sub, merged ES-GS user data in title memory,
 /// lane index in the entry block, ScarlettPort 12c892fd7, ae9ff0de3, 818182917;
 /// side effects in whole-wave sections refused, 983c5d233.)
-pub const TRANSLATOR_VERSION: u32 = 5;
+pub const TRANSLATOR_VERSION: u32 = 6;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
