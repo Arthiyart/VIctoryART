@@ -1013,7 +1013,8 @@ fn spawn_worker(screens_only: bool) -> bool {
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                     drained();
                 } else {
-                    super::library::save(false);
+                    // From trustno1-coder/VIctory-NVIDIA a162ae7f9.
+                    super::library::save_while_busy();
                 }
             }
         });
