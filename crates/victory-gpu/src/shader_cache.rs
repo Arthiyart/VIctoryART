@@ -144,9 +144,6 @@ fn build() -> [u8; 32] {
             // Legacy multiply-add as RDNA 2 runs it, a null view's size (tshadofr/Leila aa1c8154b).
             "VICTORY_LEGACY_MAD",
             "VICTORY_NULL_VIEW_SIZE",
-            // The ray walkers' loads share their looks in title memory's
-            // directory (tshadofr/Leila aa1c8154b).
-            "VICTORY_MEMORY_NEAR",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

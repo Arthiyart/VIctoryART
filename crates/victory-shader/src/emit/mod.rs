@@ -374,30 +374,6 @@ pub fn builder_fences() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
 }
 
-/// Whether a load by address in a program that walks the title's structures
-/// takes the copy an earlier load of the same 64 KiB page found, without a
-/// look in the directory of its own, and the second half of a 128-byte box
-/// node is read from the first half's copy unless the node ends a page
-/// (`lower.rs` `memory_near`, `intersect.rs` `bvh_second_words`;
-/// `VICTORY_MEMORY_NEAR=1`, off by default: every load looks, as before). The
-/// same bytes are read either way. Leila (on there): the five walkers were 30
-/// of the card's 85 ms a frame. Part of the translation: the shader cache
-/// keys on it. From tshadofr/Leila aa1c8154b.
-pub fn memory_near() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_MEMORY_NEAR.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_NEAR").is_some_and(|v| v == "1"))
-}
-
-#[cfg(test)]
-thread_local! {
-    /// A test's choice for [`memory_near`], for its thread only.
-    pub(crate) static TEST_MEMORY_NEAR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
 /// Whether the structure builder's accesses through its root views stay near
 /// them, and a size in a structure's header that cannot be one counts as none
 /// (`VICTORY_BVH_BOUNDS=0`: neither). Part of the translation: the shader
