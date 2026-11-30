@@ -778,6 +778,9 @@ fn sweep() {
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
+    // From vix0e0e/VIctory-LITE be4eeeb88
+    crate::shadow::trim_snapshot_pool(false);
+    crate::shadow::trim_exact_idle();
     crate::texture::let_go_idle();
     // From ReTerryDavis/ReVIctory a64e9586c (`VICTORY_TRIM_IDLE`).
     crate::texture::trim_through();

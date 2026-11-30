@@ -1821,7 +1821,8 @@ fn pooled(n: usize) -> Vec<u8> {
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
     let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
+        // (`remove`: the pool stays largest first, `give_back`.)
+        Some(i) => pool.remove(i),
         None => Vec::with_capacity(n),
     };
     v.clear();
@@ -1842,39 +1843,95 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
-fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+/// The bytes of idle snapshot buffers kept, and whether the budget is hard
+/// (no buffer past it, not even the largest alone): `VICTORY_SNAPSHOT_POOL_MB`
+/// if set (hard); else 256 MiB, hard, with 20 GiB of RAM or less, 512 MiB
+/// with the largest always kept elsewhere (as before); 64 MiB at most under
+/// memory pressure. The pool is plain RAM: on a 16 GB host with 50-600 MB
+/// free its 512 MiB were paged out and in again.
+// From vix0e0e/VIctory-LITE be4eeeb88
+fn snapshot_budget() -> (usize, bool) {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_SNAPSHOT_POOL_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|mb| mb.min(4096) << 20)
+    });
+    snapshot_budget_for(asked, crate::residency::small_host_ram(), crate::residency::pressured())
+}
+
+fn snapshot_budget_for(asked: Option<usize>, small: bool, pressure: bool) -> (usize, bool) {
+    let budget = asked.unwrap_or(if small { 256 << 20 } else { 512 << 20 });
+    (if pressure { budget.min(64 << 20) } else { budget }, asked.is_some() || small || pressure)
+}
+
+/// How many of the buffers of `capacities` (largest first) are kept: at most
+/// `count`, up to `budget` bytes in all, the first one past it too unless `hard`.
+fn snapshot_keep_count(capacities: impl Iterator<Item = usize>, count: usize, budget: usize, hard: bool) -> usize {
     let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+    for capacity in capacities.take(count) {
+        total = total.saturating_add(capacity);
+        if total > budget && (hard || kept > 0) {
             break;
         }
         kept += 1;
     }
+    kept
+}
+
+/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
+/// the largest, up to [`snapshot_budget`].
+fn give_back(v: Vec<u8>) {
+    let (budget, hard) = snapshot_budget();
+    if hard && v.capacity() > budget {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let at = pool.partition_point(|old| old.capacity() >= v.capacity());
+    pool.insert(at, v);
+    let kept = snapshot_keep_count(pool.iter().map(Vec::capacity), snapshots_kept(), budget, hard);
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
     drop(pool);
     drop(gone);
 }
 
-/// Lets go of idle snapshot buffers: with `all` (the card refused memory,
-/// `crate::host::emergency_reclaim`) every one kept.
-// From vix0e0e/VIctory-LITE bd392f0fa
+/// Lets go of idle snapshot buffers past [`snapshot_budget`] (the budget
+/// shrinks under pressure, and buffers nobody asks for again were never
+/// given back to be trimmed), called by the sweep; with `all` (the card
+/// refused memory, `crate::host::emergency_reclaim`) every one kept.
+// From vix0e0e/VIctory-LITE bd392f0fa, be4eeeb88
 pub(crate) fn trim_snapshot_pool(all: bool) {
-    if !all {
+    let (budget, hard) = snapshot_budget();
+    if !all && !hard {
         return;
     }
     let Ok(mut pool) = POOL.try_lock() else { return };
-    let gone = std::mem::take(&mut *pool);
+    let gone = if all {
+        std::mem::take(&mut *pool)
+    } else {
+        // (Kept largest first: the oversized ones lead.)
+        let first = pool.partition_point(|v| v.capacity() > budget);
+        let mut gone: Vec<Vec<u8>> = pool.drain(..first).collect();
+        let kept = snapshot_keep_count(pool.iter().map(Vec::capacity), snapshots_kept(), budget, true);
+        gone.extend(pool.split_off(kept));
+        gone
+    };
     drop(pool);
     drop(gone);
+}
+
+#[test]
+fn the_snapshot_pool_keeps_its_budget() {
+    // From vix0e0e/VIctory-LITE be4eeeb88
+    assert_eq!(snapshot_budget_for(None, false, false), (512 << 20, false));
+    assert_eq!(snapshot_budget_for(None, true, false), (256 << 20, true));
+    assert_eq!(snapshot_budget_for(None, true, true), (64 << 20, true));
+    assert_eq!(snapshot_budget_for(Some(128 << 20), false, false), (128 << 20, true));
+    const M: usize = 1 << 20;
+    // Soft: the largest stays alone past the budget.
+    assert_eq!(snapshot_keep_count([600 * M, 10 * M].into_iter(), 1024, 512 * M, false), 1);
+    assert_eq!(snapshot_keep_count([600 * M].into_iter(), 1024, 512 * M, true), 0);
+    assert_eq!(snapshot_keep_count([100 * M, 100 * M, 100 * M].into_iter(), 1024, 256 * M, true), 2);
+    assert_eq!(snapshot_keep_count([M; 8].into_iter(), 4, 256 * M, true), 4);
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -7354,6 +7411,38 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 /// bytes), each with the asking that last took it; and the askings so far.
 #[allow(clippy::type_complexity)]
 static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+
+/// Lets go of copies of single views' bytes ([`exact`]) that no list and no
+/// slot holds and nothing asked for in 60 s (10 s under memory pressure),
+/// from the sweep (`VICTORY_EXACT_TRIM`; unset: on with 20 GiB of RAM or
+/// less). [`exact`] looks for idle ones only when it makes a copy and has
+/// 256: once the views stop changing, up to 256 copies of up to 64 MiB each
+/// stayed in the memory shared with the card for good.
+// From vix0e0e/VIctory-LITE be4eeeb88
+pub(crate) fn trim_exact_idle() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::residency::on_small_host("VICTORY_EXACT_TRIM")) {
+        return;
+    }
+    let idle_ms = if crate::residency::pressured() { 10_000 } else { 60_000 };
+    let gone: Vec<Arc<Shadow>> = {
+        let Ok(mut guard) = EXACT.try_lock() else { return };
+        let map = &mut guard.1;
+        let keys: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, (shadow, _))| {
+                Arc::strong_count(shadow) == 1
+                    && crate::host::long_ago(shadow.used.load(Ordering::Relaxed), idle_ms, 4)
+                    && crate::host::references(&shadow.buffer) == 1
+            })
+            .map(|(&key, _)| key)
+            .collect();
+        keys.into_iter().filter_map(|key| map.remove(&key).map(|(shadow, _)| shadow)).collect()
+    };
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+}
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
