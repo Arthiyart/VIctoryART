@@ -914,12 +914,27 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// The bytes title memory holds at this address by then (a copy the
+    /// title's list makes out of memory a dispatch of the same submission
+    /// writes: `crate::list` `buffer_copy`, `VICTORY_SLOT_COPY_LATE=1`).
+    /// From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip).
+    CopyOf(usize),
 }
 
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+        if let Written::CopyOf(from) = self {
+            // (Title memory to title memory; both may be shared with other
+            // threads of the title's, as the copy at submission was.)
+            #[cfg(windows)]
+            crate::host::copy_mapped(at, from as *const u8, bytes, true);
+            #[cfg(not(windows))]
+            let _ = from;
+            return;
+        }
         let value = match self {
+            Written::CopyOf(_) => return,
             Written::Value(v) => v,
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
