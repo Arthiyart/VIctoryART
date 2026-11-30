@@ -40,7 +40,9 @@ pub mod structure;
 /// DPP and ds_swizzle, ae74ee5f4, `VICTORY_DPP_EXEC`.)
 /// (7: divergent pixel quad reads guarded, VIctory-NVIDIA c4cc5453d / 42aa872ab,
 /// `VICTORY_QUAD_GUARD`; see the shader11 port commits for the rest.)
-pub const TRANSLATOR_VERSION: u32 = 7;
+/// (8: stride bits narrowed to 24 for raw twins' bias in bits 24..27,
+/// ProjectLeonida/mandy 1bb188cf5, `VICTORY_TWIN_BIAS`.)
+pub const TRANSLATOR_VERSION: u32 = 8;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

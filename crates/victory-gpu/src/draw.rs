@@ -2472,6 +2472,24 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
+                        // Ours: the same table, for words of slots already
+                        // made (a raw twin's bias): no sweep of the heap.
+                        // From ProjectLeonida/mandy 1bb188cf5
+                        match self.heap_strides(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader reads raw twins' bias without a view heap set"),
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -2746,6 +2764,29 @@ impl State {
             }
         }
         true
+    }
+
+    /// The GPU address of the bound view heap's table of strides, without
+    /// [`State::heap_buffers`]'s sweep: for a shader that reads only words of
+    /// slots made already (`victory_shader::emit::SLOT_TABLE_STRIDES`).
+    /// From ProjectLeonida/mandy 1bb188cf5
+    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.strides_gpu()?;
+        // The list may outlive the title's heap object, which owns the table.
+        // (Tag bit 1: distinct from `heap_buffers`'s `| 1` and title pointers.)
+        if list.first_use(gpu as usize | 2)
+            && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
     }
 
     /// For a shader that picks buffers from the view heap by an index it
