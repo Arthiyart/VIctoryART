@@ -174,13 +174,15 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "copy census per frame (VICTORY_COPY_CENSUS=1): MB copied of MB asked by where the copy is: [{}]; MB copied by memory class: [{}]; \
          of the bytes sampled refreshes copied, those that held another value: [{}]; shader writes declared on copies in place {:.0} ({:.1} MB); \
-         the MiB copied the most: [{}]; to put those in place: VICTORY_INPLACE=1 VICTORY_INPLACE_ONLY={}",
+         the MiB copied the most: [{}]; to put those in place: VICTORY_INPLACE=1 VICTORY_INPLACE_ONLY={} (private memory, not buffers in the card's \
+         memory) or VICTORY_PORT_HOT=1 VICTORY_PORT_HOT_ONLY={} (views above 4 GiB, the buffers that hold them too)",
         kinds.join(", "),
         classes.join(", "),
         samples.join(", "),
         writes[0] as f64 / frames,
         mb(writes[1]),
         top.join("; "),
+        only_value(copies.clone()),
         only_value(copies)
     );
 }
