@@ -4388,6 +4388,40 @@ pub(crate) extern "system" fn create_at_address(
 static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
 
+/// Whether a placed texture found before ([`texture_at`]) is found again in
+/// one of [`PLACED_SHARD_COUNT`] hash tables read under their own shared lock,
+/// in front of [`PLACED_TEXTURES`] (one lock every list thread shares, and a
+/// tree of some 16 levels for 69,000 textures). Upstream the lookups were 55 %
+/// of the list threads' waits for contended locks under a mutex; the frame
+/// did not move by turns (-0.09/+0.23 ms), and this tree's table is already
+/// read under a shared lock. What a table holds is never taken out:
+/// [`PLACED_TEXTURES`] keeps its resources for the run. Off unless
+/// `VICTORY_PLACED_SHARDS=1`. From ProjectLeonida/mandy 3472e6e6a.
+#[cfg(windows)]
+fn placed_shards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_SHARDS"))
+}
+
+/// The tables in front of [`PLACED_TEXTURES`] ([`placed_shards`]).
+#[cfg(windows)]
+const PLACED_SHARD_COUNT: usize = 64;
+
+#[cfg(windows)]
+type PlacedFound = std::collections::HashMap<(u64, [u32; 14]), usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+#[cfg(windows)]
+static PLACED_FOUND: std::sync::LazyLock<Vec<std::sync::RwLock<PlacedFound>>> =
+    std::sync::LazyLock::new(|| (0..PLACED_SHARD_COUNT).map(|_| Default::default()).collect());
+
+/// The table of [`PLACED_FOUND`] for a placed texture: the address and the
+/// width, height and format words, mixed; the top bits pick the table.
+#[cfg(windows)]
+fn placed_shard(address: u64, key: &[u32; 14]) -> &'static std::sync::RwLock<PlacedFound> {
+    let mixed = (address ^ (u64::from(key[2]) << 40) ^ (u64::from(key[3]) << 20) ^ u64::from(key[8])).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    &PLACED_FOUND[(mixed >> 58) as usize % PLACED_SHARD_COUNT]
+}
+
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`].
 ///
@@ -4503,9 +4537,28 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let shared = raw == key;
     #[cfg(not(feature = "diagnostics"))]
     let shared = true;
-    if shared && let Some(&r) = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc)) {
+    // From ProjectLeonida/mandy 3472e6e6a: found before, found again in one
+    // of 64 tables under its own shared lock (`placed_shards`).
+    let shards = placed_shards();
+    if shared
+        && shards
+        && let Some(&r) = placed_shard(address, desc).read().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc))
+    {
         return Some(r as This);
     }
+    if shared && let Some(&r) = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc)) {
+        if shards {
+            placed_shard(address, desc).write().unwrap_or_else(|e| e.into_inner()).insert((address, *desc), r);
+        }
+        return Some(r as This);
+    }
+    // (Into the tables in front under the big table's lock: that lock is
+    // never taken under theirs.)
+    let found = |r: usize| {
+        if shards {
+            placed_shard(address, desc).write().unwrap_or_else(|e| e.into_inner()).insert((address, *desc), r);
+        }
+    };
     let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`; diagnostics builds only).
@@ -4525,6 +4578,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        found(r);
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -4551,6 +4605,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    // (Once it is whole, as the big table's readers wait for it.)
+    found(out as usize);
     Some(out)
 }
 
