@@ -6238,7 +6238,7 @@ mod flight_limit;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
-mod place;
+pub(crate) mod place;
 pub(crate) mod rec;
 mod send;
 mod upq;
