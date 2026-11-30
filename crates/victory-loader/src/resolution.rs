@@ -44,6 +44,10 @@
 //!   the title divided by it (+0x28f03e8) 49 s in.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
+//! - **Legacy UI.** With `VICTORY_OUTPUT` below 3840x2160 the settings get
+//!   Series S's legacy UI flag and 4K legacy UI size, so menus and HUD are
+//!   laid out at 4K and scaled onto the output (`VICTORY_LEGACY_UI=0`: off;
+//!   see [`legacy_ui`]).
 
 use crate::frame_rate::Patched;
 
@@ -207,6 +211,109 @@ pub fn pool_check_code() -> Vec<u8> {
     c
 }
 
+// From TaynanGT/Vice-Tay 33e9fed293 (after DexNom/VIctory), its
+// `native_1440p.rs`, the legacy UI part only.
+//
+// **Legacy UI.** Series S's preset sets three video settings: the legacy UI
+// flag (1), the legacy UI size (3840x2160) and the output size. Every reader
+// (the UI layout, the title's screen size, the pause map's target size)
+// takes what it needs from them. Series X's preset has the flag at 0 and no
+// legacy size, so with an output below 4K its menus and HUD are laid out on
+// the output-size stage with their 4K-sized content: 2x too large at
+// 1920x1080 (only the top-left quarter shows). With [`legacy_ui`] the
+// settings get the flag and the 4K legacy size as Series S has them, the UI
+// is laid out at 4K and scaled onto the output's targets, and the UI pool
+// gets room for the two 4K legacy surfaces the title then makes.
+
+/// The UI setup's pool size (+0x247ad10, `mov ecx, 4000000h`, Series X;
+/// Series S's 0x5200000 is picked by the `cmovne` after it).
+pub const UI_POOL: Site = Site { at: 0x247ad4a, what: "UI pool size", bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04] };
+
+/// The settings collection's copy (+0x1d70750, which every settings store
+/// goes through: the init's apply, the runtime updates, the backups): its
+/// last store of the video block and the `vzeroupper` after it. The video
+/// settings start at collection +0x450: the legacy UI flag at +0x638
+/// (settings +0x1e8, a byte), the legacy UI size at +0x63c/+0x640
+/// (+0x1ec/+0x1f0), the output size at +0x654/+0x658 (+0x204/+0x208).
+pub const SETTINGS_COPY: Site = Site {
+    at: 0x1d70b98,
+    what: "settings copy's last video store",
+    bytes: &[
+        0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00, // vmovups [rsi+638h], ymm0
+        0xc5, 0xf8, 0x77, // vzeroupper
+    ],
+};
+
+/// Padding (`int3`, 60 bytes from +0x55ff284) between two functions in
+/// `.text`: our code for [`SETTINGS_COPY`].
+pub const SETTINGS_CAVE: Site = Site { at: 0x55ff285, what: "settings copy's cave", bytes: &[0xcc; 59] };
+
+/// The legacy UI size (Series S's preset).
+pub const LEGACY_UI: (u32, u32) = (3840, 2160);
+
+/// Bytes of one RGBA8 surface of `w` x `h` in 64 KiB tiles (128x128 pixels).
+pub const fn ui_surface_bytes(w: u32, h: u32) -> u32 {
+    w.div_ceil(128) * h.div_ceil(128) * 0x10000
+}
+
+/// The UI pool for the legacy UI: two 4K legacy surfaces and two UI targets,
+/// rounded to 2 MB, sized for 2560x1440 targets (our largest output below
+/// 4K; Vice-Tay 33e9fed293 keeps that size at every output) = 0x5e00000.
+/// (Series S's 0x5200000 is the same sum with 1920x1080 targets.) The
+/// left-over check after it is jumped over below 4K ([`POOL_CHECK`]).
+pub const fn legacy_ui_pool() -> u32 {
+    (ui_surface_bytes(LEGACY_UI.0, LEGACY_UI.1) * 2 + ui_surface_bytes(2560, 1440) * 2).next_multiple_of(2 << 20)
+}
+
+/// Whether the legacy UI patch goes with an output of `w` x `h`: below
+/// 3840x2160 (`VICTORY_LEGACY_UI`, on unless `=0`).
+pub fn legacy_ui((w, h): (u32, u32)) -> bool {
+    (w, h) != LEGACY_UI && std::env::var_os("VICTORY_LEGACY_UI").is_none_or(|v| v != "0")
+}
+
+/// What goes at [`UI_POOL`].
+pub fn ui_pool_code() -> Vec<u8> {
+    let mut c = vec![0xb9];
+    c.extend(legacy_ui_pool().to_le_bytes());
+    c
+}
+
+/// What goes at [`SETTINGS_CAVE`] for an output of `width` x `height`: the
+/// copy's store, the legacy UI flag and size as Series S has them and the
+/// output size, then back after [`SETTINGS_COPY`].
+pub fn settings_cave_code(width: u32, height: u32) -> Vec<u8> {
+    let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let at = SETTINGS_CAVE.at;
+    let mut c = SETTINGS_COPY.bytes[..8].to_vec(); // vmovups [rsi+638h], ymm0
+    c.extend([0xc6, 0x86, 0x38, 0x06, 0x00, 0x00, 0x01]); // mov byte [rsi+638h], 1
+    c.extend([0x48, 0xb8]); // mov rax, legacy size
+    c.extend(pair(LEGACY_UI.0, LEGACY_UI.1));
+    c.extend([0x48, 0x89, 0x86, 0x3c, 0x06, 0x00, 0x00]); // mov [rsi+63ch], rax
+    c.extend([0x48, 0xb8]); // mov rax, output size
+    c.extend(pair(width, height));
+    c.extend([0x48, 0x89, 0x86, 0x54, 0x06, 0x00, 0x00]); // mov [rsi+654h], rax
+    c.extend([0xc5, 0xf8, 0x77]); // vzeroupper
+    c.push(0xe9); // jmp back
+    c.extend(rel(SETTINGS_COPY.at + SETTINGS_COPY.bytes.len(), at + c.len() + 4));
+    debug_assert!(c.len() <= SETTINGS_CAVE.bytes.len());
+    c
+}
+
+/// What goes at [`SETTINGS_COPY`]: `jmp` to the cave, NOPs.
+pub fn settings_copy_code() -> Vec<u8> {
+    let mut c = vec![0xe9];
+    c.extend(rel(SETTINGS_CAVE.at, SETTINGS_COPY.at + 5));
+    c.resize(SETTINGS_COPY.bytes.len(), 0x90);
+    c
+}
+
+/// The legacy UI's three places for an output of `width` x `height`, cave
+/// before the jump into it. All or none: the flag without the pool's room
+/// stops the title at its allocator's assert (`int3` at +0x56a2afd).
+pub fn legacy_ui_code(width: u32, height: u32) -> [(&'static Site, Vec<u8>); 3] {
+    [(&UI_POOL, ui_pool_code()), (&SETTINGS_CAVE, settings_cave_code(width, height)), (&SETTINGS_COPY, settings_copy_code())]
+}
+
 /// The title's own upscaler, its method +0x28f1e70: `mov dword [rcx+90h],
 /// 2/3` (the scale +0x7e9440 renders at).
 pub const OWN_SCALE: Site = Site {
@@ -359,6 +466,20 @@ pub unsafe fn apply_asked(base: usize, size: usize, output_only: bool) {
         if (w, h) != (3840, 2160) || pool_check_always() {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         }
+        // From TaynanGT/Vice-Tay 33e9fed293 (after DexNom/VIctory): below
+        // 4K the UI laid out at 4K and scaled onto the output (FSR or not).
+        if legacy_ui((w, h)) {
+            let patches = legacy_ui_code(w, h);
+            // SAFETY: the caller's promise.
+            let differs = patches.iter().map(|(site, _)| (site, unsafe { matches(base, size, site) })).find(|(_, m)| *m != Patched::Done);
+            if let Some((site, found)) = differs {
+                tracing::warn!(site = %format_args!("{:#x}", site.at), what = site.what, ?found, "resolution: legacy UI not patched (another build?); the UI stays laid out on the output");
+                println!("resolution: legacy UI not patched, {} at title+{:#x}: {found:?}", site.what, site.at);
+            } else {
+                let value = format!("legacy UI {}x{} on a {w}x{h} output (VICTORY_LEGACY_UI)", LEGACY_UI.0, LEGACY_UI.1);
+                asked.extend(patches.into_iter().map(|(site, code)| (site, code, value.clone())));
+            }
+        }
     }
     // With FSR (VICTORY_FSR_4K) the output size alone: FSR sets its own
     // render scale and upscaler.
@@ -474,6 +595,82 @@ mod tests {
         assert!(changed.iter().all(|&i| (0x2c..0x30).contains(&i) || (0x36..0x3a).contains(&i) || (0x64..0x68).contains(&i)));
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
         assert_eq!(pool_check_code(), [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]);
+    }
+
+    /// From TaynanGT/Vice-Tay 33e9fed293 (after DexNom/VIctory): the pool
+    /// and the cave's jumps.
+    #[test]
+    fn the_legacy_ui_code() {
+        // Two 4K legacy surfaces and two 1440p targets (Vice-Tay's value);
+        // the same sum with 1080p targets is Series S's own pool.
+        assert_eq!(legacy_ui_pool(), 0x5e0_0000);
+        assert_eq!((ui_surface_bytes(3840, 2160) * 2 + ui_surface_bytes(1920, 1080) * 2).next_multiple_of(2 << 20), 0x520_0000);
+        assert_eq!(ui_pool_code(), [0xb9, 0x00, 0x00, 0xe0, 0x05]);
+        let jump = settings_copy_code();
+        assert_eq!(jump.len(), SETTINGS_COPY.bytes.len());
+        assert_eq!(jump[0], 0xe9);
+        assert_eq!((SETTINGS_COPY.at + 5) as i64 + i64::from(i32::from_le_bytes(jump[1..5].try_into().unwrap())), SETTINGS_CAVE.at as i64);
+        assert!(jump[5..].iter().all(|&b| b == 0x90));
+        let cave = settings_cave_code(1920, 1080);
+        assert!(cave.len() <= SETTINGS_CAVE.bytes.len());
+        assert_eq!(cave[..8], SETTINGS_COPY.bytes[..8], "the copy's own store first");
+        assert_eq!(cave[8..15], [0xc6, 0x86, 0x38, 0x06, 0x00, 0x00, 0x01]);
+        assert_eq!(cave[17..21], 3840u32.to_le_bytes());
+        assert_eq!(cave[21..25], 2160u32.to_le_bytes());
+        assert_eq!(cave[34..38], 1920u32.to_le_bytes());
+        assert_eq!(cave[38..42], 1080u32.to_le_bytes());
+        let end = cave.len();
+        assert_eq!(cave[end - 5], 0xe9);
+        let back = (SETTINGS_CAVE.at + end) as i64 + i64::from(i32::from_le_bytes(cave[end - 4..].try_into().unwrap()));
+        assert_eq!(back, (SETTINGS_COPY.at + SETTINGS_COPY.bytes.len()) as i64, "back right after the patched store");
+        assert!(!legacy_ui((3840, 2160)));
+    }
+
+    /// With the user's own executable named by
+    /// `VICTORY_DISPLAY_PROFILE_TEST_IMAGE` (not part of the repository;
+    /// nothing checked without it): mapped as Windows maps it, every place
+    /// the legacy UI and the output patch change holds the bytes compared,
+    /// and once written a second patch is refused.
+    #[test]
+    fn patches_the_retail_image_for_the_legacy_ui() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let file = std::fs::read(path).unwrap();
+        let info = victory_pe::ImageInfo::parse(&file).unwrap();
+        let mut image = vec![0u8; info.size_of_image as usize];
+        for s in &info.sections {
+            let (va, raw, len) = (s.rva as usize, s.file_offset as usize, s.file_size.min(s.virtual_size) as usize);
+            image[va..va + len].copy_from_slice(&file[raw..raw + len]);
+        }
+        let size = image.len();
+        for (w, h) in [(1920, 1080), (2560, 1440), (1280, 720), (1664, 936)] {
+            let mut copy = image.clone();
+            let base = copy.as_ptr() as usize;
+            let mut sites: Vec<(&Site, Vec<u8>)> = legacy_ui_code(w, h).into();
+            sites.push((&OUTPUT, output_code(w, h)));
+            sites.push((&POOL_CHECK, pool_check_code()));
+            for (site, code) in &sites {
+                // SAFETY: inside our copy.
+                assert_eq!(unsafe { matches(base, size, site) }, Patched::Done, "{}", site.what);
+                copy[site.at..site.at + code.len()].copy_from_slice(code);
+            }
+            for (site, _) in &sites {
+                // SAFETY: as above.
+                assert_eq!(unsafe { matches(base, size, site) }, Patched::Differs, "{}", site.what);
+            }
+            // The cave sits in executable code, ends before the next
+            // function, and the settings copy jumps into it.
+            let cave_end = SETTINGS_CAVE.at + SETTINGS_CAVE.bytes.len();
+            assert_eq!(copy[cave_end - 1], 0xcc);
+            assert_ne!(copy[cave_end], 0xcc, "the next function starts after the padding");
+            assert_eq!(copy[SETTINGS_CAVE.at - 1], 0xcc);
+        }
+        let text = info.sections.iter().find(|s| {
+            let va = s.rva as usize;
+            (va..va + s.virtual_size as usize).contains(&SETTINGS_CAVE.at)
+        });
+        assert!(text.is_some_and(|s| s.characteristics & 0x2000_0000 != 0), "the cave is executable");
     }
 
     #[cfg(windows)]
