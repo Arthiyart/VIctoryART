@@ -107,6 +107,9 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
         os: OS,
         hosting_os: OS,
         family: text("Xbox"),
+        #[cfg(windows)]
+        form: text(device_type::told().name()),
+        #[cfg(not(windows))]
         form: text(victory_gpu::console::current().name()),
     };
     // SAFETY: the caller passes room for the struct.
@@ -158,6 +161,33 @@ mod device_type {
     static OEM: u8 = 0;
     fn oem() -> Key {
         (&raw const OEM).cast_mut().cast()
+    }
+
+    /// The model the title is told it runs on: the chosen console, or
+    /// another by `VICTORY_DEVICE_TYPE=s` / `=x` (unset: the chosen one).
+    /// Only the title's own reading of its model changes (its settings tier:
+    /// texture quality, render size, effects); its memory, texture layouts
+    /// and everything else stay the chosen console's. An A/B switch for
+    /// what the title draws differently on Series X (surfaces and faces
+    /// drawn black there, run x1-x3, not on Series S).
+    pub(crate) fn told() -> Console {
+        static TOLD: std::sync::OnceLock<Console> = std::sync::OnceLock::new();
+        *TOLD.get_or_init(|| {
+            let asked = std::env::var("VICTORY_DEVICE_TYPE").ok();
+            let told = told_from(asked.as_deref(), console::current());
+            if asked.is_some() {
+                tracing::info!(told = told.name(), console = console::current().name(), "the title is told its model (VICTORY_DEVICE_TYPE)");
+            }
+            told
+        })
+    }
+
+    pub(super) fn told_from(asked: Option<&str>, chosen: Console) -> Console {
+        match asked.map(|v| v.trim().to_ascii_lowercase()) {
+            Some(v) if matches!(v.as_str(), "s" | "series-s" | "seriess") => Console::SeriesS,
+            Some(v) if matches!(v.as_str(), "x" | "series-x" | "seriesx") => Console::SeriesX,
+            _ => chosen,
+        }
     }
 
     /// What the title's code maps to each model's device type.
@@ -254,9 +284,9 @@ mod device_type {
                 return MORE_DATA;
             }
             data.cast::<u32>()
-                .write_unaligned(console_mode(console::current()));
+                .write_unaligned(console_mode(told()));
         }
-        tracing::debug!(console = console::current().name(), "device type read");
+        tracing::debug!(console = told().name(), "device type read");
         SUCCESS
     }
 
@@ -289,6 +319,14 @@ mod device_type {
         }
 
         #[test]
+        fn the_model_told_can_differ_from_the_chosen_one() {
+            assert_eq!(told_from(None, Console::SeriesX), Console::SeriesX);
+            assert_eq!(told_from(Some("s"), Console::SeriesX), Console::SeriesS);
+            assert_eq!(told_from(Some("Series-X"), Console::SeriesS), Console::SeriesX);
+            assert_eq!(told_from(Some("?"), Console::SeriesS), Console::SeriesS);
+        }
+
+        #[test]
         fn titles_read_the_chosen_model() {
             assert_eq!(console_mode(Console::SeriesX), 0x64);
             assert_eq!(console_mode(Console::SeriesS), 0x60);
@@ -309,7 +347,7 @@ mod device_type {
             };
             assert_eq!(query(&mut value, &mut size, &mut kind), SUCCESS);
             assert_eq!((kind, size), (DWORD, 4));
-            assert_eq!(value, console_mode(console::current()));
+            assert_eq!(value, console_mode(told()));
             let mut small = 2;
             assert_eq!(query(&mut value, &mut small, &mut kind), MORE_DATA);
             assert_eq!(small, 4);
