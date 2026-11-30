@@ -5420,6 +5420,47 @@ impl Shadow {
         self.id
     }
 
+    /// Whether it has one side that the card reads while refreshes store into
+    /// it: no side in the card's memory, and not title memory in place.
+    pub(crate) fn one_sided(&self) -> bool {
+        self.card.is_none() && self.place.is_none()
+    }
+
+    /// Before title memory `[from, to)` (inside the buffer) is stored into
+    /// this copy with one side: where a flight of an earlier frame that the
+    /// card has not run reads bytes of it, and they differ from what the copy
+    /// holds, waits until the card has run the last such flight
+    /// ([`crate::host::flightreads`]).
+    fn hold_for_flight_reads(&self, from: usize, to: usize) {
+        /// Bytes compared at most in memory the CPU maps from the card
+        /// (slow to read); past that, a part read is taken as changed.
+        const MAPPED_COMPARED: usize = 16 << 10;
+        let hits = crate::host::flightreads::under(self.id, from, to);
+        if hits.is_empty() {
+            return;
+        }
+        let start = self.start as usize;
+        let compare = !self.mapped || hits.iter().map(|h| h.1 - h.0).sum::<usize>() <= MAPPED_COMPARED;
+        let (mut last, mut bytes) = (0, 0);
+        let mut title = Vec::new();
+        for (a, b, fence) in hits {
+            let changed = !compare || {
+                title.resize(b - a, 0);
+                // SAFETY: inside the copy's mapping; only read.
+                let ours = unsafe { std::slice::from_raw_parts(self.data.add(a - start).cast_const(), b - a) };
+                // (A part not there is copied as zeros: taken as changed.)
+                !(crate::host::read_into(a as *const u8, &mut title) && title[..] == ours[..])
+            };
+            if changed {
+                last = last.max(fence);
+                bytes += b - a;
+            }
+        }
+        if last > 0 {
+            crate::host::flightreads::hold(last, bytes);
+        }
+    }
+
     /// Whether it is a window of title memory outside buffers.
     pub(crate) fn is_window(&self) -> bool {
         self.window
@@ -6417,6 +6458,22 @@ impl Shadow {
                 return Ok(Some(runs));
             }
             let runs = changed_runs(title, held);
+            if !runs.is_empty() && self.one_sided() && crate::host::flightreads::on() {
+                // What an earlier frame's flight still reads is not changed
+                // under it ([`crate::host::flightreads`]).
+                let hits = crate::host::flightreads::under(self.id, lo, lo + n);
+                let (mut last, mut bytes) = (0, 0);
+                for (a, b, fence) in hits {
+                    let changed: usize = runs.iter().map(|&(r, m)| (lo + r + m).min(b).saturating_sub((lo + r).max(a))).sum();
+                    if changed > 0 {
+                        last = last.max(fence);
+                        bytes += changed;
+                    }
+                }
+                if last > 0 {
+                    crate::host::flightreads::hold(last, bytes);
+                }
+            }
             for &(r, m) in &runs {
                 // SAFETY: inside the copy's mapping. The card may be
                 // writing the copy beside these bytes; they are
@@ -7191,6 +7248,9 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from < to && self.one_sided() && crate::host::flightreads::on() {
+            self.hold_for_flight_reads(from, to);
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::noting(self.id, from - start, to - from) {

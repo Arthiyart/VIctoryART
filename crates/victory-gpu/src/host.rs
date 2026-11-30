@@ -5868,6 +5868,27 @@ pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool 
     matches!(last, Some((at, crate::queue::Written::Value(v), n)) if *at == address && *n >= bytes && wait.holds_for(*v))
 }
 
+/// The ranges `runs`' refreshes take of host copies with one side (copy id,
+/// title address, end), for [`flightreads::flown`]: what their draws read
+/// there.
+fn one_sided_reads(runs: &[&HostList]) -> Vec<(u64, usize, usize)> {
+    let mut reads = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, address, len) = step
+                && shadow.one_sided()
+            {
+                let (start, size) = shadow.span();
+                let (from, to) = ((*address).max(start as usize), (*address + *len).min((start + size) as usize));
+                if from < to {
+                    reads.push((shadow.id(), from, to));
+                }
+            }
+        }
+    }
+    reads
+}
+
 /// Lists and the order they run in.
 type Run<T> = (Vec<T>, Vec<usize>);
 
@@ -6109,6 +6130,52 @@ fn host_fence_completion_rejects_removed_device() {
     assert!(!fence_reached(6, 7));
     assert!(fence_reached(7, 7));
     assert!(fence_reached(8, 7));
+}
+
+/// The host fence's completed value (`u64::MAX`, the device removed, and no
+/// host, count as everything run: nothing is left to wait for).
+pub(crate) fn card_fence_done() -> u64 {
+    // SAFETY: a plain query.
+    host().map_or(u64::MAX, |h| unsafe { h.fence.GetCompletedValue() })
+}
+
+/// Waits up to `most_ms` on an event of this thread's for the host fence to
+/// reach `target` ([`flightreads::hold`]). Whether it did; takes no lock.
+pub(crate) fn wait_card_fence(target: u64, most_ms: u32) -> bool {
+    let Some(host) = host() else {
+        return true;
+    };
+    thread_local! {
+        // SAFETY: a plain event of our own, for this thread's waits.
+        static EVENT: Option<HANDLE> = unsafe { CreateEventW(None, false, false, None) }.ok();
+    }
+    let began = std::time::Instant::now();
+    loop {
+        // SAFETY: a plain query.
+        let done = unsafe { host.fence.GetCompletedValue() };
+        if done >= target {
+            return true;
+        }
+        let spent = began.elapsed().as_millis() as u32;
+        if spent >= most_ms {
+            return false;
+        }
+        let waited = EVENT.with(|event| {
+            let Some(event) = *event else {
+                return false;
+            };
+            // SAFETY: this thread's event, a live fence.
+            if unsafe { host.fence.SetEventOnCompletion(target, event) }.is_err() {
+                return false;
+            }
+            // SAFETY: as above.
+            unsafe { WaitForSingleObject(event, (most_ms - spent).min(2)) };
+            true
+        });
+        if !waited {
+            std::thread::yield_now();
+        }
+    }
 }
 
 /// The thread that settles the flights once the card has run them all
@@ -6528,16 +6595,23 @@ fn late_line(frames: f64) {
     }
     if relay() {
         let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        // Refreshes held for an earlier frame's flight that reads what they
+        // change ([`flightreads`]): waits, ms, KB changed under its reads,
+        // waits given up.
+        let [held, held_ms, held_kb, given_up] = flightreads::per_frame(frames);
         tracing::info!(
             "the relay per frame (VICTORY_RELAY=1): {:.1} flights landed in {:.1} landings by the thread that copies back, \
              beside the submitting thread; that thread waited {:.1} ms for the card with nothing to land and {:.1} ms for \
              fetches of card copies' pieces, and was {:.1} ms landing in all (the frame line's \"copying back\" is its time; \
-             \"settles\" above are waits of other threads for it)",
+             \"settles\" above are waits of other threads for it); refreshes held for an earlier frame's flight that reads \
+             what they change (VICTORY_FLIGHT_READS={}{}): {held:.2}, {held_ms:.2} ms, {held_kb:.1} KB, {given_up:.2} given up",
             r[1],
             r[0],
             r[2] / 1000.0,
             r[3] / 1000.0,
             r[4] / 1000.0,
+            flightreads::level(),
+            if flightreads::on() { "" } else { ", not needed here" },
         );
         // From ScarlettPort f400db19f (= trustno1-coder/VIctory-NVIDIA afe65856b)
         let idle = RELAY_IDLE_WAITS.load(Ordering::Relaxed);
@@ -6633,6 +6707,7 @@ pub(crate) mod awake;
 mod card_steps;
 mod cross;
 mod flight_limit;
+pub(crate) mod flightreads;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -8638,6 +8713,11 @@ impl Host {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             lands_nothing(&sent.back, &sent.texture_back_ranges, sent.own.as_ref(), sent.card.as_ref(), sent.writes.len(), &runs)
         };
+        if flightreads::on() {
+            let runs: Vec<&HostList> =
+                sent.own.as_ref().map(card_steps::Taken::list).into_iter().chain(order.iter().map(|&i| lists[i].host())).collect();
+            flightreads::flown(*submitted, one_sided_reads(&runs));
+        }
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, pushed, .. } = &mut *line;
@@ -8717,6 +8797,11 @@ impl Host {
         if flight_limit::limit().is_some() {
             self.pending_frames.lock().unwrap_or_else(|e| e.into_inner()).presented(number, self.video_memory());
         }
+        if flightreads::on() {
+            flightreads::flown(*submitted, one_sided_reads(&[list]));
+        }
+        // What is sent from here on is the next frame's.
+        flightreads::frame_ends();
         {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, pushed, .. } = &mut *line;
