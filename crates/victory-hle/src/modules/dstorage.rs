@@ -358,7 +358,7 @@ struct Files {
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = workers();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
@@ -664,7 +664,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // From zeex64/ReVIctory 29842f9e3: settable (`VICTORY_DSTORAGE_WORKERS`).
+        let workers = workers();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -807,8 +808,41 @@ pub(crate) mod stream_log {
     }
 }
 
+/// Threads that run requests: one per logical processor, or
+/// `VICTORY_DSTORAGE_WORKERS=<n>`. From zeex64/ReVIctory 29842f9e3.
+fn workers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+    })
+}
+
+/// Whether the workers run below normal priority (`VICTORY_DSTORAGE_PRIORITY=below`,
+/// off otherwise). From zeex64/ReVIctory 29842f9e3. The console inflates in
+/// hardware beside the CPU; here a worker per processor inflating zlib at
+/// world entry (4 GB in ten seconds, 14-20 ms a request) took the processors
+/// from the title's own threads. Below normal they still take every
+/// processor the title leaves idle.
+fn workers_below() -> bool {
+    static BELOW: OnceLock<bool> = OnceLock::new();
+    *BELOW.get_or_init(|| std::env::var("VICTORY_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim() == "below"))
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    if workers_below() {
+        // SAFETY: this thread's own priority.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
