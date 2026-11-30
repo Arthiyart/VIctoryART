@@ -12,12 +12,12 @@ pub const FFX_UPSCALER_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 /// FSR 4 choices: (value of `VICTORY_FSR_4K`, label). `off` is the title's
 /// own upscaler (no `VICTORY_FSR_4K`).
 pub const FSR_CHOICES: [(&str, &str); 6] = [
-    ("off", "Non (upscaler du jeu)"),
+    ("off", "Off (game's upscaler)"),
     ("ultra-performance", "Ultra performance"),
     ("performance", "Performance"),
-    ("balanced", "Moyen (équilibré)"),
-    ("quality", "Élevé (qualité)"),
-    ("native", "Natif (anti-aliasing)"),
+    ("balanced", "Balanced"),
+    ("quality", "Quality"),
+    ("native", "Native (anti-aliasing)"),
 ];
 pub const DEFAULT_GAME_FOLDER: &str = "game";
 
@@ -29,19 +29,19 @@ pub const OUTPUT_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080
 /// FSR sharpening choices: (value of `VICTORY_FSR_SHARPNESS`, label);
 /// `game` keeps the title's own.
 pub const SHARPNESS_CHOICES: [(&str, &str); 6] = [
-    ("game", "Celle du jeu"),
-    ("0", "Aucune (0 %)"),
-    ("0.25", "Légère (25 %)"),
-    ("0.5", "Moyenne (50 %)"),
-    ("0.75", "Forte (75 %)"),
-    ("1", "Maximale (100 %)"),
+    ("game", "Game default"),
+    ("0", "None (0%)"),
+    ("0.25", "Low (25%)"),
+    ("0.5", "Medium (50%)"),
+    ("0.75", "High (75%)"),
+    ("1", "Max (100%)"),
 ];
 
 /// Output size choices: `auto` (the screen's) or one of [`OUTPUT_MODES`]
 /// as `WxH`; above the screen the picture is made larger and shrunk to
 /// it (sharper, slower).
 pub const RESOLUTION_CHOICES: [(&str, &str); 6] = [
-    ("auto", "Auto (écran)"),
+    ("auto", "Auto (screen)"),
     ("1280x720", "1280 x 720 (720p)"),
     ("1664x936", "1664 x 936"),
     ("1920x1080", "1920 x 1080 (1080p)"),
@@ -92,9 +92,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             console: "series-x".into(),
-            ray_tracing: false,
+            ray_tracing: true,
             frame_gen: false,
-            fsr: "off".into(),
+            fsr: "performance".into(),
             sharpness: "game".into(),
             resolution: "auto".into(),
             kbm: false,
@@ -136,7 +136,7 @@ impl State {
         }
         .into();
         if !FSR_CHOICES.iter().any(|(v, _)| *v == state.fsr) {
-            state.fsr = "off".into();
+            state.fsr = "performance".into();
         }
         if !SHARPNESS_CHOICES.iter().any(|(v, _)| *v == state.sharpness) {
             state.sharpness = "game".into();
@@ -419,7 +419,7 @@ mod tests {
                 console: "series-x".into(),
                 ray_tracing: true,
                 frame_gen: false,
-                fsr: "off".into(),
+                fsr: "performance".into(),
                 sharpness: "game".into(),
                 resolution: "auto".into(),
                 kbm: false,
@@ -468,7 +468,7 @@ mod tests {
             State::parse(r#"{"rayTracing":"false"}"#).ray_tracing,
             "PowerShell [bool] of a non-empty string"
         );
-        assert_eq!(State::parse(r#"{"fsr":"turbo"}"#).fsr, "off");
+        assert_eq!(State::parse(r#"{"fsr":"turbo"}"#).fsr, "performance");
         assert_eq!(State::parse(r#"{"fsr":"native"}"#).fsr_index(), 5);
         assert_eq!(State::parse(r#"{"resolution":"800x600"}"#).resolution, "auto");
         assert_eq!(State::parse(r#"{"sharpness":"2"}"#).sharpness, "game");

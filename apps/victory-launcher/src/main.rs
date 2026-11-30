@@ -119,29 +119,29 @@ mod gui {
         Spec { id: ID_CON_S, class: "BUTTON", text: "Xbox Series S", style: RADIO | GROUP_FIRST, rect: (170, 60, 118, 26), font: Font::Normal },
         Spec { id: ID_CON_X, class: "BUTTON", text: "Xbox Series X", style: RADIO, rect: (292, 60, 118, 26), font: Font::Normal },
         Spec { id: ID_LBL_RT, class: "STATIC", text: "Ray tracing", style: WS_GROUP, rect: (20, 101, 145, 22), font: Font::Bold },
-        Spec { id: ID_RT_NO, class: "BUTTON", text: "Non", style: RADIO | GROUP_FIRST, rect: (170, 98, 118, 26), font: Font::Normal },
-        Spec { id: ID_RT_YES, class: "BUTTON", text: "Oui", style: RADIO, rect: (292, 98, 118, 26), font: Font::Normal },
-        Spec { id: ID_RT_NOTE, class: "STATIC", text: "Oui : meilleure lumière, ~10 fps", style: WS_GROUP, rect: (170, 124, 240, 18), font: Font::Small },
-        Spec { id: ID_LBL_FG, class: "STATIC", text: "Génération d'images", style: WS_GROUP, rect: (20, 155, 145, 22), font: Font::Bold },
-        Spec { id: ID_FG_NO, class: "BUTTON", text: "Non", style: RADIO | GROUP_FIRST, rect: (170, 152, 118, 26), font: Font::Normal },
-        Spec { id: ID_FG_YES, class: "BUTTON", text: "Oui", style: RADIO, rect: (292, 152, 118, 26), font: Font::Normal },
+        Spec { id: ID_RT_NO, class: "BUTTON", text: "Off", style: RADIO | GROUP_FIRST, rect: (170, 98, 118, 26), font: Font::Normal },
+        Spec { id: ID_RT_YES, class: "BUTTON", text: "On", style: RADIO, rect: (292, 98, 118, 26), font: Font::Normal },
+        Spec { id: ID_RT_NOTE, class: "STATIC", text: "On: better lighting, slower", style: WS_GROUP, rect: (170, 124, 240, 18), font: Font::Small },
+        Spec { id: ID_LBL_FG, class: "STATIC", text: "Frame generation", style: WS_GROUP, rect: (20, 155, 145, 22), font: Font::Bold },
+        Spec { id: ID_FG_NO, class: "BUTTON", text: "Off", style: RADIO | GROUP_FIRST, rect: (170, 152, 118, 26), font: Font::Normal },
+        Spec { id: ID_FG_YES, class: "BUTTON", text: "On", style: RADIO, rect: (292, 152, 118, 26), font: Font::Normal },
         Spec { id: ID_FG_NOTE, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_, rect: (170, 178, 240, 18), font: Font::Small },
         Spec { id: ID_LBL_FSR, class: "STATIC", text: "FSR 4", style: WS_GROUP, rect: (20, 205, 145, 22), font: Font::Bold },
         Spec { id: ID_FSR, class: "COMBOBOX", text: "", style: CBS_DROPDOWNLIST_ | WS_VSCROLL | GROUP_FIRST, rect: (170, 202, 240, 200), font: Font::Normal },
         Spec { id: ID_FSR_NOTE, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_, rect: (170, 228, 240, 18), font: Font::Small },
-        Spec { id: ID_LBL_SHARP, class: "STATIC", text: "Netteté FSR", style: WS_GROUP, rect: (20, 253, 145, 22), font: Font::Bold },
+        Spec { id: ID_LBL_SHARP, class: "STATIC", text: "FSR sharpness", style: WS_GROUP, rect: (20, 253, 145, 22), font: Font::Bold },
         Spec { id: ID_SHARP, class: "COMBOBOX", text: "", style: CBS_DROPDOWNLIST_ | WS_VSCROLL | GROUP_FIRST, rect: (170, 250, 240, 200), font: Font::Normal },
-        Spec { id: ID_LBL_RES, class: "STATIC", text: "Résolution", style: WS_GROUP, rect: (20, 289, 145, 22), font: Font::Bold },
+        Spec { id: ID_LBL_RES, class: "STATIC", text: "Resolution", style: WS_GROUP, rect: (20, 289, 145, 22), font: Font::Bold },
         Spec { id: ID_RES, class: "COMBOBOX", text: "", style: CBS_DROPDOWNLIST_ | WS_VSCROLL | GROUP_FIRST, rect: (170, 286, 240, 200), font: Font::Normal },
         Spec { id: ID_RES_NOTE, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_, rect: (170, 312, 240, 18), font: Font::Small },
-        Spec { id: ID_LBL_KBM, class: "STATIC", text: "Clavier et souris", style: WS_GROUP, rect: (20, 337, 145, 22), font: Font::Bold },
-        Spec { id: ID_KBM_NO, class: "BUTTON", text: "Non", style: RADIO | GROUP_FIRST, rect: (170, 334, 118, 26), font: Font::Normal },
-        Spec { id: ID_KBM_YES, class: "BUTTON", text: "Oui", style: RADIO, rect: (292, 334, 118, 26), font: Font::Normal },
-        Spec { id: ID_LBL_GAME, class: "STATIC", text: "Dossier du jeu", style: WS_GROUP, rect: (20, 370, 145, 22), font: Font::Bold },
-        Spec { id: ID_CHOOSE, class: "BUTTON", text: "Choisir…", style: BS_PUSHBUTTON as u32 | GROUP_FIRST, rect: (310, 365, 90, 28), font: Font::Normal },
+        Spec { id: ID_LBL_KBM, class: "STATIC", text: "Keyboard and mouse", style: WS_GROUP, rect: (20, 337, 145, 22), font: Font::Bold },
+        Spec { id: ID_KBM_NO, class: "BUTTON", text: "Off", style: RADIO | GROUP_FIRST, rect: (170, 334, 118, 26), font: Font::Normal },
+        Spec { id: ID_KBM_YES, class: "BUTTON", text: "On", style: RADIO, rect: (292, 334, 118, 26), font: Font::Normal },
+        Spec { id: ID_LBL_GAME, class: "STATIC", text: "Game folder", style: WS_GROUP, rect: (20, 370, 145, 22), font: Font::Bold },
+        Spec { id: ID_CHOOSE, class: "BUTTON", text: "Browse…", style: BS_PUSHBUTTON as u32 | GROUP_FIRST, rect: (310, 365, 90, 28), font: Font::Normal },
         Spec { id: ID_GAME_PATH, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_ | SS_PATHELLIPSIS_, rect: (20, 396, 380, 18), font: Font::Small },
         Spec { id: ID_GAME_STATUS, class: "STATIC", text: "", style: SS_NOPREFIX_, rect: (20, 413, 380, 18), font: Font::Small },
-        Spec { id: ID_PLAY, class: "BUTTON", text: "Jouer", style: BS_DEFPUSHBUTTON as u32 | GROUP_FIRST, rect: (20, 436, 380, 36), font: Font::Big },
+        Spec { id: ID_PLAY, class: "BUTTON", text: "Play", style: BS_DEFPUSHBUTTON as u32 | GROUP_FIRST, rect: (20, 436, 380, 36), font: Font::Big },
     ];
 
     struct App {
@@ -250,7 +250,7 @@ mod gui {
             error(
                 null_mut(),
                 &format!(
-                    "{} introuvable à côté du lanceur ni dans ses dossiers parents :\n{}\n\nPlacez VIctory-Launcher.exe dans le dossier de VIctory.",
+                    "{} not found next to the launcher or in its parent folders:\n{}\n\nPut VIctory-Launcher.exe in the VIctory folder.",
                     state::PLAY_SCRIPT,
                     exe_dir.map(|d| d.display().to_string()).unwrap_or_default()
                 ),
@@ -278,7 +278,7 @@ mod gui {
             Err(e) => {
                 error(
                     null_mut(),
-                    &format!("Impossible de créer la fenêtre du lanceur :\n{e}"),
+                    &format!("Could not create the launcher window:\n{e}"),
                 );
                 return;
             }
@@ -316,7 +316,7 @@ mod gui {
                 )
             };
             if c.is_null() {
-                error(hwnd, "Impossible de créer les contrôles du lanceur.");
+                error(hwnd, "Could not create the launcher controls.");
                 return;
             }
         }
@@ -327,12 +327,12 @@ mod gui {
         check(hwnd, if st.frame_gen { ID_FG_YES } else { ID_FG_NO });
         check(hwnd, if st.kbm { ID_KBM_YES } else { ID_KBM_NO });
         if ffx_ok {
-            set_text(hwnd, ID_FG_NOTE, "DLL FidelityFX trouvées");
+            set_text(hwnd, ID_FG_NOTE, "FidelityFX DLLs found");
         } else {
             set_text(
                 hwnd,
                 ID_FG_NOTE,
-                "Indisponible : DLL absente de fidelityfx\\",
+                "Unavailable: DLL missing from fidelityfx\\",
             );
             unsafe { EnableWindow(ctrl(hwnd, ID_FG_YES), 0) };
         }
@@ -355,7 +355,7 @@ mod gui {
         fill(ID_SHARP, &sharp_labels, st.sharpness_index());
         let (sw, sh) = screen_size();
         let (aw, ah) = state::output_for_screen(sw, sh);
-        let auto_label = format!("Auto (écran : {aw} x {ah})");
+        let auto_label = format!("Auto (screen: {aw} x {ah})");
         let mut res_labels: Vec<&str> = state::RESOLUTION_CHOICES.iter().map(|(_, l)| *l).collect();
         res_labels[0] = &auto_label;
         fill(ID_RES, &res_labels, st.resolution_index());
@@ -406,7 +406,7 @@ mod gui {
                 hIconSm: null_mut(),
             };
             if RegisterClassExW(&wc) == 0 {
-                return Err(format!("RegisterClassExW : erreur {}", GetLastError()));
+                return Err(format!("RegisterClassExW: error {}", GetLastError()));
             }
             let title = wide(TITLE);
             let hwnd = CreateWindowExW(
@@ -424,7 +424,7 @@ mod gui {
                 null(),
             );
             if hwnd.is_null() {
-                return Err(format!("CreateWindowExW : erreur {}", GetLastError()));
+                return Err(format!("CreateWindowExW: error {}", GetLastError()));
             }
             Ok(hwnd)
         }
@@ -617,25 +617,25 @@ mod gui {
             hwnd,
             ID_RES_NOTE,
             &if w > sw || h > sh {
-                format!("Plus grande que l'écran ({sw}x{sh}) : plus net, plus lent")
+                format!("Above the screen ({sw}x{sh}): sharper, slower")
             } else if !fsr_chosen {
                 let scale = state::own_render_scale(h);
                 let (rw, rh) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-                format!("Rendu {rw}x{rh}")
+                format!("Renders at {rw}x{rh}")
             } else {
-                "Rendu selon le niveau FSR".to_string()
+                "Render size set by the FSR level".to_string()
             },
         );
         set_text(
             hwnd,
             ID_FSR_NOTE,
             &if !fsr_ok {
-                "Indisponible : DLL absente de fidelityfx\\".to_string()
+                "Unavailable: DLL missing from fidelityfx\\".to_string()
             } else if !series_x {
-                "Xbox Series X seulement".to_string()
+                "Xbox Series X only".to_string()
             } else {
                 let (w, h) = output_size(hwnd);
-                format!("Sortie {w}x{h}, rendu plus bas")
+                format!("Output {w}x{h}, rendered lower")
             },
         );
         unsafe { InvalidateRect(hwnd, null(), 1) };
@@ -658,9 +658,9 @@ mod gui {
             hwnd,
             ID_GAME_STATUS,
             if found {
-                "game_scarlett_master.exe trouvé"
+                "game_scarlett_master.exe found"
             } else {
-                "game_scarlett_master.exe introuvable : choisissez le dossier de votre copie"
+                "game_scarlett_master.exe not found: choose the folder of your copy"
             },
         );
         unsafe { InvalidateRect(hwnd, null(), 1) };
@@ -689,7 +689,7 @@ mod gui {
             vec![0]
         };
         let prompt = wide(
-            "Choisissez le dossier de votre copie du jeu (celui qui contient game_scarlett_master.exe).",
+            "Choose the folder of your copy of the game (the one with game_scarlett_master.exe).",
         );
         let bi = BROWSEINFOW {
             hwndOwner: hwnd,
@@ -713,7 +713,7 @@ mod gui {
         let ok = unsafe { SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) } != 0;
         unsafe { CoTaskMemFree(pidl as *const c_void) };
         if !ok {
-            error(hwnd, "Ce dossier n'est pas un dossier du disque.");
+            error(hwnd, "This is not a folder on a disk.");
             return false;
         }
         let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
@@ -722,7 +722,7 @@ mod gui {
             message(
                 hwnd,
                 &format!(
-                    "Ce dossier ne contient pas game_scarlett_master.exe :\n{}",
+                    "This folder has no game_scarlett_master.exe:\n{}",
                     chosen.display()
                 ),
                 MB_OK | MB_ICONWARNING,
@@ -746,7 +746,7 @@ mod gui {
         if !play.is_file() {
             error(
                 hwnd,
-                &format!("Play-VIctory.cmd introuvable :\n{}", play.display()),
+                &format!("Play-VIctory.cmd not found:\n{}", play.display()),
             );
             return;
         }
@@ -755,7 +755,7 @@ mod gui {
             let answer = message(
                 hwnd,
                 &format!(
-                    "Le dossier du jeu est introuvable :\n{}\n\nIl doit contenir game_scarlett_master.exe (votre propre copie). Le choisir maintenant ?",
+                    "The game folder was not found:\n{}\n\nIt must contain game_scarlett_master.exe (your own copy). Choose it now?",
                     dir.display()
                 ),
                 MB_YESNO | MB_ICONWARNING,
@@ -806,11 +806,8 @@ mod gui {
             // FSR 4 (VICTORY_FSR_4K): Series X and AMD's upscaler DLL; the
             // title's own upscaler otherwise.
             let fsr_on = st.fsr != "off" && st.series_x() && with_app(|a| a.fsr_ok).unwrap_or(false);
-            if fsr_on {
-                std::env::set_var("VICTORY_FSR_4K", &st.fsr);
-            } else {
-                std::env::remove_var("VICTORY_FSR_4K");
-            }
+            // (Off is said as 0: Play-VIctory.cmd's default is performance.)
+            std::env::set_var("VICTORY_FSR_4K", if fsr_on { st.fsr.as_str() } else { "0" });
             // The output follows the screen (VICTORY_OUTPUT, unless set
             // already); without FSR the title's own upscaler renders native
             // up to 1440 lines (VICTORY_RENDER_SCALE, unless set already).
@@ -874,7 +871,7 @@ mod gui {
         };
         if ok == 0 {
             let e = std::io::Error::last_os_error();
-            error(hwnd, &format!("Lancement impossible :\n{e}"));
+            error(hwnd, &format!("Could not start the game:\n{e}"));
             return;
         }
         unsafe {

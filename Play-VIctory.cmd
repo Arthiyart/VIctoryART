@@ -141,7 +141,15 @@ rem   ReVIctory's raw light slot for the typical-light tally (needs both):
 rem     set "VICTORY_AMBIENT_TYPICAL=1" and set "VICTORY_RAW_LIGHT=1"
 rem The console profile: series-x (the default) or series-s (VIctory.cmd's
 rem launcher sets it).
-rem Ray tracing (VICTORY_BVH_BUILDER=1, the launcher's "Oui"): Whiplash-AMD's
+rem The base mode (30 Nov): Series X, ray tracing on, FSR 4 performance, no
+rem frame generation. The launcher says each choice itself (VICTORY_FSR_4K=0 for
+rem FSR off, VICTORY_BVH_BUILDER=0 for ray tracing off); these apply when it does
+rem not. FSR needs Series X and AMD's upscaler DLL in fidelityfx\.
+if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-x"
+if not defined VICTORY_BVH_BUILDER set "VICTORY_BVH_BUILDER=1"
+if not defined VICTORY_FIDELITYFX_DIR if exist "%~dp0fidelityfx\amd_fidelityfx_upscaler_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0fidelityfx"
+if not defined VICTORY_FSR_4K if /i "%VICTORY_CONSOLE%"=="series-x" if defined VICTORY_FIDELITYFX_DIR set "VICTORY_FSR_4K=performance"
+rem Ray tracing (VICTORY_BVH_BUILDER=1, the launcher's "On"): Whiplash-AMD's
 rem settings, runs r12rt5/r12rt6 on the RX 9070 XT once its pipelines were made
 rem (victory warm --used): 9.7 fps against 9.0, picture alike. One memory
 rem view per wave, walks cut at 1024 steps, no NaN stored by trace programs,
@@ -175,7 +183,7 @@ rem (victory warm --used: a few seconds when made already, about 2 min after an
 rem update of the shader translator or the driver); without it the first
 rem minutes of a session ran at 1-4 fps. VICTORY_WARM=0 skips it.
 if "%VICTORY_BVH_BUILDER%"=="1" if not "%VICTORY_WARM%"=="0" (
-  echo Ray tracing : preparation des pipelines...
+  echo Ray tracing: making its pipelines ^(a few seconds, about 2 min after an update^)...
   "%runner%" warm --used
 )
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console %VICTORY_CONSOLE% --execute
