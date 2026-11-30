@@ -5062,6 +5062,8 @@ struct Handoff {
     flown: bool,
     heaps: crate::descriptor::SyncedHeaps,
     heaps_on: bool,
+    /// The frame it was prepared in ([`frameholds::frame`]).
+    frame: u64,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
 }
@@ -8478,6 +8480,11 @@ impl Host {
                 });
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
+                // Everything these flights wrote is read off the card
+                // (`VICTORY_SAFE_LAND_READ`).
+                if let Some(last) = flights.iter().map(|f| f.number).max() {
+                    frameholds::landed_read(last);
+                }
                 stage.next("landing: ranges done with");
                 let finishing = std::time::Instant::now();
                 // Only now, and flight by flight: a range another flight
@@ -8902,7 +8909,7 @@ impl Host {
         }
         // What is sent from here on is the next frame's.
         flightreads::frame_ends();
-        frameholds::present_sent(*submitted);
+        frameholds::present_sent(*submitted, number);
         {
             let mut line = line();
             line.joined(&sent.back, &sent.texture_back_ranges);
@@ -9034,6 +9041,8 @@ impl Host {
         let cuts = calls_with_compare(cuts, compare_at);
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
+        // (`VICTORY_SAFE_LAND_READ=1`: behind the earlier frames' landings.)
+        frameholds::queue_waits_for_land_read(&self.queue, h.frame);
         let signalled = unsafe {
             let mut from = 0;
             for to in cuts.into_iter().chain([h.lists.len()]) {
@@ -9290,6 +9299,13 @@ impl Host {
         // unset nothing ever is, and this returns at once).
         if !publish {
             wait_sent();
+        }
+        // (`VICTORY_SAFE_LAND_READ=2`: every earlier frame landed first.)
+        if late && relay() {
+            frameholds::wait_landed(
+                |n| FINISHED.load(Ordering::Acquire) >= n,
+                |n| relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= n),
+            );
         }
         let bounded = late.then(flight_limit::limit).flatten();
         if let Some(frames) = bounded {
@@ -9817,6 +9833,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 heaps_on,
+                frame: frameholds::frame(),
                 slots: card_slots,
             };
             let sent = Sent {
@@ -9873,6 +9890,8 @@ impl Host {
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             let cuts = calls_with_compare(cuts, compare_at);
+            // (`VICTORY_SAFE_LAND_READ=1`: behind the earlier frames' landings.)
+            frameholds::queue_waits_for_land_read(&self.queue, frameholds::frame());
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
