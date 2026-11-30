@@ -6705,7 +6705,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
-mod clock;
+pub(crate) mod clock;
 mod cross;
 mod flight_limit;
 pub(crate) mod flightreads;
@@ -9501,6 +9501,7 @@ impl Host {
             // The view memory its lists refresh, guarded in one go
             // (`crate::watch::guard_ahead`): the refreshes then find it
             // published. From readmet3xt-lab/foxhound dd8c48abb.
+            timed.next(clock::GUARD_AHEAD);
             crate::watch::guard_ahead(&guarded_refreshes(runs));
             #[cfg(feature = "diagnostics")]
             split.part(0);
@@ -9536,7 +9537,7 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
-        timed.next(clock::AHEAD);
+        timed.next(clock::AHEAD_PLAN);
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
@@ -12217,6 +12218,29 @@ fn asked_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
 #[cfg(feature = "diagnostics")]
 static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
+/// The refreshes of one [`Batch::refresh_spans`], for the submit clock's
+/// line (`clock::refreshes`): told when dropped, however it ends.
+struct RefreshCount {
+    spans: usize,
+    textures: usize,
+    /// Of the spans, those that went to a refresh (the rest were known to
+    /// copy nothing).
+    tried: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RefreshCount {
+    fn new(spans: usize, textures: usize) -> RefreshCount {
+        RefreshCount { spans, textures, tried: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)) }
+    }
+}
+
+impl Drop for RefreshCount {
+    fn drop(&mut self) {
+        let tried = self.tried.load(Ordering::Relaxed).min(self.spans);
+        clock::refreshes(self.spans, self.textures, self.spans - tried);
+    }
+}
+
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
 #[cfg(feature = "diagnostics")]
@@ -13468,6 +13492,11 @@ impl Batch {
         planning: crate::timeline::Span,
     ) {
         planning.end();
+        // (The planning of the spans ends: the refreshes themselves begin.)
+        clock::here_from(clock::AHEAD_PLAN, clock::AHEAD);
+        // (For the clock's line: how many there were, how many were known to
+        // copy nothing; told however this ends.)
+        let counted = RefreshCount::new(spans.len(), due.len());
         self.front = true;
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
@@ -13553,6 +13582,10 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        if !many {
+            counted.tried.store(spans.len(), Ordering::Relaxed);
+        }
+        let tried = counted.tried.clone();
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
@@ -13564,6 +13597,9 @@ impl Batch {
                 #[cfg(feature = "diagnostics")]
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                 return;
+            }
+            if many {
+                tried.fetch_add(1, Ordering::Relaxed);
             }
             Self::update(shadow, *from, *to);
         });

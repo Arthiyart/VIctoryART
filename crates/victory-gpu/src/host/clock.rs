@@ -11,20 +11,32 @@
 //!
 //! The line ([`line`]) gives ms per frame for each stage, with how many
 //! submissions there were, and the joins of work spread over threads
-//! (`crate::join`).
+//! (`crate::join`). A second line ([`asking_line`]) tells what the two
+//! costliest stages are made of: the kernel askings of the write watch and
+//! the guards' protection changes on the submitting thread (and the askings
+//! of the other threads), the waits for other threads' askings, and the
+//! refreshes in front of the steps, how many were known to copy nothing.
+//!
+//! The clock of a submission lives in a thread-local of the thread that
+//! prepares it, so what that submission calls can mark a stage too
+//! ([`here_from`]), and what it counts can tell whether it is on that thread
+//! ([`submitting`]).
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// The stages, in the order a submission goes through them.
-pub(super) const STAGES: [&str; 19] = [
+pub(super) const STAGES: [&str; 21] = [
     "the lock and the frame limit",
     "steps given to the card",
     "flights it reads from",
     "the sweep",
     "gathering what to ask about",
     "asking the write watch",
+    "guarding view memory ahead",
     "title bytes under flights' writes",
+    "refreshes ahead: planned",
     "refreshes ahead",
     "the lists' steps",
     "preludes planned",
@@ -45,19 +57,21 @@ pub(super) const FLIGHTS: usize = 2;
 pub(super) const SWEEP: usize = 3;
 pub(super) const GATHER: usize = 4;
 pub(super) const ASK: usize = 5;
-pub(super) const UNDER: usize = 6;
-pub(super) const AHEAD: usize = 7;
-pub(super) const STEPS: usize = 8;
-pub(super) const PRELUDE_PLAN: usize = 9;
-pub(super) const PRELUDE_RECORD: usize = 10;
-pub(super) const FILLS: usize = 11;
-pub(super) const LAST: usize = 12;
-pub(super) const SNAPSHOTS: usize = 13;
-pub(super) const CARD: usize = 14;
-pub(super) const HEAPS: usize = 15;
-pub(super) const SENDING: usize = 16;
-pub(super) const AFTER: usize = 17;
-pub(super) const BACK: usize = 18;
+pub(super) const GUARD_AHEAD: usize = 6;
+pub(super) const UNDER: usize = 7;
+pub(super) const AHEAD_PLAN: usize = 8;
+pub(super) const AHEAD: usize = 9;
+pub(super) const STEPS: usize = 10;
+pub(super) const PRELUDE_PLAN: usize = 11;
+pub(super) const PRELUDE_RECORD: usize = 12;
+pub(super) const FILLS: usize = 13;
+pub(super) const LAST: usize = 14;
+pub(super) const SNAPSHOTS: usize = 15;
+pub(super) const CARD: usize = 16;
+pub(super) const HEAPS: usize = 17;
+pub(super) const SENDING: usize = 18;
+pub(super) const AFTER: usize = 19;
+pub(super) const BACK: usize = 20;
 
 /// Since the last line: nanoseconds per stage, then submissions timed.
 static CLOCK: [AtomicU64; STAGES.len() + 1] = [const { AtomicU64::new(0) }; STAGES.len() + 1];
@@ -66,38 +80,162 @@ fn on() -> bool {
     crate::toggled!("VICTORY_SUBMIT_CLOCK")
 }
 
-/// One submission's clock: the stage it is in, since when. Dropped, the last
-/// stage ends. While it lives, this thread's joins count as the submitting
-/// thread's (`crate::join`).
+thread_local! {
+    /// The clock of the submission this thread prepares: since when it is in
+    /// which stage. `None` on other threads (and with the clock off).
+    static NOW: Cell<Option<(Instant, usize)>> = const { Cell::new(None) };
+}
+
+/// One submission's clock. Dropped, the last stage ends. While it lives,
+/// this thread's joins count as the submitting thread's (`crate::join`),
+/// and so do its askings ([`submitting`]).
 pub(super) struct Clock {
-    at: Option<(Instant, usize)>,
+    /// The clock of a submission this one came inside of (none, as a rule).
+    outer: Option<Option<(Instant, usize)>>,
     _joins: crate::join::Counted,
 }
 
 impl Clock {
     pub(super) fn begin() -> Clock {
-        let at = on().then(|| {
+        let outer = on().then(|| {
             CLOCK[STAGES.len()].fetch_add(1, Ordering::Relaxed);
-            (Instant::now(), LOCK)
+            let outer = NOW.with(|n| n.replace(Some((Instant::now(), LOCK))));
+            // (The outer clock's stage ends here: it goes on when this ends.)
+            if let Some((at, was)) = outer {
+                CLOCK[was].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            outer
         });
-        Clock { at, _joins: crate::join::Counted::here() }
+        Clock { outer, _joins: crate::join::Counted::here() }
     }
 
     /// The stage it was in ends; `stage` begins.
     pub(super) fn next(&mut self, stage: usize) {
-        if let Some((at, was)) = &mut self.at {
-            let now = Instant::now();
-            CLOCK[*was].fetch_add(now.duration_since(*at).as_nanos() as u64, Ordering::Relaxed);
-            (*at, *was) = (now, stage.min(STAGES.len() - 1));
+        if self.outer.is_some() {
+            mark(stage, None);
         }
     }
 }
 
+/// The stage this thread's submission is in ends and `stage` begins; only
+/// if it is in `from` (`None`: whatever it is in).
+fn mark(stage: usize, from: Option<usize>) {
+    NOW.with(|n| {
+        if let Some((at, was)) = n.get()
+            && from.is_none_or(|from| from == was)
+        {
+            let now = Instant::now();
+            CLOCK[was].fetch_add(now.duration_since(at).as_nanos() as u64, Ordering::Relaxed);
+            n.set(Some((now, stage.min(STAGES.len() - 1))));
+        }
+    });
+}
+
+/// From inside a submission's preparing: if this thread's submission is in
+/// stage `from`, it goes on to `stage`.
+pub(super) fn here_from(from: usize, stage: usize) {
+    mark(stage, Some(from));
+}
+
 impl Drop for Clock {
     fn drop(&mut self) {
-        if let Some((at, was)) = self.at {
-            CLOCK[was].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
+        let Some(outer) = self.outer.take() else {
+            return;
+        };
+        NOW.with(|n| {
+            if let Some((at, was)) = n.get() {
+                CLOCK[was].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            n.set(outer.map(|(_, stage)| (Instant::now(), stage)));
+        });
+    }
+}
+
+/// Whether this thread prepares a submission now, its clock running.
+pub(crate) fn submitting() -> bool {
+    NOW.with(|n| n.get().is_some())
+}
+
+/// What a submission's askings and refreshes are made of, since the last
+/// line ([`asking_line`]).
+static ASKS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// Kernel askings of the write watch on the submitting thread; their bytes;
+/// the 4 KiB pages they found written; their nanoseconds; those refused.
+const K_CALLS: usize = 0;
+const K_BYTES: usize = 1;
+const K_PAGES: usize = 2;
+const K_NS: usize = 3;
+const K_REFUSED: usize = 4;
+/// The same on other threads: askings, nanoseconds.
+const O_CALLS: usize = 5;
+const O_NS: usize = 6;
+/// Nanoseconds the submitting thread waited for other threads' askings of
+/// what it asks about.
+const HOLD_NS: usize = 7;
+/// Protection changes of view memory on the submitting thread, their
+/// nanoseconds.
+const P_CALLS: usize = 8;
+const P_NS: usize = 9;
+/// Refreshes in front of the steps: spans, of them known to copy nothing,
+/// of those known so from the quiet groups alone (all threads), and the
+/// textures with them.
+const R_SPANS: usize = 10;
+const R_NOTHING: usize = 11;
+const R_QUIET: usize = 12;
+const R_TEXTURES: usize = 13;
+
+fn add(what: usize, n: u64) {
+    ASKS[what].fetch_add(n, Ordering::Relaxed);
+}
+
+/// A kernel asking of `bytes` took `ns`, found `pages` (of 4 KiB) written,
+/// or was refused.
+pub(crate) fn kernel_asked(bytes: usize, pages: usize, ns: u64, refused: bool) {
+    if !on() {
+        return;
+    }
+    if submitting() {
+        add(K_CALLS, 1);
+        add(K_BYTES, bytes as u64);
+        add(K_PAGES, pages as u64);
+        add(K_NS, ns);
+        add(K_REFUSED, u64::from(refused));
+    } else {
+        add(O_CALLS, 1);
+        add(O_NS, ns);
+    }
+}
+
+/// This thread waited `ns` for another thread's asking.
+pub(crate) fn hold_waited(ns: u64) {
+    if on() && submitting() {
+        add(HOLD_NS, ns);
+    }
+}
+
+/// A protection change of view memory took `ns`.
+pub(crate) fn protected(ns: u64) {
+    if on() && submitting() {
+        add(P_CALLS, 1);
+        add(P_NS, ns);
+    }
+}
+
+/// Refreshes in front of a submission's steps: `spans`, `textures`, and of
+/// the spans those known to copy nothing.
+pub(crate) fn refreshes(spans: usize, textures: usize, nothing: usize) {
+    if on() {
+        add(R_SPANS, spans as u64);
+        add(R_TEXTURES, textures as u64);
+        add(R_NOTHING, nothing as u64);
+    }
+}
+
+/// Looks at the quiet groups answered `n` refreshes' questions alone
+/// (`crate::watch`, counted a few dozen at a time on each thread).
+pub(crate) fn quiet(n: u64) {
+    if on() {
+        add(R_QUIET, n);
     }
 }
 
@@ -122,10 +260,50 @@ fn text(ms: &[f64], submissions: f64) -> String {
     )
 }
 
+/// The text of [`asking_line`], from the counts per frame.
+fn asking_text(c: &[f64; 16]) -> String {
+    format!(
+        "the asking and the refreshes per frame (VICTORY_SUBMIT_CLOCK): on the submitting thread {:.1} kernel askings of the write watch over {:.0} MB \
+         ({:.0} pages of 4 KiB found written, {:.1} refused), {:.2} ms in the kernel, {:.2} ms waiting for other threads' askings, \
+         {:.1} protection changes of view memory {:.2} ms; other threads {:.1} askings {:.2} ms; refreshes in front {:.0} spans and {:.1} textures, \
+         {:.0} known to copy nothing, {:.0} answered by the quiet groups alone (VICTORY_QUIET_GROUPS)",
+        c[K_CALLS],
+        c[K_BYTES] / 1e6,
+        c[K_PAGES],
+        c[K_REFUSED],
+        c[K_NS] / 1e6,
+        c[HOLD_NS] / 1e6,
+        c[P_CALLS],
+        c[P_NS] / 1e6,
+        c[O_CALLS],
+        c[O_NS] / 1e6,
+        c[R_SPANS],
+        c[R_TEXTURES],
+        c[R_NOTHING],
+        c[R_QUIET],
+    )
+}
+
+/// What the asking and the refreshes were made of, per frame over `frames`.
+fn asking_line(frames: f64) -> Option<String> {
+    let raw: Vec<u64> = ASKS.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+    if frames <= 0.0 || raw.iter().all(|&n| n == 0) {
+        return None;
+    }
+    let mut c = [0.0; 16];
+    for (c, n) in c.iter_mut().zip(raw) {
+        *c = n as f64 / frames;
+    }
+    Some(asking_text(&c))
+}
+
 /// The clock's line and the joins' line, with the frame lines.
 pub(super) fn line(frames: f64) {
     if let Some((ms, submissions)) = take(frames) {
         tracing::info!("{}", text(&ms, submissions));
+    }
+    if let Some(asking) = asking_line(frames) {
+        tracing::info!("{asking}");
     }
     tracing::info!("{}", crate::join::line(frames));
 }
@@ -136,11 +314,12 @@ mod tests {
 
     #[test]
     fn every_stage_has_a_name_and_the_marks_are_in_range() {
-        for stage in [
-            LOCK, CARD_STEPS, FLIGHTS, SWEEP, GATHER, ASK, UNDER, AHEAD, STEPS, PRELUDE_PLAN, PRELUDE_RECORD, FILLS, LAST, SNAPSHOTS, CARD, HEAPS, SENDING, AFTER,
-            BACK,
-        ] {
-            assert!(stage < STAGES.len());
+        let marks = [
+            LOCK, CARD_STEPS, FLIGHTS, SWEEP, GATHER, ASK, GUARD_AHEAD, UNDER, AHEAD_PLAN, AHEAD, STEPS, PRELUDE_PLAN, PRELUDE_RECORD, FILLS, LAST, SNAPSHOTS, CARD,
+            HEAPS, SENDING, AFTER, BACK,
+        ];
+        for (i, stage) in marks.into_iter().enumerate() {
+            assert_eq!(stage, i, "the marks follow the stages' order");
         }
         assert_eq!(BACK, STAGES.len() - 1);
     }
@@ -160,20 +339,44 @@ mod tests {
     }
 
     #[test]
+    fn the_asking_line_says_what_was_counted() {
+        let mut c = [0.0; 16];
+        c[K_CALLS] = 12.0;
+        c[K_BYTES] = 72e6;
+        c[K_NS] = 2.5e6;
+        c[P_CALLS] = 9.0;
+        c[R_SPANS] = 700.0;
+        c[R_NOTHING] = 640.0;
+        c[R_QUIET] = 300.0;
+        let line = asking_text(&c);
+        assert!(line.contains("12.0 kernel askings of the write watch over 72 MB"), "{line}");
+        assert!(line.contains("2.50 ms in the kernel"), "{line}");
+        assert!(line.contains("9.0 protection changes"), "{line}");
+        assert!(line.contains("700 spans"), "{line}");
+        assert!(line.contains("640 known to copy nothing, 300 answered by the quiet groups"), "{line}");
+    }
+
+    #[test]
     fn a_clock_puts_its_time_in_the_stages_it_went_through() {
         // (Other tests do not submit: the counters are this test's.)
         let mut clock = Clock::begin();
-        if clock.at.is_none() {
+        if clock.outer.is_none() {
             return;
         }
+        assert!(submitting());
         std::thread::sleep(std::time::Duration::from_millis(2));
-        clock.next(CARD);
+        clock.next(AHEAD_PLAN);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        // Marked from inside: only from the stage it names.
+        here_from(STEPS, SNAPSHOTS);
+        here_from(AHEAD_PLAN, AHEAD);
         std::thread::sleep(std::time::Duration::from_millis(2));
         drop(clock);
+        assert!(!submitting());
         let (ms, submissions) = take(1.0).expect("one submission timed");
         assert_eq!(submissions, 1.0);
-        assert!(ms[LOCK] >= 1.5 && ms[CARD] >= 1.5, "{ms:?}");
-        assert!(ms.iter().enumerate().all(|(i, &m)| i == LOCK || i == CARD || m == 0.0), "{ms:?}");
+        assert!(ms[LOCK] >= 1.5 && ms[AHEAD_PLAN] >= 1.5 && ms[AHEAD] >= 1.5, "{ms:?}");
+        assert!(ms.iter().enumerate().all(|(i, &m)| i == LOCK || i == AHEAD_PLAN || i == AHEAD || m == 0.0), "{ms:?}");
         assert!(take(1.0).is_none(), "taken: starts again");
     }
 }

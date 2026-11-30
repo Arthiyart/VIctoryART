@@ -67,6 +67,8 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        // (Before the note: who reads the group after the note is in sees it.)
+        quiet_note(page, now);
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
         if parts == WHOLE || !parts_on() {
@@ -93,6 +95,73 @@ impl Shard {
             None => WHOLE,
         }
     }
+}
+
+/// Whether a refresh that took its range after every note there is told so
+/// from the quiet groups alone (`VICTORY_QUIET_GROUPS`, on unless `0`).
+///
+/// A submission's refreshes in front of its steps are some 700, a frame's
+/// 13,600, and 12,200 of them copy nothing (run sp2): each was told so by
+/// [`nothing_new`] walking the journal's notes of its pages under the lock of
+/// their part, on the seven threads at once. [`QUIET`] keeps, for every
+/// 1 MiB of title memory, the highest number any page of it was noted with:
+/// when that is no higher than the number the copy took the range at (all of
+/// it, or each of its pages), no note of the range can be newer, and the
+/// answer is the one the walk gives, without the part's lock or the walk.
+/// Otherwise the walk answers, as before. The groups are kept whether the
+/// switch is on or not (a note is one more atomic maximum), so it can be
+/// turned on and off at any time.
+fn quiet_on() -> bool {
+    crate::toggled!("VICTORY_QUIET_GROUPS")
+}
+
+/// The pages of a quiet group ([`QUIET`]): 16 of 64 KiB.
+const QUIET_SHIFT: u32 = 4;
+/// The groups, by address modulo their number (2^16 MiB apart share one, and
+/// then its number is the higher of theirs: an answer can only be "walk").
+const QUIET_GROUPS: usize = 1 << 16;
+/// The most groups a range is looked at by; past that it is walked.
+const QUIET_MOST: usize = 256;
+/// Per group of title memory, the highest number a page of it was noted
+/// with ([`quiet_on`]). Only goes up, as the notes do.
+static QUIET: [std::sync::atomic::AtomicU64; QUIET_GROUPS] = [const { std::sync::atomic::AtomicU64::new(0) }; QUIET_GROUPS];
+
+/// Page `page` is noted written by the asking `now`.
+fn quiet_note(page: usize, now: u64) {
+    QUIET[(page >> QUIET_SHIFT) % QUIET_GROUPS].fetch_max(now, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// The highest number any page of `[first, last)` may be noted with;
+/// `None` for a range of more than [`QUIET_MOST`] groups.
+fn quiet_most(first: usize, last: usize) -> Option<u64> {
+    if first >= last {
+        return Some(0);
+    }
+    let (a, b) = (first >> QUIET_SHIFT, (last - 1) >> QUIET_SHIFT);
+    if b - a >= QUIET_MOST {
+        return None;
+    }
+    Some((a..=b).map(|g| QUIET[g % QUIET_GROUPS].load(std::sync::atomic::Ordering::Acquire)).max().unwrap_or(0))
+}
+
+thread_local! {
+    /// Answers of the quiet groups on this thread not told to the clock yet.
+    static QUIET_TOLD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One more answer of the quiet groups, told to the submit clock's line a
+/// few dozen at a time.
+fn quiet_answered() {
+    const AT_ONCE: u32 = 32;
+    QUIET_TOLD.with(|n| {
+        let now = n.get() + 1;
+        if now >= AT_ONCE {
+            crate::host::clock::quiet(u64::from(now));
+            n.set(0);
+        } else {
+            n.set(now);
+        }
+    });
 }
 
 /// The pages of a part of the journal ([`Notes`]): pieces of
@@ -634,6 +703,7 @@ impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         if held.iter().any(|&(a, b)| a < last && first < b) {
+            let began = std::time::Instant::now();
             held = waited(0, || {
                 let mut held = held;
                 while held.iter().any(|&(a, b)| a < last && first < b) {
@@ -641,6 +711,7 @@ impl Asking {
                 }
                 held
             });
+            crate::host::clock::hold_waited(began.elapsed().as_nanos() as u64);
         }
         held.push((first, last));
         Asking(first, last)
@@ -673,6 +744,7 @@ impl Askings {
     fn hold(ranges: Vec<(usize, usize)>) -> Askings {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         if held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
+            let began = std::time::Instant::now();
             held = waited(0, || {
                 let mut held = held;
                 while held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
@@ -680,6 +752,7 @@ impl Askings {
                 }
                 held
             });
+            crate::host::clock::hold_waited(began.elapsed().as_nanos() as u64);
         }
         held.extend_from_slice(&ranges);
         Askings(ranges)
@@ -917,7 +990,6 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let keep = no_reset();
         // SAFETY: the answer buffer holds `count` entries.
@@ -937,6 +1009,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(11, started.elapsed().as_nanos() as u64);
         }
         if failed {
+            crate::host::clock::kernel_asked((last - first) * PAGE, 0, started.elapsed().as_nanos() as u64, true);
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
             // From trustno1-coder/VIctory-NVIDIA 897b0f924
@@ -952,6 +1025,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         if keep {
             reset_found(&found[..count]);
         }
+        crate::host::clock::kernel_asked((last - first) * PAGE, count, started.elapsed().as_nanos() as u64, false);
         #[cfg(feature = "diagnostics")]
         {
             tally(12, count as u64);
@@ -1354,12 +1428,58 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ask_once_end();
     // Both parts under one hold of everything: a second hold waited for the
     // other threads' askings again (0.5 ms a time, run fills-ab3), and no
-    // other asking comes between the two parts.
-    let _all = Asking::hold_all();
+    // other asking comes between the two parts. (`hold_ranges`: one hold of
+    // the ranges it asks about, for both parts.)
+    let _all = if hold_ranges() { Holding::Ranges(Askings::hold(held_pages(ranges))) } else { Holding::All(Asking::hold_all()) };
     ask_ahead_held(ranges, true);
     spent.next("asking: the rest");
     ask_rest(ranges, true);
     spent.end();
+}
+
+/// Whether a submission's one asking ([`ask_once`]) holds only the pages it
+/// asks about, not everything (`VICTORY_ASK_HOLD_RANGES=1`; off by default).
+///
+/// Held whole, the asking first waited for every other thread's asking to end
+/// (a texture's refresh, the heaps' records, a fault's guard), of any memory,
+/// and kept them all waiting until it was done: the kernel's answers for the
+/// submission are some 12 calls, 0.5 ms on average and several ms for the
+/// world's big submission. Held by its ranges, it waits only for askings of
+/// the same pages, and others of other memory go on beside it. What it asks
+/// and notes is the same: both parts of it are under the one hold, which
+/// covers every range either part asks about (the pages of all of
+/// `ranges`), so no other asking of any of them comes between; askings of
+/// other pages note other pages, each under a number of its own.
+fn hold_ranges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_HOLD_RANGES"))
+}
+
+/// The pages of `ranges` (byte ranges), in order, those closer than
+/// [`ahead_gap`] joined with the pages between (which [`ask_ahead`] asks
+/// about with them): what [`ask_once`] holds with [`hold_ranges`].
+fn held_pages(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    held_pages_within(ranges, ahead_gap())
+}
+
+fn held_pages_within(ranges: &[(usize, usize)], gap: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (first, last) in merged(ranges.iter().filter(|r| r.0 < r.1).map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE))).collect()) {
+        match out.last_mut() {
+            // (Touching ones too: `Askings` takes ranges that do not touch.)
+            Some(held) if first <= held.1 + gap => held.1 = held.1.max(last),
+            _ => out.push((first, last)),
+        }
+    }
+    out
+}
+
+/// What [`ask_once`] holds while it asks.
+enum Holding {
+    #[allow(dead_code)]
+    All(Asking),
+    #[allow(dead_code)]
+    Ranges(Askings),
 }
 
 // From readmet3xt-lab/foxhound 1af17abf3 (trustno1-coder/VIctory-NVIDIA edbf86e8).
@@ -1998,6 +2118,16 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let known = known || owned(first, last);
+    if quiet_on() {
+        // (Without a copy's notes of every page the answer is no, as below.)
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        if quiet_says(first, last, taken, ranged) {
+            quiet_answered();
+            return known || journal().ahead.holds(first, last);
+        }
+    }
     let j = journal();
     if !known && !j.ahead.holds(first, last) {
         return false;
@@ -2007,6 +2137,22 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     };
     (ranged != 0 || taken.iter().all(|&at| at != 0))
         && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+}
+
+/// Whether the quiet groups alone say that no note of pages `[first, last)`
+/// is newer than what a copy took (`taken`, each page's number from `first`
+/// on, and `ranged`, the number it took a range holding them all at, or 0),
+/// and that it took every page: what [`nothing_new`]'s walk of the notes
+/// answers then. `false`: they cannot say (the walk may still say yes).
+fn quiet_says(first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+    taken.len() == last - first && quiet_holds(taken, ranged, || quiet_most(first, last))
+}
+
+/// [`quiet_says`] with `most` the highest note there may be in the range.
+fn quiet_holds(taken: &[u64], ranged: u64, most: impl FnOnce() -> Option<u64>) -> bool {
+    // Every note at or under this is held by the copy, page by page.
+    let least = ranged.max(taken.iter().copied().min().unwrap_or(0));
+    least != 0 && most().is_some_and(|most| most <= least)
 }
 
 /// [`nothing_new`] of many ranges, each `(start, end, taken, ranged)` with
@@ -3822,10 +3968,10 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     // Ahead of the protection.
     PROTECTED.set(block);
     let mut old = 0;
-    #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+    crate::host::clock::protected(started.elapsed().as_nanos() as u64);
     #[cfg(feature = "diagnostics")]
     {
         tally(5, 1);
@@ -3851,7 +3997,6 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
@@ -3862,6 +4007,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
                 &mut old,
             ) != 0
         };
+        crate::host::clock::protected(started.elapsed().as_nanos() as u64);
         if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
             // What is there is not for us to guard (code, or memory the
             // title protects itself): as it was.
@@ -7287,5 +7433,129 @@ mod blocks_all_tests {
         }
         assert!(Blocks::new().all(5, 5));
         assert!(!Blocks::new().all(5, 6));
+    }
+}
+
+#[cfg(test)]
+mod quiet_tests {
+    use super::*;
+
+    /// What [`nothing_new`]'s walk answers of the notes of `[first, last)`
+    /// for a copy that took `taken` (from `first` on) and `ranged`.
+    fn walked(notes: &BTreeMap<usize, u64>, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+        (ranged != 0 || taken.iter().all(|&at| at != 0)) && notes.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    }
+
+    /// The highest note of the groups of `[first, last)`, as [`QUIET`] keeps
+    /// them (here with no other group sharing a slot).
+    fn most(notes: &BTreeMap<usize, u64>, first: usize, last: usize) -> u64 {
+        let (a, b) = ((first >> QUIET_SHIFT) << QUIET_SHIFT, (((last - 1) >> QUIET_SHIFT) + 1) << QUIET_SHIFT);
+        notes.range(a..b).map(|(_, &w)| w).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn the_quiet_groups_say_yes_only_where_the_walk_does() {
+        // A small generator of its own: the same cases every run.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let (mut yes, mut walked_yes) = (0, 0);
+        for _ in 0..20_000 {
+            let mut notes = BTreeMap::new();
+            for _ in 0..next(12) {
+                notes.insert(next(96) as usize, 1 + next(40));
+            }
+            let first = next(80) as usize;
+            let last = first + 1 + next(16) as usize;
+            let taken: Vec<u64> = (first..last).map(|_| if next(8) == 0 { 0 } else { next(48) }).collect();
+            let ranged = if next(2) == 0 { 0 } else { next(48) };
+            let walk = walked(&notes, first, last, &taken, ranged);
+            let quiet = quiet_holds(&taken, ranged, || Some(most(&notes, first, last)));
+            assert!(!quiet || walk, "notes {notes:?} [{first}, {last}) taken {taken:?} ranged {ranged}");
+            yes += usize::from(quiet);
+            walked_yes += usize::from(walk);
+        }
+        // (It answers a good part of what the walk says yes to.)
+        assert!(yes * 4 > walked_yes, "{yes} of {walked_yes}");
+    }
+
+    #[test]
+    fn a_copy_that_never_took_a_page_is_never_told_quiet() {
+        assert!(!quiet_holds(&[3, 0, 5], 0, || Some(0)));
+        assert!(quiet_holds(&[3, 0, 5], 4, || Some(4)));
+        assert!(!quiet_holds(&[3, 4, 5], 0, || Some(4)));
+        assert!(quiet_holds(&[4, 4, 5], 0, || Some(4)));
+        // Too many groups to look at: the walk answers.
+        assert!(!quiet_holds(&[9], 9, || None));
+    }
+
+    #[test]
+    fn a_note_raises_its_group_and_only_goes_up() {
+        // A group no other test's memory lies in, most likely; the number
+        // only goes up whoever else notes there.
+        let page = ((0x7a5 << 16) | 0x3c4d) << QUIET_SHIFT;
+        quiet_note(page, 1_000_000_000);
+        quiet_note(page + 3, 5);
+        assert!(quiet_most(page, page + 1).unwrap() >= 1_000_000_000);
+        assert!(quiet_most(page, page + (QUIET_MOST << QUIET_SHIFT) + 1).is_none());
+        // Taken before that note: not quiet. (Taken at or after it, quiet
+        // unless another test noted higher there since.)
+        assert!(!quiet_says(page, page + 1, &[999_999_999], 999_999_999));
+        assert!(!quiet_says(page, page + 1, &[], u64::MAX), "a copy without the range's notes");
+    }
+
+    #[test]
+    fn what_a_submission_holds_covers_what_its_asking_asks() {
+        let p = PAGE;
+        // Two ranges 3 pages apart with a gap of 8 are asked together, the
+        // pages between too: held as one. One 20 pages off stands alone.
+        let ranges = [(10 * p + 5, 12 * p), (15 * p, 16 * p + 1), (40 * p, 41 * p), (0, 0)];
+        assert_eq!(held_pages_within(&ranges, 8), vec![(10, 17), (40, 41)]);
+        // Touching ranges are one hold (`Askings` takes ranges apart).
+        assert_eq!(held_pages_within(&[(0, p), (p, 2 * p)], 0), vec![(0, 2)]);
+        // Every run `ask_ahead` makes of the pieces lies in one hold.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        for _ in 0..2000 {
+            let gap = next(10) as usize;
+            let ranges: Vec<(usize, usize)> = (0..1 + next(12))
+                .map(|_| {
+                    let a = next(400) as usize * p / 3;
+                    (a, a + 1 + next(6 * p as u64) as usize)
+                })
+                .collect();
+            let held = held_pages_within(&ranges, gap);
+            let mut pieces: Vec<(usize, usize)> = ranges.iter().map(|&(s, e)| (s / p, e.div_ceil(p))).collect();
+            pieces.sort_unstable();
+            let mut i = 0;
+            while i < pieces.len() {
+                let (first, mut last) = pieces[i];
+                let mut k = i + 1;
+                while k < pieces.len() && pieces[k].0 <= last + gap {
+                    last = last.max(pieces[k].1);
+                    k += 1;
+                }
+                assert!(held.iter().any(|&(a, b)| a <= first && last <= b), "run [{first}, {last}) of {ranges:?} not in {held:?}");
+                i = k;
+            }
+            assert!(held.windows(2).all(|w| w[0].1 < w[1].0), "{held:?}");
+        }
+    }
+
+    #[test]
+    fn a_shard_note_raises_the_quiet_group() {
+        let page = ((0x6b1 << 16) | 0x2f19) << QUIET_SHIFT;
+        let mut shard = Shard::new();
+        shard.note(page + 5, WHOLE, 2_000_000_000);
+        assert!(quiet_most(page, page + 16).unwrap() >= 2_000_000_000);
     }
 }
