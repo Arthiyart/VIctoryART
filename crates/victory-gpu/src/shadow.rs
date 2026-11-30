@@ -416,6 +416,11 @@ pub(crate) struct Shadow {
     /// access"): only we write its title memory ([`unwatched_changes`]).
     /// From voidopcode/vilocity 9dfacff1b.
     title_cannot_write: bool,
+    /// In place through a view of ours made for this memory alone
+    /// (`crate::port`, `VICTORY_PORT_HOT`): what unmaps that view once the
+    /// last holder goes. Last of the fields, so it goes after `buffer` and
+    /// `place` (the heap opened on the view) have been released.
+    place_view: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Whether a refresh of a title buffer committed in a default heap (memory
@@ -5494,6 +5499,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow.place_view = placed.view;
         shadow
     }
 
@@ -5557,6 +5563,7 @@ impl Shadow {
             by_address_card: false,
             place: None,
             title_cannot_write: false,
+            place_view: None,
         }
     }
 

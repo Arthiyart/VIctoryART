@@ -50,8 +50,8 @@
 //! nothing waits for them. The title's constants are its CPU's; how many
 //! such steps there are is on the frame-rate line ([`log`]).
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::Memory as mem;
@@ -83,10 +83,31 @@ struct Region {
     start: u64,
     end: u64,
     heap: ID3D12Heap,
+    /// A hot region's view ([`hot_on`]): made for it alone, unmapped once
+    /// the region and everything placed in it are gone. `None` below 4 GiB
+    /// (that view stays mapped for good). After `heap`, so it goes after it.
+    view: Option<Arc<OwnView>>,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Region {}
+
+/// A view of ours of title pages, made for one hot region ([`hot_on`]).
+/// Unmapped when the last holder goes: the region, and every in-place copy
+/// placed in its heap (`crate::shadow::Shadow`'s last field), after the
+/// heap and the buffers have been released. A heap opened from an address
+/// holds its pages while it stands, and the unmapping fails then: such a
+/// view is left mapped, and counted.
+struct OwnView(usize);
+
+impl Drop for OwnView {
+    fn drop(&mut self) {
+        // SAFETY: our own view, mapped in `open_hot_region`; nothing of ours
+        // reads it.
+        let ok = unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0 as *mut _ }) } != 0;
+        HOT[if ok { H_UNMAPPED } else { H_KEPT }].fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
 
@@ -108,12 +129,109 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
     on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
 }
 
+// Hot memory above 4 GiB (`VICTORY_PORT_HOT=1`, off by default).
+//
+// The copies' census (`VICTORY_COPY_CENSUS=1`) of a drive in base mode:
+// ~80 MB copied per frame, 60 of them into buffers in the card's memory
+// (write-combined title memory above 4 GiB: buffers of 1-24 MB, one MiB of
+// them refreshed and copied up to 14 times a frame), and of the sampled
+// bytes copied 0-2% held another value. These are the title's rings: its
+// CPU writes them, the card reads them about once. Each refresh is a write
+// watch asking, a CPU copy, and for a card copy a copy on the card.
+//
+// Here such a buffer (or window) is used in place as the title's 32-bit
+// heap is: its pages are mapped once more at an address of ours and opened
+// as a host heap there, the buffer placed in it. The card reads the bytes
+// over the bus where the title wrote them; nothing is asked, copied, sent
+// up or fetched back. Unlike below 4 GiB the view holds the buffer's pages
+// alone, never the whole stretch (opening locks the pages into the PC's
+// memory, and the stretches up there are the title's page pool, GBs), and
+// it is unmapped once nothing holds it (the title remaps page-pool memory).
+//
+// `VICTORY_INPLACE` never reached these: buffers in the card's memory are
+// left out of it (`shadow::make_copy`'s `big`), and it takes private memory
+// alone, not views.
+//
+// Idea from Vesper (monte-alt/vesper, `VESPER_INPLACE_HOT`); written here
+// from the idea, not from its code.
+//
+// What it assumes: as port 1 (above), and that the title does not rewrite
+// such memory while a frame in flight still reads it (its own fences say
+// when the card is done, as on the console). A copy taken at submission
+// hid that; in place nothing does.
+
+/// `VICTORY_PORT_HOT`: `1` puts hot title memory above 4 GiB in place
+/// (buffers and windows that [`hot_wanted`] takes); unset or `0`: off.
+pub(crate) fn hot_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PORT_HOT"))
+}
+
+/// The most bytes in hot regions at once (`VICTORY_PORT_HOT_MB`, 256): their
+/// pages are locked into the PC's memory while a region stands.
+fn hot_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_PORT_HOT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256) << 20)
+}
+
+/// The largest buffer or window put in place hot (`VICTORY_PORT_HOT_MAX_MB`,
+/// 32): a bigger one is likelier read many times a frame, which in place is
+/// over the bus each time.
+fn hot_largest() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_PORT_HOT_MAX_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(32) << 20)
+}
+
+/// `VICTORY_PORT_HOT_ONLY`: memory classes and ranges, written as
+/// `VICTORY_INPLACE_ONLY` is (`crate::inplace::Only`); a buffer or window is
+/// taken if its class is named or it touches a named range (the census
+/// names MiB, which buffers straddle). Unset: write-combined memory alone
+/// (`wc`).
+fn hot_only() -> Option<&'static crate::inplace::Only> {
+    static ONLY: std::sync::OnceLock<Option<crate::inplace::Only>> = std::sync::OnceLock::new();
+    ONLY.get_or_init(|| std::env::var("VICTORY_PORT_HOT_ONLY").ok().and_then(|v| crate::inplace::Only::parse(&v))).as_ref()
+}
+
+/// Bytes in hot regions now.
+static HOT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Hot regions since the start: opened, buffers and windows placed, turned
+/// down over [`hot_most`], not one stretch of a section, refused (not
+/// committed, the host, no buffer), views unmapped, views left mapped (the
+/// unmapping failed), regions forgotten. [`H_ASKED`]: since the last line,
+/// asks taken by [`hot_wanted`].
+static HOT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const H_OPENED: usize = 0;
+const H_PLACED: usize = 1;
+const H_OVER: usize = 2;
+const H_NOT_VIEW: usize = 3;
+const H_REFUSED: usize = 4;
+const H_UNMAPPED: usize = 5;
+const H_KEPT: usize = 6;
+const H_ASKED: usize = 7;
+const H_FORGOTTEN: usize = 8;
+
+/// Whether `[at, at + len)` is hot memory to put in place ([`hot_on`]):
+/// above 4 GiB, no bigger than [`hot_largest`], and taken by
+/// [`hot_only`].
+fn hot_wanted(at: u64, len: u64) -> bool {
+    if !hot_on() || len == 0 || at < LOW || len > hot_largest() {
+        return false;
+    }
+    let class = crate::shadow::class_at(at);
+    match hot_only() {
+        Some(only) => only.touches(at, len, class),
+        None => class == crate::shadow::mem_class::WRITE_COMBINED,
+    }
+}
+
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
 /// memory is one stretch of a section: a buffer placed in the region's
-/// heap. `None` leaves the caller to do what it did before.
+/// heap; or, with [`hot_on`], hot memory above 4 GiB ([`hot_wanted`]).
+/// `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len) {
-        return None;
+        return if hot_wanted(start, len) { hot_place_for(start, len, window) } else { None };
     }
     let host = crate::host::host()?;
     match place_in(&host.device, start, len) {
@@ -164,7 +282,102 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, view: None })
+}
+
+/// [`place_for`] of hot memory ([`hot_wanted`]): in a hot region, opened on
+/// a view of ours of its pages alone if no region holds it yet.
+fn hot_place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    HOT[H_ASKED].fetch_add(1, Ordering::Relaxed);
+    let at = start & !(K64 - 1);
+    let end = (start + len).next_multiple_of(K64);
+    // View memory alone (known from the runtime without asking Windows):
+    // private memory would be opened on the title's own pages, which it
+    // then could not free or protect.
+    if stretch(at as usize, (end - at) as usize).is_none() {
+        HOT[H_NOT_VIEW].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let host = crate::host::host()?;
+    match hot_place_in(&host.device, start, len) {
+        Ok(placed) => {
+            crate::inplace::counted(window, len);
+            let n = HOT[H_PLACED].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 32 || n.is_power_of_two() {
+                tracing::info!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    window,
+                    "renderer port 1, hot memory (VICTORY_PORT_HOT=1): title memory above 4 GiB in place, read by the card where the title wrote it"
+                );
+            }
+            Some(placed)
+        }
+        Err((stat, why)) => {
+            let n = HOT[stat].fetch_add(1, Ordering::Relaxed) + 1;
+            if stat != H_OVER && (n <= 8 || n.is_power_of_two()) {
+                tracing::warn!(start = format_args!("{start:#x}"), len, window, why, "renderer port 1, hot memory: not in place, a copy as before");
+            }
+            None
+        }
+    }
+}
+
+/// [`hot_place_for`]'s work: the region holding `[start, start + len)`,
+/// opened on its 64 KiB pages alone if none does, and a buffer placed in
+/// it. `Err` with the [`HOT`] statistic to count and why.
+fn hot_place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
+    let at = start & !(K64 - 1);
+    let end = (start + len.max(1)).next_multiple_of(K64);
+    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let i = match regions.iter().position(|r| r.view.is_some() && r.start <= at && end <= r.end) {
+        Some(i) => i,
+        None => {
+            if HOT_BYTES.load(Ordering::Relaxed) + (end - at) > hot_most() {
+                return Err((H_OVER, "over VICTORY_PORT_HOT_MB".to_owned()));
+            }
+            let region = open_hot_region(device, at, end)?;
+            HOT_BYTES.fetch_add(end - at, Ordering::Relaxed);
+            HOT[H_OPENED].fetch_add(1, Ordering::Relaxed);
+            regions.push(region);
+            bounds(&regions);
+            regions.len() - 1
+        }
+    };
+    let region = &regions[i];
+    let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (H_REFUSED, format!("no buffer placed in the region: {e}")))?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    let view = region.view.clone().map(|v| v as Arc<dyn std::any::Any + Send + Sync>);
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, view })
+}
+
+/// Opens `[at, end)` (64 KiB aligned, in one stretch of a section) as a heap
+/// through a view of ours of those pages alone.
+fn open_hot_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+    let Some((first, _, section, offset)) = stretch(at as usize, (end - at) as usize) else {
+        return Err((H_NOT_VIEW, "not one stretch of a section".to_owned()));
+    };
+    let offset = offset + (at - first as u64);
+    if !offset.is_multiple_of(K64) {
+        return Err((H_NOT_VIEW, format!("the section offset {offset:#x} is not on 64 KiB")));
+    }
+    let bytes = end - at;
+    // SAFETY: the section of a view the title has; the runtime keeps its
+    // handle open while a view of it is there, and the range is inside it.
+    let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
+    if view == 0 {
+        return Err((H_REFUSED, format!("no view of the pages: {}", std::io::Error::last_os_error())));
+    }
+    // From here the view is unmapped when this goes, unless a region keeps it.
+    let view = Arc::new(OwnView(view));
+    if !committed(view.0, bytes as usize) {
+        return Err((H_REFUSED, "pages not committed".to_owned()));
+    }
+    match crate::inplace::open(device, crate::inplace::From::Part(view.0, bytes as usize)) {
+        Ok(heap) => Ok(Region { start: at, end, heap, view: Some(view) }),
+        Err(e) => Err((H_REFUSED, format!("refused by the host: {e}"))),
+    }
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
@@ -216,7 +429,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
             );
             // shortcut: the view stays mapped for good (the heap holds its
             // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            Ok(Region { start: first, end: first + bytes, heap, view: None })
         }
         Err(e) => {
             unmap();
@@ -256,7 +469,14 @@ pub(crate) fn forget(at: usize, len: usize) {
     }
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let before = regions.len();
-    regions.retain(|r| r.end <= at || r.start >= end);
+    regions.retain(|r| {
+        let keep = r.end <= at || r.start >= end;
+        if !keep && r.view.is_some() {
+            HOT_BYTES.fetch_sub(r.end - r.start, Ordering::Relaxed);
+            HOT[H_FORGOTTEN].fetch_add(1, Ordering::Relaxed);
+        }
+        keep
+    });
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
     bounds(&regions);
 }
@@ -286,6 +506,25 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
+    if hot_on() {
+        let h: Vec<u64> = HOT.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        tracing::info!(
+            "renderer port 1, hot memory (VICTORY_PORT_HOT=1): {} MB in hot regions now (VICTORY_PORT_HOT_MB {}); since the start {} regions opened, \
+             {} buffers and windows placed, {} regions forgotten (other pages mapped there), views {} unmapped and {} left mapped; turned down: \
+             {} over the budget, {} not one stretch of a section, {} refused; {:.1} asks per frame",
+            HOT_BYTES.load(Ordering::Relaxed) >> 20,
+            hot_most() >> 20,
+            h[H_OPENED],
+            h[H_PLACED],
+            h[H_FORGOTTEN],
+            h[H_UNMAPPED],
+            h[H_KEPT],
+            h[H_OVER],
+            h[H_NOT_VIEW],
+            h[H_REFUSED],
+            HOT[H_ASKED].swap(0, Ordering::Relaxed) as f64 / frames,
+        );
+    }
     if !on() {
         return;
     }
@@ -397,5 +636,84 @@ mod tests {
             mem::VirtualFree(hole.add(3 * K).cast(), 0, mem::MEM_RELEASE);
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
+    }
+
+    /// Hot memory (`VICTORY_PORT_HOT`): a buffer in a stretch of a section
+    /// is opened on a view of its own pages alone, not the stretch; the card
+    /// reads the title's bytes and its writes show in them; a window inside
+    /// it shares the region; once the region is forgotten and both are let
+    /// go, the view of ours is unmapped and the budget given back.
+    #[test]
+    fn warp_hot_memory_is_opened_on_its_own_pages_and_the_view_goes_with_it() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+            return;
+        }
+        const K: usize = 64 << 10;
+        // SAFETY (the whole test): the section, placeholder and view made
+        // here.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_RESERVE,
+                0,
+                8 * K as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let hole = mem::VirtualAlloc2(process, std::ptr::null(), 8 * K, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0)
+                .cast::<u8>();
+            assert!(!hole.is_null());
+            let view = mem::MapViewOfFile3(section, process, hole.cast(), 0, 8 * K, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+            assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+            assert!(!mem::VirtualAlloc(view.Value, 8 * K, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            crate::inplace::title_memory_view(view.Value as usize, 8 * K, section as usize, 0);
+            let base = hole as u64;
+            let (start, len) = (base + 2 * K as u64 + 0x100, 3 * K as u64);
+            let (bytes_before, unmapped_before) = (HOT_BYTES.load(Ordering::Relaxed), HOT[H_UNMAPPED].load(Ordering::Relaxed));
+            let placed = hot_place_in(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert_eq!(placed.bias, 0x100);
+            assert!(placed.view.is_some(), "the view goes with the copy");
+            assert_eq!(HOT_BYTES.load(Ordering::Relaxed) - bytes_before, 4 * K as u64, "the buffer's pages alone, not the stretch");
+            let mut rig = crate::inplace::Rig::new(&device).unwrap();
+            for (i, b) in std::slice::from_raw_parts_mut(start as *mut u8, len as usize).iter_mut().enumerate() {
+                *b = (i * 5 + 1) as u8;
+            }
+            let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
+            assert!(got == std::slice::from_raw_parts(start as *const u8, len as usize), "the card reads the title's bytes");
+            rig.store(&placed.buffer, placed.bias + K as u64, &[0xa5; 128]).unwrap();
+            assert!(std::slice::from_raw_parts((start + K as u64) as *const u8, 128).iter().all(|&b| b == 0xa5), "the card's write shows in the title's view");
+            // A window inside it: the same region.
+            let regions = REGIONS.lock().unwrap().len();
+            let window = hot_place_in(&device, base + 3 * K as u64, 100).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert_eq!(REGIONS.lock().unwrap().len(), regions, "one region");
+            drop(rig);
+            forget(base as usize, 8 * K);
+            assert_eq!(HOT_BYTES.load(Ordering::Relaxed), bytes_before, "the budget is given back");
+            assert_eq!(HOT[H_UNMAPPED].load(Ordering::Relaxed), unmapped_before, "still held by what was placed");
+            drop(placed);
+            drop(window);
+            assert_eq!(HOT[H_UNMAPPED].load(Ordering::Relaxed), unmapped_before + 1, "unmapped with the last holder");
+            assert!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER) != 0, "the title's own view can be unmapped");
+            crate::inplace::views_gone(base as usize, 8 * K);
+            mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
+
+    /// The census names MiB; a hot buffer straddling one is taken.
+    #[test]
+    fn hot_only_ranges_take_what_overlaps_them() {
+        let only = crate::inplace::Only::parse("0xfc8100000+1").unwrap();
+        // A 1.5 MB buffer at 0xfc7f90000 holds part of that MiB.
+        assert!(only.touches(0xf_c7f9_0000, 0x18_0000, 0));
+        assert!(!only.takes(0xf_c7f9_0000, 0x18_0000, 0));
+        assert!(!only.touches(0xf_c820_0000, 0x1000, 0), "past the MiB");
+        assert!(!only.touches(0xf_c7f0_0000, 0x10_0000, 0), "ends where it begins");
+        let wc = crate::inplace::Only::parse("wc").unwrap();
+        assert!(wc.touches(0x10_0000_0000, 0x1000, crate::shadow::mem_class::WRITE_COMBINED));
     }
 }

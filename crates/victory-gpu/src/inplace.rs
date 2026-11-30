@@ -148,6 +148,14 @@ impl Only {
         let end = start.saturating_add(len.max(1));
         self.classes.get(class).copied().unwrap_or(false) || self.ranges.iter().any(|&(a, b)| a <= start && end <= b)
     }
+
+    /// As [`Only::takes`], with a range taking whatever overlaps it
+    /// (`crate::port`'s hot memory: the census names MiB, and the buffers
+    /// holding them straddle their bounds).
+    pub(crate) fn touches(&self, start: u64, len: u64, class: usize) -> bool {
+        let end = start.saturating_add(len.max(1));
+        self.classes.get(class).copied().unwrap_or(false) || self.ranges.iter().any(|&(a, b)| a < end && start < b)
+    }
 }
 
 /// `VICTORY_INPLACE_ONLY` (with `VICTORY_INPLACE`): only the windows (and,
@@ -186,6 +194,10 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// What must outlive the heap and the buffer, if anything: a view of
+    /// ours the heap was opened on, unmapped when the last holder goes
+    /// (`crate::port`'s hot regions).
+    pub(crate) view: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -202,7 +214,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, view: None })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
