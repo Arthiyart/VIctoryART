@@ -1864,6 +1864,19 @@ fn give_back(v: Vec<u8>) {
     drop(gone);
 }
 
+/// Lets go of idle snapshot buffers: with `all` (the card refused memory,
+/// `crate::host::emergency_reclaim`) every one kept.
+// From vix0e0e/VIctory-LITE bd392f0fa
+pub(crate) fn trim_snapshot_pool(all: bool) {
+    if !all {
+        return;
+    }
+    let Ok(mut pool) = POOL.try_lock() else { return };
+    let gone = std::mem::take(&mut *pool);
+    drop(pool);
+    drop(gone);
+}
+
 const NOT_WATCHED: u8 = 2;
 /// Watched, not by the kernel but by the guards, when last asked about.
 const GUARDED: u8 = 3;
