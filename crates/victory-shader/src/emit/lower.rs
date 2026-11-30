@@ -137,6 +137,14 @@ pub(crate) fn nan_scrub() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_PACKED_STORE` (on unless `=0`): see `Lower::packed_word`. Part
+/// of the translation: the shader cache keys on it.
+/// From trustno1-coder/VIctory-NVIDIA 033c372cbb.
+fn packed_store() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PACKED_STORE").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_SIGNED_DOT4_IMM` (on unless `=0`): see `Lower::signed_dot4`.
 /// From RAZDA4A/victory 60c32be13e.
 fn signed_dot4_imm() -> bool {
@@ -6828,6 +6836,40 @@ impl<'a> Lower<'a> {
         Some(self.lane_bit_of(c, ballot_lane, lo, hi))
     }
 
+    /// The value an image store at `inst` writes to all four channels from
+    /// VGPRs `reg..reg + 4`, if it is one word assembled from bit fields
+    /// (through plain `v_mov_b32` copies): see the store's notes.
+    /// From trustno1-coder/VIctory-NVIDIA 033c372cbb.
+    fn packed_word(&self, inst: &Inst, reg: u8) -> Option<Value> {
+        let writer = |v: Value| {
+            self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        // Through copies to the value first computed.
+        let source = |mut v: Value| {
+            for _ in 0..8 {
+                let Some(w) = writer(v) else { return v };
+                let Fields::Valu(f) = &w.fields else { return v };
+                match (w.name(), f.src.first()) {
+                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => match w.read(Reg::V(reg)) {
+                        Some(from) => v = from,
+                        None => return v,
+                    },
+                    _ => return v,
+                }
+            }
+            v
+        };
+        let first = source(inst.read(Reg::V(reg))?);
+        for k in 1..4u8 {
+            if source(inst.read(Reg::V(reg.checked_add(k)?))?) != first {
+                return None;
+            }
+        }
+        const ASSEMBLY: [&str; 7] =
+            ["v_or_b32", "v_or3_b32", "v_lshl_or_b32", "v_and_or_b32", "v_bfi_b32", "v_perm_b32", "v_alignbit_b32"];
+        ASSEMBLY.contains(&writer(first)?.name()).then_some(first)
+    }
+
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {
@@ -13471,6 +13513,27 @@ impl<'a> Lower<'a> {
                     67,
                     &args,
                 );
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
+            // One word put together from bit fields and written to all four
+            // channels is a packed texel for a 32-bit integer view (the TAA
+            // resolve's R9G9B9E5 into R32_UINT): the console writes its bits.
+            // Through the float store, words whose bits read as a NaN came out
+            // 0 on NVIDIA (black splotches on a hoodie in the opening, and the
+            // depth of field spread them, 2026-11-30), and `VICTORY_NAN_SCRUB=1`
+            // made them 0 on any card. `VICTORY_PACKED_STORE=0`: the float
+            // store, as before. From trustno1-coder/VIctory-NVIDIA 033c372cbb.
+            if !*d16 && packed_store() && let Some(word) = self.packed_word(inst, reg) {
+                let x = self.i32_of(word)?;
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x405))?;
+                let at = self.begin_guarded(guard);
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend([x; 4]);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s.op(self.cur, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
