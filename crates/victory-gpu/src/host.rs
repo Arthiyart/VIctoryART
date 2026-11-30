@@ -4593,6 +4593,19 @@ mod relay_tests {
         assert_eq!(parse_relay_copy(Some("yes")), Q::Direct);
     }
 
+    /// `VICTORY_LATE_SHARED_CAP`: fewer lists in the air as the shared
+    /// memory nears its budget. From ITzNomadic/VIctory ce8f46eb6.
+    #[test]
+    fn lists_in_the_air_shrink_near_the_shared_budget() {
+        use super::late_most_for_shared as cap;
+        assert_eq!(cap(256, 50, 100), 256);
+        assert_eq!(cap(256, 89, 100), 96);
+        assert_eq!(cap(256, 95, 100), 64);
+        assert_eq!(cap(80, 95, 100), 64);
+        assert_eq!(cap(48, 99, 100), 48);
+        assert_eq!(cap(256, 99, 0), 256);
+    }
+
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
     /// before the flight.
@@ -4664,6 +4677,45 @@ fn late_most() -> usize {
     *MOST.get_or_init(|| {
         std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
     })
+}
+
+/// The memory shared with the card (non-local segment) at the last look,
+/// in use and budget ([`Host::sample_video_memory`]), for [`late_most_now`].
+static LAST_SHARED_MEM: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `VICTORY_LATE_SHARED_CAP=1` (off unless set): on a host of limited RAM
+/// ([`crate::residency::limited_host_ram`]), [`late_most`] is lowered while
+/// the memory shared with the card nears its budget, so that fewer lists
+/// (with their upload memory, scratch chunks and allocators) are held in
+/// the air during streaming spikes: 96 at 89% of the budget, 64 at 92%.
+/// From ITzNomadic/VIctory ce8f46eb6 (16 GB RAM, avoiding 0x887A0007).
+fn late_shared_cap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LATE_SHARED_CAP"))
+}
+
+/// [`late_most`], lowered by [`late_shared_cap`] when it is on.
+fn late_most_now() -> usize {
+    let base = late_most();
+    if !late_shared_cap() || !crate::residency::limited_host_ram() {
+        return base;
+    }
+    late_most_for_shared(base, LAST_SHARED_MEM[0].load(Ordering::Relaxed), LAST_SHARED_MEM[1].load(Ordering::Relaxed))
+}
+
+fn late_most_for_shared(base: usize, used: u64, budget: u64) -> usize {
+    if base <= 48 || budget == 0 {
+        return base;
+    }
+    let pct = u128::from(used) * 100 / u128::from(budget);
+    let cap = if pct >= 92 {
+        64
+    } else if pct >= 89 {
+        96
+    } else {
+        base
+    };
+    base.min(cap)
 }
 
 /// Whether a submission with bottom-of-pipe writes may fly
@@ -8267,7 +8319,7 @@ impl Host {
             }));
             *pushed += 1 + sent.writes.len() as u64;
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            *flying >= late_most()
+            *flying >= late_most_now()
         };
         // Published: in the air from here on (its flight is in the line,
         // before any wait below looks there); the sender sends it.
@@ -8283,7 +8335,8 @@ impl Host {
             self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            let limit = late_most_now();
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
@@ -14643,6 +14696,9 @@ impl Host {
         // once, at the start; what we reserve: `reserve_video_memory`.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
+        // From ITzNomadic/VIctory ce8f46eb6 ([`late_most_now`]).
+        LAST_SHARED_MEM[0].store(shared.CurrentUsage, Ordering::Relaxed);
+        LAST_SHARED_MEM[1].store(shared.Budget, Ordering::Relaxed);
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::info!(
