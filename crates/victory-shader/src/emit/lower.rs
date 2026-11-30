@@ -589,6 +589,69 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
             LaneExit::Indirect => return None,
         }
     }
+    // Loop bodies by header: for each edge back to a block no later in reverse postorder, the
+    // blocks that reach the edge's source backwards and that the header reaches (on an
+    // irreducible graph too, without the entry), merged for the edges sharing a header.
+    // (From voidopcode/vilocity c8c9e804e, after ProjectLeonida/mandy #2662 by zmasi,
+    // GPL-3.0; `VICTORY_LOOP_LANES`.)
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, s) in succ.iter().enumerate() {
+        for &t in s {
+            preds[t].push(b);
+        }
+    }
+    let mut rpo = vec![usize::MAX; n];
+    if n > 0 && loop_lanes() {
+        let (mut seen, mut post, mut frames) = (vec![false; n], Vec::with_capacity(n), vec![(0usize, 0usize)]);
+        seen[0] = true;
+        while let Some((b, next)) = frames.last_mut() {
+            if let Some(&t) = succ[*b].get(*next) {
+                *next += 1;
+                if !seen[t] {
+                    seen[t] = true;
+                    frames.push((t, 0));
+                }
+            } else {
+                post.push(*b);
+                frames.pop();
+            }
+        }
+        for (k, &b) in post.iter().rev().enumerate() {
+            rpo[b] = k;
+        }
+    }
+    let mut reach_by_head: Vec<Option<Vec<bool>>> = vec![None; n];
+    let mut loop_body: Vec<Option<Vec<bool>>> = vec![None; n];
+    for latch in (0..n).filter(|&b| rpo[b] != usize::MAX) {
+        for &head in succ[latch].iter().filter(|&&h| rpo[h] <= rpo[latch]) {
+            let reach = reach_by_head[head].get_or_insert_with(|| {
+                let mut r = vec![false; n];
+                let mut stack = vec![head];
+                r[head] = true;
+                while let Some(u) = stack.pop() {
+                    for &v in &succ[u] {
+                        if !r[v] {
+                            r[v] = true;
+                            stack.push(v);
+                        }
+                    }
+                }
+                r
+            });
+            if !reach[latch] {
+                continue;
+            }
+            let body = loop_body[head].get_or_insert_with(|| vec![false; n]);
+            body[head] = true;
+            let mut stack = vec![latch];
+            while let Some(b) = stack.pop() {
+                if !body[b] {
+                    body[b] = true;
+                    stack.extend(preds[b].iter().copied().filter(|&q| rpo[q] != usize::MAX && reach[q]));
+                }
+            }
+        }
+    }
     // post-dominators (bitsets; a virtual exit after every End)
     let words = n.div_ceil(64);
     let full = vec![u64::MAX; words];
@@ -619,15 +682,44 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
         if st.wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
-        // blocks reachable from the lane branch that do not post-dominate it
+        // blocks reachable from the lane branch that do not post-dominate it; and the whole of
+        // a loop around the branch whose iterations it splits (it leads back to the header or
+        // out of the loop, or a block of its region does): a lane it sends round again, or
+        // out, does not run the loop's next pass with the others, though the blocks there
+        // post-dominate the branch. Again until no loop is added. (From voidopcode/vilocity
+        // c8c9e804e, after ProjectLeonida/mandy #2662.)
         let mut seen = vec![false; n];
+        let mut whole = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
-        while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
-                continue;
+        loop {
+            while let Some(b) = stack.pop() {
+                if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+                    continue;
+                }
+                seen[b] = true;
+                stack.extend(succ[b].iter().copied());
             }
-            seen[b] = true;
-            stack.extend(succ[b].iter().copied());
+            let mut grew = false;
+            for (head, body) in loop_body.iter().enumerate() {
+                let Some(body) = body else { continue };
+                if whole[head] || !body[d] {
+                    continue;
+                }
+                let splits = |b: usize| succ[b].contains(&head) || succ[b].iter().any(|&t| !body[t]);
+                if seen[head] || splits(d) || (0..n).any(|b| seen[b] && (!body[b] || splits(b))) {
+                    whole[head] = true;
+                    grew = true;
+                    for b in 0..n {
+                        if body[b] && !seen[b] {
+                            seen[b] = true;
+                            stack.extend(succ[b].iter().copied());
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
         }
         regions.push((d, seen));
     }
@@ -1767,6 +1859,17 @@ pub(super) fn packed_mask_on() -> bool {
 pub(super) fn quad_pick_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_PICK").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_LOOP_LANES` (on unless `0`): the region of a per-lane branch
+/// ([`lane_regions`]) takes in the whole of a loop whose passes the branch
+/// splits (a per-lane continue or break), as the lanes it sends round again
+/// or out are not with the others in the loop's next pass (from
+/// voidopcode/vilocity c8c9e804e, after ProjectLeonida/mandy #2662 by zmasi).
+/// `0`: only the blocks that do not post-dominate the branch, as before.
+fn loop_lanes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_LANES").is_none_or(|v| v != "0"))
 }
 
 /// `VICTORY_DPP_EXEC` (on unless `0`): DPP16, DPP8 (without fetch-inactive)
@@ -15627,5 +15730,121 @@ mod tests {
         let x = l.s.m.i32(7);
         l.quad_read(x, [0, 1, 2, 3]);
         assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
+    }
+
+    // From voidopcode/vilocity c8c9e804e
+    /// The blocks every lane runs ([`super::all_lane_blocks`]) leave out the whole of a loop
+    /// whose passes a per-lane branch splits (back to the header, out of the loop, directly or
+    /// by way of its region), though those blocks post-dominate the branch: a lane sent round
+    /// again or out is not with the others in the next pass. A branch that joins again inside
+    /// the loop, or an inner loop that does, leaves the outer loop alone.
+    /// [`super::branches_around`] names the branch that splits the loop.
+    /// (After ProjectLeonida/mandy #2662 by zmasi, GPL-3.0.)
+    #[test]
+    fn a_loop_a_lane_branch_splits_is_not_run_by_every_lane() {
+        use super::{all_lane_blocks, branches_around};
+        use crate::structure::{Bool, LaneExit};
+        // A loop each lane leaves on its own: v5 counts up to the lane's v7 = (v0 & 7) + 1.
+        let words = [
+            0x360E_0087, // v_and_b32 v7, 7, v0
+            0x4A0E_0E81, // v_add_nc_u32 v7, 1, v7
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xBE8E_047E, // s_mov_b64 s[14:15], exec
+            0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+            0x7DA8_0B07, // v_cmpx_gt_u32 exec, v7, v5
+            0xBF89_FFFD, // s_cbranch_execnz loop
+            0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, true, 256).expect("build");
+        let st = structure::structure(&p).expect("structure");
+        let latch = (0..p.blocks.len())
+            .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz"))
+            .expect("the loop's branch");
+        let all = all_lane_blocks(&st).expect("all_lane_blocks");
+        assert!(!all[latch], "the loop B{latch} is run again by the lanes still in it");
+        assert!(all[0], "the entry");
+        let LaneExit::Branch { when: lane, .. } = st.exits[latch] else {
+            panic!("a per-lane branch");
+        };
+        let with = |exits: Vec<LaneExit>, wave_any: Vec<Option<bool>>| {
+            let mut s = st.clone();
+            s.wide.clear();
+            s.exits = exits;
+            s.wave_any = wave_any;
+            s
+        };
+        let branch = |when, taken, not_taken| LaneExit::Branch { when, taken, not_taken };
+        // two ways into a loop {1, 2} (irreducible), the lane branch closing it in 2: not the entry
+        for (taken, not_taken) in [(1, 2), (2, 1)] {
+            let irr = with(vec![branch(Bool::TRUE, taken, not_taken), LaneExit::Jump(2), branch(lane, 1, 3), LaneExit::End], vec![None; 4]);
+            assert_eq!(all_lane_blocks(&irr), Some(vec![true, false, false, true]), "irreducible ({taken}, {not_taken})");
+            assert_eq!(branches_around(&irr, &[0]), Some(vec![]));
+        }
+        // a per-lane continue by way of another block (2 -> 6 -> 1) before the loop's own latch (4)
+        let tramp = with(
+            vec![
+                LaneExit::Jump(1),
+                LaneExit::Jump(2),
+                branch(lane, 6, 3),
+                LaneExit::Jump(4),
+                branch(Bool::TRUE, 1, 5),
+                LaneExit::End,
+                LaneExit::Jump(1),
+            ],
+            vec![None; 7],
+        );
+        assert_eq!(all_lane_blocks(&tramp), Some(vec![true, false, false, false, false, true, false]));
+        // a per-lane continue to the shared latch (2 -> 4), skipping 3, which post-dominates 2
+        let shared = with(
+            vec![LaneExit::Jump(1), LaneExit::Jump(2), branch(lane, 4, 3), branch(Bool::TRUE, 4, 5), LaneExit::Jump(1), LaneExit::End],
+            vec![None, None, Some(false), None, None, None],
+        );
+        assert_eq!(all_lane_blocks(&shared), Some(vec![true, false, false, false, false, true]));
+        assert_eq!(branches_around(&shared, &[3]), Some(vec![2]));
+        // a break guarded by a uniform test inside the lane branch's region (2 -> 3 -> 6)
+        let guarded = with(
+            vec![
+                LaneExit::Jump(1),
+                LaneExit::Jump(2),
+                branch(lane, 3, 4),
+                branch(Bool::TRUE, 6, 4),
+                LaneExit::Jump(5),
+                branch(Bool::TRUE, 1, 6),
+                LaneExit::End,
+            ],
+            vec![None, None, Some(false), None, None, None, None],
+        );
+        assert_eq!(all_lane_blocks(&guarded), Some(vec![true, false, false, false, false, false, true]));
+        assert_eq!(branches_around(&guarded, &[2]), Some(vec![2]));
+        // an if/else joining again inside a uniform loop: only its arms
+        let diamond = with(
+            vec![
+                LaneExit::Jump(1),
+                LaneExit::Jump(2),
+                branch(lane, 3, 4),
+                LaneExit::Jump(5),
+                LaneExit::Jump(5),
+                branch(Bool::TRUE, 1, 6),
+                LaneExit::End,
+            ],
+            vec![None; 7],
+        );
+        assert_eq!(all_lane_blocks(&diamond), Some(vec![true, true, true, false, false, true, true]));
+        // a per-lane inner loop {2, 3} inside a uniform outer loop: only the inner loop
+        let nested = with(
+            vec![
+                LaneExit::Jump(1),
+                LaneExit::Jump(2),
+                LaneExit::Jump(3),
+                branch(lane, 2, 4),
+                LaneExit::Jump(5),
+                branch(Bool::TRUE, 1, 6),
+                LaneExit::End,
+            ],
+            vec![None; 7],
+        );
+        assert_eq!(all_lane_blocks(&nested), Some(vec![true, true, false, false, true, true, true]));
     }
 }
