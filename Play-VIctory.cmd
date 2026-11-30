@@ -52,6 +52,11 @@ rem The key's gain follows the slow mean of the light around: 2 s instead of
 rem 250 ms, and only a change past 8 times (a new room) is taken at once, so
 rem it no longer pumps like a nervous auto exposure as the camera turns.
 if not defined VICTORY_AMBIENT_SETTLE set "VICTORY_AMBIENT_SETTLE=2000,8"
+rem Out of doors the shade under roofs and trees gets a floor of the sky's
+rem light (a fifth of it on ground facing up, less on walls and in creases);
+rem rooms (the stencil's inside, or a screen mostly rooms) are untouched.
+rem Set VICTORY_AMBIENT_SKY=0 to turn it off; 0.1 darker, 0.35 brighter.
+if not defined VICTORY_AMBIENT_SKY set "VICTORY_AMBIENT_SKY=0.2"
 if not defined VICTORY_THIN set "VICTORY_THIN=1"
 if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
