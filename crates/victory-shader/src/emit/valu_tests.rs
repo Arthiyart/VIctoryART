@@ -2715,3 +2715,21 @@ fn a_scalar_load_from_a_picked_slot_reads_what_the_table_says_it_holds() {
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
+
+#[test]
+fn dot4c_i32_i8_with_a_literal_of_negative_bytes() {
+    // From RAZDA4A/victory 60c32be13e.
+    // v_mov_b32 v0, s2; v_mov_b32 v1, s1; v_dot4c_i32_i8 v0, 0xf009fd06, v1: a weight of
+    // FidelityFX's first network layer (f4611739). The RX 5700 XT's driver counted a constant's
+    // 0x80-0xff bytes as unsigned in Dot4AddI8Packed.
+    let shader = build_valu_cs(&[0x7e000202, 0x7e020201, 0x1a0002ff, 0xf009fd06]);
+    let dot = |a: u32, b: u32, acc: u32| {
+        (0..4).fold(acc as i32, |s, k| {
+            s.wrapping_add(i32::from((a >> (8 * k)) as u8 as i8) * i32::from((b >> (8 * k)) as u8 as i8))
+        }) as u32
+    };
+    let cases = [[0, 0x14f7d1f6, 0x4780_40b6, 0], [0, 0x7f7f7f7f, 0, 0], [0, 0x80808080, 5, 0]];
+    run_cases(&shader, &cases, |backend, i, c, got| {
+        assert_eq!(got, dot(0xf009fd06, c[1], c[2]), "{backend} case {i}: {c:08x?}");
+    });
+}
