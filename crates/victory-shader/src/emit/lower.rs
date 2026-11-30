@@ -109,9 +109,59 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 /// `VICTORY_NAN_SCRUB=1` (off by default; from rorodev6/victory-nvidia-megafork
 /// 77e13a97): see `Lower::scrub_nan`.
 pub(crate) fn nan_scrub() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`nan_scrub`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`nan_scrub_holds_infinity`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB_INF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`nan_scrub_stores_keep_infinity`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB_STORE_INF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the scrub (`VICTORY_NAN_SCRUB`) holds an infinity at the largest finite half-float
+/// of its sign, 65504, instead of making it 0 (on; `VICTORY_NAN_SCRUB_INF=0`: 0, as before).
+/// NaN is 0 either way. See `Lower::scrub_nan`. From ProjectLeonida/mandy 9c31718bc.
+fn nan_scrub_holds_infinity() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB_INF.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_INF").is_none_or(|v| v != "0"))
+}
+
+/// Whether the floats an image store writes keep an infinity, as on the console, while the
+/// scrub (`VICTORY_NAN_SCRUB`) still makes NaN 0 there (on; `VICTORY_NAN_SCRUB_STORE_INF=0`:
+/// as the colours, held at 65504 with its sign or 0 by [`nan_scrub_holds_infinity`], as
+/// before). The colours a pixel program writes are held as before. See
+/// `Lower::scrub_nan_stored`.
+///
+/// From ProjectLeonida/mandy b8bd37111 (after voidopcode/vilocity 767369a): the water's plain
+/// transmission volumetrics store an infinity for "nothing there" along a ray, toward the sun
+/// no surface; held at 65504 it was a surface 65 km off, the light went through that much
+/// volume and none was left: a black disc where the sun is. An image store is no way to an
+/// R9G9B9E5 target either (the title packs that format as integers in its compute programs),
+/// so an infinity stored is not one the tonemap meets as a colour.
+fn nan_scrub_stores_keep_infinity() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB_STORE_INF.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_STORE_INF").is_none_or(|v| v != "0"))
+}
+
+/// The bits of 65504.0, the largest finite 16-bit float.
+const HALF_MAX: u32 = 0x477F_E000;
 
 /// Whether the float colours a pixel program writes are held to what every HDR format of the
 /// console can hold, [-65024, 65024] (on; `VICTORY_HDR_CLAMP=0`: written as they are, as
@@ -12483,9 +12533,10 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
-            // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`).
+            // `VICTORY_NAN_SCRUB=1` (see `scrub_nan_stored`): an infinity stays one.
+            // From ProjectLeonida/mandy b8bd37111.
             for v in &mut vals {
-                *v = self.scrub_nan(*v);
+                *v = self.scrub_nan_stored(*v);
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
@@ -13633,7 +13684,9 @@ impl<'a> Lower<'a> {
     /// stores: a NaN that reaches the title's bloom, blur or temporal
     /// upscaler spreads into black patches that stay in its history (seen on
     /// NVIDIA as black blobs on faces and in the air). Not what the console
-    /// does, so it is a switch; part of the shader cache key when on.
+    /// does, so it is a switch; part of the shader cache key when on. An
+    /// infinity is held at 65504 with its sign (`VICTORY_NAN_SCRUB_INF=0`:
+    /// made 0 too, as before; also part of the key).
     fn scrub_nan(&mut self, f: V) -> V {
         if !nan_scrub() {
             return f;
@@ -13644,9 +13697,38 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let a = self.unary(6, f);
         let inf = self.s.m.f32(0x7f80_0000);
-        let bad = self.s.m.cmp(c, pred::UGE, a, inf);
         let zero = self.s.m.f32(0);
-        self.s.m.select(c, bad, zero, f)
+        if !nan_scrub_holds_infinity() {
+            let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+            return self.s.m.select(c, bad, zero, f);
+        }
+        // From ProjectLeonida/mandy 9c31718bc (after felicienradio/cold-project-vi
+        // ec62312): an infinity is the brightest a colour can be, and made 0 it
+        // was the darkest: the sun's disc came out black. It is held at the
+        // largest finite half-float of its sign instead: still the brightest
+        // thing in the picture, and nothing infinite reaches the bloom or the
+        // exposure. Only an infinity is changed, not every value past 65504:
+        // a large finite number (a far distance) is data.
+        let nan = self.s.m.cmp(c, pred::UNO, f, f);
+        let infinite = self.s.m.cmp(c, pred::OEQ, a, inf);
+        let below = self.s.m.cmp(c, pred::OLT, f, zero);
+        let (top, bottom) = (self.s.m.f32(HALF_MAX), self.s.m.f32(HALF_MAX | 0x8000_0000));
+        let held = self.s.m.select(c, below, bottom, top);
+        let x = self.s.m.select(c, infinite, held, f);
+        self.s.m.select(c, nan, zero, x)
+    }
+
+    /// [`Self::scrub_nan`] of a float an image store writes: NaN is 0, an infinity stays one
+    /// ([`nan_scrub_stores_keep_infinity`]; off: held as a colour is).
+    /// From ProjectLeonida/mandy b8bd37111.
+    fn scrub_nan_stored(&mut self, f: V) -> V {
+        if !nan_scrub() || !nan_scrub_stores_keep_infinity() {
+            return self.scrub_nan(f);
+        }
+        let c = self.cur;
+        let nan = self.s.m.cmp(c, pred::UNO, f, f);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, nan, zero, f)
     }
 
     /// A colour a pixel program writes, held to [-65024, 65024] ([`hdr_clamp`]). The title

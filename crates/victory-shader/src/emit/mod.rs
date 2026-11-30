@@ -3487,6 +3487,32 @@ mod barycentric_tests {
         let _ = shader;
     }
 
+    /// `VICTORY_NAN_SCRUB=1`: a colour holds an infinity at 65504 unless
+    /// `VICTORY_NAN_SCRUB_INF=0` (made 0, as before): two other programs, both valid, and the
+    /// scrub off is another again. From ProjectLeonida/mandy 9c31718bc.
+    #[test]
+    fn the_nan_scrub_holds_a_colours_infinity_unless_told() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let translated = |scrub: bool, inf: bool| {
+            let was = lower::TEST_NAN_SCRUB.replace(Some(scrub));
+            let held = lower::TEST_NAN_SCRUB_INF.replace(Some(inf));
+            let clamp = lower::TEST_HDR_CLAMP.replace(Some(false));
+            let shader = pixel(&words, PERSP_CENTER);
+            lower::TEST_HDR_CLAMP.set(clamp);
+            lower::TEST_NAN_SCRUB_INF.set(held);
+            lower::TEST_NAN_SCRUB.set(was);
+            shader.expect("the pixel program translates")
+        };
+        let (plain, zeroed, held) = (translated(false, true), translated(true, false), translated(true, true));
+        assert!(zeroed.dxil.len() > plain.dxil.len(), "the scrub added nothing");
+        assert!(held.dxil.len() > zeroed.dxil.len(), "holding the infinity added nothing");
+        assert_eq!(translated(false, false).dxil, plain.dxil);
+        validate(&plain);
+        validate(&zeroed);
+        validate(&held);
+    }
+
     /// The colour a pixel program writes is held to the console's HDR range unless
     /// `VICTORY_HDR_CLAMP=0` (`Lower::clamp_hdr`): the program with the bounds is another,
     /// longer one, and both are valid. From ProjectLeonida/mandy 1411b6ca3.
