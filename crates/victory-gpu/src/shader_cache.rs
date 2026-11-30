@@ -278,12 +278,24 @@ fn masked_key(build: [u8; 32]) -> [u8; 32] {
 }
 
 /// The cache entry's converter: the build and the container in, the
-/// encoded translation out. `ran` tells a miss from a hit.
+/// encoded translation out. `ran` tells a miss from a hit; `made` keeps a
+/// miss's translation, so the entry just written is not read back (the
+/// first read of a new file costs about as much as a small translation
+/// where a virus scanner looks at it: 0.5-3 ms). From ITzNomadic/VIctory
+/// bca3ecd00 (#2055).
 struct Translate<'a, F> {
     translate: F,
     /// The build of the translator, written into the entry.
     source: &'a str,
     ran: AtomicBool,
+    made: std::sync::Mutex<Option<HostShader>>,
+}
+
+/// Whether a miss hands back the translation it made rather than the entry
+/// read back from disk: on unless `VICTORY_SHADER_MISS_KEEP=0`.
+fn miss_keep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_MISS_KEEP").is_none_or(|v| v != "0"))
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
@@ -297,7 +309,11 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader, self.source))
+        let bytes = encode(&shader, self.source);
+        if miss_keep() {
+            *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        }
+        Ok(bytes)
     }
 }
 
@@ -327,12 +343,37 @@ fn cached_by(
         translate,
         source,
         ran: AtomicBool::new(false),
+        made: std::sync::Mutex::new(None),
     };
+    let made = || converter.made.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut old: Option<HostShader> = None;
     for _ in 0..3 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        let path = match cache.get_or_convert(&converter, &input) {
+            Ok(path) => path,
+            // A translation whose entry could not be written is handed
+            // back as made, not made again (ITzNomadic/VIctory bca3ecd00).
+            Err(e) => match made() {
+                Some(shader) => {
+                    MISSES.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(error = %format!("{e:#}"), "shader translated; its cache entry not written");
+                    return Ok(shader);
+                }
+                None => return Err(format!("{e:#}")),
+            },
+        };
+        // A miss: the translation just made and written, not read back
+        // (ITzNomadic/VIctory bca3ecd00).
+        if let Some(shader) = made() {
+            if let Some(old) = old.take() {
+                REFRESHED.fetch_add(1, Ordering::Relaxed);
+                if old != shader {
+                    CHANGED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(path = %path.display(), "shader translated and cached");
+            return Ok(shader);
+        }
         if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
@@ -655,6 +696,28 @@ mod tests {
             }
         }
         files
+    }
+
+    /// A translation whose entry cannot be written (the cache folder is a
+    /// file now) is handed back as it was made, not made again; a miss
+    /// that is written is translated once too. From ITzNomadic/VIctory
+    /// bca3ecd00.
+    #[test]
+    fn a_translation_is_made_once_when_its_entry_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let cache = Cache::open(&root).unwrap();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        assert_eq!(cached(&cache, &[6; 32], b"a container", translate, false), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::write(&root, b"not a folder").unwrap();
+        assert_eq!(cached(&cache, &[7; 32], b"a container", translate, false), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
     }
 
     #[test]
