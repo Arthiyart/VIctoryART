@@ -179,6 +179,9 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // What the title asks of its structure builder, counted (VICTORY_BVH_PROBE,
+    // on with VICTORY_BVH_BUILDER=1). From ReTerryDavis/ReVIctory 0aed2647c.
+    let with_dlls = victory_hle::bvh_probe::BuilderProbe { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
