@@ -38,7 +38,9 @@ pub mod structure;
 /// (6: POPS collision wave id, f16 inline floats in wave sections, root
 /// constants as no base, ScarlettPort 78975dd92; inactive-lane EXEC rules of
 /// DPP and ds_swizzle, ae74ee5f4, `VICTORY_DPP_EXEC`.)
-pub const TRANSLATOR_VERSION: u32 = 6;
+/// (7: divergent pixel quad reads guarded, VIctory-NVIDIA c4cc5453d / 42aa872ab,
+/// `VICTORY_QUAD_GUARD`; see the shader11 port commits for the rest.)
+pub const TRANSLATOR_VERSION: u32 = 7;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

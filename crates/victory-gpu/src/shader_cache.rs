@@ -129,6 +129,8 @@ fn build() -> [u8; 32] {
             // pixel quad refusal (ScarlettPort ae74ee5f4).
             "VICTORY_DPP_EXEC",
             "VICTORY_QUAD_DIVERGENT_REFUSE",
+            // Divergent pixel quad reads guarded (VIctory-NVIDIA c4cc5453d).
+            "VICTORY_QUAD_GUARD",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
