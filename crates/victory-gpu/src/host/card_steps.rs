@@ -1083,6 +1083,7 @@ impl Host {
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
+        own.list.prof_own(super::gpuprof::Own::CardSteps);
         // First every refresh, then the writes: the bytes compared with are
         // the title's. (One step for each host copy, over all that is read of
         // it: a flush brings a copy up to date from the first range asked for

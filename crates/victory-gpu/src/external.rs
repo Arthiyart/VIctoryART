@@ -77,6 +77,7 @@ pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
     let list = crate::list::thin::for_external(list)?;
     let mut out = None;
     crate::list::with_state(list, |host, state| {
+        host.prof_own(crate::host::gpuprof::Own::Upscaler);
         out = Some(f(&Recording(host)));
         state.external_compute();
     });

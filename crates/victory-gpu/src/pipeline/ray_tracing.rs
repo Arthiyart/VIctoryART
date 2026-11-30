@@ -123,6 +123,63 @@ fn kept() -> Kept {
     })
 }
 
+/// For the GPU profile (`crate::host::gpuprof`, `VICTORY_GPU_PROFILE`): the
+/// ray-tracing work of a compute program, as [`classify`] tells it (walks
+/// decoded too), by a short name; `None` for other programs.
+pub(crate) fn profile_work(shader: &Shader) -> Option<&'static str> {
+    if shader.stage != "compute" {
+        return None;
+    }
+    match classify(&shader.container, true) {
+        Work::Resolve => Some("rt-resolve"),
+        Work::ActivateRays => Some("rt-activate"),
+        Work::Skinning => Some("rt-skinning"),
+        Work::BvhCopy => Some("bvh-copy"),
+        Work::Traversal => Some("rt-walk"),
+        Work::RayBins => Some("rt-bins"),
+        Work::Other => None,
+    }
+}
+
+/// For the GPU profile: the entry names a shader's container carries (its
+/// PSV0 part's strings that look like identifiers; else the first
+/// `CS_`/`VS_`/`PS_`/`MS_`/`AS_` name in its bytes), joined by `/`.
+pub(crate) fn profile_entry(shader: &Shader) -> Option<String> {
+    entry_names(&shader.container)
+}
+
+fn entry_names(container: &[u8]) -> Option<String> {
+    let ident = |s: &[u8]| {
+        s.len() >= 3
+            && s[0].is_ascii_alphabetic()
+            && s.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            && s.contains(&b'_')
+    };
+    if let Ok(c) = Container::parse(container)
+        && let Some(psv) = c.part(FourCC::PSV0)
+    {
+        let mut names: Vec<&[u8]> = Vec::new();
+        for s in psv.data.split(|b| *b == 0) {
+            if ident(s) && !names.contains(&s) {
+                names.push(s);
+            }
+        }
+        if !names.is_empty() {
+            let names: Vec<String> = names.iter().take(2).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+            return Some(names.join("/"));
+        }
+    }
+    for prefix in [b"CS_", b"VS_", b"PS_", b"MS_", b"AS_"] {
+        if let Some(at) = container.windows(3).position(|w| w == prefix) {
+            let end = container[at..].iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).unwrap_or(container.len() - at);
+            if end > 3 {
+                return Some(String::from_utf8_lossy(&container[at..at + end]).into_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Why a pipeline of `shaders` is left out, if it is: a ray-tracing pass
 /// while ray tracing is off.
 pub(super) fn omission(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -330,6 +387,15 @@ fn traverses(code: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_profile_names_a_program_by_its_entry() {
+        // Not a container: the first entry-like name in its bytes.
+        assert_eq!(entry_names(b"..\0CS_RaytracingResolve_Diffuse_17\0..").as_deref(), Some("CS_RaytracingResolve_Diffuse_17"));
+        assert_eq!(entry_names(b"xxPS_Bloom\0").as_deref(), Some("PS_Bloom"));
+        assert_eq!(entry_names(b"no name here").as_deref(), None);
+        assert_eq!(entry_names(b"CS_").as_deref(), None);
+    }
 
     #[test]
     fn only_executed_bvh_opcodes_identify_a_traversal_shader() {

@@ -1157,6 +1157,7 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
+        list.prof_own(crate::host::gpuprof::Own::TitleCopy);
         buffer_copy(this, list, to, from, len as usize);
     }
     #[cfg(not(windows))]
@@ -1191,6 +1192,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
+        list.prof_own(crate::host::gpuprof::Own::TitleCopy);
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1396,6 +1398,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        list.prof_own(crate::host::gpuprof::Own::TitleCopy);
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
@@ -1753,6 +1756,7 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
+        list.prof_own(crate::host::gpuprof::Own::TitleCopy);
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,

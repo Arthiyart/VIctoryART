@@ -1938,6 +1938,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
+    list.prof_own(crate::host::gpuprof::Own::Ambient);
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept).
     // (`around`: the constant's share of the light around; `least`: the
