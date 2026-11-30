@@ -1125,7 +1125,13 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     // From trustno1-coder/VIctory-NVIDIA 1788f1117 (`VICTORY_BVH_SIZE_COPY=1`):
     // a builder's compacted size copied into the title's own objects goes
     // behind the list, from title memory, once the card's bytes are back.
-    let late = !placed && crate::host::place::late_size_copy(to as usize, from as usize, len);
+    // From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip)
+    // (`VICTORY_SLOT_COPY_LATE=1`): likewise a copy out of a slot the builder
+    // was asked a compacted size into, known by the dispatch that asked
+    // (`crate::memory::is_size_slot`), whatever memory it goes to.
+    let late = !placed
+        && (crate::host::place::late_size_copy(to as usize, from as usize, len)
+            || crate::memory::is_size_slot(from as u64, len as u64));
     if placed {
         with_state(this, |_, state| state.copied());
     } else if late {

@@ -50,9 +50,11 @@ enum NodeAt {
     Buffer { handle: V, byte: V },
     /// In title memory: the raw view of the host copy holding the node's
     /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
-    /// the node's address, for the second half of a 128-byte node, and
-    /// whether there is a copy.
-    Memory { handle: V, byte: V, low: V, high: V, mapped: V },
+    /// the node's address, for the second half of a 128-byte node,
+    /// whether there is a copy, and with the waterfall
+    /// (`VICTORY_MEMORY_WATERFALL`) the heap slot of the copy's view
+    /// (From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip)).
+    Memory { handle: V, byte: V, low: V, high: V, mapped: V, slot: Option<V> },
 }
 
 /// The ray operands, as floats.
@@ -248,25 +250,52 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
+                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, guard);
                 Some(NodeAt::Memory {
                     handle,
                     byte,
                     low,
                     high,
                     mapped,
+                    slot,
                 })
                 }
             }
         };
         let zero = self.s.m.i32(0);
-        let gate = self.begin_guarded(guard);
+        // From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip): a walk past its limit
+        // ([`Lower::walk_over`], `VICTORY_WALK_LIMIT`): the test is not made
+        // (nothing read, no fault noted); no child of a box is entered, no
+        // triangle hit, so the walk empties its stack and ends with what it
+        // found.
+        let (gate_on, outside) = match self.walk_over(b) {
+            None => (guard, [zero; 4]),
+            Some(over) => {
+                let c = self.cur;
+                let (k4o, k6o) = (self.s.m.i32(4), self.s.m.i32(6));
+                let pair_o = self.s.m.bin(c, Bin::And, pointer, k6o);
+                let box_o = self.s.m.cmp(c, pred::EQ, pair_o, k4o);
+                let outside: [V; 4] = std::array::from_fn(|k| {
+                    let none = self.s.m.i32(bvh::NONE);
+                    let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+                    self.s.m.select(c, box_o, none, miss)
+                });
+                let on = self.s.m.bool(true);
+                let go = self.s.m.bin(c, Bin::Xor, over, on);
+                let gate_on = match guard {
+                    Some(g) => self.s.m.bin(c, Bin::And, g, go),
+                    None => go,
+                };
+                (Some(gate_on), outside)
+            }
+        };
+        let gate = self.begin_guarded(gate_on);
         let head = self.cur;
         let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
         if one_fetch {
             let results = self.bvh_fetched(at, later, pointer, pointer_high, kind, &ray, sort);
-            let results: Vec<(V, V)> = results.into_iter().map(|r| (r, zero)).collect();
+            let results: Vec<(V, V)> = results.into_iter().zip(outside).collect();
             let results = self.end_guarded(gate, &results);
             let results = self.bvh_inactive_results(results, &ray, pointer);
             for (k, &r) in results.iter().enumerate() {
@@ -275,6 +304,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let at = at.expect("a node without the one fetch");
+        // With `VICTORY_MEMORY_WATERFALL=1`: the test in a loop over the
+        // lanes' copies (From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip)).
+        let (at, waterfall) = self.bvh_waterfall_begin(at);
+        let head = self.cur;
         let pair = self.s.m.bin(head, Bin::And, pointer, k6);
         let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
         let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
@@ -309,8 +342,7 @@ impl<'a> Lower<'a> {
             bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
         };
         let i32t = self.s.t.i32;
-        let mut results = Vec::with_capacity(4);
-        for k in 0..4 {
+        let tested: [V; 4] = std::array::from_fn(|k| {
             let phi = self.s.m.phi(join, i32t);
             self.s.m.set_phi(
                 phi,
@@ -320,8 +352,10 @@ impl<'a> Lower<'a> {
                     (other[k], leaf_block),
                 ],
             );
-            results.push((phi, zero));
-        }
+            phi
+        });
+        let tested = self.bvh_waterfall_end(waterfall, tested);
+        let results: Vec<(V, V)> = tested.into_iter().zip(outside).collect();
         let results = self.end_guarded(gate, &results);
         let results = self.bvh_inactive_results(results, &ray, pointer);
         for (k, &r) in results.iter().enumerate() {
@@ -422,7 +456,9 @@ impl<'a> Lower<'a> {
     /// host copy holding the address and the byte in that view
     /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
     /// is left for the host to fetch, for lanes that run).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V) {
+    /// With the waterfall ([`Lower::waterfall_here`]) also the heap slot of
+    /// the copy's view (From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip)).
+    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V, Option<V>) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -439,11 +475,78 @@ impl<'a> Lower<'a> {
             let inside = self.s.m.bin(c, Bin::And, in_low, in_high);
             let outside = self.s.m.i32(0xffff_ff00);
             let at = self.s.m.select(c, inside, at, outside);
-            return (handle, at, inside);
+            return (handle, at, inside, self.waterfall_here().then_some(slot));
+        }
+        if self.waterfall_here() {
+            let (slot, byte) = self.memory_slot(low, high, guard, false);
+            let mapped = self.page_there.expect("memory says");
+            let handle = self.memory_handle_at(slot, true);
+            return (handle, byte, mapped, Some(slot));
         }
         let (handle, byte) = self.memory(low, high, guard, false);
         let mapped = self.page_there.expect("memory says");
-        (handle, byte, mapped)
+        (handle, byte, mapped, None)
+    }
+
+    /// The view at heap slot `slot` of title memory, the wave's
+    /// ([`Lower::memory_handle_at`]). From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip).
+    fn bvh_handle(&mut self, slot: V) -> V {
+        #[cfg(test)]
+        if TEST_MEMORY.get().is_some() {
+            return self.s.heap_handle(self.cur, slot, false, false, (11, 0));
+        }
+        self.memory_handle_at(slot, false)
+    }
+
+    /// With the waterfall, for a node in title memory: a loop over the
+    /// copies the lanes' nodes are in, entered here; each round the lanes
+    /// whose node is in the first one's copy go on with that copy's view as
+    /// the wave's. The node with that view, and what
+    /// [`Self::bvh_waterfall_end`] needs; `at` as it is otherwise.
+    ///
+    /// Lanes whose nodes are in one copy go together, once per copy, as the
+    /// console's own waterfalls do: with the copy's view known to be the
+    /// wave's, the host reads its descriptor once for all the node's loads.
+    /// Given the view per lane it read the descriptor again around every
+    /// load, in a loop of its own each (most of a trace's time on the card).
+    /// The loop holds the test (a body after the loop, entered from its
+    /// header, ran once for all lanes with the first lane's view).
+    /// From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip).
+    fn bvh_waterfall_begin(&mut self, at: NodeAt) -> (NodeAt, Option<(usize, usize, V)>) {
+        let NodeAt::Memory { slot: Some(slot), low, high, byte, mapped, .. } = at else {
+            return (at, None);
+        };
+        let (header, body, latch) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        let c = self.cur;
+        self.s.m.terminate(c, Term::Br(header));
+        self.s.flags |= flags::WAVE_OPS;
+        let i32t = self.s.t.i32;
+        let first = self.s.op(header, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[slot]);
+        let mine = self.s.m.cmp(header, pred::EQ, slot, first);
+        self.s.m.terminate(header, Term::CondBr(mine, body, latch));
+        self.cur = body;
+        let handle = self.bvh_handle(first);
+        (NodeAt::Memory { handle, byte, low, high, mapped, slot: Some(first) }, Some((header, latch, mine)))
+    }
+
+    /// The end of [`Self::bvh_waterfall_begin`]'s loop: each lane's
+    /// `results` after it, from the current block.
+    fn bvh_waterfall_end(&mut self, loop_: Option<(usize, usize, V)>, results: [V; 4]) -> [V; 4] {
+        let Some((header, latch, mine)) = loop_ else {
+            return results;
+        };
+        let exit = self.s.m.new_block();
+        let end = self.cur;
+        self.s.m.terminate(end, Term::Br(latch));
+        let i32t = self.s.t.i32;
+        let out = results.map(|r| {
+            let (phi, none) = (self.s.m.phi(latch, i32t), self.s.m.undef(i32t));
+            self.s.m.set_phi(phi, vec![(r, end), (none, header)]);
+            phi
+        });
+        self.s.m.terminate(latch, Term::CondBr(mine, exit, header));
+        self.cur = exit;
+        out
     }
 
     /// The node test with one fetch of the node's first 64 bytes
@@ -477,11 +580,14 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the box/triangle
                 // branch: a node is 64 bytes on 64, so its first half lies in
                 // one 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
-                NodeAt::Memory { handle, byte, low, high, mapped }
+                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, None);
+                NodeAt::Memory { handle, byte, low, high, mapped, slot }
             }
             (None, None) => unreachable!(),
         };
+        // With `VICTORY_MEMORY_WATERFALL=1`: the reads and the test in a loop
+        // over the lanes' copies (From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip)).
+        let (at, waterfall) = self.bvh_waterfall_begin(at);
         // Boxes (kinds 4, 5) and triangles (0 to 3) both read bytes 0 to 63:
         // all 16 dwords at once, before the lanes part.
         let first = self.bvh_fetch_words(at, 0, 16);
@@ -490,13 +596,30 @@ impl<'a> Lower<'a> {
         let (box_block, triangle_block) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(branch, Term::CondBr(is_box, box_block, triangle_block));
         self.cur = box_block;
+        // (With the waterfall both go to the loop's own join first.)
+        let tested = if waterfall.is_some() { self.s.m.new_block() } else { join };
         let boxes = self.bvh_boxes_fetched(at, &first, kind, ray, sort);
         let box_end = self.cur;
-        self.s.m.terminate(box_end, Term::Br(join));
+        self.s.m.terminate(box_end, Term::Br(tested));
         self.cur = triangle_block;
         let triangle = self.bvh_triangle_fetched(&first, kind, ray);
         let triangle_end = self.cur;
-        self.s.m.terminate(triangle_end, Term::Br(join));
+        self.s.m.terminate(triangle_end, Term::Br(tested));
+        let (boxes, triangle, box_end, triangle_end) = if waterfall.is_some() {
+            self.cur = tested;
+            let i32t = self.s.t.i32;
+            let r: [V; 4] = std::array::from_fn(|k| {
+                let phi = self.s.m.phi(tested, i32t);
+                self.s.m.set_phi(phi, vec![(boxes[k], box_end), (triangle[k], triangle_end)]);
+                phi
+            });
+            let r = self.bvh_waterfall_end(waterfall, r);
+            let exit = self.cur;
+            self.s.m.terminate(exit, Term::Br(join));
+            (r, r, exit, usize::MAX)
+        } else {
+            (boxes, triangle, box_end, triangle_end)
+        };
         self.cur = join;
         // Kinds 6 and 7 (an instance, a procedural primitive): as the test
         // without the one fetch answers them (all ones with
@@ -512,7 +635,11 @@ impl<'a> Lower<'a> {
             let phi = self.s.m.phi(join, i32t);
             self.s.m.set_phi(
                 phi,
-                vec![(boxes[k], box_end), (triangle[k], triangle_end), (other[k], head)],
+                if triangle_end == usize::MAX {
+                    vec![(boxes[k], box_end), (other[k], head)]
+                } else {
+                    vec![(boxes[k], box_end), (triangle[k], triangle_end), (other[k], head)]
+                },
             );
             phi
         })
@@ -593,13 +720,14 @@ impl<'a> Lower<'a> {
             NodeAt::Memory { low, high, .. } => {
                 let (low, high) = self.address_plus(low, high, 64);
                 // Every lane in this block runs the instruction.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
+                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, None);
                 NodeAt::Memory {
                     handle,
                     byte,
                     low,
                     high,
                     mapped,
+                    slot,
                 }
             }
         }

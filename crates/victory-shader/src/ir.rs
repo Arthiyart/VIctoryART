@@ -126,10 +126,60 @@ impl Inst {
     }
 }
 
+/// The console's program that clones a ray-tracing structure, with a bound
+/// on what it copies; `None` for any other program.
+///
+/// It copies `(total + 1) * 64` bytes from the source to the target, `total`
+/// being the dword at byte 4 of the source: the node count of a structure's
+/// header. The console only ever clones structures. Here a build that went
+/// wrong leaves a count of tens of millions in a header, and the clone that
+/// follows copies gigabytes over everything behind its target (Whiplash: of
+/// 1,083 clones in a run 123 had a count over 64 MiB; the structures of the
+/// title's scene decayed from one of its scene changes to the next).
+///
+/// The program computes the byte count in `s26` (`s_lshl_b32 s26, s24, 6`,
+/// `s_add_i32 s26, s26, 64`) and its copy loop, entered at the second of
+/// three `s_nop`s, compares against it each round. The last two `s_nop`s
+/// become `s_lshr_b32 s27, s24, 20` (SCC: the count is 2^20 nodes, 64 MiB,
+/// or more) and `s_cselect_b32 s26, 0, s26`: such a clone ends after its
+/// first round (each thread's first 16 bytes, 256 KiB in all at most).
+///
+/// Only with [`clone_bound`]. From Whiplash-AMD 2026.11.30
+/// (whiplash-amd-source.zip).
+fn bound_clone(code: &[u8]) -> Option<Vec<u8>> {
+    const COUNT: [u32; 3] = [0x8F1A_8618, 0x811A_C01A, 0x7DA8_021A];
+    const NOP: u32 = 0xBF80_0000;
+    const BOUND: [u32; 2] = [0x901B_9418, 0x851A_1A80];
+    let word = |i: usize| code.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let at = (0..code.len() / 4).find(|&i| (0..3).all(|k| word(i + k) == Some(COUNT[k])))?;
+    // (The loop's head: its entry is the branch to the second nop.)
+    if (12..=14).any(|k| word(at + k) != Some(NOP)) {
+        return None;
+    }
+    let mut out = code.to_vec();
+    for (k, w) in BOUND.iter().enumerate() {
+        out[(at + 13 + k) * 4..(at + 14 + k) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    Some(out)
+}
+
+/// Whether the clone program is bounded ([`bound_clone`]):
+/// `VICTORY_BVH_CLONE_BOUND=1`, off by default. Part of the translation
+/// (the shader cache's key takes it when on). From Whiplash-AMD 2026.11.30
+/// (whiplash-amd-source.zip).
+pub fn clone_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::emit::with_builder() && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_CLONE_BOUND").is_some_and(|v| v == "1"))
+}
+
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    // From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip):
+    // `VICTORY_BVH_CLONE_BOUND=1`.
+    let bounded = clone_bound().then(|| bound_clone(code)).flatten();
+    let code = bounded.as_deref().unwrap_or(code);
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
@@ -1783,6 +1833,48 @@ mod tests {
     fn build_words(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         build(&code, wave64, 256).unwrap()
+    }
+
+    // From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip).
+    /// The words [`bound_clone`] knows the clone program by, with the three
+    /// `s_nop`s of its loop's head 12 words on (made up around them).
+    fn clone_words() -> Vec<u32> {
+        let mut words = vec![S_ENDPGM; 4];
+        words.extend([0x8F1A_8618, 0x811A_C01A, 0x7DA8_021A]);
+        words.extend([S_ENDPGM; 9]);
+        words.extend([0xBF80_0000; 3]);
+        words.push(S_ENDPGM);
+        words
+    }
+
+    fn bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn the_clone_program_gets_its_bound_in_the_last_two_nops() {
+        let words = clone_words();
+        let out = bound_clone(&bytes(&words)).expect("the clone program");
+        let mut want = words.clone();
+        // (4: where the count's three words begin.)
+        (want[4 + 13], want[4 + 14]) = (0x901B_9418, 0x851A_1A80);
+        assert_eq!(out, bytes(&want));
+        // The first nop, the loop's entry, stays.
+        assert_eq!(want[4 + 12], 0xBF80_0000);
+    }
+
+    #[test]
+    fn other_programs_than_the_clone_are_left_as_they_are() {
+        // No count.
+        assert_eq!(bound_clone(&bytes(&[S_ENDPGM; 24])), None);
+        // The count without the loop's nops where they should be.
+        let mut words = clone_words();
+        words[4 + 14] = S_ENDPGM;
+        assert_eq!(bound_clone(&bytes(&words)), None);
+        // Cut off before the nops; not a whole word at the end.
+        let words = clone_words();
+        assert_eq!(bound_clone(&bytes(&words[..4 + 13])), None);
+        assert_eq!(bound_clone(&bytes(&words)[..7]), None);
     }
 
     /// A scalar destination field of 128 or more (a constant's code, not a

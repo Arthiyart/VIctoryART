@@ -68,6 +68,9 @@ pub mod structure;
 /// `VICTORY_FIRSTLANE_COUNTED`; inactive rays and grown boxes in the node
 /// test, raylitebull's XCL f9fd4bfbc, `VICTORY_BVH_INACTIVE`,
 /// `VICTORY_BVH_GROW`.)
+/// (Also in 11, with the builder only and off unless set: Whiplash-AMD
+/// 2026.11.30's `VICTORY_MEMORY_WATERFALL`, `VICTORY_WALK_LIMIT`,
+/// `VICTORY_RT_NAN_KEEP`, `VICTORY_BVH_CLONE_BOUND`.)
 pub const TRANSLATOR_VERSION: u32 = 11;
 
 pub use dxbc::{Container, FourCC, Part};

@@ -105,6 +105,29 @@ after it was given them as an unordered access view.
 Every ten seconds the log has a line "title memory by address: ..." with pages,
 dispatches, faults and what came.
 
+From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip; its measurements, RX
+9070 XT, not ours yet), all off unless set and acting only with
+`VICTORY_BVH_BUILDER=1`:
+
+| variable | does |
+|---|---|
+| `VICTORY_MEMORY_WATERFALL=1` | title memory by address (global loads, stores, atomics, the load clusters' one look, the node test with or without the one fetch) takes one copy's view per wave in a loop over the lanes' copies (~10 -> ~17.5 fps) |
+| `VICTORY_WALK_LIMIT=<steps>` | walks through structures end after so many steps; past it node tests miss (1024 measured: 10.6 -> 13.6 fps) |
+| `VICTORY_RT_NAN_KEEP=1` | programs that trace rays keep a texel instead of storing a NaN (black blocks over reflections) |
+| `VICTORY_BVH_CLONE_BOUND=1` | the builder's clone program stops after one round when a header claims 2^20 nodes or more |
+| `VICTORY_BVH_GEOMETRY=1` | the leaf unpacking stage's index and vertex buffers (its 48-byte geometry records) are made ready before it runs |
+| `VICTORY_SLOT_COPY_LATE=1` | a copy out of a slot the builder was asked a compacted size into goes behind the list (as `VICTORY_BVH_SIZE_COPY`'s, by the asking dispatch) |
+| `VICTORY_BVH_BARRIER=1` | a UAV barrier between the builder's dispatches and before the first one after them |
+| `VICTORY_BVH_COPY_WHOLE=1` | both sides of a compaction copy of a structure over 4 MiB are readied whole (up to 64 MiB) |
+| `VICTORY_BUILT_MB=<n>` | what is readied from a view the builder writes (4) |
+| `VICTORY_BVH_SWEEP=<frames>` | frames over which every held page is looked at again (128) |
+
+Whiplash's geometry, late slot copies and barrier together: garbage bottom
+levels 107 -> 0, 6-9 -> 16-17 fps. Its fault caps, budget and persistence are
+not taken: `VICTORY_RT_FAULT_MB` is the fault model here. Its 16-byte node
+loads are the one fetch and page reuse (`VICTORY_BVH_ONE_FETCH`,
+`VICTORY_BVH_PAGE_REUSE`).
+
 ## Known gaps
 
 - Dynamic structures overlap each other (8 of 65 good in run light-10, 48 of

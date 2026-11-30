@@ -502,6 +502,66 @@ pub fn rt_translation_key() -> Option<String> {
     })
 }
 
+// From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip): the ray-tracing
+// switches below. All are off by default and, like the forms above, act only
+// with the structure builder ([`rt_translation`]): a run without it
+// translates as before. Each is in the shader cache's key only when it acts.
+
+/// The iteration count after which a loop that walks a ray-tracing
+/// structure is left (`lower.rs` `walks`): `VICTORY_WALK_LIMIT=<steps>`;
+/// unset or 0: no limit of its own (off by default), the walk has its
+/// stage's loop limit as any other loop does.
+///
+/// Rays sent through structures the builder did not get right (pointers
+/// into memory that holds no nodes) walked on to the limit of other compute
+/// loops, 4,096 steps, and held their whole wave there. Whiplash measured,
+/// RT on an RX 9070 XT: cinematic 10.6 -> 13.6 fps with 1,024 (15.0 with
+/// 512), the world after it 15.9 -> 19.4. Past its limit a walk's node tests
+/// find nothing, so it ends of itself.
+pub const DEFAULT_WALK_LIMIT: u32 = 0;
+
+pub fn walk_limit() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if !rt_translation() {
+        return DEFAULT_WALK_LIMIT;
+    }
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_WALK_LIMIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_WALK_LIMIT)
+    })
+}
+
+/// Whether title memory read by address (`lower.rs` `memory_waterfall`: the
+/// global loads, stores and atomics, the load clusters' one look, and the
+/// ray-tracing node test, one fetch or not) takes one copy's view for the
+/// wave in a loop over the lanes' copies (`VICTORY_MEMORY_WATERFALL=1`), or
+/// a view per lane (unset: as before). Per lane the host's compiler puts
+/// each load in a loop of its own, serialized: most of a trace's time on the
+/// card (Whiplash, RT world on an RX 9070 XT ~10 -> ~17.5 fps with the
+/// waterfall). Not in pixel shaders either way (helper lanes).
+pub fn memory_waterfall() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    rt_translation() && *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_WATERFALL").is_some_and(|v| v == "1"))
+}
+
+/// Whether programs that trace rays leave a texel as it was where the value
+/// to store holds a NaN (`VICTORY_RT_NAN_KEEP=1`; unset: stored as it is, as
+/// before). A hit read from a page of title memory with no host copy (zeros,
+/// a normal of length 0) gave NaNs, which the title's filters after the
+/// trace spread into black blocks over reflections.
+pub fn rt_nan_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    rt_translation() && *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NAN_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// Whether the builder runs ([`rt_translation`]), for the switches of other
+/// modules that act only with it (`crate::ir::clone_bound`).
+pub(crate) fn with_builder() -> bool {
+    rt_translation()
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
