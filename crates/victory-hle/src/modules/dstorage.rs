@@ -1480,7 +1480,8 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        // From crossducking/RAZDA4A-XEN 2ec026878: a failed stream says why, and of which file.
+        let n = inflate_request(request, &source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
     } else {
@@ -1490,7 +1491,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate_request(request, &source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1504,7 +1505,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
-fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, InflateFailure> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1540,12 +1541,107 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         let written = state.total_out() as usize;
         match status {
             Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-            other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
-                Err(INVALID_DATA)
-            }
+            status => Err(InflateFailure {
+                status,
+                consumed: state.total_in(),
+                produced: written,
+                message: state.error_message(),
+            }),
         }
     })
+}
+
+/// What the decoder said of a zlib stream that did not inflate: its status,
+/// the bytes it took and gave, and its message. From crossducking/RAZDA4A-XEN 2ec026878
+#[derive(Debug, PartialEq, Eq)]
+struct InflateFailure {
+    status: Result<zlib_rs::Status, zlib_rs::InflateError>,
+    consumed: u64,
+    produced: usize,
+    message: Option<&'static str>,
+}
+
+/// [`inflate`] for `request`: a stream that fails is `INVALID_DATA`, as
+/// before, and when traced (`VICTORY_DSTORAGE_TRACE`, the stream log, or
+/// debug level) a warning names the decoder's status, the header's, the
+/// sizes, and the file's name and volume (no bytes of it). From crossducking/RAZDA4A-XEN 2ec026878
+fn inflate_request(request: &Request, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    let capacity = out.len();
+    inflate(source, out).map_err(|failure| {
+        if trace() > 0 || stream_log::on() || tracing::enabled!(tracing::Level::DEBUG) {
+            let files = if request.options & MEMORY_SOURCE == 0 {
+                // SAFETY: the request holds the same open file `read_into` used.
+                Some(&unsafe { &*request.source.cast::<Instance<File>>() }.state.files)
+            } else {
+                None
+            };
+            let path = files.and_then(|files| resolved_file_path(&files.first));
+            let decoder_status = match failure.status {
+                Ok(zlib_rs::Status::BufError) => "no progress",
+                Ok(zlib_rs::Status::StreamEnd) => "destination too small",
+                Ok(zlib_rs::Status::Ok) => "incomplete",
+                Err(error) => error.as_str(),
+            };
+            tracing::warn!(
+                decoder_status,
+                decoder_message = failure.message.unwrap_or(""),
+                header = zlib_header_status(source),
+                offset = request.offset,
+                source_requested = request.source_size,
+                source_read = source.len(),
+                source_consumed = failure.consumed,
+                output_capacity = capacity,
+                output_produced = failure.produced,
+                file_name = ?path.as_deref().and_then(std::path::Path::file_name),
+                file_volume = ?path.as_deref().and_then(|path| match path.components().next() {
+                    Some(std::path::Component::Prefix(prefix)) => Some(prefix.as_os_str()),
+                    _ => None,
+                }),
+                file_length = ?files.and_then(|files| files.first.metadata().ok()).map(|m| m.len()),
+                file_io = ?files.map(|files| files.io),
+                "dstorage: zlib decode failed"
+            );
+        }
+        INVALID_DATA
+    })
+}
+
+/// Classifies a zlib stream's CMF/FLG without showing either byte or any
+/// payload. From crossducking/RAZDA4A-XEN 2ec026878
+fn zlib_header_status(source: &[u8]) -> &'static str {
+    let [cmf, flg, ..] = source else {
+        return "too short";
+    };
+    if cmf & 0x0F != 8 || cmf >> 4 > 7 || !u16::from_be_bytes([*cmf, *flg]).is_multiple_of(31) {
+        "invalid"
+    } else if flg & 0x20 != 0 {
+        "preset dictionary"
+    } else {
+        "valid"
+    }
+}
+
+/// The actual name and volume of an open file, for a failed request.
+/// From crossducking/RAZDA4A-XEN 2ec026878
+fn resolved_file_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut path = vec![0; 260];
+    loop {
+        // SAFETY: the handle is open and `path` holds its advertised length.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, 0)
+        } as usize;
+        if length == 0 || length > 32768 {
+            return None;
+        }
+        if length < path.len() {
+            return Some(std::ffi::OsString::from_wide(&path[..length]).into());
+        }
+        path.resize(length + 1, 0);
+    }
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -2569,6 +2665,10 @@ mod tests {
     fn zlib_inflate_handles_short_exact_empty_and_bad_streams() {
         let plain = pattern(65_537);
         let packed = compress_zlib(&plain);
+        assert_eq!(zlib_header_status(&packed), "valid");
+        assert_eq!(zlib_header_status(&[0x78]), "too short");
+        assert_eq!(zlib_header_status(&[0x78, 0x00]), "invalid");
+        assert_eq!(zlib_header_status(&[0x78, 0x20]), "preset dictionary");
 
         // Exact fit.
         let mut exact = vec![0u8; plain.len()];
@@ -2593,31 +2693,30 @@ mod tests {
 
         // Oversized stream (destination too small, including empty) fails.
         let mut small = vec![0u8; plain.len() - 1];
-        assert_eq!(inflate(&packed, &mut small), Err(INVALID_DATA));
-        assert_eq!(inflate(&packed, &mut []), Err(INVALID_DATA));
+        assert!(inflate(&packed, &mut small).is_err());
+        assert!(inflate(&packed, &mut []).is_err());
 
         // Truncated stream (missing trailer or payload bytes) fails.
         let mut out = vec![0u8; plain.len()];
-        assert_eq!(
-            inflate(&packed[..packed.len() - 1], &mut out),
-            Err(INVALID_DATA)
-        );
-        assert_eq!(
-            inflate(&packed[..packed.len() / 2], &mut out),
-            Err(INVALID_DATA)
-        );
-        assert_eq!(inflate(&[], &mut out), Err(INVALID_DATA));
+        assert!(inflate(&packed[..packed.len() - 1], &mut out).is_err());
+        assert!(inflate(&packed[..packed.len() / 2], &mut out).is_err());
+        assert!(inflate(&[], &mut out).is_err());
 
-        // Corrupt Adler-32 trailer fails.
+        // Corrupt Adler-32 trailer fails, and the failure says so.
+        // From crossducking/RAZDA4A-XEN 2ec026878
         let mut bad_adler = packed.clone();
         *bad_adler.last_mut().unwrap() ^= 1;
-        assert_eq!(inflate(&bad_adler, &mut out), Err(INVALID_DATA));
+        let error = inflate(&bad_adler, &mut out).unwrap_err();
+        assert_eq!(error.status, Err(zlib_rs::InflateError::DataError));
+        assert_eq!(error.consumed, bad_adler.len() as u64);
+        assert_eq!(error.produced, plain.len());
+        assert_eq!(zlib_header_status(&bad_adler), "valid");
 
         // Corrupt header/payload fails, and subsequent valid inflate on the
         // same thread still succeeds (verifies thread-local state reset).
         let mut bad_body = packed.clone();
         bad_body[2] ^= 0xFF;
-        assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
+        assert!(inflate(&bad_body, &mut out).is_err());
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
     }
