@@ -641,6 +641,36 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     run(false, descriptor, 0, true);
 }
 
+/// With `VICTORY_MEMORY_NEAR=1` the second half of a 128-byte box node is read from the
+/// first half's copy unless the node ends a 64 KiB page: the node tests over title memory
+/// still match the reference on the card. From tshadofr/Leila aa1c8154b.
+#[test]
+fn the_node_tests_over_title_memory_match_the_reference_with_near_looks() {
+    let was = super::TEST_MEMORY_NEAR.replace(Some(true));
+    let _memory = Memory::at(BASE);
+    run(true, WHOLE, BASE + u64::from(NODES), true);
+    drop(_memory);
+    let base = 0x312_3456_7800u64;
+    let structure = base + u64::from(NODES);
+    let _memory = Memory::at(base);
+    run(false, Descriptor::Numbers((structure >> 8) as u32, (structure >> 40) as u32), 0, false);
+    super::TEST_MEMORY_NEAR.set(was);
+}
+
+/// Through the host's directory, with near looks: another program, which lowers and
+/// validates. From tshadofr/Leila aa1c8154b.
+#[test]
+fn near_looks_through_the_directory_lower_and_validate() {
+    for wide in [true, false] {
+        let was = super::TEST_MEMORY_NEAR.replace(Some(false));
+        let (plain, _) = build(wide, WHOLE).expect("lowers through the directory");
+        super::TEST_MEMORY_NEAR.set(Some(true));
+        let (near, _) = build(wide, WHOLE).expect("lowers with near looks");
+        super::TEST_MEMORY_NEAR.set(was);
+        assert_ne!(plain.dxil, near.dxil, "near looks changed nothing");
+    }
+}
+
 #[test]
 fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     for wide in [true, false] {
