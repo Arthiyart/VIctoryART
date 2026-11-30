@@ -884,6 +884,12 @@ impl Taken {
         self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
     }
 
+    /// Whether it did no copy into title memory on the card
+    /// (`crate::host::lands_nothing`).
+    pub(super) fn writes_nothing(&self) -> bool {
+        self.copied.is_empty()
+    }
+
     fn copied(&self) -> impl Iterator<Item = Writer> {
         self.copied.iter().map(|(shadow, from, to)| Writer {
             shadow: Some(shadow.clone()),
@@ -1706,7 +1712,12 @@ mod tests {
             back: vec![(shadow.clone(), vec![(start, start + 4096)])],
             own: None,
             texture_back_ranges: vec![(start + 256, start + 512)],
+            quiet: false,
         })];
+        // A declared write is something to land (VICTORY_FRAMES_IN_FLIGHT_CLEAN).
+        let declared = [(shadow.clone(), vec![(start, start + 4096)])];
+        assert!(!super::lands_nothing(&declared, &[], None, None, 0, &[]));
+        assert!(super::lands_nothing(&[(shadow.clone(), Vec::new())], &[], None, None, 0, &[]));
         let active = writers(&items);
         assert!(
             active.iter().any(|w| w.shadow.is_none() && (w.from, w.to) == (start + 256, start + 512) && !w.copy),
