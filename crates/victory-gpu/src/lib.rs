@@ -51,6 +51,9 @@ pub mod dxgi;
 pub mod external;
 pub mod fence;
 pub mod frame;
+// From ProjectLeonida/mandy bd06eb904
+#[cfg_attr(not(windows), allow(dead_code))]
+mod smooth;
 #[cfg(windows)]
 pub mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]

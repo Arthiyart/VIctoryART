@@ -13364,6 +13364,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            // Held to a fraction of the recent mean interval
+            // (`VICTORY_PRESENT_SMOOTH`). From ProjectLeonida/mandy bd06eb904
+            crate::smooth::hold();
             let mut status =
                 p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             if status != windows::Win32::Foundation::S_OK && p.presents_tearing && status.is_err() {
@@ -13373,6 +13376,7 @@ impl Host {
                 p.presents_tearing = false;
                 status = p.swap_chain.Present(0, DXGI_PRESENT(0));
             }
+            crate::smooth::presented();
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
