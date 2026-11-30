@@ -18,6 +18,10 @@ const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
+/// Processes at once for the pipelines refused, or whose process ended,
+/// with more ([`run`]'s second pass).
+const RETRY_JOBS: usize = 2;
+
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
@@ -79,30 +83,68 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
-    run_batches(
-        &all,
-        jobs,
-        start_worker,
-        |n, ms, there| {
-            if ms >= SLOW_MS {
-                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
-            }
-            let mut state = lock(&state);
-            state.0.push(ms);
-            state.1 += usize::from(!there);
-            let count = state.0.len();
-            if count.is_multiple_of(1000) {
-                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
-            }
-            drop(state);
-            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
-        },
-        |n, why| {
-            println!("pipeline {n} {}: {why}", keys[n]);
-            let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
-            lock(&state).2 += 1;
-        },
-    )?;
+    // Those that have no host pipeline in the end (a shader that does not
+    // translate, or the driver refused it), by number and key: what
+    // `--these` takes.
+    let refused_out = Mutex::new(std::fs::File::create(dir.join("warm-refused.txt"))?);
+    // A pipeline the driver refused, or whose process ended, while many
+    // processes compiled at once is tried again with few, and only that
+    // outcome counts. On 16 GB of RAM the driver's compiles of new
+    // translations (every pipeline, after a change of the translator) run
+    // out of memory with two thirds of the cores at them: 650 to 3,000 of
+    // 3,723 were refused (2 processes ended with an access violation), and a
+    // run then made them itself, a few hundred still being made minutes in.
+    // With 4 processes none was refused.
+    let retry = Mutex::new(Vec::new());
+    for pass in 0..2 {
+        let last = pass == 1;
+        let (list, jobs) = if last {
+            (std::mem::take(&mut *lock(&retry)), jobs.min(RETRY_JOBS))
+        } else {
+            (all.clone(), jobs)
+        };
+        if list.is_empty() {
+            continue;
+        }
+        if last {
+            println!("{} refused or ended their process: again, {jobs} processes", list.len());
+        }
+        run_batches(
+            &list,
+            jobs,
+            start_worker,
+            |n, ms, there| {
+                if !there && !last {
+                    lock(&retry).push(n);
+                    return;
+                }
+                if ms >= SLOW_MS {
+                    let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                }
+                let mut state = lock(&state);
+                state.0.push(ms);
+                state.1 += usize::from(!there);
+                if !there {
+                    let _ = writeln!(lock(&refused_out), "{n} {}", keys[n]);
+                }
+                let count = state.0.len();
+                if count.is_multiple_of(1000) {
+                    println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                }
+                drop(state);
+                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+            },
+            |n, why| {
+                if !last {
+                    lock(&retry).push(n);
+                    return;
+                }
+                println!("pipeline {n} {}: {why}", keys[n]);
+                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                lock(&state).2 += 1;
+            },
+        )?;
+    }
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
