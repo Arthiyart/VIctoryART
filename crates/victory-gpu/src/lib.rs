@@ -40,6 +40,9 @@ mod memguard;
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
+// The copies' census (`VICTORY_COPY_CENSUS`).
+#[cfg(windows)]
+mod census;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;

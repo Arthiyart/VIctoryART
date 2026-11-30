@@ -101,7 +101,82 @@ fn most() -> u64 {
 /// then, since the start: asks turned down because the memory is a view
 /// or not private memory committed whole, because the host refused,
 /// because of [`most`]; and what was let go because its memory changed.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// [8]: asks left out by [`only`].
+static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// What `VICTORY_INPLACE_ONLY` lets [`place_for`] take: memory classes
+/// (`crate::shadow::mem_class::NAMES`) and ranges of title memory.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Only {
+    classes: [bool; crate::shadow::mem_class::COUNT],
+    /// `[start, end)`.
+    ranges: Vec<(u64, u64)>,
+}
+
+impl Only {
+    /// The value: a comma list of class names (`wc`, `coherent`,
+    /// `noncoherent`, `cpu-only`, `gpu-ro`, `unknown`), of ranges as
+    /// `0x<start>+<MiB>` or `0x<start>-0x<end>`. `None` if it names nothing
+    /// (everything is taken, as before); what cannot be read is said and
+    /// left out.
+    pub(crate) fn parse(value: &str) -> Option<Only> {
+        let mut only = Only::default();
+        for item in value.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+            if let Some(c) = crate::shadow::mem_class::NAMES.iter().position(|n| *n == item) {
+                only.classes[c] = true;
+                continue;
+            }
+            let hex = |v: &str| u64::from_str_radix(v.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok();
+            let range = if let Some((a, mib)) = item.split_once('+') {
+                hex(a).zip(mib.trim().parse::<u64>().ok()).map(|(a, m)| (a, a.saturating_add(m << 20)))
+            } else if let Some((a, b)) = item.split_once('-') {
+                hex(a).zip(hex(b))
+            } else {
+                None
+            };
+            match range {
+                Some((a, b)) if a < b => only.ranges.push((a, b)),
+                _ => tracing::warn!(item, "VICTORY_INPLACE_ONLY: neither a memory class nor a range, left out"),
+            }
+        }
+        (only.classes.iter().any(|&c| c) || !only.ranges.is_empty()).then_some(only)
+    }
+
+    /// Whether `[start, start + len)`, of memory class `class`, is taken: its
+    /// class is named, or one named range holds all of it.
+    pub(crate) fn takes(&self, start: u64, len: u64, class: usize) -> bool {
+        let end = start.saturating_add(len.max(1));
+        self.classes.get(class).copied().unwrap_or(false) || self.ranges.iter().any(|&(a, b)| a <= start && end <= b)
+    }
+}
+
+/// `VICTORY_INPLACE_ONLY` (with `VICTORY_INPLACE`): only the windows (and,
+/// at 2, title buffers) it names are put in place ([`Only::parse`]); unset
+/// or naming nothing: all that can be, as before.
+///
+/// What it is for: in place the card reads the title's bytes over the bus
+/// each time a draw reads them, instead of a copy refreshed once a submission
+/// from what the title wrote. That pays where the title rewrites the bytes
+/// every frame and the card reads them about once (the copy took them over
+/// the bus anyway, after a CPU copy, a write watch and, for card copies, a
+/// copy on the card), and costs where the card reads bytes that hold still
+/// many times. The copies' census (`VICTORY_COPY_CENSUS=1`, `crate::census`)
+/// says which MiB are copied the most and writes the value that names them.
+fn only() -> Option<&'static Only> {
+    static ONLY: std::sync::OnceLock<Option<Only>> = std::sync::OnceLock::new();
+    ONLY.get_or_init(|| {
+        let only = std::env::var("VICTORY_INPLACE_ONLY").ok().and_then(|v| Only::parse(&v));
+        if let Some(o) = &only {
+            tracing::info!(
+                classes = crate::shadow::mem_class::NAMES.iter().zip(o.classes).filter(|(_, c)| *c).map(|(n, _)| *n).collect::<Vec<_>>().join(","),
+                ranges = o.ranges.len(),
+                "VICTORY_INPLACE_ONLY: only these windows and buffers are put in place"
+            );
+        }
+        only
+    })
+    .as_ref()
+}
 
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
@@ -135,6 +210,13 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 /// be opened; `None` leaves the caller to make a copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
+        return None;
+    }
+    // Only what `VICTORY_INPLACE_ONLY` names, if it names anything.
+    if let Some(only) = only()
+        && !only.takes(start, len, crate::shadow::class_at(start))
+    {
+        STATS[8].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     // View memory: known from the runtime without asking Windows.
@@ -209,7 +291,7 @@ fn say() {
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
         "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+         {} refused by the host, {} over VICTORY_INPLACE_MB, {} not named by VICTORY_INPLACE_ONLY; {} let go because their memory changed",
         s[0],
         s[1] >> 20,
         s[2],
@@ -217,6 +299,7 @@ fn say() {
         s[4],
         s[5],
         s[6],
+        s[8],
         s[7]
     );
 }
@@ -1366,6 +1449,25 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// `VICTORY_INPLACE_ONLY`: classes and ranges, either way of writing a
+    /// range; a range holds all of what is asked or takes none of it.
+    #[test]
+    fn only_takes_named_classes_and_what_named_ranges_hold() {
+        use crate::shadow::mem_class::{COHERENT, WRITE_COMBINED};
+        assert_eq!(Only::parse(""), None);
+        assert_eq!(Only::parse(" , nonsense"), None);
+        let only = Only::parse("wc, 0xd4a000000+2,0xe00000000-0xe00100000").unwrap();
+        assert!(only.takes(0x1000, 0x100, WRITE_COMBINED));
+        assert!(!only.takes(0x1000, 0x100, COHERENT));
+        assert!(only.takes(0xd4a00_0000, 1 << 20, COHERENT));
+        assert!(only.takes(0xd4a10_0000, 1 << 20, COHERENT));
+        assert!(!only.takes(0xd4a10_0000, 2 << 20, COHERENT), "past the named range's end");
+        assert!(only.takes(0xe0000_0000, 1 << 20, COHERENT));
+        assert!(!only.takes(0xe0000_0000 - 1, 2, COHERENT));
+        let only = Only::parse("0x1000-0x800").map(|o| o.ranges.len());
+        assert_eq!(only, None, "an empty range is left out");
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over

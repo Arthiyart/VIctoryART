@@ -3463,6 +3463,12 @@ pub(crate) fn class_pieces(address: u64, len: u64) -> Vec<(u64, u64, usize)> {
     out
 }
 
+/// The memory class of the title memory at `address`, for the copies'
+/// census ([`crate::census`]).
+pub(crate) fn class_at(address: u64) -> usize {
+    class_pieces(address, 1).first().map_or(mem_class::UNKNOWN, |p| p.2)
+}
+
 /// Whether the per-class counters run (`VICTORY_UNIFIED_STATS=1`): each
 /// looks the class up under a lock shared by every refreshing thread.
 fn unified_stats() -> bool {
@@ -5246,6 +5252,9 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        if crate::census::on() {
+            crate::census::asked(self.census_kind(), address, len);
+        }
         if crate::host::upcheck::on() {
             crate::host::upcheck::asked(self.id, address as usize, len as usize, false);
         }
@@ -5439,6 +5448,9 @@ impl Shadow {
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.place.is_some() {
+            if crate::census::on() {
+                crate::census::in_place_write(len as u64);
+            }
             return;
         }
         let range = (address, address + len);
@@ -6215,6 +6227,48 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        if !crate::census::on() || self.place.is_some() {
+            return self.update_counted(address, len);
+        }
+        // The copies' census (`VICTORY_COPY_CENSUS=1`): bytes copied by where
+        // the copy is, and from a sampled refresh how many of them changed.
+        let kind = self.census_kind();
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        let cap = if self.mapped { crate::census::SAMPLE_MAPPED } else { crate::census::SAMPLE_PC };
+        let sample = (from < to && crate::census::sample_due()).then(|| {
+            let n = (to - from).min(cap);
+            // SAFETY: inside the copy's mapping; only read.
+            let before = unsafe { std::slice::from_raw_parts(self.data.add(from - start), n) }.to_vec();
+            (from - start, before)
+        });
+        let bytes = self.update_counted(address, len);
+        crate::census::copied(kind, address as u64, bytes as u64);
+        if let Some((at, before)) = sample
+            && bytes != 0
+        {
+            // SAFETY: as above.
+            let after = unsafe { std::slice::from_raw_parts(self.data.add(at), before.len()) };
+            crate::census::sampled(kind, &before, after);
+        }
+        bytes
+    }
+
+    /// Where this copy is, for the copies' census ([`crate::census`]).
+    pub(crate) fn census_kind(&self) -> usize {
+        use crate::census::*;
+        match (self.place.is_some(), self.mapped, self.card.is_some(), self.window) {
+            (true, ..) => IN_PLACE,
+            (_, true, ..) => BAR_WINDOW,
+            (_, _, true, true) => CARD_WINDOW,
+            (_, _, true, false) => CARD_BUFFER,
+            (_, _, false, true) => PC_WINDOW,
+            _ => PC_BUFFER,
+        }
+    }
+
+    /// [`Shadow::update`] without the census.
+    fn update_counted(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
