@@ -2340,15 +2340,40 @@ pub(crate) fn room_lately() -> bool {
 /// textures wait (runs 170-174); the card copies of title buffers from
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
+///
+/// On the Series X profile the default is 95 (`VICTORY_ROOM_X`, on unless
+/// `=0`: 90 as before). Run x1 (Series X, the open-world save): the render
+/// targets held 3,768 MB against 1,498 on Series S (run r8g, same save and
+/// build), the card stood at 13.5 GB against 11.2, the system's budget
+/// dipped from 15,419 to 14,471 MB, so 90 % of it (13,024 MB) was under what
+/// was in use: from the world's 75th second on the queue was refused for
+/// room (`card without room`, `refused_for_room=1025`), 57,000 slots stayed
+/// due, and the slots that waited showed nothing: walls, ceilings and the
+/// character's face black. The targets are the difference, and they are
+/// counted as in use already; [`REAL_MARGIN`] still says no room within
+/// 256 MB of the budget. (At 1920x1080, run x2, the targets were Series S's
+/// and nothing was refused for room: the black there is the pass's backlog,
+/// `draw.rs` `texspk_catchup`.)
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
+        room_percent_for(
+            std::env::var("VICTORY_TEXTURE_ROOM_PERCENT").ok().and_then(|v| v.trim().parse::<u64>().ok()),
+            crate::console::current() == crate::console::Console::SeriesX && crate::toggled!("VICTORY_ROOM_X"),
+        )
     })
+}
+
+/// [`room_percent`]: what `VICTORY_TEXTURE_ROOM_PERCENT` asks (50 to 97),
+/// else 95 on Series X with `VICTORY_ROOM_X` (`series_x`), else 90.
+#[cfg(any(windows, test))]
+fn room_percent_for(asked: Option<u64>, series_x: bool) -> u64 {
+    match asked {
+        Some(percent) => percent.clamp(50, 97),
+        None if series_x => 95,
+        None => 90,
+    }
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -5528,6 +5553,17 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    /// The texture room line: 95 % on Series X with `VICTORY_ROOM_X`, else
+    /// 90 %; `VICTORY_TEXTURE_ROOM_PERCENT` wins, held to 50-97.
+    #[test]
+    fn the_room_line_is_higher_on_series_x() {
+        assert_eq!(super::room_percent_for(None, true), 95);
+        assert_eq!(super::room_percent_for(None, false), 90);
+        assert_eq!(super::room_percent_for(Some(92), true), 92);
+        assert_eq!(super::room_percent_for(Some(99), false), 97);
+        assert_eq!(super::room_percent_for(Some(10), true), 50);
     }
 
     /// The room kept for render targets shrinks to the settled share once
