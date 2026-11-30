@@ -82,6 +82,8 @@ pub struct State {
     pub sharpness: String,
     /// One of [`RESOLUTION_CHOICES`]' values.
     pub resolution: String,
+    /// Keyboard and mouse played as a pad (`VICTORY_KBM_PC=1`).
+    pub kbm: bool,
     /// Empty when never chosen here.
     pub game_dir: String,
 }
@@ -95,6 +97,7 @@ impl Default for State {
             fsr: "off".into(),
             sharpness: "game".into(),
             resolution: "auto".into(),
+            kbm: false,
             game_dir: String::new(),
         }
     }
@@ -120,6 +123,7 @@ impl State {
                     ("fsr", v) => state.fsr = v.as_string(),
                     ("sharpness", v) => state.sharpness = v.as_string(),
                     ("resolution", v) => state.resolution = v.as_string(),
+                    ("kbm", v) => state.kbm = v.as_bool(),
                     ("gameDir", v) => state.game_dir = v.as_string(),
                     _ => {}
                 }
@@ -161,13 +165,14 @@ impl State {
     /// The same layout `ConvertTo-Json` wrote.
     pub fn to_json(&self) -> String {
         format!(
-            "{{\r\n    \"console\":  {},\r\n    \"rayTracing\":  {},\r\n    \"frameGen\":  {},\r\n    \"fsr\":  {},\r\n    \"sharpness\":  {},\r\n    \"resolution\":  {},\r\n    \"gameDir\":  {}\r\n}}\r\n",
+            "{{\r\n    \"console\":  {},\r\n    \"rayTracing\":  {},\r\n    \"frameGen\":  {},\r\n    \"fsr\":  {},\r\n    \"sharpness\":  {},\r\n    \"resolution\":  {},\r\n    \"kbm\":  {},\r\n    \"gameDir\":  {}\r\n}}\r\n",
             json_string(&self.console),
             self.ray_tracing,
             self.frame_gen,
             json_string(&self.fsr),
             json_string(&self.sharpness),
             json_string(&self.resolution),
+            self.kbm,
             json_string(&self.game_dir)
         )
     }
@@ -417,6 +422,7 @@ mod tests {
                 fsr: "off".into(),
                 sharpness: "game".into(),
                 resolution: "auto".into(),
+                kbm: false,
                 game_dir: "D:\\Games\\my 'copy'".into()
             }
         );
@@ -431,6 +437,7 @@ mod tests {
             fsr: "balanced".into(),
             sharpness: "0.5".into(),
             resolution: "3840x2160".into(),
+            kbm: true,
             game_dir: "C:\\Jeux\\\"é\"".into(),
         };
         assert_eq!(State::parse(&s.to_json()), s);

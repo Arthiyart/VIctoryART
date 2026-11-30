@@ -56,7 +56,7 @@ mod gui {
     const TITLE: &str = "VIctory";
     const MUTEX: &str = "Local\\VIctory-Launcher-SingleInstance";
     const CLIENT_W: i32 = 420;
-    const CLIENT_H: i32 = 444;
+    const CLIENT_H: i32 = 480;
 
     // IDOK / IDCANCEL come from IsDialogMessage (Enter, Esc).
     const ID_PLAY: i32 = IDOK;
@@ -84,6 +84,9 @@ mod gui {
     const ID_LBL_RES: i32 = 121;
     const ID_RES: i32 = 122;
     const ID_RES_NOTE: i32 = 123;
+    const ID_LBL_KBM: i32 = 124;
+    const ID_KBM_NO: i32 = 125;
+    const ID_KBM_YES: i32 = 126;
 
     #[derive(Clone, Copy)]
     enum Font {
@@ -131,11 +134,14 @@ mod gui {
         Spec { id: ID_LBL_RES, class: "STATIC", text: "Résolution", style: WS_GROUP, rect: (20, 289, 145, 22), font: Font::Bold },
         Spec { id: ID_RES, class: "COMBOBOX", text: "", style: CBS_DROPDOWNLIST_ | WS_VSCROLL | GROUP_FIRST, rect: (170, 286, 240, 200), font: Font::Normal },
         Spec { id: ID_RES_NOTE, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_, rect: (170, 312, 240, 18), font: Font::Small },
-        Spec { id: ID_LBL_GAME, class: "STATIC", text: "Dossier du jeu", style: WS_GROUP, rect: (20, 334, 145, 22), font: Font::Bold },
-        Spec { id: ID_CHOOSE, class: "BUTTON", text: "Choisir…", style: BS_PUSHBUTTON as u32 | GROUP_FIRST, rect: (310, 329, 90, 28), font: Font::Normal },
-        Spec { id: ID_GAME_PATH, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_ | SS_PATHELLIPSIS_, rect: (20, 360, 380, 18), font: Font::Small },
-        Spec { id: ID_GAME_STATUS, class: "STATIC", text: "", style: SS_NOPREFIX_, rect: (20, 377, 380, 18), font: Font::Small },
-        Spec { id: ID_PLAY, class: "BUTTON", text: "Jouer", style: BS_DEFPUSHBUTTON as u32 | GROUP_FIRST, rect: (20, 400, 380, 36), font: Font::Big },
+        Spec { id: ID_LBL_KBM, class: "STATIC", text: "Clavier et souris", style: WS_GROUP, rect: (20, 337, 145, 22), font: Font::Bold },
+        Spec { id: ID_KBM_NO, class: "BUTTON", text: "Non", style: RADIO | GROUP_FIRST, rect: (170, 334, 118, 26), font: Font::Normal },
+        Spec { id: ID_KBM_YES, class: "BUTTON", text: "Oui", style: RADIO, rect: (292, 334, 118, 26), font: Font::Normal },
+        Spec { id: ID_LBL_GAME, class: "STATIC", text: "Dossier du jeu", style: WS_GROUP, rect: (20, 370, 145, 22), font: Font::Bold },
+        Spec { id: ID_CHOOSE, class: "BUTTON", text: "Choisir…", style: BS_PUSHBUTTON as u32 | GROUP_FIRST, rect: (310, 365, 90, 28), font: Font::Normal },
+        Spec { id: ID_GAME_PATH, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_ | SS_PATHELLIPSIS_, rect: (20, 396, 380, 18), font: Font::Small },
+        Spec { id: ID_GAME_STATUS, class: "STATIC", text: "", style: SS_NOPREFIX_, rect: (20, 413, 380, 18), font: Font::Small },
+        Spec { id: ID_PLAY, class: "BUTTON", text: "Jouer", style: BS_DEFPUSHBUTTON as u32 | GROUP_FIRST, rect: (20, 436, 380, 36), font: Font::Big },
     ];
 
     struct App {
@@ -319,6 +325,7 @@ mod gui {
         check(hwnd, if st.series_x() { ID_CON_X } else { ID_CON_S });
         check(hwnd, if st.ray_tracing { ID_RT_YES } else { ID_RT_NO });
         check(hwnd, if st.frame_gen { ID_FG_YES } else { ID_FG_NO });
+        check(hwnd, if st.kbm { ID_KBM_YES } else { ID_KBM_NO });
         if ffx_ok {
             set_text(hwnd, ID_FG_NOTE, "DLL FidelityFX trouvées");
         } else {
@@ -761,6 +768,7 @@ mod gui {
         let series_x = checked(hwnd, ID_CON_X);
         let rt = checked(hwnd, ID_RT_YES);
         let fg = checked(hwnd, ID_FG_YES) && ffx_ok;
+        let kbm = checked(hwnd, ID_KBM_YES);
         let fsr_index = unsafe { SendMessageW(ctrl(hwnd, ID_FSR), CB_GETCURSEL, 0, 0) };
         let fsr = state::FSR_CHOICES
             .get(usize::try_from(fsr_index).unwrap_or(0))
@@ -775,6 +783,7 @@ mod gui {
             a.state.fsr = fsr.into();
             a.state.sharpness = sharpness.into();
             a.state.resolution = resolution.into();
+            a.state.kbm = kbm;
             save_state(&a.state);
             a.state.clone()
         }) else {
@@ -805,6 +814,13 @@ mod gui {
             // The output follows the screen (VICTORY_OUTPUT, unless set
             // already); without FSR the title's own upscaler renders native
             // up to 1440 lines (VICTORY_RENDER_SCALE, unless set already).
+            // Keyboard and mouse as a pad (eikkapine/victory-amd's controls:
+            // a click in the window locks the mouse, F toggles vehicle keys).
+            if st.kbm {
+                std::env::set_var("VICTORY_KBM_PC", "1");
+            } else {
+                std::env::remove_var("VICTORY_KBM_PC");
+            }
             if fsr_on && st.sharpness != "game" {
                 std::env::set_var("VICTORY_FSR_SHARPNESS", &st.sharpness);
             } else {
