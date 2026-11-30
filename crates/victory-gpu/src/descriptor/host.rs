@@ -5426,12 +5426,22 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
 /// walks the structure from there itself).
 pub(crate) fn view_address(view: &View) -> Option<u64> {
     const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
-    match view {
-        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
-            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32)
-        }
-        _ => buffer_range(view).map(|range| range.0),
+    // From trustno1-coder/VIctory-NVIDIA a26579867: a placed structure view
+    // holds its address in words 4-5 too, and none (0) is no address
+    // (`VICTORY_PLACED_STRUCTURES=0`: as before, shader views alone).
+    let placed = crate::toggled!("VICTORY_PLACED_STRUCTURES");
+    let words = match view {
+        View::Shader(_, Some(desc)) => Some(&desc[..]),
+        View::Placed(false, _, desc) if placed => Some(&desc[..10]),
+        _ => None,
+    };
+    if let Some(w) = words
+        && w[1] == STRUCTURE
+    {
+        let at = u64::from(w[4]) | u64::from(w[5]) << 32;
+        return (at != 0 || !placed).then_some(at);
     }
+    buffer_range(view).map(|range| range.0)
 }
 
 /// Enters the title address of `view` (0 for none, or a view that is no
@@ -7701,6 +7711,26 @@ mod tests {
         assert_eq!(placed_address(&desc), 0xb_2000_0000);
         assert_eq!(standin_shown_class(Some(Kin::Other)), 3);
         assert_eq!(standin_shown_class(None), 4);
+    }
+
+    #[test]
+    fn structure_views_report_their_location_as_view_address() {
+        // From trustno1-coder/VIctory-NVIDIA a26579867.
+        const STRUCTURE: u32 = 11;
+        let location = 0x0000_0007_8000_1200u64;
+        let mut srv = [0u32; 10];
+        srv[1] = STRUCTURE;
+        assert_eq!(view_address(&View::Shader(0, Some(srv))), None);
+        srv[4] = location as u32;
+        srv[5] = (location >> 32) as u32;
+        assert_eq!(view_address(&View::Shader(0, Some(srv))), Some(location));
+
+        let mut placed = [0u32; 16];
+        placed[1] = STRUCTURE;
+        assert_eq!(view_address(&View::Placed(false, [0; 14], placed)), None);
+        placed[4] = location as u32;
+        placed[5] = (location >> 32) as u32;
+        assert_eq!(view_address(&View::Placed(false, [0; 14], placed)), Some(location));
     }
 
     #[test]

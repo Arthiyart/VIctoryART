@@ -55,7 +55,10 @@ pub mod structure;
 /// 4ec928a61, `VICTORY_WAVE_WIDE`.)
 /// (11: walks of the title's ray-tracing structure made host DXR ray
 /// queries, edsuuu/VI-BR-PORT eb7978fa1 and 0264232cf, `VICTORY_RT_QUERY`,
-/// only with `VICTORY_BVH_BUILDER=1` and `VICTORY_DXR_NATIVE`.)
+/// only with `VICTORY_BVH_BUILDER=1` and `VICTORY_DXR_NATIVE`; and the
+/// ray-tracing node test, trustno1-coder/VIctory-NVIDIA 0721b910b, 23cd9aa4c,
+/// a26579867: `VICTORY_BVH_MISS` inert while the builder runs, a miss that
+/// reads nothing, instance and procedural nodes answered all ones.)
 pub const TRANSLATOR_VERSION: u32 = 11;
 
 pub use dxbc::{Container, FourCC, Part};

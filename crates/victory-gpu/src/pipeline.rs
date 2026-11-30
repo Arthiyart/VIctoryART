@@ -452,6 +452,13 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// `VICTORY_BVH_BUILDER=1` (ray tracing asked for), whatever the builder's
+/// pipelines (from trustno1-coder/VIctory-NVIDIA 801070ae1, for `crate::dxr_sizes`).
+#[cfg(windows)]
+pub(crate) fn builder_allowed() -> bool {
+    ray_tracing::asked_on()
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]

@@ -19,7 +19,7 @@
 //! box (4, 5):  4 child pointers; 24 box floats (kind 5) or 24 halves widened (kind 4);
 //!              four slab tests; the sorting network
 //! triangle (0-3): the id dword, three vertices at the bytes it names; the watertight test
-//! other (6, 7): a triangle miss
+//! other (6, 7): all ones (-1, as the hardware returns)
 //! ```
 //!
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
@@ -37,6 +37,10 @@ thread_local! {
     /// and their directory.)
     pub(in crate::emit) static TEST_MEMORY: std::cell::Cell<Option<(u32, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// The tests' way to translate as with `VICTORY_BVH_MISS=1`
+    /// ([`bvh_miss`]).
+    pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Where the instruction's node is.
@@ -64,9 +68,20 @@ struct Ray {
 /// off the structures are never built, and a walk of what lies in their memory
 /// is not the console's. Part of the shader cache key when on
 /// (`victory-gpu`'s `shader_cache::build`).
-fn bvh_miss() -> bool {
+///
+/// From trustno1-coder/VIctory-NVIDIA 0721b910b: never while the title's own
+/// builder runs (`VICTORY_BVH_BUILDER=1`, ray tracing on): then the
+/// structures are real and the walk is the title's.
+pub(in crate::emit) fn bvh_miss() -> bool {
+    #[cfg(test)]
+    if TEST_MISS.get() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1")
+            && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+    })
 }
 
 impl<'a> Lower<'a> {
@@ -145,6 +160,26 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if bvh_miss() {
+            // From trustno1-coder/VIctory-NVIDIA 23cd9aa4c (after ac24e23ba's
+            // no-hit form): every node missed, and nothing read: a box enters
+            // no child, anything else is the triangle miss. Nothing is asked
+            // of the directory of title memory: a look there for a node no
+            // branch reads cost a directory load per test, and a page without
+            // a copy was noted, so that the host made and sent up 64 KiB of
+            // the card's memory for it (`take_faults`).
+            let _ = &ray;
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self
@@ -201,29 +236,27 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        // From rorodev6/victory-nvidia-megafork 24a479d3: with
-        // `VICTORY_BVH_MISS=1` every node is missed without being read: a box
-        // returns no child and a triangle the triangle miss, so a walk ends at
-        // its first node.
-        let boxes = if bvh_miss() {
-            [self.s.m.i32(bvh::NONE); 4]
-        } else {
-            self.bvh_boxes(at, kind, &ray, sort)
-        };
+        let boxes = self.bvh_boxes(at, kind, &ray, sort);
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = if bvh_miss() {
-            bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
-        } else {
-            self.bvh_triangle(at, kind, &ray)
-        };
+        let triangle = self.bvh_triangle(at, kind, &ray);
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
         // Kinds 6 and 7 (an instance, a procedural primitive): not known
         // what the console returns; the title's programs do not read it.
-        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        // From trustno1-coder/VIctory-NVIDIA a26579867: the hardware returns
+        // 0xFFFFFFFF in all four dwords (AMD GPURT IntersectCommon.hlsl:
+        // "User defined node. HW returns -1"); a traversal tells such a node
+        // by that answer and handles it itself (an instance: the ray goes
+        // into the object's structure).
+        // `VICTORY_BVH_NODE_ONES=0`: the triangle miss, as before.
+        let other = if crate::emit::bvh_node_ones() {
+            [u32::MAX; 4].map(|v| self.s.m.i32(v))
+        } else {
+            bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
+        };
         let i32t = self.s.t.i32;
         let mut results = Vec::with_capacity(4);
         for k in 0..4 {

@@ -179,6 +179,14 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // From trustno1-coder/VIctory-NVIDIA 801070ae1: the builder's prebuild and
+    // batched-build methods get wrappers when compacted sizes are answered
+    // (`VICTORY_BVH_SIZE_ANSWER`, with `VICTORY_BVH_BUILDER=1`); every other
+    // import binds as before. Inside the interposer below, so that with
+    // both on the title calls ours, ours calls this wrapper (which keeps
+    // `Provenance::Title`), and the wrapper calls the title's DLL.
+    #[cfg(windows)]
+    let with_dlls = BuilderWatch(&with_dlls);
     // With VICTORY_DXR_TRACE the structure builder's calls are logged on the
     // way to the title's own, and with VICTORY_DXR_NATIVE handed to the
     // host's own structures after it (both off: bound as above).
@@ -441,6 +449,34 @@ fn poke(base: usize, size: usize) {
 #[cfg(windows)]
 fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
     !host.allows(dll) && !victory_hle::registry().iter().any(|m| m.serves(dll))
+}
+
+/// Binds imports of the title's acceleration-structure builder to the
+/// wrappers that answer its compacted-size queries, when they are on
+/// (`VICTORY_BVH_SIZE_ANSWER`, with `VICTORY_BVH_BUILDER=1`).
+#[cfg(windows)]
+struct BuilderWatch<'a>(&'a dyn victory_loader::ImportResolver);
+
+#[cfg(windows)]
+impl victory_loader::ImportResolver for BuilderWatch<'_> {
+    fn resolve(&self, dll: &str, symbol: &victory_pe::ImportSymbol) -> victory_loader::Resolution {
+        use victory_loader::{Provenance, Resolution};
+        let found = self.0.resolve(dll, symbol);
+        if let Resolution::Found {
+            address,
+            provenance: Provenance::Title,
+        } = found
+            && dll.eq_ignore_ascii_case("XboxBvhBuilder.dll")
+            && let victory_pe::ImportSymbol::Name { name, .. } = symbol
+            && let Some(wrapper) = victory_hle::dxr_sizes::hook(name, address)
+        {
+            return Resolution::Found {
+                address: wrapper,
+                provenance: Provenance::Title,
+            };
+        }
+        found
+    }
 }
 
 /// The DLLs among `imported` (the main image's static imports) that must

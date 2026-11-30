@@ -1121,8 +1121,15 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
-    if list.place_copy(to as usize, from as usize, len) {
+    let placed = list.place_copy(to as usize, from as usize, len);
+    // From trustno1-coder/VIctory-NVIDIA 1788f1117 (`VICTORY_BVH_SIZE_COPY=1`):
+    // a builder's compacted size copied into the title's own objects goes
+    // behind the list, from title memory, once the card's bytes are back.
+    let late = !placed && crate::host::place::late_size_copy(to as usize, from as usize, len);
+    if placed {
         with_state(this, |_, state| state.copied());
+    } else if late {
+        list.defer_write(to, Written::From(from as u64), len);
     } else {
         list.defer_copy(to, from, len);
     }

@@ -3733,6 +3733,11 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    // From trustno1-coder/VIctory-NVIDIA 801070ae1: a size answered at the
+    // builder's call stays; the builder's own store lands frames later
+    // (`crate::dxr_sizes`, `VICTORY_BVH_SIZE_ANSWER`).
+    let kept = crate::dxr_sizes::keep_answers(at, title, merged);
+    let merged = kept.as_deref().unwrap_or(merged);
     crate::host::upcheck::wrote("a put-back of shaders' bytes", 0, 0, at, merged, Some(title));
     crate::watch::landing(at, title.len());
     if !exact_back() {
@@ -6350,6 +6355,13 @@ impl Shadow {
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
         self.changes_only.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether shaders store in it by address what is not declared
+    /// ([`Shadow::keep_stores`], a window by address). From
+    /// trustno1-coder/VIctory-NVIDIA 1788f1117.
+    pub(crate) fn stores_kept(&self) -> bool {
+        self.changes_only.load(Ordering::Relaxed)
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.

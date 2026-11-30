@@ -46,6 +46,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+pub mod dxr;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod external;
@@ -59,7 +61,7 @@ pub mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
-pub mod dxr;
+pub mod dxr_sizes;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
