@@ -852,7 +852,15 @@ impl Taken {
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+        // ([`super::allocator_cap`]) 8 are kept; one more goes, its run done.
+        // From voidopcode/vilocity 4ea5b295a
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if super::allocator_cap().is_none() || pool.len() < 8 {
+            pool.push(self.own);
+        } else {
+            drop(pool);
+            super::retire(self.own);
+        }
     }
 }
 

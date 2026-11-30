@@ -711,8 +711,11 @@ const JOINED: usize = 10;
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
 fn runs_most() -> usize {
-    static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_DEPTH").unwrap_or(64).max(1))
+    // 32 with `crate::host::allocator_cap` (From voidopcode/vilocity 4ea5b295a,
+    // from Coldtrain/VIctory-RDNA2-Relay2 7ccc94f); the switch still wins.
+    let default = if crate::host::allocator_cap().is_some() { 32 } else { 64 };
+    static MOST: OnceLock<Option<usize>> = OnceLock::new();
+    MOST.get_or_init(|| number("VICTORY_SUBMIT_DEPTH")).unwrap_or(default).max(1)
 }
 
 /// How many presents may be in the line when a present call returns

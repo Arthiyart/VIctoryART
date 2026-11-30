@@ -247,8 +247,21 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// profile cpu-1), and the most upload memory they may keep
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
+/// With [`crate::host::allocator_cap`] `n`: `n` lists and 512 KiB each
+/// (Coldtrain/VIctory-RDNA2-Relay2 7ccc94f: 256 and 128 MiB).
+// From voidopcode/vilocity 4ea5b295a
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+fn idle_most(cap: Option<usize>) -> (usize, u64) {
+    cap.map_or((512, 256 << 20), |n| (n, n as u64 * (512 << 10)))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn idle_lists_are_bounded_by_the_cap() {
+    assert_eq!(idle_most(None), (512, 256 << 20));
+    assert_eq!(idle_most(Some(256)), (256, 128 << 20));
+    assert_eq!(idle_most(Some(1)), (1, 512 << 10));
+}
 
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // by way of trustno1-coder/VIctory-NVIDIA 1b4b6cd4e.
@@ -367,6 +380,23 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+/// What a submitted list holds in place of the host list taken from it
+/// until its next reset: a new one, left open (or closed) for that reset;
+/// with [`crate::host::allocator_cap`] none, and its reset takes one
+/// ([`reset`]). `None`: no new one could be had.
+// From voidopcode/vilocity 4ea5b295a (from Coldtrain/VIctory-RDNA2-Relay2 7ccc94f)
+#[cfg(windows)]
+fn kept_for_reset() -> Option<Option<crate::host::HostList>> {
+    if crate::host::allocator_cap().is_some() {
+        return Some(None);
+    }
+    let fresh = fresh_list()?;
+    // A new host list is open; the title's next call on its list is a
+    // reset, which finds it so (or wants it closed).
+    fresh.leave_open();
+    Some(Some(fresh))
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -376,6 +406,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let most = idle_most(crate::host::allocator_cap());
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -383,7 +414,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= most.0 {
             // Its submission has run: its prelude serves another list
             // (`VICTORY_PRELUDE_POOL`).
             host.give_prelude();
@@ -394,7 +425,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < most.0 && idle.1 + bytes <= most.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
@@ -421,13 +452,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 // From kyokyotosh/VIctory-6700XT f1733477d
 #[cfg(windows)]
 pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
+    let most = idle_most(crate::host::allocator_cap());
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         crate::host::retire((_state, _uploads, host.take_held()));
         if !pools() || !ran.contains(&i) {
             crate::host::retire(host);
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= most.0 {
             // Its prelude serves another list (`VICTORY_PRELUDE_POOL`).
             host.give_prelude();
             crate::host::retire(host);
@@ -436,7 +468,7 @@ pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < most.0 && idle.1 + bytes <= most.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
@@ -527,8 +559,7 @@ pub(crate) fn cut_list(this: This) -> bool {
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
-/// and leaves each list a new, closed host list for its next reset, as
-/// [`detach`] does. What comes back is in the order the queue runs it: a
+/// and leaves each list what [`kept_for_reset`] gives, as [`detach`] does. What comes back is in the order the queue runs it: a
 /// new entry starts at every part that has waits; host lists without
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
@@ -558,16 +589,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = kept_for_reset() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = std::mem::replace(&mut list.host, fresh) else {
             continue;
         };
         // (Submitted again without a reset: it runs closed, empty.)
@@ -618,8 +646,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 /// Takes the host sides of submitted lists (each once, however often the
-/// submission names it) and leaves each list a new, closed host list for
-/// its next reset: what was taken, and which of them run in what order.
+/// submission names it) and leaves each list what [`kept_for_reset`] gives
+/// for its next reset: what was taken, and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<(This, Detached)> = Vec::new();
@@ -632,17 +660,14 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = kept_for_reset() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = std::mem::replace(&mut (*list).host, fresh) else {
                 continue;
             };
             // (Submitted again without a reset: it runs closed, empty.)
@@ -851,10 +876,25 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.gate.clear();
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
+    if host_list(this).is_none() && crate::host::allocator_cap().is_some() {
+        // Its host list was taken at its submission ([`kept_for_reset`]), or
+        // it is a thin recording's list of ours: one taken now is open and
+        // empty already (reset when it went idle, or new), and a second
+        // reset of an open list fails.
+        // From voidopcode/vilocity 4ea5b295a
+        // SAFETY: as above.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.host = fresh_list();
+        if let Some(host) = list.host.as_ref() {
+            host.changed_something();
+        }
+        with_state(this, |_, state| state.reset(pipeline));
+    } else {
+        with_state(this, |host, state| {
+            host.reset();
+            state.reset(pipeline);
+        });
+    }
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;

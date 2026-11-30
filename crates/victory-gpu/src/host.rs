@@ -1470,6 +1470,16 @@ fn create() -> windows::core::Result<Host> {
         }
         // From voidopcode/vilocity 9b29c08c9: raw twins in list slots moved on AMD's cards.
         crate::descriptor::host::set_amd(crate::indirect::amd(&device));
+        // From voidopcode/vilocity 4ea5b295a (`VILOCITY_ALLOCATOR_CAP`)
+        {
+            let amd = crate::indirect::amd(&device);
+            let small = crate::residency::small_host_ram();
+            let cap = allocator_cap_for(std::env::var("VICTORY_ALLOCATOR_CAP").ok().as_deref(), amd || small);
+            let _ = ALLOCATOR_CAP.set(cap);
+            if let Some(idle) = cap {
+                tracing::info!(idle, amd, small, "host command allocators bounded (VICTORY_ALLOCATOR_CAP=<idle host lists>; 0: off)");
+            }
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -1970,6 +1980,65 @@ pub(crate) static PRELUDES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atom
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0"))
+}
+
+/// Bounds on the command allocators that host lists keep alive. Three forks
+/// lost the device (0x887A0007) on RX 6700 XT to 6800 cards at about 2,040
+/// live allocators; here ~1,500 host lists were alive (about 0.9 MB of the
+/// driver's memory each, shared with the card) on a 16 GB PC. With the
+/// bounds on:
+/// - a submitted list, and a finished thin recording's list of ours, hold no
+///   host list until their next reset (`crate::list::kept_for_reset`);
+/// - [`PRELUDES`] keeps at most 128 preludes (256 when off);
+/// - host lists of landed flights kept whole wait at most 4 flights ([`land`],
+///   only with `VICTORY_LISTS_BACK_EARLY=0`: on, they go back at once);
+/// - 8 card-step lists are kept, the line holds 32 submissions
+///   (`VICTORY_SUBMIT_DEPTH` still wins), and at most `n` host lists stay idle
+///   with 512 KiB of scratch each (512 lists and 256 MiB when off).
+///
+/// `VICTORY_ALLOCATOR_CAP`: unset, on with n = 256 on AMD's cards and on PCs
+/// of 20 GiB of RAM or less ([`crate::residency::small_host_ram`]); a number
+/// n, on with it on any PC; 0, off. `None`: off (also before the device is
+/// made). (Vilocity's prelude borrowing is our `VICTORY_PRELUDE_POOL`.)
+// From voidopcode/vilocity 4ea5b295a (from Coldtrain/VIctory-RDNA2-Relay2 7ccc94f)
+pub(crate) fn allocator_cap() -> Option<usize> {
+    ALLOCATOR_CAP.get().copied().flatten()
+}
+
+/// Set once in [`create`], from the switch, the card's vendor and the RAM.
+static ALLOCATOR_CAP: OnceLock<Option<usize>> = OnceLock::new();
+
+/// [`allocator_cap`] for the switch's value and whether it is on when unset
+/// (an AMD card or a small host; a value that is not a number counts as
+/// unset).
+fn allocator_cap_for(setting: Option<&str>, by_default: bool) -> Option<usize> {
+    match setting.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => by_default.then_some(256),
+    }
+}
+
+/// The most preludes [`PRELUDES`] keeps now ([`allocator_cap`]: 128).
+fn preludes_kept() -> usize {
+    if allocator_cap().is_some() { 128 } else { PRELUDES_KEPT }
+}
+
+#[cfg(test)]
+mod allocator_cap_tests {
+    use super::allocator_cap_for as cap;
+
+    // From voidopcode/vilocity 4ea5b295a
+    #[test]
+    fn unset_bounds_by_default_only_a_number_any_card_and_zero_none() {
+        assert_eq!(cap(None, true), Some(256));
+        assert_eq!(cap(None, false), None);
+        assert_eq!(cap(Some("0"), true), None);
+        assert_eq!(cap(Some(" 300 "), false), Some(300));
+        assert_eq!(cap(Some("300"), true), Some(300));
+        assert_eq!(cap(Some("lots"), true), Some(256));
+        assert_eq!(cap(Some("lots"), false), None);
+    }
 }
 
 // Allocator trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -5058,7 +5127,9 @@ fn land() {
     }
     let landed: Vec<_> = {
         let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
+        // From voidopcode/vilocity 4ea5b295a (`allocator_cap`: 4 flights at most)
+        let lag = if allocator_cap().is_some() { bury_lag().min(4) } else { bury_lag() };
+        let n = line.landed.len().saturating_sub(lag as usize);
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
@@ -9017,7 +9088,7 @@ impl HostList {
             return;
         };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
+        if kept.len() < preludes_kept() {
             kept.push(prelude);
         } else {
             drop(kept);
