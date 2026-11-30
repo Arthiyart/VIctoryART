@@ -2661,7 +2661,7 @@ fn card_census(video: Option<[u64; 4]>, unmapped_mb: u64) {
     // and list is counted nowhere above), and the texture sweep's looks.
     let [looks, us, longest] = SWEPT_US.each_ref().map(|a| a.load(Relaxed));
     tracing::info!(
-        "lists census: host lists alive {} ({} idle, {} never reset), made {}; preludes alive {} (VICTORY_PRELUDE_POOL), made {};          texture sweep looks {}, {:.2} ms each, the longest {:.1} ms; slots held back grey for want of room (VICTORY_HELD_GREY) {};          allocators taken anew (VICTORY_ALLOCATOR_TRIM) {} of lists, {} of preludes, idle lists let go {}, spare scratch trimmed {} MB",
+        "lists census: host lists alive {} ({} idle, {} never reset), made {}; preludes alive {} (VICTORY_PRELUDE_POOL), made {};          texture sweep looks {}, {:.2} ms each, the longest {:.1} ms; slots held back grey for want of room (VICTORY_HELD_GREY) {}; allocators taken anew (VICTORY_ALLOCATOR_TRIM) {} of lists, {} of preludes, idle lists let go {}, spare scratch trimmed {} MB",
         alive(0),
         crate::list::idle_lists(),
         crate::host::LISTS[3].load(Relaxed),

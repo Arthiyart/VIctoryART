@@ -167,6 +167,32 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// What the PC can still give us, in bytes: the smaller of its free physical
+/// memory and the commit it has left (`GlobalMemoryStatusEx`'s
+/// `ullAvailPageFile`), for the caches of our own that hold committed memory
+/// (`VICTORY_IDLE_BY_COMMIT=0`: free physical memory alone, as before).
+///
+/// Free physical memory alone kept the windows of title memory for five
+/// minutes while the commit ran out under them: upstream's run 103811 had 11
+/// GB of memory free and 1.2 GB of commit left when Windows stopped giving
+/// any, the windows' copies grown from 2,968 to 5,536 MB in 66 s of driving
+/// and none let go until free memory fell under 12 GiB. (On a 16 GB PC free
+/// memory is the smaller one: the ow2 run had 16 GB of commit left and
+/// 0.4-0.6 GB free; idle windows there already go after 2 s.)
+// From ReTerryDavis/ReVIctory e997ca9ce
+pub(crate) fn available_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    if !crate::toggled!("VICTORY_IDLE_BY_COMMIT") {
+        return available_physical_ram();
+    }
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some(m.ullAvailPhys.min(m.ullAvailPageFile))
+}
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -473,7 +499,8 @@ static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// seconds before (a block of textures; a list's scratch and a window of
 /// title memory). Kept are: empty blocks of textures ([`crate::pool`]) below
 /// 85 % of the card's budget, windows of title memory and staging buffers
-/// for five minutes with 12 GiB of the PC's memory free, and 1 GiB of
+/// for five minutes with 12 GiB of the PC's memory free and as much commit
+/// left ([`available_ram`]), and 1 GiB of
 /// scratch chunks.
 /// Whether a list always has a view heap and a sampler heap bound, ours of
 /// one slot for one the title did not set (, from

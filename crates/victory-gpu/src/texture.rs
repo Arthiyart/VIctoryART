@@ -605,7 +605,7 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_ram()); // From ReTerryDavis/ReVIctory e997ca9ce
     // With the staging pool at its cap (`crate::pool::staging_full_lately`)
     // textures wait for its pieces: those of idle staging buffers come back
     // after a second, not after the 2-300 s kept otherwise.
