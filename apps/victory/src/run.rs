@@ -258,6 +258,11 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::stream_limits::apply_asked(image.base(), size) };
+        // The title's GI preset 1 tuned for the PC's ray tracing
+        // (VICTORY_RT_PRESET=balanced|performance; off without it). From
+        // ReTerryDavis/ReVIctory 925ac0a32 (its launcher's control not taken).
+        // SAFETY: as above.
+        unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
