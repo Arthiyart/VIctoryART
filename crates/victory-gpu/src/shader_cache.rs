@@ -141,6 +141,9 @@ fn build() -> [u8; 32] {
             "VICTORY_PAIR_REWRITE_UNREAD",
             // First-lane reads within a DispatchX count (fxceless 1320dfd74).
             "VICTORY_FIRSTLANE_COUNTED",
+            // The ray node test's inactive rays and grown boxes (XCL f9fd4bfbc).
+            "VICTORY_BVH_INACTIVE",
+            "VICTORY_BVH_GROW",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

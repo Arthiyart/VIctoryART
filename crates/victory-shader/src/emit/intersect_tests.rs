@@ -367,6 +367,21 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
             cases.push(Some((n, kind, Ray::new(origin, direction, extent))));
         }
     }
+    // Inactive rays (From raylitebull's XCL f9fd4bfbc): a NaN inverse
+    // direction, which was held finite and entered boxes, an infinite
+    // origin, a NaN extent.
+    for &(n, kind) in box_nodes[..2].iter().chain(&triangle_nodes[..1]) {
+        let aim = if kind < 4 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let mut nan_inverse = Ray::new([0.0; 3], aim, 1000.0);
+        nan_inverse.inverse[1] = f32::NAN;
+        let mut far = Ray::new([0.0; 3], aim, 1000.0);
+        far.origin[1] = f32::INFINITY;
+        let mut nan_extent = Ray::new([0.0; 3], aim, 1000.0);
+        nan_extent.extent = f32::NAN;
+        for ray in [nan_inverse, far, nan_extent] {
+            cases.push(Some((n, kind, ray)));
+        }
+    }
     // Random rays at every box node, half of them aimed at a box.
     for &(n, kind) in &box_nodes {
         let words = s.node(n);
@@ -472,9 +487,14 @@ fn buffer(scene: &Scene, batch: &[Case], base: u64) -> Vec<u32> {
     data
 }
 
+thread_local! {
+    /// The box growth of the descriptor [`run`] tests ([`bvh::box_grow`]).
+    static GROW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn expected(scene: &Scene, case: &Case, sort: bool) -> [u32; 4] {
     match case {
-        Some((n, kind, ray)) => bvh::intersect(&scene.node(*n), *kind, ray, sort),
+        Some((n, kind, ray)) => bvh::intersect_grown(&scene.node(*n), *kind, ray, sort, GROW.get()),
         None => BEFORE,
     }
 }
@@ -502,6 +522,10 @@ impl Drop for Memory {
 fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
     let (shader, res) = build(wide, descriptor).expect("the program lowers");
     assert_eq!(res.bvh.len(), 1);
+    GROW.set(match descriptor {
+        Descriptor::Numbers(_, word1) => bvh::box_grow(word1),
+        Descriptor::Table => 0,
+    });
     let (scene, batches) = scene();
     // The reference must see a bit of everything, or the comparison
     // proves little.
@@ -637,6 +661,23 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
         (structure >> 40) as u32 | bvh::BOX_SORT,
     );
     run(false, descriptor, 0, true);
+}
+
+#[test]
+fn boxes_grown_by_the_descriptor_match_the_reference_on_the_card() {
+    // Dword 1, bits 30:23: units in the last place each box grows by (From
+    // raylitebull's XCL f9fd4bfbc).
+    let base = 0x312_3456_7800u64;
+    let structure = base + u64::from(NODES);
+    let _memory = Memory::at(base);
+    for grow in [1, 200] {
+        let descriptor = Descriptor::Numbers(
+            (structure >> 8) as u32,
+            (structure >> 40) as u32 | bvh::BOX_SORT | grow << bvh::BOX_GROW_SHIFT,
+        );
+        run(false, descriptor, 0, true);
+    }
+    GROW.set(0);
 }
 
 #[test]

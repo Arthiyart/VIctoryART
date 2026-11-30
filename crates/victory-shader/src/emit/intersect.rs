@@ -70,6 +70,27 @@ fn bvh_miss() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_BVH_INACTIVE` (on unless `0`): a ray with a NaN in its origin,
+/// direction, inverse direction or extent, or an infinite origin, is left
+/// out as the hardware does ([`bvh::inactive`]): a box node returns no child
+/// and a triangle the triangle miss, and the node is not read. Before, a NaN
+/// inverse direction was held to the largest finite float and could enter
+/// boxes. From raylitebull's XCL f9fd4bfbc (GPL-3.0-or-later since
+/// 06f90c198). Part of the shader cache key.
+fn inactive_rays() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_INACTIVE").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_BVH_GROW` (on unless `0`): boxes are grown by the units in the
+/// last place the descriptor's dword 1 asks for (bits 30:23,
+/// [`bvh::box_grow`]), when the code makes the descriptor from numbers. From
+/// raylitebull's XCL f9fd4bfbc. Part of the shader cache key.
+fn box_grow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_GROW").is_none_or(|v| v != "0"))
+}
+
 impl<'a> Lower<'a> {
     /// `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`.
     pub(super) fn bvh(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -115,11 +136,12 @@ impl<'a> Lower<'a> {
             .find(|n| n.0 == site)
             .map(|n| n.1)
             .ok_or("an untracked ray-tracing structure")?;
-        let (sort, barycentrics) = match nodes {
-            BvhNodes::Resource => (true, true),
+        let (sort, barycentrics, grow) = match nodes {
+            BvhNodes::Resource => (true, true, 0),
             BvhNodes::Memory { word1, word3 } => (
                 word1 & bvh::BOX_SORT != 0,
                 word3 & bvh::RETURN_BARYCENTRICS != 0,
+                if box_grow_on() { bvh::box_grow(word1) } else { 0 },
             ),
         };
         if !barycentrics {
@@ -181,7 +203,14 @@ impl<'a> Lower<'a> {
         // not read node memory; skip the directory lookup and fault check so
         // unread or sentinel pointers never read SLOT_MEMORY or write to
         // SLOT_FAULTS.
-        let reads_node = self.s.m.cmp(head, pred::IULT, kind, k6);
+        let mut reads_node = self.s.m.cmp(head, pred::IULT, kind, k6);
+        // An inactive ray reads no node (From raylitebull's XCL f9fd4bfbc).
+        let inactive = inactive_rays().then(|| self.bvh_inactive(&ray));
+        if let Some(bad) = inactive {
+            let on = self.s.m.bool(true);
+            let good = self.s.m.bin(head, Bin::Xor, bad, on);
+            reads_node = self.s.m.bin(head, Bin::And, reads_node, good);
+        }
         let (read_block, box_block) = (self.s.m.new_block(), self.s.m.new_block());
         let (triangle_block, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s
@@ -226,7 +255,7 @@ impl<'a> Lower<'a> {
         let boxes = if bvh_miss() {
             [self.s.m.i32(bvh::NONE); 4]
         } else {
-            self.bvh_boxes(at, kind, &ray, sort)
+            self.bvh_boxes(at, kind, &ray, sort, grow)
         };
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
@@ -241,7 +270,17 @@ impl<'a> Lower<'a> {
         self.cur = join;
         // Kinds 6 and 7 (an instance, a procedural primitive): not known
         // what the console returns; the title's programs do not read it.
-        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        // An inactive ray: no child for a box node, the triangle miss else.
+        let mut other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        if let Some(bad) = inactive {
+            let is_box = {
+                let pair = self.s.m.bin(head, Bin::And, pointer, k6);
+                self.s.m.cmp(head, pred::EQ, pair, k4)
+            };
+            let none_box = self.s.m.bin(head, Bin::And, bad, is_box);
+            let none = self.s.m.i32(bvh::NONE);
+            other = other.map(|m| self.s.m.select(head, none_box, none, m));
+        }
         let i32t = self.s.t.i32;
         let mut results = Vec::with_capacity(4);
         for k in 0..4 {
@@ -389,9 +428,67 @@ impl<'a> Lower<'a> {
         (low, high)
     }
 
+    /// Whether the ray is inactive ([`bvh::inactive`]): a NaN in its origin,
+    /// direction, inverse direction or extent, or an infinite origin. Made in
+    /// the current block.
+    fn bvh_inactive(&mut self, ray: &Ray) -> V {
+        let c = self.cur;
+        let mut bad = self.is_nan_f32(ray.extent);
+        let (mask, inf) = (self.s.m.i32(0x7fff_ffff), self.s.m.i32(0x7f80_0000));
+        for a in 0..3 {
+            // Not finite: the exponent all ones.
+            let bits = self.as_int(ray.origin[a]);
+            let abs = self.s.m.bin(c, Bin::And, bits, mask);
+            let o = self.s.m.cmp(c, pred::IUGE, abs, inf);
+            let d = self.is_nan_f32(ray.direction[a]);
+            let i = self.is_nan_f32(ray.inverse[a]);
+            for x in [o, d, i] {
+                bad = self.s.m.bin(c, Bin::Or, bad, x);
+            }
+        }
+        bad
+    }
+
+    /// `x` (as a float) moved `g` units in the last place towards +infinity,
+    /// or towards -infinity with `down` ([`bvh::grow_up`], [`bvh::grow_down`]).
+    fn bvh_grow(&mut self, x: V, g: u32, down: bool) -> V {
+        let c = self.cur;
+        let sign = self.s.m.i32(0x8000_0000);
+        let mut u = self.as_int(x);
+        if down {
+            u = self.s.m.bin(c, Bin::Xor, u, sign);
+        }
+        let (mask, inf, gv, zero) = (
+            self.s.m.i32(0x7fff_ffff),
+            self.s.m.i32(0x7f80_0000),
+            self.s.m.i32(g),
+            self.s.m.i32(0),
+        );
+        let mag = self.s.m.bin(c, Bin::And, u, mask);
+        let finite = self.s.m.cmp(c, pred::IULT, mag, inf);
+        let signed = self.s.m.bin(c, Bin::And, u, sign);
+        let negative = self.s.m.cmp(c, pred::NE, signed, zero);
+        let nonzero = self.s.m.cmp(c, pred::NE, mag, zero);
+        let negative = self.s.m.bin(c, Bin::And, negative, nonzero);
+        let sum = self.s.m.bin(c, Bin::Add, mag, gv);
+        let over = self.s.m.cmp(c, pred::IUGT, sum, inf);
+        let up = self.s.m.select(c, over, inf, sum);
+        let more = self.s.m.cmp(c, pred::IUGT, mag, gv);
+        let less = self.s.m.bin(c, Bin::Sub, mag, gv);
+        let stays = self.s.m.bin(c, Bin::Or, less, sign);
+        let crossed = self.s.m.bin(c, Bin::Sub, gv, mag);
+        let toward = self.s.m.select(c, more, stays, crossed);
+        let grown = self.s.m.select(c, negative, toward, up);
+        let mut r = self.s.m.select(c, finite, grown, u);
+        if down {
+            r = self.s.m.bin(c, Bin::Xor, r, sign);
+        }
+        self.as_float(r)
+    }
+
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
-    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
+    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool, grow: u32) -> [V; 4] {
         let head = self.cur;
         // Load the entire first 64 bytes (4 children + 12 box dwords) before
         // branching on 32-bit vs 16-bit bounds so mixed warps never read bytes
@@ -549,6 +646,13 @@ impl<'a> Lower<'a> {
                 .m
                 .set_phi(phi, vec![(floats[n], wide_join), (halves[n], half_block)]);
             coords.push(phi);
+        }
+        // Boxes grown outwards by the descriptor's units in the last place
+        // (From raylitebull's XCL f9fd4bfbc).
+        if grow != 0 {
+            for (n, x) in coords.iter_mut().enumerate() {
+                *x = self.bvh_grow(*x, grow, n % 6 < 3);
+            }
         }
         // The inverse direction held finite ([`bvh::boxes`]).
         let (most, least) = (

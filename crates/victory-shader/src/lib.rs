@@ -54,8 +54,9 @@ pub mod structure;
 /// widened by default on hosts of 32-lane waves, readmet3xt-lab/foxhound
 /// 4ec928a61, `VICTORY_WAVE_WIDE`.)
 /// (11: ray tracing: the first-lane read within a DispatchX count on 32-lane
-/// hosts, fxceless/victory-fork 1320dfd74, `VICTORY_FIRSTLANE_COUNTED`; see
-/// the rtD port commits for the node test.)
+/// hosts, fxceless/victory-fork 1320dfd74, `VICTORY_FIRSTLANE_COUNTED`;
+/// inactive rays and grown boxes in the node test, raylitebull's XCL
+/// f9fd4bfbc, `VICTORY_BVH_INACTIVE`, `VICTORY_BVH_GROW`.)
 pub const TRANSLATOR_VERSION: u32 = 11;
 
 pub use dxbc::{Container, FourCC, Part};
