@@ -559,6 +559,12 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    // From ReTerryDavis/ReVIctory 3e5cb1d44 (`VICTORY_CLAMP_LEAN_AFTER=1`):
+    // only `dst` is read after the pass, and its transition waits for the
+    // pass's writes to it; the budget is read by the next clamp only, which
+    // begins with a wait for every shader write. So no wait for all of them
+    // after this one.
+    let skip_after = if lean_after() { 1 } else { skip };
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
@@ -572,9 +578,16 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        l.ResourceBarrier(&second[skip_after..]);
     }
     true
+}
+
+/// Whether the clamp leaves out its wait for every shader write after its
+/// pass ([`record_clamp_as`]; `VICTORY_CLAMP_LEAN_AFTER=1`, off by default).
+fn lean_after() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CLAMP_LEAN_AFTER"))
 }
 
 /// The batched clamp's pipeline ([`batch`]).
