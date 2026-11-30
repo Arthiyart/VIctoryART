@@ -598,6 +598,28 @@ fn normalized_codes_truncate_back_to_themselves() {
     }
 }
 
+/// `v_mad_legacy_f32` reads its sources flushed, as RDNA 2 runs it, so a subnormal factor is
+/// a zero and the product +0 whatever the other factor is, an infinity or a NaN too
+/// (`VICTORY_LEGACY_MAD`). From tshadofr/Leila aa1c8154b (patch 0011).
+#[test]
+fn mad_legacy_takes_a_subnormal_factor_as_a_zero() {
+    let shader = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let tiny = f32::from_bits(1);
+    let cases: [([f32; 3], f32); 6] = [
+        ([tiny, f32::INFINITY, 2.0], 2.0),
+        ([-tiny, f32::NAN, 2.0], 2.0),
+        ([f32::INFINITY, tiny, -1.0], -1.0),
+        ([0.0, f32::INFINITY, 0.5], 0.5),
+        ([3.0, 4.0, 1.0], 13.0),
+        ([-1.5, 2.0, 0.25], -2.75),
+    ];
+    let inputs: Vec<[u32; 4]> = cases.iter().map(|([a, b, c], _)| [a.to_bits(), b.to_bits(), c.to_bits(), 0]).collect();
+    run_cases(&shader, &inputs, |backend, i, _, got| {
+        let (sources, want) = cases[i];
+        assert_eq!(f32::from_bits(got), want, "{backend}: mad_legacy{sources:?}");
+    });
+}
+
 #[test]
 fn packed_add_selects_halves_of_inline_constants() {
     // Add the inline constant 1/(2*pi) to v1 (zero) to read back its two halves.
@@ -2354,6 +2376,9 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
         }
     }
+    // (The legacy product's forms: `mad_legacy` as before `VICTORY_LEGACY_MAD`, which
+    // spells it out the same for every host.)
+    let legacy_mad = lower::TEST_LEGACY_MAD.replace(Some(false));
     for (name, body, exact) in bodies {
         let mut got: Vec<Vec<u32>> = Vec::new();
         let mut written = Vec::new();
@@ -2373,6 +2398,7 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             assert!(same, "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
         }
     }
+    lower::TEST_LEGACY_MAD.set(legacy_mad);
 }
 
 /// SOP1 `op sdst, src0`.

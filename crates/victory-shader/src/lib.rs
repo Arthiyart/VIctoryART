@@ -53,7 +53,12 @@ pub mod structure;
 /// `VICTORY_PAIR_REWRITE_UNREAD`; the GPU particle emitters from models
 /// widened by default on hosts of 32-lane waves, readmet3xt-lab/foxhound
 /// 4ec928a61, `VICTORY_WAVE_WIDE`.)
-pub const TRANSLATOR_VERSION: u32 = 10;
+/// (11: tshadofr/Leila aa1c8154b: the HDR clamp writes a NaN colour as it is,
+/// `VICTORY_HDR_NAN_AS_IS`; legacy multiply-add with flushed sources and one
+/// rounding, `VICTORY_LEGACY_MAD`; a null view's size fields read as one texel,
+/// `VICTORY_NULL_VIEW_SIZE`; the ray walkers' loads share their looks in title
+/// memory's directory, `VICTORY_MEMORY_NEAR=1`.)
+pub const TRANSLATOR_VERSION: u32 = 11;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
