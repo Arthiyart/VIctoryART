@@ -111,6 +111,17 @@ const MAX_NODES: usize = 1 << 21;
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
 const MAX_MEETS: usize = 1 << 18;
+/// Entries the `ite` memo keeps before it starts over ([`memo_cap`]).
+/// From ITzNomadic/VIctory f177aaead.
+const MAX_MEMO: usize = 1 << 18;
+
+/// Whether the `ite` memo is capped at [`MAX_MEMO`] entries and an
+/// overflowed diagram does no more work: on unless `VICTORY_BDD_MEMO_CAP=0`.
+/// A cache only: the diagrams made are the same nodes either way.
+fn memo_cap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BDD_MEMO_CAP").is_none_or(|v| v != "0"))
+}
 
 /// What [`Bools::meet`] found out about one [`Bools`], for its later calls:
 /// the conditions no lane satisfies, and the case splits it took to find
@@ -219,6 +230,11 @@ impl Bools {
     /// trustno1-coder/VIctory-NVIDIA#1103, commit 1a35cb3.
     /// From ZigZagBoi1/ScarlettPort 8df5a4f2b (trustno1-coder/VIctory-NVIDIA 13bc184e).
     fn ite(&mut self, mut f: Bool, mut g: Bool, mut h: Bool) -> Bool {
+        // Overflowed: the caller fails, no more work (ITzNomadic/VIctory
+        // f177aaead).
+        if self.overflow && memo_cap() {
+            return Bool::FALSE;
+        }
         struct Branch {
             key: (Bool, Bool, Bool),
             variable: u32,
@@ -246,7 +262,19 @@ impl Bools {
             while let Some(branch) = pending.last_mut() {
                 if let Some(low) = branch.low_result {
                     result = self.mk(branch.variable, low, result);
-                    self.memo.insert(branch.key, result);
+                    // A memo of at most MAX_MEMO entries: complex shaders
+                    // otherwise grew it to tens of MB (35 MB at 2^21
+                    // buckets) per translating thread. Once the diagram has
+                    // overflowed the result is refused anyway: nothing more
+                    // is kept. From ITzNomadic/VIctory f177aaead.
+                    if !memo_cap() {
+                        self.memo.insert(branch.key, result);
+                    } else if !self.overflow {
+                        if self.memo.len() >= MAX_MEMO {
+                            self.memo.clear();
+                        }
+                        self.memo.insert(branch.key, result);
+                    }
                     pending.pop();
                 } else {
                     branch.low_result = Some(result);

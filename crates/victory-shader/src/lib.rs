@@ -74,7 +74,8 @@ pub mod structure;
 /// (12: tshadofr/Leila aa1c8154b: legacy multiply-add with flushed sources
 /// and one rounding, `VICTORY_LEGACY_MAD`; a null view's size fields read as
 /// one texel, `VICTORY_NULL_VIEW_SIZE`; off unless set, the HDR clamp writes
-/// a NaN colour as it is, `VICTORY_HDR_NAN_AS_IS=1`.)
+/// a NaN colour as it is, `VICTORY_HDR_NAN_AS_IS=1`; 64-bit integer compares on their dwords,
+/// ITzNomadic/VIctory cc7ec2a53, `VICTORY_I64_CMP_DWORDS`.)
 pub const TRANSLATOR_VERSION: u32 = 12;
 
 pub use dxbc::{Container, FourCC, Part};
