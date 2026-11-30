@@ -2171,6 +2171,31 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     })
 }
 
+/// Whether `resource`'s host copy holds what lies at `address` now, in the
+/// same layout (a texture of the same description moved there): `None` if
+/// that is not known (no copy, one made level by level, whose fills no
+/// digest tells, or memory there that cannot be read whole).
+///
+/// What the copy holds decides, not whether the old and new places are
+/// alike: both may hold another texture by now, one the copy was not filled
+/// from. From ReTerryDavis/ReVIctory 822ef9f09 (`VICTORY_KEEP_MOVED_HELD`),
+/// adapted: the digest of the levels the copy was filled from, read at the
+/// new place.
+pub(crate) fn holds_at(resource: This, address: u64) -> Option<bool> {
+    let copy = crate::resource::made_copy(resource)?;
+    if copy.tiled.is_some() {
+        return None;
+    }
+    let (from, held, _) = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (_, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?;
+    let size = layout.planes[0].layout.bytes_from(from) as usize;
+    if size == 0 || address == 0 {
+        return None;
+    }
+    with_read(size, |read| (crate::host::read_there(address as *const u8, read) == size).then(|| digest(read) == held))
+}
+
 /// Where the levels from `first` on of a title texture are: address and
 /// bytes.
 pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
