@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -83,6 +83,176 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
+// From eikkapine/victory-amd 803a301c47 (PC keyboard and mouse stand-in pad).
+/// PC-style keyboard bindings for the stand-in gamepad (`VICTORY_KBM_PC=1`).
+/// Left stick stays W/A/S/D; the right stick is mouse look (a left click in
+/// the window, F2 or `` ` `` / `~` turn it on) plus I/J/K/L; the triggers
+/// come from the mouse (left RT, right LT). `Host::keys()` reports the
+/// left/right modifiers (`0xA0..=0xA5`), never the generic `0x10..=0x12`.
+const PC_BUTTONS: [(u8, u32); 26] = [
+    (0x1B, MENU),           // Esc: pause (also frees the mouse)
+    (b'P', MENU),           // P: pause / map (also frees the mouse)
+    (b'V', VIEW),           // V: camera
+    (0xA0, A),              // Left Shift: sprint
+    (0xA1, A),              // Right Shift: sprint
+    (0x0D, A),              // Enter: confirm (menus)
+    (0x20, X),              // Space: jump / climb
+    (b'X', X),              // X
+    (b'R', B),              // R: reload / melee
+    (0x08, B),              // Backspace: back (menus)
+    (b'F', Y),              // F: enter / exit vehicle
+    (0x09, LEFT_SHOULDER),  // Tab: weapon wheel (LB)
+    (b'Q', RIGHT_SHOULDER), // Q: cover / handbrake (RB)
+    (0xA2, LEFT_STICK),     // Left Ctrl: crouch / horn (L3)
+    (0xA3, LEFT_STICK),     // Right Ctrl: crouch / horn (L3)
+    (b'C', RIGHT_STICK),    // C: look behind (R3)
+    (0x14, RIGHT_STICK),    // Caps Lock: R3
+    (b'H', RIGHT_STICK),    // H: R3
+    (b'E', RIGHT),          // E: interact (D-pad right)
+    (0x27, RIGHT),          // Right arrow
+    (0x26, UP),             // Up arrow: phone (D-pad up)
+    (b'M', UP),             // M: phone (D-pad up)
+    (0x28, DOWN),           // Down arrow: minimap (D-pad down)
+    (b'Z', DOWN),           // Z: minimap (D-pad down)
+    (0x25, LEFT),           // Left arrow (D-pad left)
+    (b'G', LEFT),           // G: D-pad left
+];
+
+/// Whether mouse look holds the cursor; `lifecycle` hides the cursor in the
+/// client area while it does.
+// From eikkapine/victory-amd 803a301c47
+static CURSOR_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True while mouse look (`VICTORY_KBM_PC=1`) holds the cursor.
+pub(crate) fn cursor_locked() -> bool {
+    CURSOR_LOCKED.load(Ordering::Relaxed)
+}
+
+/// An opt-in flag's value: `1`, `true`, `yes`, `on` (any case, trimmed).
+// From eikkapine/victory-amd 803a301c47
+fn parse_env_flag(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+/// PC keyboard and mouse (`VICTORY_KBM_PC=1`, off by default): the
+/// keyboard drives the stand-in pad by [`PC_BUTTONS`], the mouse is its right
+/// stick (look), triggers (left fire, right aim), R3 (middle) and LB (wheel),
+/// and F flips vehicle keys ([`in_car`]). A connected controller still feeds
+/// the same pad. Off, the keyboard table is [`FALLBACK_BUTTONS`] as before
+/// and the mouse is never moved. It takes the place of the GameInput mouse
+/// device (`VICTORY_GAMEPAD_MOUSE`): mouse look recentres the cursor, which
+/// that device would read as motion.
+// From eikkapine/victory-amd 803a301c47
+fn pc_kbm() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var("VICTORY_KBM_PC").is_ok_and(|v| parse_env_flag(&v));
+        if on {
+            tracing::info!("PC keyboard and mouse: click in the window for mouse look, F2 or ~ toggles, Esc or P frees the mouse (VICTORY_KBM_PC)");
+        }
+        on
+    });
+    *ENABLED
+}
+
+/// Mouse-look sensitivity (`VICTORY_MOUSE_SENS`, default `2.0`).
+// From eikkapine/victory-amd eb7ca478ec (default 2: players found 1 slow)
+#[cfg(windows)]
+fn mouse_sens() -> f32 {
+    static SENS: LazyLock<f32> = LazyLock::new(|| {
+        std::env::var("VICTORY_MOUSE_SENS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(2.0)
+    });
+    *SENS
+}
+
+/// Mouse look's vertical axis inverted (`VICTORY_MOUSE_INVERT_Y=1`).
+// From eikkapine/victory-amd 803a301c47
+#[cfg(windows)]
+fn mouse_invert_y() -> bool {
+    static INVERT: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_MOUSE_INVERT_Y").is_ok_and(|v| parse_env_flag(&v)));
+    *INVERT
+}
+
+/// Mouse motion to right-stick deflection, smoothed: the poll runs at
+/// 125 Hz while frames may come at a few per second, and a 45 ms half-life
+/// keeps a flick alive until the next frame samples it.
+// From eikkapine/victory-amd 803a301c47
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MouseLook {
+    vx: f32,
+    vy: f32,
+}
+
+#[cfg(any(windows, test))]
+impl MouseLook {
+    const BASE_SENS: f32 = 0.022;
+    const HALF_LIFE_SECS: f32 = 0.045;
+    const DEADZONE: f32 = 0.015;
+
+    fn reset(&mut self) {
+        self.vx = 0.0;
+        self.vy = 0.0;
+    }
+
+    fn step(&mut self, dx: i32, dy: i32, dt: Duration, sens: f32, invert_y: bool) -> (f32, f32) {
+        let dt_secs = dt.as_secs_f32().clamp(0.001, 0.25);
+        let decay = 0.5_f32.powf(dt_secs / Self::HALF_LIFE_SECS);
+        let scale = Self::BASE_SENS * sens;
+        let y_sign = if invert_y { 1.0 } else { -1.0 };
+        self.vx = (self.vx * decay + dx as f32 * scale).clamp(-1.0, 1.0);
+        self.vy = (self.vy * decay + dy as f32 * scale * y_sign).clamp(-1.0, 1.0);
+        // Only the residue at rest snaps to zero: a slow 1-pixel move counts.
+        if dx == 0 && self.vx.abs() < Self::DEADZONE {
+            self.vx = 0.0;
+        }
+        if dy == 0 && self.vy.abs() < Self::DEADZONE {
+            self.vy = 0.0;
+        }
+        (self.vx, self.vy)
+    }
+}
+
+/// `[left, right, middle]` mouse buttons taken on a press only: one held on
+/// the window's frame or in another program and dragged in fires nothing.
+// From eikkapine/victory-amd 803a301c47
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MouseButtons {
+    seeded: bool,
+    prev: [bool; 3],
+    captured: [bool; 3],
+}
+
+#[cfg(any(windows, test))]
+impl MouseButtons {
+    fn reset(&mut self) {
+        *self = MouseButtons::default();
+    }
+
+    fn update(&mut self, down: [bool; 3], eligible: bool) -> [bool; 3] {
+        if !self.seeded {
+            self.seeded = true;
+            self.prev = down;
+            self.captured = [false; 3];
+            return self.captured;
+        }
+        for ((&is_down, prev), captured) in down.iter().zip(&mut self.prev).zip(&mut self.captured) {
+            if !is_down {
+                *captured = false;
+            } else if !*prev && eligible {
+                *captured = true;
+            }
+            *prev = is_down;
+        }
+        self.captured
+    }
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -110,8 +280,8 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 
 // The mouse device is ported from github.com/rorodev6/victory-nvidia-megafork, commit 12b1d16d (superboynick), GPL-3.0-or-later.
 /// What the mouse says: buttons (left 1, right 2, middle 4) and the motion
-/// added up since the device appeared, in pixels. The wheel stays at zero:
-/// the host call we use cannot see it.
+/// added up since the device appeared, in pixels. The vertical wheel is the
+/// window's `WM_MOUSEWHEEL` turns added up (120 a notch, [`wheel_turned`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct MouseState {
@@ -168,9 +338,23 @@ trait Source: Send {
     }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The stand-in pad's share from the mouse with `VICTORY_KBM_PC=1`
+    /// (look, triggers, R3, wheel). `active` false (a host pad owns a
+    /// separate device) lets go of the mouse.
+    // From eikkapine/victory-amd 803a301c47
+    fn mouse_pad(&mut self, _active: bool) -> PadState {
+        PadState::default()
+    }
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    fallback_for(keys, pc_kbm())
+}
+
+/// The stand-in pad from the keys held, by [`PC_BUTTONS`] in `pc_mode`
+/// (no keyboard triggers: the mouse has them), else [`FALLBACK_BUTTONS`].
+// From eikkapine/victory-amd 803a301c47
+fn fallback_for(keys: &[KeyState], pc_mode: bool) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -178,13 +362,14 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    let table: &[(u8, u32)] = if pc_mode { &PC_BUTTONS } else { &FALLBACK_BUTTONS };
     PadState {
-        buttons: FALLBACK_BUTTONS
+        buttons: table
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
+        left_trigger: if pc_mode { 0.0 } else { on(b'Z') },
+        right_trigger: if pc_mode { 0.0 } else { on(b'C') },
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
@@ -623,6 +808,112 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// PC keyboard and mouse: whether the player is taken to be in a vehicle
+    /// ([`in_car`]), and whether F was down at the last poll.
+    // From eikkapine/victory-amd eb7ca478ec
+    car: (bool, bool),
+}
+
+/// A pad input named in `VICTORY_CAR_AIM` / `VICTORY_CAR_FIRE`: a button
+/// bit, or a trigger ([`LEFT_TRIGGER_INPUT`], [`RIGHT_TRIGGER_INPUT`]).
+// From eikkapine/victory-amd eb7ca478ec
+fn car_input(name: &str, default: u32) -> u32 {
+    car_input_from(&std::env::var(name).unwrap_or_default(), default)
+}
+
+const LEFT_TRIGGER_INPUT: u32 = u32::MAX;
+const RIGHT_TRIGGER_INPUT: u32 = u32::MAX - 1;
+
+fn car_input_from(text: &str, default: u32) -> u32 {
+    match text.trim().to_ascii_uppercase().as_str() {
+        "LB" => LEFT_SHOULDER,
+        "RB" => RIGHT_SHOULDER,
+        "LT" => LEFT_TRIGGER_INPUT,
+        "RT" => RIGHT_TRIGGER_INPUT,
+        "A" => A,
+        "B" => B,
+        "X" => X,
+        "Y" => Y,
+        _ => default,
+    }
+}
+
+fn press(pad: &mut PadState, input: u32) {
+    match input {
+        LEFT_TRIGGER_INPUT => pad.left_trigger = 1.0,
+        RIGHT_TRIGGER_INPUT => pad.right_trigger = 1.0,
+        bit => pad.buttons |= bit,
+    }
+}
+
+/// When the mouse wheel last turned (ms since `START`, plus one), from the
+/// window's `WM_MOUSEWHEEL` ([`wheel_turned`]).
+// From eikkapine/victory-amd eb7ca478ec
+static WHEEL_AT: AtomicU64 = AtomicU64::new(0);
+/// The wheel's notches added up (120 each), for the GameInput mouse device.
+static WHEEL_SUM: AtomicI64 = AtomicI64::new(0);
+/// How long the weapon wheel stays open after the last notch.
+const WHEEL_OPEN_MS: u64 = 700;
+
+/// The mouse wheel turned by `delta` in the game window. With
+/// `VICTORY_KBM_PC=1` the weapon wheel (LB) opens and stays open while it
+/// turns; the mouse picks, and it closes on its own. The GameInput mouse
+/// device (`VICTORY_GAMEPAD_MOUSE=1`) reports the turn as its wheel.
+// From eikkapine/victory-amd eb7ca478ec
+pub(crate) fn wheel_turned(delta: i16) {
+    WHEEL_AT.store(START.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+    WHEEL_SUM.fetch_add(i64::from(delta), Ordering::Relaxed);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wheel_open() -> bool {
+    wheel_open_at(WHEEL_AT.load(Ordering::Relaxed), START.elapsed().as_millis() as u64 + 1)
+}
+
+fn wheel_open_at(at: u64, now: u64) -> bool {
+    at != 0 && now.saturating_sub(at) < WHEEL_OPEN_MS
+}
+
+/// PC keyboard and mouse in a vehicle (`VICTORY_KBM_PC=1`). Nothing tells us
+/// whether the player sits in one, so F (enter / exit) flips it. In a
+/// vehicle W and S are gas and brake / reverse (RT, LT) besides the stick;
+/// the right mouse button held aims (`VICTORY_CAR_AIM`, default RB: LB is
+/// the weapon wheel), and the left one fires while aiming
+/// (`VICTORY_CAR_FIRE`, default RT). `pad` is the keyboard's stand-in pad,
+/// `mouse` the mouse's share (left trigger: right button, right trigger: left
+/// button). Returns both and the new `car` state.
+// From eikkapine/victory-amd eb7ca478ec
+fn in_car(keys: &[KeyState], pad: PadState, mouse: PadState, car: (bool, bool)) -> (PadState, PadState, (bool, bool)) {
+    static WITH: LazyLock<(u32, u32)> = LazyLock::new(|| {
+        (car_input("VICTORY_CAR_AIM", RIGHT_SHOULDER), car_input("VICTORY_CAR_FIRE", RIGHT_TRIGGER_INPUT))
+    });
+    in_car_with(keys, pad, mouse, car, WITH.0, WITH.1)
+}
+
+fn in_car_with(
+    keys: &[KeyState],
+    mut pad: PadState,
+    mut mouse: PadState,
+    car: (bool, bool),
+    aim_with: u32,
+    fire_with: u32,
+) -> (PadState, PadState, (bool, bool)) {
+    let down = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+    let f = down(b'F');
+    let inside = if f && !car.1 { !car.0 } else { car.0 };
+    if inside {
+        let (aim, fire) = (mouse.left_trigger > 0.0, mouse.right_trigger > 0.0);
+        pad.right_trigger = if down(b'W') { 1.0 } else { pad.right_trigger };
+        pad.left_trigger = if down(b'S') { 1.0 } else { pad.left_trigger };
+        (mouse.left_trigger, mouse.right_trigger) = (0.0, 0.0);
+        if aim {
+            press(&mut mouse, aim_with);
+            if fire {
+                press(&mut mouse, fire_with);
+            }
+        }
+    }
+    (pad, mouse, (inside, f))
 }
 
 pub struct Hub {
@@ -670,6 +961,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                car: (false, false),
             }),
             returned: Condvar::new(),
         }));
@@ -702,15 +994,19 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, look) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse())
+            // From eikkapine/victory-amd 803a301c47: the mouse's share of the
+            // stand-in pad, let go while a host pad has its own device.
+            let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
+            let look = source.mouse_pad(stand_in_active && !taped::playing());
+            (pads, source.keys(), source.mouse(), look)
         };
         let (pads, keys, mouse) = taped::through(pads, keys, mouse);
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse);
+            .poll(&self.devices, self.one_pad, pads, keys, mouse, look);
         self.deliver(events);
     }
 
@@ -757,12 +1053,14 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
+        look: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        let stand_in = self.stand_in(&keys, look, pc_kbm());
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback_now(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -771,10 +1069,26 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback_now(&keys)));
+        let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    /// The keyboard's stand-in pad and the mouse's share of it; with PC
+    /// keyboard and mouse (`pc`), vehicle keys by [`in_car`].
+    // From eikkapine/victory-amd eb7ca478ec
+    fn stand_in(&mut self, keys: &[KeyState], look: PadState, pc: bool) -> PadState {
+        let pad = fallback_now(keys);
+        if !pc {
+            return merged(pad, look);
+        }
+        let (pad, look, car) = in_car(keys, pad, look, self.car);
+        if car.0 != self.car.0 {
+            tracing::info!(in_vehicle = car.0, "keyboard: F, vehicle keys {}", if car.0 { "on" } else { "off" });
+        }
+        self.car = car;
+        merged(pad, look)
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -1450,7 +1764,8 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowInfo, GetWindowThreadProcessId,
+        HTCLIENT, PostMessageW, SetCursorPos, WINDOWINFO, WM_MOUSEMOVE, WM_SETCURSOR,
     };
 
     use super::*;
@@ -1498,6 +1813,49 @@ mod host {
         /// The cursor in our window at the last sample taken with focus.
         previous_cursor: Option<(i32, i32)>,
         mouse: MouseState,
+        // From eikkapine/victory-amd 803a301c47 / ecd57c1d38: mouse look
+        // (`VICTORY_KBM_PC=1`).
+        mouse_locked: bool,
+        just_locked: bool,
+        toggle_was_down: bool,
+        click_was_down: bool,
+        anchor: (i32, i32),
+        mouse_last_poll: Option<Instant>,
+        mouse_look: MouseLook,
+        mouse_buttons: MouseButtons,
+    }
+
+    // From eikkapine/victory-amd 803a301c47
+    impl Host {
+        fn set_mouse_locked(&mut self, locked: bool, hwnd: Option<HWND>) {
+            if self.mouse_locked == locked {
+                return;
+            }
+            self.mouse_locked = locked;
+            CURSOR_LOCKED.store(locked, Ordering::Release);
+            if let Some(hwnd) = hwnd {
+                // The window's thread runs WM_SETCURSOR now, so the cursor
+                // hides or comes back at once, before the mouse moves.
+                let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
+                // SAFETY: an asynchronous post to our own foreground window.
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
+                }
+            }
+        }
+
+        fn disarm_mouse(&mut self, hwnd: Option<HWND>, reason: &'static str) {
+            if self.mouse_locked {
+                self.set_mouse_locked(false, hwnd);
+                tracing::info!(reason, "mouse look unlocked");
+            }
+            self.just_locked = false;
+            self.mouse_look.reset();
+            self.mouse_last_poll = None;
+            self.toggle_was_down = false;
+            self.click_was_down = false;
+            self.mouse_buttons.reset();
+        }
     }
 
     impl Source for Host {
@@ -1562,6 +1920,12 @@ mod host {
         fn mouse(&mut self) -> Option<MouseState> {
             static ENABLED: LazyLock<bool> = LazyLock::new(|| {
                 let on = mouse_enabled(std::env::var_os("VICTORY_GAMEPAD_MOUSE").as_deref());
+                // Mouse look recentres the cursor, which this device would
+                // read as motion: PC keyboard and mouse takes its place.
+                if on && pc_kbm() {
+                    tracing::warn!("VICTORY_GAMEPAD_MOUSE ignored: VICTORY_KBM_PC drives the pad from the mouse instead");
+                    return false;
+                }
                 if on {
                     tracing::info!("a mouse device while our window has focus (VICTORY_GAMEPAD_MOUSE)");
                 }
@@ -1590,6 +1954,9 @@ mod host {
             }
             self.mouse.position_x += dx;
             self.mouse.position_y += dy;
+            // From eikkapine/victory-amd eb7ca478ec: the window sees the
+            // wheel (`WM_MOUSEWHEEL`), so the device has one now.
+            self.mouse.wheel_y = WHEEL_SUM.load(Ordering::Relaxed);
             self.mouse.buttons = 0;
             for (bit, vk) in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().enumerate() {
                 // SAFETY: plain query.
@@ -1608,6 +1975,157 @@ mod host {
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
         }
+
+        // From eikkapine/victory-amd 803a301c47 (mouse look, F2 / ~, Esc / P),
+        // ecd57c1d38 (a left click in the window turns it on) and eb7ca478ec
+        // (wheel: weapon wheel).
+        fn mouse_pad(&mut self, active: bool) -> PadState {
+            if !pc_kbm() {
+                return PadState::default();
+            }
+            if !active {
+                self.disarm_mouse(focused_window(), "stand-in inactive");
+                return PadState::default();
+            }
+            let Some(hwnd) = focused_window().filter(|w| !w.is_null()) else {
+                self.disarm_mouse(None, "focus lost");
+                return PadState::default();
+            };
+            let key_down = |vk: i32| {
+                // SAFETY: plain query.
+                unsafe { GetAsyncKeyState(vk) < 0 }
+            };
+
+            // F2 (0x71) or VK_OEM_3 (0xC0, ` / ~ on US layouts) toggles.
+            let toggle_down = key_down(0x71) || key_down(0xC0);
+            if toggle_down && !self.toggle_was_down {
+                let next = !self.mouse_locked;
+                self.set_mouse_locked(next, Some(hwnd));
+                self.just_locked = next;
+                self.mouse_look.reset();
+                tracing::info!(locked = next, "mouse look toggled");
+            }
+            self.toggle_was_down = toggle_down;
+
+            // Esc or P opens the pause menu and frees the mouse: the player
+            // is never trapped in mouse look.
+            if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
+                self.set_mouse_locked(false, Some(hwnd));
+                self.just_locked = false;
+                self.mouse_look.reset();
+                tracing::info!("mouse look unlocked (menu key)");
+            }
+
+            let Some((c_left, c_top, c_right, c_bottom)) = client_rect_screen(hwnd) else {
+                self.disarm_mouse(Some(hwnd), "client unavailable");
+                return PadState::default();
+            };
+            let mut pos = POINT::default();
+            // SAFETY: room for the point.
+            if unsafe { GetCursorPos(&mut pos) } == 0 {
+                self.disarm_mouse(Some(hwnd), "cursor query failed");
+                return PadState::default();
+            }
+
+            let now = Instant::now();
+            let dt = self
+                .mouse_last_poll
+                .replace(now)
+                .map_or(POLL, |prev| now.saturating_duration_since(prev));
+
+            let (right_x, right_y) = if self.mouse_locked {
+                let cx = c_left + (c_right - c_left) / 2;
+                let cy = c_top + (c_bottom - c_top) / 2;
+                let (dx, dy) = if self.just_locked {
+                    self.just_locked = false;
+                    if let Some(anchor) = recenter_cursor(cx, cy) {
+                        self.anchor = anchor;
+                    } else {
+                        self.set_mouse_locked(false, Some(hwnd));
+                        tracing::warn!("mouse look unlocked (cursor warp failed)");
+                    }
+                    (0, 0)
+                } else {
+                    let (dx, dy) = (pos.x - self.anchor.0, pos.y - self.anchor.1);
+                    if dx == 0 && dy == 0 {
+                        (0, 0)
+                    } else if let Some(anchor) = recenter_cursor(cx, cy) {
+                        self.anchor = anchor;
+                        (dx, dy)
+                    } else {
+                        self.set_mouse_locked(false, Some(hwnd));
+                        tracing::warn!("mouse look unlocked (cursor warp failed)");
+                        (0, 0)
+                    }
+                };
+                if self.mouse_locked {
+                    self.mouse_look.step(dx, dy, dt, mouse_sens(), mouse_invert_y())
+                } else {
+                    self.mouse_look.reset();
+                    (0.0, 0.0)
+                }
+            } else {
+                self.mouse_look.reset();
+                (0.0, 0.0)
+            };
+
+            let in_client = (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
+            // A left click in the window turns mouse look on, as in a PC
+            // game (players never found F2). That click is swallowed (the
+            // buttons start over) so it fires nothing; the look starts next
+            // poll from the window's centre.
+            let click = key_down(0x01);
+            if click && !self.click_was_down && !self.mouse_locked && in_client {
+                self.set_mouse_locked(true, Some(hwnd));
+                self.just_locked = true;
+                self.mouse_look.reset();
+                self.mouse_buttons.reset();
+                tracing::info!("mouse look locked (click in window)");
+            }
+            self.click_was_down = click;
+            let [lmb, rmb, mmb] = self
+                .mouse_buttons
+                .update([key_down(0x01), key_down(0x02), key_down(0x04)], self.mouse_locked || in_client);
+            let mut pad = PadState { right_x, right_y, ..Default::default() };
+            if lmb {
+                pad.right_trigger = 1.0; // Left: shoot / attack (RT)
+            }
+            if rmb {
+                pad.left_trigger = 1.0; // Right: aim (LT)
+            }
+            if mmb {
+                pad.buttons |= RIGHT_STICK; // Middle: look behind (R3)
+            }
+            if wheel_open() {
+                pad.buttons |= LEFT_SHOULDER; // Wheel: weapon wheel (LB) held open
+            }
+            pad
+        }
+    }
+
+    /// Puts the cursor at `(cx, cy)` and reads back where it landed, so
+    /// fractional DPI scaling never drifts. `None` when either call fails.
+    // From eikkapine/victory-amd 803a301c47
+    fn recenter_cursor(cx: i32, cy: i32) -> Option<(i32, i32)> {
+        // SAFETY: moves the cursor inside our own foreground window.
+        if unsafe { SetCursorPos(cx, cy) } == 0 {
+            return None;
+        }
+        let mut settled = POINT::default();
+        // SAFETY: room for the point.
+        (unsafe { GetCursorPos(&mut settled) } != 0).then_some((settled.x, settled.y))
+    }
+
+    /// The client area in screen coordinates; `None` when tiny or unknown.
+    // From eikkapine/victory-amd 803a301c47
+    fn client_rect_screen(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+        let mut info = WINDOWINFO { cbSize: size_of::<WINDOWINFO>() as u32, ..Default::default() };
+        // SAFETY: an initialised WINDOWINFO with its size set.
+        if unsafe { GetWindowInfo(hwnd, &mut info) } == 0 {
+            return None;
+        }
+        let rc = info.rcClient;
+        (rc.right - rc.left >= 64 && rc.bottom - rc.top >= 64).then_some((rc.left, rc.top, rc.right, rc.bottom))
     }
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
@@ -1727,6 +2245,8 @@ mod tests {
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
         rumble: Vec<(usize, u16, u16)>,
+        look: PadState,
+        look_active: Vec<bool>,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1743,6 +2263,11 @@ mod tests {
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
+        }
+        fn mouse_pad(&mut self, active: bool) -> PadState {
+            let mut host = self.0.lock().unwrap();
+            host.look_active.push(active);
+            host.look
         }
     }
 
@@ -2243,6 +2768,151 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    // From eikkapine/victory-amd 803a301c47
+    #[test]
+    fn pc_keys_map_pc_style_and_the_old_table_stays() {
+        let keys = [
+            key(b'W'),
+            key(0xA0), // Left Shift: A (sprint)
+            key(0x20), // Space: X (jump)
+            key(b'R'), // R: B (reload)
+            key(b'F'), // F: Y (vehicle)
+            key(0x09), // Tab: LB (weapon wheel)
+            key(b'Q'), // Q: RB (cover)
+            key(0xA2), // Left Ctrl: L3 (crouch)
+            key(b'C'), // C: R3, not RT
+            key(b'E'), // E: D-pad right (interact)
+            key(b'Z'), // Z: D-pad down, not LT
+            key(b'V'), // V: View (camera)
+            key(0x1B), // Esc: Menu
+        ];
+        let pc = fallback_for(&keys, true);
+        assert_eq!(
+            pc.buttons,
+            A | X | B | Y | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | RIGHT_STICK | RIGHT | DOWN | VIEW | MENU
+        );
+        assert_eq!((pc.left_y, pc.left_trigger, pc.right_trigger), (1.0, 0.0, 0.0));
+        // Off, the stand-in's table is the one it always had.
+        let old = fallback_for(&keys, false);
+        assert_eq!(old.buttons, LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | VIEW | MENU);
+        assert_eq!((old.left_y, old.left_trigger, old.right_trigger), (1.0, 1.0, 1.0));
+        assert_eq!(fallback(&keys), old, "VICTORY_KBM_PC is off by default");
+    }
+
+    // From eikkapine/victory-amd 803a301c47
+    #[test]
+    fn mouse_look_pushes_the_right_stick_and_settles() {
+        let mut look = MouseLook::default();
+        let (rx, ry) = look.step(20, -10, POLL, 1.0, false);
+        assert!((0.3..=1.0).contains(&rx), "right: +x, got {rx}");
+        assert!((0.15..=1.0).contains(&ry), "up (-dy): +y, got {ry}");
+        look.reset();
+        let (_, inverted) = look.step(0, -10, POLL, 1.0, true);
+        assert!(inverted < -0.15, "inverted y, got {inverted}");
+        for _ in 0..40 {
+            look.step(0, 0, POLL, 1.0, false);
+        }
+        assert_eq!(look.step(0, 0, POLL, 1.0, false), (0.0, 0.0));
+        let (fine, _) = look.step(1, 0, POLL, 0.3, false);
+        assert!(fine > 0.0, "a slow 1-pixel move counts, got {fine}");
+
+        assert!(parse_env_flag("1") && parse_env_flag(" true ") && parse_env_flag("YES"));
+        assert!(!parse_env_flag("0") && !parse_env_flag(" 0 ") && !parse_env_flag("false") && !parse_env_flag(""));
+    }
+
+    // From eikkapine/victory-amd 803a301c47
+    #[test]
+    fn mouse_buttons_count_only_presses_made_in_the_window() {
+        let mut buttons = MouseButtons::default();
+        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([false, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([true, false, false], false), [false; 3]);
+        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([false, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([true, false, true], true), [true, false, true]);
+        assert_eq!(buttons.update([true, false, true], false), [true, false, true]);
+        assert_eq!(buttons.update([false, false, false], false), [false; 3]);
+    }
+
+    // From eikkapine/victory-amd eb7ca478ec
+    #[test]
+    fn f_flips_vehicle_keys() {
+        let mouse = |aim: bool, fire: bool| PadState {
+            left_trigger: if aim { 1.0 } else { 0.0 },
+            right_trigger: if fire { 1.0 } else { 0.0 },
+            ..Default::default()
+        };
+        let go = |k: &[KeyState], m, c| in_car_with(k, fallback_for(k, true), m, c, RIGHT_SHOULDER, RIGHT_TRIGGER_INPUT);
+        // On foot: W is the stick only; mouse buttons stay triggers.
+        let (pad, m, car) = go(&[key(b'W')], mouse(true, true), (false, false));
+        assert_eq!((pad.right_trigger, pad.left_y, m.left_trigger, car), (0.0, 1.0, 1.0, (false, false)));
+        // F pressed: in; F held does not flip back.
+        let (_, _, car) = go(&[key(b'F')], mouse(false, false), car);
+        assert_eq!(car, (true, true));
+        let (_, _, car) = go(&[key(b'F')], mouse(false, false), car);
+        assert_eq!(car, (true, true));
+        // In: W gas, S brake; right button aims (RB), left fires (RT) only while aiming.
+        let (pad, m, car) = go(&[key(b'W')], mouse(false, true), car);
+        assert_eq!((pad.right_trigger, pad.left_trigger, m.right_trigger, m.buttons), (1.0, 0.0, 0.0, 0));
+        let (pad, m, car) = go(&[key(b'S')], mouse(true, false), car);
+        assert_eq!((pad.left_trigger, m.left_trigger, m.right_trigger, m.buttons), (1.0, 0.0, 0.0, RIGHT_SHOULDER));
+        let (_, m, car) = go(&[], mouse(true, true), car);
+        assert_eq!((m.right_trigger, m.buttons), (1.0, RIGHT_SHOULDER));
+        // F again: out.
+        let (_, _, car) = go(&[key(b'F')], mouse(false, false), car);
+        assert!(!car.0);
+        // Aim and fire inputs by name; anything else keeps the default.
+        assert_eq!(car_input_from(" lt ", A), LEFT_TRIGGER_INPUT);
+        assert_eq!(car_input_from("RT", A), RIGHT_TRIGGER_INPUT);
+        assert_eq!(car_input_from("lb", A), LEFT_SHOULDER);
+        assert_eq!(car_input_from("", RIGHT_SHOULDER), RIGHT_SHOULDER);
+        assert_eq!(car_input_from("nonsense", B), B);
+    }
+
+    // From eikkapine/victory-amd eb7ca478ec
+    #[test]
+    fn the_weapon_wheel_stays_open_a_moment_after_the_last_notch() {
+        assert!(!wheel_open_at(0, 5_000));
+        assert!(wheel_open_at(1_000, 1_000));
+        assert!(wheel_open_at(1_000, 1_000 + WHEEL_OPEN_MS - 1));
+        assert!(!wheel_open_at(1_000, 1_000 + WHEEL_OPEN_MS));
+    }
+
+    // From eikkapine/victory-amd 803a301c47
+    #[test]
+    fn the_mouse_share_joins_the_one_pad_beside_a_controller() {
+        let (hub, host) = fake_with(true);
+        {
+            let mut h = host.lock().unwrap();
+            h.keys = vec![key(b'W')];
+            h.look = PadState { buttons: RIGHT_STICK, left_trigger: 1.0, right_x: 0.75, right_y: -0.25, ..Default::default() };
+            h.pads[1] = Some(PadState { buttons: A, right_trigger: 0.5, left_x: -1.0, ..Default::default() });
+        }
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let got = pad(r);
+        assert_eq!(got.buttons, A | RIGHT_STICK);
+        assert_eq!(
+            (got.left_x, got.left_y, got.left_trigger, got.right_trigger, got.right_x, got.right_y),
+            (-1.0, 1.0, 1.0, 0.5, 0.75, -0.25)
+        );
+        release(r);
+        assert_eq!(host.lock().unwrap().look_active.last(), Some(&true));
+    }
+
+    // From eikkapine/victory-amd 803a301c47
+    #[test]
+    fn a_controller_with_its_own_device_lets_go_of_the_mouse() {
+        let (hub, host) = fake_with(false);
+        host.lock().unwrap().pads[0] = Some(PadState { buttons: A, ..Default::default() });
+        hub.poll();
+        assert_eq!(host.lock().unwrap().look_active.last(), Some(&false));
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        assert_eq!(host.lock().unwrap().look_active.last(), Some(&true));
     }
 }
 
