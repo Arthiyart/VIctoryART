@@ -52,8 +52,11 @@ pub mod structure;
 /// is no read under the same EXEC, voidopcode/vilocity cc50d058c,
 /// `VICTORY_PAIR_REWRITE_UNREAD`; the GPU particle emitters from models
 /// widened by default on hosts of 32-lane waves, readmet3xt-lab/foxhound
-/// 4ec928a61, `VICTORY_WAVE_WIDE`.)
-pub const TRANSLATOR_VERSION: u32 = 10;
+/// 4ec928a61, `VICTORY_WAVE_WIDE`; 11: the ray-tracing node test,
+/// trustno1-coder/VIctory-NVIDIA 0721b910b, 23cd9aa4c, a26579867:
+/// `VICTORY_BVH_MISS` inert while the builder runs, a miss that reads
+/// nothing, instance and procedural nodes answered all ones.)
+pub const TRANSLATOR_VERSION: u32 = 11;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

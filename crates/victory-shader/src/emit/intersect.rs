@@ -64,9 +64,16 @@ struct Ray {
 /// off the structures are never built, and a walk of what lies in their memory
 /// is not the console's. Part of the shader cache key when on
 /// (`victory-gpu`'s `shader_cache::build`).
-fn bvh_miss() -> bool {
+///
+/// From trustno1-coder/VIctory-NVIDIA 0721b910b: never while the title's own
+/// builder runs (`VICTORY_BVH_BUILDER=1`, ray tracing on): then the
+/// structures are real and the walk is the title's.
+pub(in crate::emit) fn bvh_miss() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1")
+            && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+    })
 }
 
 impl<'a> Lower<'a> {
