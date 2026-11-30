@@ -19,7 +19,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
@@ -927,9 +927,52 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    if freed_reset() && !gone.is_empty() && !on_wine() {
+        reset_freed(&gone);
+    }
     drop(gone);
     1
 }
+
+/// Whether the RAM of freed physical pages that nothing shows any more is
+/// given back to Windows with `MEM_RESET` (`VICTORY_FREED_RESET`; unset: on
+/// with 20 GiB of RAM or less). Such a page's section lives on while other
+/// pages of it do, and Windows kept its contents, writing them to the
+/// pagefile when RAM ran short: on a 16 GB host with 50-600 MB of RAM free
+/// that is paging for bytes nobody reads again.
+// From vix0e0e/VIctory-LITE e66dcc254 (after RAZDA4A-XEN 7e9c3b90).
+fn freed_reset() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| victory_gpu::on_small_host("VICTORY_FREED_RESET"));
+    *ON
+}
+
+/// [`freed_reset`]: each freed page committed in its section's window and
+/// shown at no address of the title's; returns how many.
+// From vix0e0e/VIctory-LITE e66dcc254 (after RAZDA4A-XEN 7e9c3b90).
+fn reset_freed(gone: &[Slice]) -> u64 {
+    let mut n = 0;
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    for slice in gone {
+        let Some(&base) = slice.section.window.get() else { continue };
+        if base == 0
+            || slice.section.committed[slice.index / 64].load(Ordering::Acquire) >> (slice.index % 64) & 1 == 0
+            || !shown.at(slice).is_empty()
+        {
+            continue;
+        }
+        // SAFETY: a committed page of our own view of the section; its number
+        // is gone from the table and no view of the title's shows it, so
+        // nothing reads its bytes again: a slice is given a number again only
+        // fresh, without its commit bit (`arrange`), and this one has it.
+        unsafe { VirtualAlloc((base + slice.index * PAGE) as *const c_void, PAGE, MEM_RESET, PAGE_READWRITE) };
+        n += 1;
+    }
+    FREED_RESET.fetch_add(n, Ordering::Relaxed);
+    n
+}
+
+/// Pages [`reset_freed`] gave back since the start.
+static FREED_RESET: AtomicU64 = AtomicU64::new(0);
 
 /// A view of our own on consecutive slices of one section, committed and
 /// writable, unmapped when dropped.
@@ -2492,6 +2535,30 @@ mod tests {
         assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
         let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
         assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+    }
+
+    /// Only a freed page that was committed and that no view of the title's
+    /// shows is reset ([`reset_freed`]).
+    // From vix0e0e/VIctory-LITE e66dcc254
+    #[test]
+    fn freed_pages_are_reset_only_when_committed_and_unshown() {
+        let pages = allocate(3);
+        // Page 0 written (committed in the section's window), page 1 mapped
+        // (committed and shown), page 2 never touched.
+        assert!(write_physical(&pages[..1], 0, &[5]));
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!base.is_null());
+        assert_eq!(XMemMapPhysicalPages(base, 1, pages[1..2].as_ptr()), base);
+        // SAFETY: mapped read-write.
+        unsafe { base.cast::<u8>().write(3) };
+        let slices: Vec<Slice> = pages.iter().filter_map(|p| page_table().pages.get(p).cloned()).collect();
+        assert_eq!(slices.len(), 3);
+        if slices[0].section.window.get().is_some_and(|&w| w != 0) {
+            assert_eq!(reset_freed(&slices), 1, "the written page alone");
+        }
+        drop(slices);
+        assert_eq!(XMemMapPhysicalPages(base, 1, std::ptr::null()), base);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
     #[test]

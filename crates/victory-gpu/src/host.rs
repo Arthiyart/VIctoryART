@@ -755,6 +755,12 @@ fn sweep() {
         // trustno1-coder/VIctory-NVIDIA 158d3177a, `VICTORY_SPARE_FLOOR`).
         trim_spare_chunks_to(spare_trim_to(spare_floor(), crate::residency::critical_commit()));
     }
+    // Commit or the memory shared with the card critical: what waited past
+    // the critical lag goes now, not at the next submission's end.
+    // From vix0e0e/VIctory-LITE bd392f0fa
+    if critical_bury_lag().is_some() && crate::residency::critical_commit() {
+        bury(FINISHED.load(Ordering::Acquire));
+    }
     // Under the commit floor (`crate::commit`, From ReTerryDavis/ReVIctory
     // 3a4aeb18e): the spare things this module keeps go too. (Windows,
     // staging buffers and host textures go by their sweeps below with
@@ -772,6 +778,9 @@ fn sweep() {
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
+    // From vix0e0e/VIctory-LITE be4eeeb88
+    crate::shadow::trim_snapshot_pool(false);
+    crate::shadow::trim_exact_idle();
     crate::texture::let_go_idle();
     // From ReTerryDavis/ReVIctory a64e9586c (`VICTORY_TRIM_IDLE`).
     crate::texture::trim_through();
@@ -842,11 +851,84 @@ fn bury_lag() -> u64 {
     })
 }
 
+/// The bury lag while commit (or the memory shared with the card, which
+/// `crate::residency::critical_commit` counts) is critical or the card just
+/// refused memory: retired buffers then go after this many submissions
+/// instead of [`bury_lag`] (`VICTORY_BURY_LAG_CRITICAL`; unset: 4 on a host
+/// of 20 GiB of RAM or less, none elsewhere; `off`: none). Upstream drops
+/// them at once (0); here the lag guards against the page faults of
+/// 2026-11-25, so a few submissions stay. On a 16 GB host a Series X run
+/// held gigabytes of retired upload and shared buffers past a scene cut
+/// while every new allocation failed with `E_OUTOFMEMORY`.
+// From vix0e0e/VIctory-LITE bd392f0fa
+fn critical_bury_lag() -> Option<u64> {
+    static LAG: OnceLock<Option<u64>> = OnceLock::new();
+    *LAG.get_or_init(|| critical_bury_lag_for(std::env::var("VICTORY_BURY_LAG_CRITICAL").ok().as_deref(), crate::residency::small_host_ram()))
+}
+
+fn critical_bury_lag_for(set: Option<&str>, small: bool) -> Option<u64> {
+    match set.map(str::trim) {
+        Some(v) => v.parse().ok(),
+        None => small.then_some(4),
+    }
+}
+
+/// [`bury_lag`], shortened to [`critical_bury_lag`] while memory is critical.
+fn bury_lag_now() -> u64 {
+    let lag = bury_lag();
+    match critical_bury_lag() {
+        Some(critical) if critical < lag && crate::residency::critical_commit() => critical,
+        _ => lag,
+    }
+}
+
+/// Whether an allocation the card refused with `E_OUTOFMEMORY` (an upload or
+/// shared buffer, a state prelude's recording) first lets go of what can go
+/// at once ([`emergency_reclaim`]) and a prelude is recorded once more before
+/// the run ends (`VICTORY_OOM_RECLAIM`, on unless `0`).
+// From vix0e0e/VIctory-LITE bd392f0fa
+fn oom_reclaim() -> bool {
+    crate::toggled!("VICTORY_OOM_RECLAIM")
+}
+
+/// After `E_OUTOFMEMORY`: retired objects past the critical lag, spare
+/// scratch chunks, idle snapshot buffers and empty pool blocks go, at most
+/// once every 250 ms whoever asks.
+// From vix0e0e/VIctory-LITE bd392f0fa
+pub(crate) fn emergency_reclaim(error: &windows::core::Error) {
+    if error.code() != windows::Win32::Foundation::E_OUTOFMEMORY || !oom_reclaim() {
+        return;
+    }
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = coarse_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if (last != 0 && now < last + 250)
+        || LAST_MS.compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    EMERGENCIES.fetch_add(1, Ordering::Relaxed);
+    // (`allocation_error` has made `critical_commit` true for 500 ms: the
+    // critical lag applies.)
+    bury(FINISHED.load(Ordering::Acquire));
+    let freed = trim_spare_chunks();
+    crate::shadow::trim_snapshot_pool(true);
+    crate::pool::room(host_if_made().and_then(|h| h.video_memory()));
+    tracing::warn!(
+        times = EMERGENCIES.load(Ordering::Relaxed),
+        spare_scratch_freed_mib = freed >> 20,
+        "the card refused memory (E_OUTOFMEMORY): retired buffers, spare scratch, snapshot buffers and empty blocks let go (VICTORY_OOM_RECLAIM)"
+    );
+}
+
+/// Times [`emergency_reclaim`] ran.
+static EMERGENCIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
+    let finished = finished.saturating_sub(bury_lag_now());
     let aside = bury_aside();
     let mut all: Vec<(u64, Retired)> = Vec::new();
     for part in &RETIRED {
@@ -1037,6 +1119,19 @@ mod bury_tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
         }
+    }
+
+    /// The critical bury lag: 4 on a small host unless set, a number set
+    /// wins anywhere, anything else (`off`) turns it off.
+    // From vix0e0e/VIctory-LITE bd392f0fa
+    #[test]
+    fn the_critical_bury_lag_follows_the_host_and_the_setting() {
+        use super::critical_bury_lag_for as lag;
+        assert_eq!(lag(None, true), Some(4));
+        assert_eq!(lag(None, false), None);
+        assert_eq!(lag(Some("0"), false), Some(0));
+        assert_eq!(lag(Some(" 2 "), true), Some(2));
+        assert_eq!(lag(Some("off"), true), None);
     }
 
     /// What a landed list held (`HostList::take_held`, retired whole while
@@ -9700,7 +9795,7 @@ impl HostList {
             let mut _recording = crate::timeline::span("prelude: resets");
             // SAFETY: the prelude is not executing (every submission is waited
             // for); the textures are live. A fresh allocator is new and empty.
-            let recorded = unsafe {
+            let mut record = |fresh: bool| unsafe {
                 (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                     list.Reset(&allocator, None)?;
                     _recording.next("prelude: recorded and closed");
@@ -9722,6 +9817,19 @@ impl HostList {
                     list.Close()
                 })
             };
+            let mut recorded = record(fresh);
+            // Refused for want of memory: what can go goes, and the prelude is
+            // recorded once more before the run ends.
+            // From vix0e0e/VIctory-LITE bd392f0fa
+            if let Err(e) = &recorded
+                && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+                && oom_reclaim()
+            {
+                crate::residency::allocation_error(e);
+                emergency_reclaim(e);
+                crate::shadow::let_go_idle();
+                recorded = record(false);
+            }
             if let Err(e) = recorded {
                 fail(format_args!("a host state prelude did not record ({e})"));
             }
@@ -12220,6 +12328,8 @@ impl Host {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
                 crate::residency::allocation_error(&e);
+                // From vix0e0e/VIctory-LITE bd392f0fa
+                emergency_reclaim(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }
@@ -13486,6 +13596,8 @@ impl Host {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
                 crate::residency::allocation_error(&e);
+                // From vix0e0e/VIctory-LITE bd392f0fa
+                emergency_reclaim(&e);
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }
