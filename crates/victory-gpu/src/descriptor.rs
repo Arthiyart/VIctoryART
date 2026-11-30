@@ -136,6 +136,10 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    // `VICTORY_SAFE_DESCRIPTORS` (diagnostic): not under a frame on the card.
+    if crate::host::frameholds::safe_descriptors() > 0 && in_shader_heap(handle as usize, 1) {
+        crate::host::frameholds::before_descriptor_write();
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -382,6 +386,8 @@ pub(crate) fn sync_heaps() {
     if !sync_on() {
         return;
     }
+    // `VICTORY_SAFE_DESCRIPTORS` (diagnostic): not under a frame on the card.
+    crate::host::frameholds::before_descriptor_write();
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);

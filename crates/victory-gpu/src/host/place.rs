@@ -92,6 +92,9 @@ impl Placed {
         if !free {
             return None;
         }
+        // Into memory in place the card reads at once: not under a frame
+        // still on the card ([`super::frameholds`]).
+        super::frameholds::before_in_place_write(self.dst, &bytes);
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         super::upcheck::wrote("a copy at its place, at submission", self.src as u64, 0, self.dst, &bytes, None);
         crate::watch::wrote(self.dst, self.len);

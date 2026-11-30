@@ -6613,6 +6613,7 @@ fn late_line(frames: f64) {
             flightreads::level(),
             if flightreads::on() { "" } else { ", not needed here" },
         );
+        tracing::info!("{} (per frame)", frameholds::line_part(frames));
         // From ScarlettPort f400db19f (= trustno1-coder/VIctory-NVIDIA afe65856b)
         let idle = RELAY_IDLE_WAITS.load(Ordering::Relaxed);
         if idle > 0 {
@@ -6709,6 +6710,7 @@ pub(crate) mod clock;
 mod cross;
 mod flight_limit;
 pub(crate) mod flightreads;
+pub(crate) mod frameholds;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -8719,6 +8721,7 @@ impl Host {
                 sent.own.as_ref().map(card_steps::Taken::list).into_iter().chain(order.iter().map(|&i| lists[i].host())).collect();
             flightreads::flown(*submitted, one_sided_reads(&runs));
         }
+        frameholds::sent(*submitted);
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, pushed, .. } = &mut *line;
@@ -8803,6 +8806,7 @@ impl Host {
         }
         // What is sent from here on is the next frame's.
         flightreads::frame_ends();
+        frameholds::present_sent(*submitted);
         {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, pushed, .. } = &mut *line;
@@ -11967,6 +11971,9 @@ impl HostList {
                     if crate::descriptor::in_shader_heap(dst, len) {
                         crate::port_journal::prep_wrote();
                     }
+                    // Into memory in place the card reads at once: not
+                    // under a frame still on the card ([`frameholds`]).
+                    frameholds::before_in_place_copy(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     if upcheck::on() {
                         let mut put = vec![0u8; len];

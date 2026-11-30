@@ -1,0 +1,299 @@
+//! Writes that a frame still on the card may read, held until the card has
+//! run it: one switch per path, so that a run can tell which one stretches
+//! meshes with `VICTORY_FRAMES_IN_FLIGHT=2`.
+//!
+//! With one frame unfinished (`VICTORY_FRAMES_IN_FLIGHT=1`, no lead) the
+//! next frame's first submission waits until the frame before has landed:
+//! nothing that frame N + 1's preparing writes meets frame N on the card.
+//! With two it does, and every store the card sees at once (no command
+//! behind the flights on the queue) may reach a draw of frame N that has
+//! not run. [`super::flightreads`] holds the refreshes of copies with one
+//! side; these are the other such stores:
+//!
+//! - `VICTORY_INPLACE_WRITES_HELD` (on unless `0`; `=2` also behind the
+//!   same frame's flights): title memory used in place
+//!   (`VICTORY_PORT_CONSTANTS=1`: the title's 174 MB graphics heap, its ring
+//!   of constants and what the skinning passes read and write) is the card's
+//!   memory. Our CPU steps at submission write it there at once: a title
+//!   buffer copy done on the CPU (`Step::Copy`), and a copy at its place
+//!   gives title memory its bytes too (`place::Placed::prepare`). In the
+//!   list's order the card would have made that copy after frame N's draws;
+//!   done at once, a bone or cloth upload of frame N + 1 is read by frame N's
+//!   skinning. No copy, compare or reads log can see it (nothing is copied
+//!   for memory in place), which is why `VICTORY_FLIGHT_READS` (even `=2`)
+//!   does not. Held: such a write waits until the card has run every flight
+//!   of an earlier frame (`=2`: every flight sent), only where the bytes it
+//!   writes differ from what is there.
+//! - `VICTORY_STAGING_HELD` (on unless `0`): a texture's staging buffer is
+//!   kept from upload to upload and detiled again in place when the title
+//!   writes the texture; the card copies out of it when the upload's list
+//!   runs. Detiled for frame N + 1 before frame N's upload ran, frame N
+//!   takes the next frame's texels. Held: a detile waits until the card has
+//!   run the frame whose list last uploaded it, if that is an earlier frame.
+//! - `VICTORY_SAFE_DESCRIPTORS=1|2` (diagnostic, off): host descriptor slots
+//!   are written when the title writes its records (`Create*View`, copies of
+//!   descriptors) and by the heaps' record rounds, at once, while lists
+//!   already on the card index them. The title rewrites a slot once its own
+//!   fence says the card is done with it; if it judges that by our frame
+//!   clock instead, it is a frame early with two unfinished. `1`: such a
+//!   write waits until the card is at most one frame behind (has run the
+//!   present before the last one sent); `2`: until it has run every frame
+//!   sent (slow: it holds the title's threads).
+//! - `VICTORY_SAFE_FRAME_CLOCK=1|2` (diagnostic, off): the title starts a
+//!   frame when our frame clock ticks (`crate::frame`: a clock, not the
+//!   card), and some titles take that as the card being done with the frame
+//!   two before. `1`: the title's frame-origin wait also waits until the card
+//!   has run the present before the last one sent; `2`: the last one sent
+//!   (no frame overlaps the title's next one: slow).
+//!
+//! Each path counts its waits and their time on the relay's frame line.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The paths, as counted.
+pub(crate) const IN_PLACE: usize = 0;
+pub(crate) const STAGING: usize = 1;
+pub(crate) const DESCRIPTORS: usize = 2;
+pub(crate) const FRAME_CLOCK: usize = 3;
+
+/// Since the last frame-rate line, per path: waits, microseconds, waits given
+/// up.
+static STATS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+
+/// Longest a store waits for the card before it goes on all the same.
+const MOST_MS: u32 = 500;
+
+/// Fence values of the last presents sent, by frame (`FRAME_FENCES[k %
+/// RING]`, frame k counted from 0), and how many were sent.
+const RING: usize = 64;
+static FRAME_FENCES: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// The fence value of the last submission sent ahead.
+static LAST_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// A submission was sent ahead with fence value `fence`.
+pub(crate) fn sent(fence: u64) {
+    LAST_SENT.fetch_max(fence, Ordering::AcqRel);
+}
+
+/// The present of a frame was sent ahead with fence value `fence`.
+pub(crate) fn present_sent(fence: u64) {
+    sent(fence);
+    let k = FRAMES.load(Ordering::Acquire);
+    FRAME_FENCES[(k as usize) % RING].store(fence, Ordering::Release);
+    FRAMES.store(k + 1, Ordering::Release);
+}
+
+/// The frame being prepared now (presents sent so far).
+pub(crate) fn frame() -> u64 {
+    FRAMES.load(Ordering::Acquire)
+}
+
+/// The fence value of frame `k`'s present, of `frames` sent: 0 (nothing to
+/// wait for) if it is not sent, or too old to be remembered (long run).
+fn fence_of(k: u64, frames: u64) -> u64 {
+    if k >= frames || frames - k > RING as u64 / 2 {
+        return 0;
+    }
+    FRAME_FENCES[(k as usize) % RING].load(Ordering::Acquire)
+}
+
+/// What to wait for: every frame before the one prepared, frames up to one
+/// behind it, or everything sent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Behind {
+    EarlierFrames,
+    OneFrame,
+    All,
+}
+
+/// The fence value that `behind` waits for, with `frames` presents sent and
+/// `last` the last fence sent.
+fn target(behind: Behind, frames: u64, last: u64) -> u64 {
+    match behind {
+        Behind::EarlierFrames => frames.checked_sub(1).map_or(0, |k| fence_of(k, frames)),
+        Behind::OneFrame => frames.checked_sub(2).map_or(0, |k| fence_of(k, frames)),
+        Behind::All => last,
+    }
+}
+
+/// Waits until the card has reached `fence` (0: nothing), counted for `path`.
+fn hold_fence(path: usize, fence: u64) {
+    if fence == 0 || super::card_fence_done() >= fence {
+        return;
+    }
+    let waiting = std::time::Instant::now();
+    let reached = {
+        let _span = crate::timeline::span("a store waits for a frame on the card that may read it");
+        super::wait_card_fence(fence, MOST_MS)
+    };
+    let s = &STATS[path];
+    s[0].fetch_add(1, Ordering::Relaxed);
+    s[1].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if !reached {
+        s[2].fetch_add(1, Ordering::Relaxed);
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(path, fence, "a store held for a frame on the card waited {MOST_MS} ms and went on all the same");
+        }
+    }
+}
+
+/// Waits as `behind` says, counted for `path`.
+pub(crate) fn hold(path: usize, behind: Behind) {
+    hold_fence(path, target(behind, frame(), LAST_SENT.load(Ordering::Acquire)));
+}
+
+/// Waits until the card has run frame `k`, if it is an earlier one than the
+/// frame prepared now.
+pub(crate) fn hold_frame(path: usize, k: u64) {
+    let frames = frame();
+    hold_fence(path, fence_of(k, frames));
+}
+
+/// Whether frames may overlap on the card at all: the present sent ahead,
+/// and not one frame unfinished with nothing let go before it lands.
+fn overlap() -> bool {
+    super::late_free_present()
+        && !(super::flight_limit::limit() == Some(1) && super::flight_limit::lead() == 0 && !super::flight_limit::clean())
+}
+
+/// A switch's level: 0 off; `default` unset; else its number (at most 2).
+fn level_of(name: &str, default: u8) -> u8 {
+    match std::env::var(name) {
+        Err(_) => default,
+        Ok(v) => match v.trim() {
+            "0" => 0,
+            "2" => 2,
+            _ => 1,
+        },
+    }
+}
+
+/// `VICTORY_INPLACE_WRITES_HELD`: 0, 1 (unset) or 2, and 0 where frames do
+/// not overlap.
+pub(crate) fn in_place_level() -> u8 {
+    static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let l = *L.get_or_init(|| level_of("VICTORY_INPLACE_WRITES_HELD", 1));
+    if l == 2 && super::late() {
+        2
+    } else if l == 1 && overlap() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Before our CPU writes `bytes` at title address `dst` at submission
+/// ([`IN_PLACE`]): if that memory is in place and the bytes differ from what
+/// it holds, waits as [`in_place_level`] says.
+pub(crate) fn before_in_place_write(dst: usize, bytes: &[u8]) {
+    let level = in_place_level();
+    if level == 0 || bytes.is_empty() || !crate::port::touches(dst, bytes.len()) {
+        return;
+    }
+    let mut now = vec![0u8; bytes.len()];
+    if super::read_into(dst as *const u8, &mut now) && now == bytes {
+        return;
+    }
+    hold(IN_PLACE, if level == 2 { Behind::All } else { Behind::EarlierFrames });
+}
+
+/// [`before_in_place_write`] of a copy from `src` to `dst` of `len` bytes.
+pub(crate) fn before_in_place_copy(dst: usize, src: usize, len: usize) {
+    if in_place_level() == 0 || len == 0 || !crate::port::touches(dst, len) {
+        return;
+    }
+    let mut bytes = vec![0u8; len];
+    super::copy_mapped(bytes.as_mut_ptr(), src as *const u8, len, false);
+    before_in_place_write(dst, &bytes);
+}
+
+/// `VICTORY_STAGING_HELD` (on unless `0`), where frames overlap.
+pub(crate) fn staging_held() -> bool {
+    crate::toggled!("VICTORY_STAGING_HELD") && overlap()
+}
+
+/// `VICTORY_SAFE_DESCRIPTORS`: 0 (unset), 1 or 2.
+pub(crate) fn safe_descriptors() -> u8 {
+    static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *L.get_or_init(|| level_of("VICTORY_SAFE_DESCRIPTORS", 0))
+}
+
+/// A host descriptor slot is about to be written ([`DESCRIPTORS`]).
+pub(crate) fn before_descriptor_write() {
+    match safe_descriptors() {
+        0 => {}
+        1 => hold(DESCRIPTORS, Behind::OneFrame),
+        _ => hold(DESCRIPTORS, Behind::EarlierFrames),
+    }
+}
+
+/// `VICTORY_SAFE_FRAME_CLOCK`: 0 (unset), 1 or 2.
+pub(crate) fn safe_frame_clock() -> u8 {
+    static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *L.get_or_init(|| level_of("VICTORY_SAFE_FRAME_CLOCK", 0))
+}
+
+/// The title's frame-origin wait ends ([`FRAME_CLOCK`]).
+pub(crate) fn frame_begins() {
+    match safe_frame_clock() {
+        0 => {}
+        1 => hold(FRAME_CLOCK, Behind::OneFrame),
+        _ => hold(FRAME_CLOCK, Behind::EarlierFrames),
+    }
+}
+
+/// For the relay's frame line: per path, waits and ms per frame, and the
+/// waits given up since the last line.
+pub(crate) fn line_part(frames: f64) -> String {
+    let names = ["in place", "staging", "descriptors", "frame clock"];
+    let mut out = format!(
+        "stores held for a frame on the card (VICTORY_INPLACE_WRITES_HELD={}, VICTORY_STAGING_HELD={}, VICTORY_SAFE_DESCRIPTORS={}, \
+         VICTORY_SAFE_FRAME_CLOCK={}):",
+        in_place_level(),
+        u8::from(staging_held()),
+        safe_descriptors(),
+        safe_frame_clock()
+    );
+    for (i, name) in names.iter().enumerate() {
+        let [n, us, gave] = STATS[i].each_ref().map(|s| s.swap(0, Ordering::Relaxed));
+        out.push_str(&format!(" {name} {:.2} ({:.2} ms, {gave} given up)", n as f64 / frames, us as f64 / 1000.0 / frames));
+        if i + 1 < names.len() {
+            out.push(',');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_follow_the_presents_sent() {
+        // Nothing sent: nothing to wait for.
+        assert_eq!(target(Behind::EarlierFrames, 0, 0), 0);
+        assert_eq!(target(Behind::OneFrame, 1, 9), 0);
+        for (k, fence) in [(0u64, 10u64), (1, 20), (2, 30)] {
+            FRAME_FENCES[k as usize % RING].store(fence, Ordering::Relaxed);
+        }
+        // Three presents sent (frame 3 prepared): every earlier frame is
+        // through frame 2's present, one behind is through frame 1's.
+        assert_eq!(target(Behind::EarlierFrames, 3, 35), 30);
+        assert_eq!(target(Behind::OneFrame, 3, 35), 20);
+        assert_eq!(target(Behind::All, 3, 35), 35);
+        // A frame not sent yet, or forgotten, waits for nothing.
+        assert_eq!(fence_of(3, 3), 0);
+        assert_eq!(fence_of(0, 3 + RING as u64), 0);
+        assert_eq!(fence_of(1, 3), 20);
+    }
+
+    #[test]
+    fn levels_read_as_documented() {
+        // (Names no other test or the launcher sets.)
+        assert_eq!(level_of("VICTORY_TEST_FRAMEHOLDS_UNSET", 1), 1);
+        assert_eq!(level_of("VICTORY_TEST_FRAMEHOLDS_UNSET", 0), 0);
+    }
+}

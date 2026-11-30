@@ -78,6 +78,9 @@ pub(crate) struct Staging {
     /// dirty`.)
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
+    /// The frame (plus one; 0: none) whose submission last copied out of it
+    /// (`crate::host::frameholds`, `VICTORY_STAGING_HELD`).
+    upload_frame: std::sync::atomic::AtomicU64,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -1449,6 +1452,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         list.defer_host(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
+            staging.upload_frame.store(crate::host::frameholds::frame() + 1, Relaxed);
         });
     }
     // A host copy that took the place of one with fewer levels: the slots
@@ -1560,6 +1564,7 @@ impl PreludeUpload {
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
+        self.staging.upload_frame.store(crate::host::frameholds::frame() + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         self.staging.count();
@@ -2382,6 +2387,14 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        // The buffer is detiled in place: not while an earlier frame's upload
+        // out of it may still be on the card (`VICTORY_STAGING_HELD`).
+        if crate::host::frameholds::staging_held() {
+            let after = self.upload_frame.load(std::sync::atomic::Ordering::Acquire);
+            if let Some(frame) = after.checked_sub(1) {
+                crate::host::frameholds::hold_frame(crate::host::frameholds::STAGING, frame);
+            }
+        }
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -2944,6 +2957,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        upload_frame: std::sync::atomic::AtomicU64::new(0),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,

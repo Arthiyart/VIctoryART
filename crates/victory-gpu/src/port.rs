@@ -262,7 +262,7 @@ pub(crate) fn forget(at: usize, len: usize) {
 }
 
 /// Whether `[at, at + len)` touches ported memory (a quick look).
-fn touches(at: usize, len: usize) -> bool {
+pub(crate) fn touches(at: usize, len: usize) -> bool {
     let hi = BOUNDS[1].load(Ordering::Relaxed);
     hi != 0 && (at as u64) < hi && (at as u64).saturating_add(len as u64) > BOUNDS[0].load(Ordering::Relaxed)
 }
