@@ -419,18 +419,44 @@ fn validate_layout(
 /// their own. Replaces the list's compute root signature and pipeline
 /// (callers bind theirs after). `None` if the clamp or alignment is not
 /// available.
+///
+/// With the wait for every earlier shader write before the
+/// clamp left out when `lead` is false (`crate::draw`'s
+/// `VICTORY_CLAMP_LEAN`): the caller knows that nothing recorded since the
+/// last full wait in this list may have written buffers. The scratch
+/// buffer's own state change stays, and so does the full wait after the
+/// clamp, which orders the budget for the next clamp and makes this one's
+/// records readable.
+#[cfg(test)]
 pub(crate) fn bound(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
-    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
+    bound_lead(list, src, count, spec, true)
 }
 
-/// [`bound`] for a window of records clamped ahead of the draws that will
+/// The clamp described above; `bound` (tests) is this with `lead` true,
+/// the wait before the clamp kept.
+pub(crate) fn bound_lead(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    lead: bool,
+) -> Option<ID3D12Resource> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let before = list.indirect_state(&dst);
+    let recorded = record_clamp_lead(c, &list.list, (&dst, before), budget, src, count, spec, false, lead);
+    if recorded {
+        list.indirect_readable(&dst);
+    }
+    recorded.then_some(dst)
+}
+
+/// [`bound_lead`] for a window of records clamped ahead of the draws that will
 /// read them (`crate::draw`'s windows; no count buffer). The records past
 /// the ones the title filled are whatever the buffer holds, and each
 /// record clamped charges the list's budget when it is clamped: a slot of
@@ -481,12 +507,29 @@ fn clamp_into(
 fn record_clamp_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_clamp_lead(c, l, dst, budget, src, count, spec, ahead, true)
+}
+
+/// [`record_clamp_as`]; `lead` false leaves out the wait for every earlier
+/// shader write before the clamp ([`bound_lead`]).
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_lead(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
+    lead: bool,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -559,9 +602,13 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    let skip_first = usize::from(!waits || !lead);
+    if !lead {
+        LEAN_CLAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        l.ResourceBarrier(&first[skip_first..]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -576,6 +623,10 @@ fn record_clamp_as(
     }
     true
 }
+
+/// Clamps recorded without the wait before them ([`bound_lead`]), since
+/// the last frame-rate line.
+pub(crate) static LEAN_CLAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The batched clamp's pipeline ([`batch`]).
 fn batch_clamp() -> Option<&'static Clamp> {

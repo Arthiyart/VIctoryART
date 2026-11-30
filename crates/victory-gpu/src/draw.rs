@@ -490,6 +490,35 @@ fn in_place_order() -> bool {
     crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER")
 }
 
+/// Whether an in-place execution clamped alone ([`in_place_alone`]) leaves
+/// out the wait for every earlier shader write before its clamp when the
+/// clamp before it in the same host list was the last thing that waited,
+/// and nothing recorded since may have written buffers
+/// (`VICTORY_CLAMP_LEAN=1`; off by default).
+///
+/// Each such clamp is a one-group dispatch between two full waits, and the
+/// open world has 2,700 of them a frame (5,800 draws, run x12, Series X)
+/// to 4,900 (11,500 draws): every mesh draw of the title's culled
+/// geometry waits for the one before it to finish twice. The wait after
+/// the clamp stays (the records and the budget need it), and it already
+/// covers all that was recorded before it; between it and the next clamp
+/// there are only the execution (a pipeline that stores nothing), state
+/// setting and draws that store nothing. Anything else (a dispatch, a draw
+/// that stores, a copy, a barrier or wait of the title's, query results,
+/// a count buffer, a new host list) brings the wait back. One wait a draw
+/// instead of two; the clamp of the next draw may run while the last one
+/// draws.
+fn clamp_lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_CLAMP_LEAN");
+        if on {
+            tracing::info!("in-place indirect executions clamped alone skip the wait before their clamp when nothing wrote since the last one (VICTORY_CLAMP_LEAN=1)");
+        }
+        on
+    })
+}
+
 /// With [`in_place_order`]: such executions never in a batch (unset or
 /// `VICTORY_PORT_CONSTANTS_ORDER_ALONE=1`: the palms stayed in every frame,
 /// run pop-14). `=0`: in a batch opened after the last shader that may
@@ -532,10 +561,12 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
         .take(6)
         .map(|(mb, n)| format!("{:#x}+1MiB: {:.0} draws {:.0} dispatches {:.0} mesh", mb << 20, n[0] as f64 / frames, n[1] as f64 / frames, n[2] as f64 / frames))
         .collect();
+    let lean = crate::indirect::LEAN_CLAMPS.swap(0, Ordering::Relaxed);
     tracing::info!(
-        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them (VICTORY_PORT_CONSTANTS_ORDER); from {} ranges of 1 MiB, the busiest: {}",
+        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them (VICTORY_PORT_CONSTANTS_ORDER), {:.0} with no wait of their own before the clamp (VICTORY_CLAMP_LEAN); from {} ranges of 1 MiB, the busiest: {}",
         all as f64 / frames,
         alone as f64 / frames,
+        lean as f64 / frames,
         by.len(),
         top.join("; ")
     );
@@ -664,6 +695,10 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// The host list (its address) in which an in-place execution was last
+    /// clamped alone with nothing that may write buffers recorded since its
+    /// clamp's full wait ([`clamp_lean`]); `None` once something may have.
+    lean_after: Option<usize>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -5546,6 +5581,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.lean_after = None;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -5557,10 +5593,12 @@ impl State {
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
+            self.lean_after = None;
         }
         if let Some(p) = p
             && p.stages.iter().any(|s| s.shader.probe.is_some())
         {
+            self.lean_after = None;
             self.light_probe(list, p, false);
         }
     }
@@ -5569,10 +5607,19 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+        self.lean_after = None;
+    }
+
+    /// Something was recorded that may write memory the card reads
+    /// arguments from, or that waits for other work: the next in-place
+    /// clamp waits before it ([`clamp_lean`]).
+    pub(crate) fn lean_broken(&mut self) {
+        self.lean_after = None;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
+        self.lean_after = None;
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }
@@ -5795,11 +5842,21 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
+                // `VICTORY_CLAMP_LEAN`: the wait before the clamp is left out
+                // when the last clamp of this host list was an in-place one
+                // alone and nothing that may write buffers came since.
+                const LEAN_USE: usize = usize::MAX - 0x79;
+                let fresh_list = list.first_use(LEAN_USE);
+                let list_key = std::ptr::from_ref(list) as usize;
+                let lean = clamp_lean() && alone && counter.is_none() && !fresh_list && self.lean_after == Some(list_key);
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    crate::indirect::bound_lead(list, (&args.buffer, offset), count_arg, (kind, step, records), !lean)
                 };
+                // Its full wait after it covers all recorded before; the
+                // execution and what comes after it may break that again.
+                self.lean_after = (clamp_lean() && alone && bounded.is_some()).then_some(list_key);
                 let Some(bounded) = bounded else {
                     self.window = None;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
