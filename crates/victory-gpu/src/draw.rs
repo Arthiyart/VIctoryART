@@ -486,6 +486,15 @@ fn sample_mask_on() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_SAMPLE_MASK"))
 }
 
+/// `VICTORY_SAMPLE_MASK_KEPT=1`: the sample mask outlives a graphics pipeline
+/// set, as before ProjectLeonida/mandy 599ea355a (off: a graphics pipeline
+/// set restores its own, full mask).
+#[cfg(windows)]
+fn sample_mask_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SAMPLE_MASK_KEPT"))
+}
+
 fn in_place_order() -> bool {
     crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER")
 }
@@ -1681,6 +1690,17 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        // From ProjectLeonida/mandy 599ea355a: a graphics pipeline set brings its own sample
+        // mask back (the console's mask of `OMSetSampleMaskX` lasts until the next graphics
+        // pipeline; the title sets it again after the pipeline where it wants one). Kept across
+        // it, draws of the next pipelines took their masked twin and lost a quarter to three
+        // quarters of their pixels in a quad pattern. A compute pipeline set leaves it.
+        // Matters only with `VICTORY_SAMPLE_MASK`; `VICTORY_SAMPLE_MASK_KEPT=1`: kept across
+        // pipeline sets, as before.
+        #[cfg(windows)]
+        if self.sample_mask.is_some() && !sample_mask_kept() && crate::pipeline::is_graphics(pipeline) {
+            self.sample_mask = None;
+        }
     }
 
     /// `OMSetSampleMaskX(mask)`: the mask later draws are made under
