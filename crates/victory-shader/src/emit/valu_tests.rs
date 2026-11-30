@@ -2781,3 +2781,23 @@ fn dot4c_i32_i8_with_a_literal_of_negative_bytes() {
         assert_eq!(got, dot(0xf009fd06, c[1], c[2]), "{backend} case {i}: {c:08x?}");
     });
 }
+
+#[test]
+fn rcp_as_an_arcp_division_validates_and_stays_within_one_ulp() {
+    // `VICTORY_RCP_ARCP=1`: `v_rcp_f32 v0, v1` as `fdiv arcp 1.0, x`.
+    lower::TEST_RCP_ARCP.set(Some(true));
+    let shader = build_valu_cs(&[vop1(0x02A, 0, vgpr(1))]);
+    lower::TEST_RCP_ARCP.set(None);
+    let xs = [2.0f32, 3.0, 0.1, -7.5, 1.0e-3, 0.0, f32::INFINITY];
+    let cases: Vec<[u32; 4]> = xs.iter().map(|x| [x.to_bits(), 0, 0, 0]).collect();
+    run_cases(&shader, &cases, |backend, i, c, got| {
+        let x = f32::from_bits(c[0]);
+        let (want, got) = (1.0 / x, f32::from_bits(got));
+        if want.is_infinite() || want == 0.0 {
+            assert_eq!(got, want, "{backend} case {i}: 1/{x}");
+        } else {
+            let ulps = (i64::from(got.to_bits()) - i64::from(want.to_bits())).abs();
+            assert!(ulps <= 1, "{backend} case {i}: 1/{x} = {got}, want {want} ({ulps} ULP)");
+        }
+    });
+}

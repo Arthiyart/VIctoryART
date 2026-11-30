@@ -87,7 +87,11 @@ pub mod structure;
 /// ProjectLeonida/mandy 3c2bfd429.)
 /// (14: trustno1-coder/VIctory-NVIDIA 033c372cbb: a packed word written to
 /// all four channels is stored as an integer, `VICTORY_PACKED_STORE`.)
-pub const TRANSLATOR_VERSION: u32 = 14;
+/// (15: our RDNA round, each off unless set: M0-relative VGPR access within
+/// N registers of its base, `VICTORY_MOVREL_WINDOW=N`; no pixel quad-read
+/// guard past branches on alike conditions, `VICTORY_QUAD_GUARD_UNIFORM=1`;
+/// `v_rcp` as a division flagged `arcp`, `VICTORY_RCP_ARCP=1`.)
+pub const TRANSLATOR_VERSION: u32 = 15;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

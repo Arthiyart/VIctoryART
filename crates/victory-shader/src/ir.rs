@@ -172,6 +172,47 @@ pub fn clone_bound() -> bool {
     crate::emit::with_builder() && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_CLONE_BOUND").is_some_and(|v| v == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`movrel_window`] for the tests of one thread.
+    static MOVREL_WINDOW_TEST: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
+
+/// How many VGPRs from its encoded register an M0-relative access
+/// (`v_movrels/d/sd_b32`, `v_swaprel_b32`) may reach: `VICTORY_MOVREL_WINDOW=N`
+/// (1 to 256), unset or 0 for no window (every VGPR up to the program's count,
+/// as before). Off by default.
+///
+/// The console compiler indexes a register array with M0 only inside the
+/// array's VGPR tuple; without a window the IR names every VGPR from the base
+/// up, so each relative write is a select per VGPR and each relative read
+/// keeps every VGPR past the base alive (in CS_ShadowTileBalanceRTCost a
+/// 13-entry flag array at v11 became 77 selects per write and 77 values
+/// carried round its tile loop). LLVM's largest VGPR tuple is 32 dwords
+/// (`VReg_1024`), so 32 holds for such code; a program that indexes further
+/// reads (or writes) the registers past the window as 0 (unchanged). Part of
+/// the translation: the shader cache keys on it.
+pub fn movrel_window() -> Option<u16> {
+    #[cfg(test)]
+    if let Some(n) = MOVREL_WINDOW_TEST.get() {
+        return (n > 0).then_some(n);
+    }
+    static N: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_MOVREL_WINDOW")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.min(256))
+    })
+}
+
+/// The end (exclusive) of the VGPRs an M0-relative access at `reg` may name:
+/// the program's `vgprs`, or with a `window` that many from `reg` if fewer.
+fn relative_end(reg: u8, vgprs: u16, window: Option<u16>) -> u16 {
+    window.map_or(vgprs, |n| vgprs.min(u16::from(reg) + n))
+}
+
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
@@ -1568,10 +1609,12 @@ fn effects(
                 "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32" => (true, true),
                 _ => (false, false),
             };
-            // v[reg + M0] for any M0 that stays inside the program's VGPRs.
+            // v[reg + M0] for any M0 that stays inside the program's VGPRs
+            // (with `VICTORY_MOVREL_WINDOW=N`, inside the N VGPRs from `reg`).
             let indexed = |op: &Operand, out: &mut Vec<Reg>| match *op {
                 Operand::Vector { reg, .. } if u16::from(reg) < vgprs => {
-                    out.extend((u16::from(reg)..vgprs).map(|r| Reg::V(r as u8)));
+                    let end = relative_end(reg, vgprs, movrel_window());
+                    out.extend((u16::from(reg)..end).map(|r| Reg::V(r as u8)));
                     Ok(())
                 }
                 _ => Err(ShaderError::Isa {
@@ -2130,6 +2173,39 @@ mod tests {
         assert_eq!(vgprs(&movrels.reads), [4, 5, 0]);
         assert_eq!(movrels.read(Reg::V(4)), movreld.write(Reg::V(4)));
         assert!(build(&code, false, 4).is_err(), "v4 is past 4 VGPRs");
+    }
+
+    #[test]
+    fn a_movrel_window_bounds_relative_vgpr_access() {
+        let code: Vec<u8> = [
+            0x7E04_8501_u32, // v_movreld_b32 v2, v1: v[2 + m0] = v1
+            0x7E00_8704,     // v_movrels_b32 v0, v4: v0 = v[4 + m0]
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        MOVREL_WINDOW_TEST.set(Some(2));
+        let p = build(&code, false, 40);
+        MOVREL_WINDOW_TEST.set(None);
+        let p = p.unwrap();
+        let [movreld, movrels, _] = &p.blocks[0].insts[..] else {
+            panic!()
+        };
+        let vgprs = |regs: &[(Reg, Value)]| -> Vec<u8> {
+            regs.iter()
+                .filter_map(|r| match r.0 {
+                    Reg::V(v) => Some(v),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(vgprs(&movreld.writes), [2, 3]);
+        assert_eq!(vgprs(&movrels.reads), [4, 5, 0]);
+        // Without a window: up to the VGPR count; a window never passes it.
+        assert_eq!(relative_end(4, 40, None), 40);
+        assert_eq!(relative_end(4, 40, Some(32)), 36);
+        assert_eq!(relative_end(30, 40, Some(32)), 40);
     }
 
     const fn s_branch(simm16: i16) -> u32 {

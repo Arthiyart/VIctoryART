@@ -159,6 +159,12 @@ fn build() -> [u8; 32] {
             "VICTORY_PACKED_STORE",
             // Shadow rays occluded under VICTORY_BVH_MISS (trustno1-coder/VIctory-NVIDIA 8e53c2c512).
             "VICTORY_SHADOW_RAYS_LIT",
+            // Our RDNA translator round (version 15): M0-relative VGPR access in a
+            // window, no pixel quad guard past alike branches, reciprocals as `arcp`
+            // divisions.
+            "VICTORY_MOVREL_WINDOW",
+            "VICTORY_QUAD_GUARD_UNIFORM",
+            "VICTORY_RCP_ARCP",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
