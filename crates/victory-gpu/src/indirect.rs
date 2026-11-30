@@ -334,14 +334,17 @@ fn one_dim(amd: bool) -> u32 {
     let on = match std::env::var("VICTORY_MESH_ONE_DIM").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
-        _ => !amd,
+        // Kept on by default on every card: ReVIctory f16547564's
+        // one-dimensional records fixed black beaches here on an RX 9070 XT.
+        // VICTORY_MESH_ONE_DIM=0 is vilocity's AMD path (Y, Z as written).
+        _ => true,
     };
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         tracing::info!(
             one_dim = on,
             amd,
-            "indirect mesh dispatches: records run as [X, 1, 1] (one_dim) or with Y, Z as the title wrote them (VICTORY_MESH_ONE_DIM=1/0; unset: off on AMD)"
+            "indirect mesh dispatches: records run as [X, 1, 1] (one_dim) or with Y, Z as the title wrote them (VICTORY_MESH_ONE_DIM=1/0; unset: on)"
         )
     });
     u32::from(on)
