@@ -131,6 +131,17 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Full waits of the title's with nothing written since the last one
+    /// (`crate::draw::State::wait_needed`, `VICTORY_QUIET_WAITS`).
+    WaitsQuiet,
+    /// The title's own unordered access barriers (in `list::barrier`), on
+    /// every resource and on one; of them, those a wait for every resource
+    /// in the same call covers, and those after nothing that writes since
+    /// the last full wait (`VICTORY_UAV_FOLD`).
+    UavGlobals,
+    UavOnResources,
+    UavFolded,
+    UavQuiet,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1549,11 +1560,20 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each); barrier experiment {}",
+         such waits each); {:.0} of the title's after nothing that writes (VICTORY_QUIET_WAITS); barrier experiment {}",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
+        c[C::WaitsQuiet as usize],
         barrier_test()
+    );
+    tracing::info!(
+        "  the title's own unordered access barriers, per frame: {:.0} on every resource, {:.0} on one;          {:.0} covered by another in the same call, {:.0} after nothing that writes (VICTORY_UAV_FOLD {})",
+        c[C::UavGlobals as usize],
+        c[C::UavOnResources as usize],
+        c[C::UavFolded as usize],
+        c[C::UavQuiet as usize],
+        if crate::list::uav_fold() { "on" } else { "off" }
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.

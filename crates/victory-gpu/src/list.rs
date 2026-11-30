@@ -1019,6 +1019,94 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Whether a full wait recorded now in the title list `this` has anything
+/// to wait for (`crate::draw::State::wait_needed`, `VICTORY_QUIET_WAITS`).
+#[cfg(windows)]
+fn wait_needed(this: This) -> bool {
+    let mut needed = true;
+    with_state(this, |list, state| needed = state.wait_needed(list));
+    needed
+}
+
+/// `VICTORY_UAV_FOLD=1`: the unordered access barriers of one title call
+/// fold into one on every resource when it has one (or names a buffer,
+/// [`barrier`]), and none is kept when nothing that writes was recorded in
+/// the list since the title's last full wait (as `VICTORY_QUIET_WAITS` for
+/// its waits). Off by default. From trustno1-coder/VIctory-NVIDIA
+/// 94282db7ac (101Leafy).
+pub(crate) fn uav_fold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_UAV_FOLD").as_deref() == Ok("1"))
+}
+
+/// Leaves out the unordered access barriers of `host` that `wrote` (a
+/// shader, copy or clear since the last full wait) and `all` (a wait for
+/// every resource asked for besides) make needless, keeping the rest in
+/// order at the front. How many stay, and whether one on every resource
+/// goes after them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn fold_uavs(host: &mut [Barrier], wrote: bool, all: bool) -> (usize, bool) {
+    let all = wrote && (all || host.iter().any(|b| b.kind == 2 && b.first.is_null()));
+    let mut n = 0;
+    for i in 0..host.len() {
+        if host[i].kind == 2 && (all || !wrote) {
+            continue;
+        }
+        host[n] = host[i];
+        n += 1;
+    }
+    (n, all)
+}
+
+/// The census of [`uav_fold`] for a call's host barriers, with a wait for
+/// buffers asked for or not.
+#[cfg(feature = "diagnostics")]
+fn uav_census(host: &[Barrier], buffers: bool, wrote: bool) {
+    use crate::copystat::{C, add};
+    let globals = host.iter().filter(|b| b.kind == 2 && b.first.is_null()).count() as u64;
+    let on_one = host.iter().filter(|b| b.kind == 2 && !b.first.is_null()).count() as u64;
+    add(C::UavGlobals, globals);
+    add(C::UavOnResources, on_one);
+    if !wrote {
+        add(C::UavQuiet, globals + on_one + u64::from(buffers));
+    } else if buffers || globals > 0 {
+        add(C::UavFolded, (globals + on_one + u64::from(buffers)).saturating_sub(1));
+    }
+}
+
+/// How many of a call's host barriers stay, and whether a wait for every
+/// resource goes after them: for buffers as before (`VICTORY_QUIET_WAITS`
+/// may leave it out), or as [`uav_fold`] says.
+#[cfg(windows)]
+fn uav_waits(this: This, host: &mut [Barrier], on_buffers: bool) -> (usize, bool) {
+    let named = on_buffers || host.iter().any(|b| b.kind == 2);
+    let mut wrote = true;
+    if named && (uav_fold() || cfg!(feature = "diagnostics")) {
+        with_state(this, |list, state| wrote = state.wrote_since_wait(list));
+    }
+    #[cfg(feature = "diagnostics")]
+    if named {
+        uav_census(host, on_buffers, wrote);
+    }
+    if !uav_fold() {
+        let all = on_buffers && wait_needed(this);
+        #[cfg(feature = "diagnostics")]
+        if all {
+            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        }
+        return (host.len(), all);
+    }
+    let (n, all) = fold_uavs(host, wrote, on_buffers);
+    if all {
+        with_state(this, |_, state| state.waited());
+        #[cfg(feature = "diagnostics")]
+        if on_buffers {
+            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        }
+    }
+    (n, all)
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -1060,11 +1148,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     n += 1;
                 }
             }
-            if needs_uav {
+            let (kept, all) = uav_waits(this, &mut stack[..n], needs_uav);
+            n = kept;
+            if all {
                 stack[n] = UAV_BARRIER;
                 n += 1;
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
             submit(&stack[..n]);
         } else {
@@ -1072,10 +1160,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 .iter()
                 .filter_map(|b| host_barrier(list, b))
                 .collect();
-            if needs_uav {
+            let (kept, all) = uav_waits(this, &mut host, needs_uav);
+            host.truncate(kept);
+            if all {
                 host.push(UAV_BARRIER);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
             submit(&host);
         }
@@ -1832,6 +1920,8 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
+    #[cfg(windows)]
     {
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
         else {
@@ -1881,6 +1971,8 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
@@ -2107,10 +2199,12 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.barriers(&[barrier]) };
+            if wait_needed(this) {
+                // SAFETY: the same layout; no resource named.
+                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { list.list.barriers(&[barrier]) };
+            }
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2986,6 +3080,9 @@ pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed
             if FILTERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
                 tracing::info!("enhanced barriers that order no write are left out (VICTORY_BARRIER_FILTER)");
             }
+            return;
+        }
+        if !wait_needed(this) {
             return;
         }
         // SAFETY: the same layout; no resource named.
