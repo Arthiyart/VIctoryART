@@ -53,7 +53,11 @@ pub mod structure;
 /// `VICTORY_PAIR_REWRITE_UNREAD`; the GPU particle emitters from models
 /// widened by default on hosts of 32-lane waves, readmet3xt-lab/foxhound
 /// 4ec928a61, `VICTORY_WAVE_WIDE`.)
-pub const TRANSLATOR_VERSION: u32 = 10;
+/// (11: with the structure builder only, the ray-tracing forms of
+/// ReTerryDavis/ReVIctory d6b7c52d4 and 925ac0a32: `VICTORY_BVH_PAGE_REUSE`,
+/// `VICTORY_BVH_ONE_FETCH`, `VICTORY_MEMORY_CLUSTERS`,
+/// `VICTORY_MEMORY_SMEM_UNIFORM`, `VICTORY_MEMORY_FAULT_MASK`.)
+pub const TRANSLATOR_VERSION: u32 = 11;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

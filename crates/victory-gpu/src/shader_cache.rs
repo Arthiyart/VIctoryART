@@ -166,6 +166,13 @@ fn build() -> [u8; 32] {
                 bytes.push(0);
             }
         }
+        // The ray-tracing forms (From ReTerryDavis/ReVIctory d6b7c52d4,
+        // 925ac0a32): with the structure builder only, so a run without it
+        // keeps its key.
+        if let Some(key) = victory_shader::emit::rt_translation_key() {
+            bytes.extend_from_slice(key.as_bytes());
+            bytes.push(0);
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
