@@ -76,7 +76,9 @@ pub mod structure;
 /// one texel, `VICTORY_NULL_VIEW_SIZE`; off unless set, the HDR clamp writes
 /// a NaN colour as it is, `VICTORY_HDR_NAN_AS_IS=1`; 64-bit integer compares on their dwords,
 /// ITzNomadic/VIctory cc7ec2a53, `VICTORY_I64_CMP_DWORDS`.)
-pub const TRANSLATOR_VERSION: u32 = 12;
+/// (13: on RDNA, the legacy multiply-add compares its factors with 0 only
+/// where the legacy product can differ, ProjectLeonida/mandy 3c2bfd429.)
+pub const TRANSLATOR_VERSION: u32 = 13;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

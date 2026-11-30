@@ -2457,6 +2457,54 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     lower::TEST_LEGACY_MAD.set(legacy_mad);
 }
 
+/// `v_mad_legacy_f32` (`VICTORY_LEGACY_MAD`) on RDNA compares its factors with 0 only where
+/// the legacy product can differ from the host's ([`super::rdna::LEGACY`]), and gives what it
+/// gives on any host but for the sign of a zero. From ProjectLeonida/mandy 3c2bfd429.
+#[test]
+fn rdna_mad_legacy_gives_what_every_host_gives() {
+    if !rdna_card() {
+        eprintln!("no RDNA card; skipped");
+        return;
+    }
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    const MINUS_ONE: u16 = 243;
+    let bodies: [(&str, Vec<u32>); 3] = [
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec()),
+        ("mad_legacy by itself", vop3(0x140, 0, a, a, c).to_vec()),
+        ("mad_legacy by a constant", vop3(0x140, 0, a, MINUS_ONE, c).to_vec()),
+    ];
+    let tiny = f32::from_bits(1);
+    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, tiny, -tiny, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    let legacy_mad = lower::TEST_LEGACY_MAD.replace(Some(true));
+    for (name, body) in bodies {
+        let mut got: Vec<Vec<u32>> = Vec::new();
+        let mut written = Vec::new();
+        for bits in [0, super::rdna::LEGACY] {
+            lower::TEST_RDNA.set(Some(bits));
+            let shader = build_valu_cs(&body);
+            lower::TEST_RDNA.set(None);
+            written.push(shader.dxil.clone());
+            let mut all = Vec::new();
+            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            got.push(all);
+        }
+        assert_ne!(written[0], written[1], "{name}: written alike");
+        for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
+            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+            let same = was == is || x.is_nan() && y.is_nan() || x == 0.0 && y == 0.0;
+            assert!(same, "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
+        }
+    }
+    lower::TEST_LEGACY_MAD.set(legacy_mad);
+}
+
 /// SOP1 `op sdst, src0`.
 const fn sop1(op: u8, sdst: u8, src0: u8) -> u32 {
     0xBE80_0000 | (sdst as u32) << 16 | (op as u32) << 8 | src0 as u32

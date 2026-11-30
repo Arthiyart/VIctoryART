@@ -5631,27 +5631,38 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
+    /// On RDNA ([`super::rdna::LEGACY`]): where a legacy product (0 times
+    /// anything is 0) differs from the host's plain one, the value to
+    /// compare with 0 (`None`: nowhere). Only where one factor is 0 and the
+    /// other an infinity or no number: never of a value with itself, nor of
+    /// two finite ones, nor where one is a constant `nonzero` takes; and only
+    /// where the finite one of two is 0. `a` and `b` are the factors as
+    /// read, `ka` and `kb` as multiplied. Shared by [`Lower::legacy_mul`]
+    /// and [`Lower::legacy_mad`] (ProjectLeonida/mandy 3c2bfd429).
+    fn legacy_zero_test(&mut self, (a, b): (V, V), (ka, kb): (V, V), nonzero: fn(f32) -> bool) -> Option<V> {
+        let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+        let constant = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(nonzero);
+        if a == b || fa && fb || constant(self, a) || constant(self, b) {
+            return None;
+        }
+        Some(match (fa, fb) {
+            (true, _) => ka,
+            (_, true) => kb,
+            _ => {
+                let (a, b) = (self.unary(6, ka), self.unary(6, kb));
+                self.binary(36, a, b)
+            }
+        })
+    }
+
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
-            // A product is not 0 only where one factor is 0 and the other an
-            // infinity or no number: never of a value with itself, nor of two
-            // finite ones, and only where the finite one of two is 0.
-            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
-            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            let Some(asked) = self.legacy_zero_test((a, b), (a, b), |k| k != 0.0 && k.is_finite()) else {
                 return m;
-            }
-            let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
-                _ => {
-                    let (a, b) = (self.unary(6, a), self.unary(6, b));
-                    self.binary(36, a, b)
-                }
             };
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             return self.s.m.select(c, z, zero, m);
@@ -5684,16 +5695,31 @@ impl<'a> Lower<'a> {
     /// `v_fma_legacy_f32`): sources flushed, one rounding, and a product of +0 where either
     /// factor is a zero, whatever the other is ([`legacy_mad`]). From tshadofr/Leila
     /// aa1c8154b (its patch 0011).
+    ///
+    /// On RDNA ([`super::rdna::LEGACY`]) the factors are compared with 0 only
+    /// where the legacy product can differ from the host's, as
+    /// [`Lower::legacy_mul`] does (a zero may have the other sign); a
+    /// normal finite constant factor is never 0 once flushed. From
+    /// ProjectLeonida/mandy 3c2bfd429.
     fn legacy_mad(&mut self, a: V, b: V, addend: V) -> V {
+        let read = (a, b);
         let (a, b, addend) = (self.flush_subnormal(a), self.flush_subnormal(b), self.flush_subnormal(addend));
         let fused = self.fmad(a, b, addend);
         let c = self.cur;
         let zero = self.s.m.f32(0);
+        // +0 + addend: a zero addend's sign comes out as an addition makes it.
+        let plain = self.s.m.bin(c, Bin::Add, zero, addend);
+        if host_rdna() & super::rdna::LEGACY != 0 {
+            let normal = |k: f32| k.abs() >= f32::from_bits(0x0080_0000) && k.is_finite();
+            let Some(asked) = self.legacy_zero_test(read, (a, b), normal) else {
+                return fused;
+            };
+            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+            return self.s.m.select(c, z, plain, fused);
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let either = self.s.m.bin(c, Bin::Or, az, bz);
-        // +0 + addend: a zero addend's sign comes out as an addition makes it.
-        let plain = self.s.m.bin(c, Bin::Add, zero, addend);
         self.s.m.select(c, either, plain, fused)
     }
 
