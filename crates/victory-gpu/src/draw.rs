@@ -3258,13 +3258,20 @@ impl State {
         // the system is short of memory, after the catch-up and early budgets;
         // not for a bake, which samples its textures at once.)
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let bytes_at_most = if required || asked.is_some() {
+        // From vix0e0e/VIctory-LITE 9f9de3100: with free commit critical the
+        // ceiling holds even when `VICTORY_TEXTURE_STAGE_MB` was set, so a
+        // low-RAM PC does not hit E_OUTOFMEMORY (0x8007000E) allocating or
+        // closing a list (`VICTORY_STAGE_MB_CRITICAL=0`: the set budget
+        // always wins, as before).
+        let critical = crate::residency::critical_commit();
+        let asked_wins = asked.is_some() && !(critical && crate::toggled!("VICTORY_STAGE_MB_CRITICAL"));
+        let bytes_at_most = if required || asked_wins {
             bytes_at_most
         } else {
             crate::residency::prefetch_limit(
                 bytes_at_most,
                 crate::residency::pressured(),
-                crate::residency::critical_commit(),
+                critical,
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
             )
