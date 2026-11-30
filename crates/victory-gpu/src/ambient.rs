@@ -272,6 +272,13 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
+/// `VICTORY_AMBIENT_SCRUB` (on unless `0`): the estimate and what the resolve
+/// left are cleared of NaN, infinite and negative light per channel, the
+/// valid channels kept (`raise`). From tshadofr/Leila aa1c8154b (patch 0024).
+fn scrub() -> bool {
+    crate::toggled!("VICTORY_AMBIENT_SCRUB")
+}
+
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
     set() != Set::Off && !crate::pipeline::builder_runs()
@@ -1475,6 +1482,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+#ifdef SCRUB_CHANNELS
+    // (VICTORY_AMBIENT_SCRUB) A NaN, infinite or negative channel is 0, the
+    // others kept (tshadofr/Leila aa1c8154b).
+    found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+#endif
     // Never under the least light asked for (estimate:<share>:<least>).
     // (From edsuuu/VIctory a071066b1.)
     // (VICTORY_AMBIENT_KEY: the floor raised in darker scenes; without a
@@ -1510,6 +1522,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // (VICTORY_AMBIENT_LEFTOVER=0) What the resolve left is not read: the
     // estimate alone. (From edsuuu/VIctory 48177f6a0.)
     float3 was = (flags & LEFTOVER) != 0 ? unpack(light[p]) : float3(0.0, 0.0, 0.0);
+#ifdef SCRUB_CHANNELS
+    // (VICTORY_AMBIENT_SCRUB, as above: what the resolve left.)
+    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
+#endif
     if (garbage(was)) was = 0.0;
     // (VICTORY_AMBIENT_DROP_VIOLET) And the bluer kind the line above leaves
     // as a faint violet. (From nvidiart 4abf99d17, edsuuu 86e24c640.)
@@ -1618,7 +1634,9 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        // (VICTORY_AMBIENT_SCRUB: tshadofr/Leila aa1c8154b.)
+        let scrub = if scrub() { "#define SCRUB_CHANNELS\n" } else { "" };
+        let code = crate::host::compile(&format!("#define {part}\n{scrub}{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
