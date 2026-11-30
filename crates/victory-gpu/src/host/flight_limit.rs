@@ -89,32 +89,131 @@ impl Pending {
     /// A frame already on the card can be large, or have many lists before
     /// the next present. Bound the retained working set between presents
     /// as well, but always allow progress once the pending prefix is gone.
+    #[cfg(test)]
     pub(super) fn wait_through(&self, frames: usize, submissions: usize) -> Option<u64> {
-        self.wait_through_lead(frames, submissions, lead())
+        self.wait_through_why(frames, submissions).map(|(number, _)| number)
+    }
+
+    /// [`Self::wait_through`] with what made it wait ([`Why`]).
+    pub(super) fn wait_through_why(&self, frames: usize, submissions: usize) -> Option<(u64, Why)> {
+        self.wait_through_lead_floor(frames, submissions, lead(), min_bytes())
     }
 
     /// [`Self::wait_through`] with `lead` submissions of the next frame let
     /// go before the oldest unfinished frame has landed ([`lead`]).
+    #[cfg(test)]
     pub(super) fn wait_through_lead(&self, frames: usize, submissions: usize, lead: usize) -> Option<u64> {
+        self.wait_through_lead_floor(frames, submissions, lead, DEFAULT_MIN_BYTES).map(|(number, _)| number)
+    }
+
+    /// [`Self::wait_through_lead`] with the byte cap at least `floor`
+    /// ([`min_bytes`]), and what made it wait.
+    fn wait_through_lead_floor(&self, frames: usize, submissions: usize, lead: usize, floor: u64) -> Option<(u64, Why)> {
         if self.frames.len() > frames {
-            return self.frames.front().copied();
+            return self.frames.front().map(|&number| (number, Why::Frames));
         }
         if self.frames.len() == frames {
             let last = self.frames.back().copied().unwrap_or(0);
             let ahead = self.submissions.iter().rev().take_while(|&&(number, _)| number > last).count();
             if ahead >= lead {
-                return self.frames.front().copied();
+                return self.frames.front().map(|&number| (number, Why::Frames));
             }
         }
-        let max_bytes = self
-            .headroom
-            .unwrap_or(MAX_BYTES)
-            .clamp(32 * MIB, MAX_BYTES);
-        if self.submissions.len() >= submissions || self.bytes >= max_bytes {
-            return self.submissions.front().map(|&(number, _)| number);
+        let max_bytes = self.headroom.unwrap_or(MAX_BYTES).clamp(floor, MAX_BYTES.max(floor));
+        if self.submissions.len() >= submissions {
+            return self.submissions.front().map(|&(number, _)| (number, Why::Submissions));
+        }
+        if self.bytes >= max_bytes {
+            return self.submissions.front().map(|&(number, _)| (number, Why::Bytes));
         }
         None
     }
+}
+
+/// What made [`Pending::wait_through_why`] wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    /// [`limit`] frames unfinished (and the [`lead`] used up).
+    Frames,
+    /// As many unfinished submissions as the most lists in the air.
+    Submissions,
+    /// Their upload and send bytes at the cap: the card's free memory,
+    /// between [`min_bytes`] and 256 MiB.
+    Bytes,
+}
+
+/// The byte cap's floor before [`min_bytes`] existed: 32 MiB.
+const DEFAULT_MIN_BYTES: u64 = 32 * MIB;
+
+/// `VICTORY_INFLIGHT_MIN_MB=<n>` (unset: 32, at most 1024): the least the
+/// bytes of unfinished submissions are let reach before the submitting
+/// thread waits for the oldest. The cap is the card's free memory at the
+/// last present, between this and 256 MiB (or this, if larger); a card
+/// filled to its budget brings it down to the floor, and the submitting
+/// thread then waits within the frame every 32 MiB of uploads and sends.
+/// Idea from fxceless/blackbebecomp (its upload ring holds up to 1 GiB in
+/// the air, `BLACKBEBE_RING_MB`, and reuses a piece only some presents
+/// later, never waiting on the card for a byte count). Off (32) by
+/// default; see the "waits for the card for lists in the air, by cause"
+/// line for whether the byte cap waits at all.
+pub(super) fn min_bytes() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| parse_min_bytes(std::env::var("VICTORY_INFLIGHT_MIN_MB").ok().as_deref()))
+}
+
+fn parse_min_bytes(spec: Option<&str>) -> u64 {
+    spec.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+        .map_or(DEFAULT_MIN_BYTES, |mb| mb.min(1024) * MIB)
+}
+
+#[test]
+fn what_made_it_wait_is_told() {
+    let mut pending = Pending::default();
+    pending.submitted(1, MIB);
+    pending.presented(1, None);
+    assert_eq!(pending.wait_through_lead_floor(1, 256, 0, DEFAULT_MIN_BYTES), Some((1, Why::Frames)));
+    pending.retire(1);
+    assert_eq!(pending.wait_through_lead_floor(1, 256, 0, DEFAULT_MIN_BYTES), None);
+    pending.submitted(2, MIB);
+    pending.submitted(3, MIB);
+    assert_eq!(pending.wait_through_lead_floor(1, 2, 0, DEFAULT_MIN_BYTES), Some((2, Why::Submissions)));
+    pending.submitted(4, 300 * MIB);
+    assert_eq!(pending.wait_through_lead_floor(1, 256, 0, DEFAULT_MIN_BYTES), Some((2, Why::Bytes)));
+}
+
+#[test]
+fn the_floor_raises_the_byte_cap_of_a_full_card() {
+    let mut pending = Pending::default();
+    pending.submitted(1, MIB);
+    // The card at its budget: no headroom, the cap at the floor.
+    pending.presented(1, Some([100 * MIB, 100 * MIB, 0, 0]));
+    pending.retire(1);
+    pending.submitted(2, 40 * MIB);
+    assert_eq!(pending.wait_through_lead_floor(1, 256, 0, DEFAULT_MIN_BYTES), Some((2, Why::Bytes)));
+    assert_eq!(pending.wait_through_lead_floor(1, 256, 0, 64 * MIB), None);
+    pending.submitted(3, 40 * MIB);
+    assert_eq!(pending.wait_through_lead_floor(1, 256, 0, 64 * MIB), Some((2, Why::Bytes)));
+    // A floor above 256 MiB is the cap whatever the headroom.
+    pending.submitted(4, 300 * MIB);
+    assert_eq!(pending.wait_through_lead_floor(1, 256, 0, 512 * MIB), None);
+    // Plenty of headroom: 256 MiB as before, the floor below it changes nothing.
+    pending.presented(4, Some([4096 * MIB, 0, 0, 0]));
+    pending.retire(4);
+    pending.submitted(5, 200 * MIB);
+    assert_eq!(pending.wait_through_lead_floor(1, 256, 0, 64 * MIB), None);
+    pending.submitted(6, 100 * MIB);
+    assert_eq!(pending.wait_through_lead_floor(1, 256, 0, 64 * MIB), Some((5, Why::Bytes)));
+}
+
+#[test]
+fn the_floor_is_read_in_megabytes_up_to_a_gigabyte() {
+    assert_eq!(parse_min_bytes(None), 32 * MIB);
+    assert_eq!(parse_min_bytes(Some("")), 32 * MIB);
+    assert_eq!(parse_min_bytes(Some("0")), 32 * MIB);
+    assert_eq!(parse_min_bytes(Some("x")), 32 * MIB);
+    assert_eq!(parse_min_bytes(Some(" 256 ")), 256 * MIB);
+    assert_eq!(parse_min_bytes(Some("8192")), 1024 * MIB);
 }
 
 #[test]
