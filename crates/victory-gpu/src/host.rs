@@ -5266,6 +5266,91 @@ static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atom
 /// card, by why they settled (the `WHY_` places).
 static LATE_WAITED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
+/// What a wait counted as "lists in the air" ([`WHY_MOST`]) waited for: the
+/// one count of the frame line held five waits, and the biggest item of a
+/// frame (28 ms of 75 in run base2) could not be told apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MostCause {
+    /// `VICTORY_FRAMES_IN_FLIGHT` frames unfinished: the oldest to land.
+    Frames,
+    /// As many unfinished submissions as [`late_most`].
+    Submissions,
+    /// Their bytes at the cap (`flight_limit::min_bytes`).
+    Bytes,
+    /// [`late_most_now`] host lists in the air.
+    Lists,
+    /// The compare's result area half taken ([`Host::card_results_low`]).
+    CardResults,
+}
+
+impl MostCause {
+    const ALL: [MostCause; 5] = [MostCause::Frames, MostCause::Submissions, MostCause::Bytes, MostCause::Lists, MostCause::CardResults];
+
+    fn name(self) -> &'static str {
+        match self {
+            MostCause::Frames => "frames in flight",
+            MostCause::Submissions => "unfinished submissions",
+            MostCause::Bytes => "their bytes",
+            MostCause::Lists => "host lists in the air",
+            MostCause::CardResults => "the compare's results",
+        }
+    }
+
+    /// Counts a wait for this cause, and its microseconds when the guard
+    /// goes.
+    fn timed(self) -> MostTimer {
+        MOST_CAUSES[self as usize * 2].fetch_add(1, Ordering::Relaxed);
+        MostTimer(self, std::time::Instant::now())
+    }
+}
+
+/// The time of one [`MostCause::timed`] wait.
+struct MostTimer(MostCause, std::time::Instant);
+
+impl Drop for MostTimer {
+    fn drop(&mut self) {
+        MOST_CAUSES[self.0 as usize * 2 + 1].fetch_add(self.1.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Since the last frame-rate line, per [`MostCause`]: waits, microseconds.
+static MOST_CAUSES: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// The line of [`MOST_CAUSES`] per frame over `frames` (and they start
+/// again); `None` while nothing waited.
+fn most_causes_line(frames: f64) -> Option<String> {
+    let counts: Vec<(u64, u64)> = MostCause::ALL
+        .iter()
+        .map(|&c| (MOST_CAUSES[c as usize * 2].swap(0, Ordering::Relaxed), MOST_CAUSES[c as usize * 2 + 1].swap(0, Ordering::Relaxed)))
+        .collect();
+    if counts.iter().all(|&(n, _)| n == 0) || frames <= 0.0 {
+        return None;
+    }
+    let parts: Vec<String> = MostCause::ALL
+        .iter()
+        .zip(&counts)
+        .map(|(c, &(n, us))| format!("{} {:.1} ({:.1} ms)", c.name(), n as f64 / frames, us as f64 / 1000.0 / frames))
+        .collect();
+    Some(format!(
+        "waits for the card for lists in the air per frame, by cause (VICTORY_INFLIGHT_MIN_MB={}): {}",
+        flight_limit::min_bytes() >> 20,
+        parts.join(", ")
+    ))
+}
+
+#[test]
+fn most_causes_are_told_apart_and_start_again() {
+    // (Other tests do not wait for these causes.)
+    drop(MostCause::timed(MostCause::Bytes));
+    drop(MostCause::timed(MostCause::Bytes));
+    drop(MostCause::timed(MostCause::Frames));
+    let line = most_causes_line(2.0).expect("waits were counted");
+    assert!(line.contains("frames in flight 0.5 ("), "{line}");
+    assert!(line.contains("their bytes 1.0 ("), "{line}");
+    assert!(line.contains("host lists in the air 0.0 (0.0 ms)"), "{line}");
+    assert!(most_causes_line(2.0).is_none());
+}
+
 /// Whether `[from, to)` touches one of `ranges` (in order, joined).
 fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     if from >= to {
@@ -6315,6 +6400,9 @@ impl RelayBack {
 fn late_line(frames: f64) {
     if !late() {
         return;
+    }
+    if let Some(line) = most_causes_line(frames) {
+        tracing::info!("{line}");
     }
     // From trustno1/VIctory-NVIDIA ebcb7ce69.
     let sends: Vec<f64> = SEND_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -8495,6 +8583,7 @@ impl Host {
             self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
+            let _cause = MostCause::timed(MostCause::Lists);
             let limit = late_most_now();
             let waiting = std::time::Instant::now();
             relay_wait(WHY_MOST, |line| line.lists < limit);
@@ -8503,6 +8592,7 @@ impl Host {
                 OVERLAP_STATS[9].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         } else if most {
+            let _cause = MostCause::timed(MostCause::Lists);
             self.settle(&mut submitted, WHY_MOST);
         } else {
             LINE_MOVED.notify_one();
@@ -8593,6 +8683,7 @@ impl Host {
         // 290ce3d38 and 608332a3e).
         if h.flown && self.card_results_low() {
             let waiting = std::time::Instant::now();
+            let _cause = MostCause::timed(MostCause::CardResults);
             if crate::toggled!("VICTORY_SEND_WAIT_AHEAD") {
                 sender_wait(|line| !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence < h.fence)));
             } else {
@@ -8921,15 +9012,22 @@ impl Host {
             let mut pending = self.pending_frames.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 pending.retire(FINISHED.load(Ordering::Acquire));
-                let Some((through, why)) = pending.wait_for(frames, late_most()) else {
+                let Some((through, why)) = pending.wait_through_why(frames, late_most()) else {
                     break;
                 };
+                // (Both lines count this wait: the causes' line by cause,
+                // [`overlap_line`] the frame's and the room's apart.)
+                let _cause = MostCause::timed(match why {
+                    flight_limit::Why::Frames => MostCause::Frames,
+                    flight_limit::Why::Submissions => MostCause::Submissions,
+                    flight_limit::Why::Bytes => MostCause::Bytes,
+                });
                 if relay() && flight_limit::stats() {
                     // Told apart ([`overlap_line`]); with
                     // [`flight_limit::clean`] the frame is let go once
                     // nothing in the air writes title memory by landing.
                     let waiting = std::time::Instant::now();
-                    let frame = why == flight_limit::Waits::Frame;
+                    let frame = why.waits() == flight_limit::Waits::Frame;
                     let release = frame && flight_limit::clean();
                     let quiet_at: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
                     relay_wait(WHY_MOST, |line| {
@@ -9311,7 +9409,9 @@ impl Host {
         // sent, [`Host::send_published`].)
         if flown && !publish && self.card_results_low() {
             let settling = std::time::Instant::now();
+            let cause = MostCause::timed(MostCause::CardResults);
             self.settle(&mut submitted, WHY_MOST);
+            drop(cause);
             settled += settling.elapsed();
         }
         // What shaders may write through views they pick: last, so that no
@@ -9348,7 +9448,9 @@ impl Host {
                 }
                 if flown && self.card_results_low() {
                     let settling = std::time::Instant::now();
+                    let cause = MostCause::timed(MostCause::CardResults);
                     self.settle(&mut submitted, WHY_MOST);
+                    drop(cause);
                     settled += settling.elapsed();
                 }
                 (take.and_then(|take| self.card_record(take, None, flown)), None)
