@@ -430,6 +430,26 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
+/// The alpha of the gray stand-in ([`neutral`]): `VICTORY_STANDIN_ALPHA`
+/// unset 0x80 (as before), `cut` 0x7f, `opaque` 0xff, or a number 0-255.
+///
+/// Alpha-tested leaves and grass whose texture is not there yet sample the
+/// stand-in: at 0x80 they sit on a 0.5 alpha-test or coverage threshold and
+/// show as gray (or stippled) cards for the frames it lasts, one more
+/// flicker in vegetation. Two forks went opposite ways: just under half,
+/// so such cards are cut out (crossducking/RAZDA4A-XEN 75333d7b), and
+/// opaque, so leaves are never cut out whole (ReTerryDavis/ReVIctory
+/// 9aa32fe40, `VICTORY_STANDIN_OPAQUE`). Left as it was until compared.
+fn standin_alpha() -> u8 {
+    // From crossducking/RAZDA4A-XEN 75333d7b and ReTerryDavis/ReVIctory 9aa32fe40.
+    match std::env::var("VICTORY_STANDIN_ALPHA").as_deref().map(str::trim) {
+        Ok("cut") => 0x7f,
+        Ok("opaque") => 0xff,
+        Ok(v) => v.parse().unwrap_or(0x80),
+        Err(_) => 0x80,
+    }
+}
+
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
@@ -442,6 +462,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // waited for before what it names goes.
             unsafe {
                 std::ptr::write_bytes(data, 0x80, 256);
+                *data.add(3) = standin_alpha();
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
