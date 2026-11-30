@@ -14937,6 +14937,22 @@ impl Meter {
                         );
                     }
                 }
+                // In every build (the diagnostics' traffic line tells it there):
+                // what refreshes found to be a landing's echo and left
+                // (`VICTORY_LAND_ECHO`). The copy census and the frame line
+                // count those bytes as copied; they were compared, not moved.
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    let echo = [0, 1].map(|i| crate::shadow::ECHO[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
+                    if echo[0] + echo[1] > 0.0 {
+                        tracing::info!(
+                            "landings in title memory looked at by refreshes per frame (VICTORY_LAND_ECHO=0: sent up): {:.1} MB held already \
+                             and left (counted as copied above, not sent), {:.1} MB the title's too (sent)",
+                            echo[0],
+                            echo[1]
+                        );
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
