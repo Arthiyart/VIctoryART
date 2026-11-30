@@ -36,6 +36,34 @@ const MOST: u64 = 96 << 20;
 /// Bytes and textures of one submission at most.
 const BATCH: (u64, usize) = (16 << 20, 64);
 
+/// Whether the uploads ahead are wider (`VICTORY_AHEAD_WIDE=1`; off): four
+/// threads in place of two, submissions of 24 MiB and 128 textures in place
+/// of 16 MiB and 64, and with 32 GiB of RAM or less 64 MiB on their way in
+/// place of 32 (16 MiB while commit is short, `VICTORY_RESIDENCY=1`). For a
+/// backlog of tens of thousands of first uploads (Series X tier: 57,000 to
+/// 79,000 slots due, runs x1-x4).
+// From vix0e0e/VIctory-LITE f702b8022 (texture/ahead.rs: 4 workers, 24 MiB /
+// 128-texture batches, 64 MiB in flight).
+fn wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_AHEAD_WIDE"))
+}
+
+/// [`wide`]'s threads, bytes and textures of a submission.
+fn shape(wide: bool) -> (usize, (u64, usize)) {
+    if wide { (4, (24 << 20, 128)) } else { (2, BATCH) }
+}
+
+/// Bytes on their way at most: `wide`, commit `critical`, `limited` RAM.
+fn most_on_the_way(wide: bool, critical: bool, limited: bool) -> u64 {
+    match (wide, critical, limited) {
+        (true, true, _) => 16 << 20,
+        (true, false, true) => 64 << 20,
+        (false, _, true) => 32 << 20,
+        (_, _, false) => MOST,
+    }
+}
+
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
     #[cfg(feature = "diagnostics")]
@@ -109,7 +137,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     // (`VICTORY_RESIDENCY=1`: less on its way with 32 GiB of RAM or less,
     // none while commit is short.)
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    let most = most_on_the_way(wide(), wide() && crate::residency::critical_commit(), crate::residency::limited_host_ram());
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
@@ -194,7 +222,7 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            for n in 0..shape(wide()).0 {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
@@ -236,7 +264,8 @@ impl Worker {
                     queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
                 let mut bytes = 0;
-                while bytes < BATCH.0 && jobs.len() < BATCH.1
+                let batch = shape(wide()).1;
+                while bytes < batch.0 && jobs.len() < batch.1
                     && let Some(job) = queue.pop_front()
                 {
                     bytes += job.staging.read as u64;
@@ -378,6 +407,20 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_AHEAD_WIDE`: the shape and the bytes on their way, wide or
+    /// not (from vix0e0e/VIctory-LITE f702b8022).
+    #[test]
+    fn wide_uploads_ahead_take_more_threads_and_bytes() {
+        assert_eq!(shape(false), (2, (16 << 20, 64)));
+        assert_eq!(shape(true), (4, (24 << 20, 128)));
+        assert_eq!(most_on_the_way(false, false, true), 32 << 20);
+        assert_eq!(most_on_the_way(false, true, true), 32 << 20);
+        assert_eq!(most_on_the_way(false, false, false), MOST);
+        assert_eq!(most_on_the_way(true, false, true), 64 << 20);
+        assert_eq!(most_on_the_way(true, true, true), 16 << 20);
+        assert_eq!(most_on_the_way(true, false, false), MOST);
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
