@@ -68,6 +68,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
+    // From eikkapine/victory-amd ecd57c1d38: nothing to make (a new install
+    // has no pipeline book, or its folder yet) is not an error;
+    // Play-VIctory.cmd runs this before every start with the builder.
+    if all.is_empty() {
+        return Ok(());
+    }
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
