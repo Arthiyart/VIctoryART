@@ -100,7 +100,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0;
             }
             asked = record[0];
-            // The counts after the first mean nothing (`super::one_dim`;
+            // The counts after the first mean nothing (`super::one_dim`, off
+            // on AMD: voidopcode/vilocity 7a729834f;
             // from ReTerryDavis/ReVIctory f16547564).
             bool one = ONE_DIM && record[0] > 0;
             record[1] = one ? 1u : min(record[1], 1u);
