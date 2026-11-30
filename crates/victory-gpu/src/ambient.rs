@@ -60,6 +60,13 @@
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //!
+//! `VICTORY_AMBIENT_SKY=<share>` (unset: off) gives what lies out of doors
+//! in shade a floor of the sky's light, which the estimate misses: it only
+//! knows what the screen shows, and in the shade of a shed or a tree that is
+//! the dark ground and the dark wall, not the sky above the camera; with the
+//! title's leftover bounded by four times that, the shade stayed nearly
+//! black (run ow2). See [`sky`].
+//!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
@@ -470,6 +477,8 @@ const KEY_AIR: u32 = 64;
 const KEY_GEO: u32 = 128;
 const KEY_ROOM: u32 = 256;
 const TYPICAL: u32 = 512;
+/// (`VICTORY_AMBIENT_SKY`, with the stencil plane bound.)
+const SKY: u32 = 1024;
 
 /// `VICTORY_AMBIENT_TYPICAL=1` (off unless set and not `0`): the title's own
 /// typical light (the median of what its diffuse resolve left) bounds and
@@ -633,9 +642,10 @@ fn key_gain(key: f32, most: f32, measured: f32) -> f32 {
 }
 
 /// Whether the key's words look at what the stencil plane marks inside a
-/// room: `draw.rs` then finds the resolve's view of it.
+/// room, or the sky's floor ([`sky`]) needs to: `draw.rs` then finds the
+/// resolve's view of it.
 pub(crate) fn key_needs_stencil() -> bool {
-    key()[0] > 0.0 && key_flags().inside
+    (key()[0] > 0.0 && key_flags().inside) || sky_on()
 }
 
 /// The `flags` bits of the key's words, for a pass that has (`stencil`) the
@@ -664,6 +674,53 @@ fn key_bits(stencil: bool) -> u32 {
     bits
 }
 
+/// `VICTORY_AMBIENT_SKY=<share>` (off unless a positive number; estimate
+/// mode, and only where the resolve has a stencil plane): out of doors, the
+/// estimate is never under that share of the sky's light. The estimate is
+/// the light the screen shows around a point, and out of doors in shade the
+/// screen shows the shed's dark wall and the shaded ground, not the sky
+/// overhead, which lights such places most; the title's leftover (its probes'
+/// sky) is bounded by four times that estimate, so shade under roofs and
+/// trees stayed nearly black and flat (run ow2: slow mean 3.7 with the sky,
+/// log-average of the cells 0.8, rooms' share 0.14).
+///
+/// The sky's light is the slow mean of the cells seen at the far plane (kept
+/// while too few are on screen; none ever seen: no floor). The floor is that
+/// light, half its blue taken out (ground bounce), times the share, times
+/// how open the point is (the creases'), times how much its face looks up
+/// (1 facing up, 0.625 a wall, 0.25 facing down). It acts on texels the
+/// stencil plane does not mark inside a room, and only while the screen is
+/// mostly out of doors: the rooms' slow share (as the key's `room` measures
+/// it) fades it out from 0.3 to 0.55 (the prison's rooms are 0.6 to 1.0 in
+/// runs dz6/dz7, so they get nothing of it). It is a floor of the estimate,
+/// not of the bound on the title's leftover: what the title left counts as
+/// before. Ours (no fork has it: ReTerryDavis/ReVIctory relies on the
+/// title's typical light, `VICTORY_AMBIENT_TYPICAL`, off here for the dark
+/// patches it left with the true depth; its sky share, 81a5b56a3, serves
+/// the reflections).
+fn sky() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| sky_of(&std::env::var("VICTORY_AMBIENT_SKY").unwrap_or_default()))
+}
+
+/// [`sky`] as `set` says it: a positive number, else 0 (off).
+fn sky_of(set: &str) -> f32 {
+    set.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
+/// Whether the sky's floor ([`sky`]) can act: set, in the estimate mode.
+fn sky_on() -> bool {
+    sky() > 0.0 && matches!(set(), Set::Estimate(..))
+}
+
+/// How much of the sky's floor acts while the rooms are that share of the
+/// screen (the passes' `outside`): all of it below 0.3, none above 0.55.
+#[cfg(test)]
+fn outside_share(room_share: f32) -> f32 {
+    let t = ((room_share - 0.3) / 0.25).clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -680,7 +737,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1)), DescriptorTable(SRV(t2))"
+#define RS "RootConstants(num32BitConstants=21, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1)), DescriptorTable(SRV(t2))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -696,6 +753,9 @@ const SOURCE: &str = r#"
 // (z); and their slow mean luminance (x of the next).
 #define INSIDE (2 * CELLS + 2)
 #define INSIDE_MEAN (2 * CELLS + 3)
+// Then the sky's light: the slow mean of the cells seen at the far plane
+// (rgb; a: 1 once any was seen). (VICTORY_AMBIENT_SKY)
+#define SKY_AT (2 * CELLS + 4)
 #define PX 160
 #define PY 90
 // Where in `stats` the title's own light is tallied, in how many octaves,
@@ -718,6 +778,9 @@ cbuffer Set : register(b0) {
     float least;
     // VICTORY_AMBIENT_KEY: the key (0: none) and the most gain.
     float key; float most_gain;
+    // VICTORY_AMBIENT_SKY: the share of the sky's light that is a floor out
+    // of doors (with the SKY flag).
+    float sky;
 };
 // `flags` bits.
 #define NEAR_AIR 1u
@@ -730,6 +793,7 @@ cbuffer Set : register(b0) {
 #define KEY_GEO 128u
 #define KEY_ROOM 256u
 #define TYPICAL 512u
+#define SKY 1024u
 Texture2D<float> depth : register(t0);
 // The scene's stencil plane (the resolve's view of plane 1): bit 3 "inside
 // a room" in its second channel. Bound only with KEY_INSIDE (and the rooms'
@@ -931,6 +995,25 @@ void inside_share() {
     float seen_one = was.a > 0.0 || n > 0 ? 1.0 : 0.0;
     cells[INSIDE] = float4(max(exp(geo_log) - 1e-3, 0.0), geo_log, share, seen_one);
     cells[INSIDE_MEAN] = float4(mean_luma, 0.0, 0.0, seen_one);
+}
+// (VICTORY_AMBIENT_SKY) The sky's light: the mean of the cells seen at the
+// far plane (their places just worked out, their light the frame before),
+// followed slowly; with fewer than 16 such cells (looking down, indoors) it
+// keeps what it was.
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void sky_light() {
+    float3 sum = 0;
+    float n = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        if (cells[CELLS + 1 + i].z <= 900.0) continue;
+        sum += cells[i].rgb;
+        n += 1;
+    }
+    float4 was = cells[SKY_AT];
+    if (n < 16.0) return;
+    float3 now = sum / n;
+    cells[SKY_AT] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
 }
 #endif
 
@@ -1286,6 +1369,28 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float gain = gain_at(cells[CELLS], p);
     float3 floor_light = float3(1.0, 0.98, 0.94) * least * open * gain;
     if (dot(found, LUMA) < dot(floor_light, LUMA)) found = floor_light;
+    // (The bound on what the title left is the estimate before the sky's
+    // floor.)
+    float before_sky = dot(found, LUMA);
+    // (VICTORY_AMBIENT_SKY) Out of doors, never under a share of the sky's
+    // light: the screen does not show the sky overhead, which lights the
+    // shade most. Not inside a room, nor while the screen is mostly rooms;
+    // as much as the face looks up and as open as the creases leave it.
+    // (Nested: `&&` evaluates both sides here, and the stencil plane is
+    // bound only with the flag.)
+    bool outdoor_texel = false;
+    if ((flags & SKY) != 0 && sky > 0.0) outdoor_texel = (stencil.Load(int3(p, 0)).y & 8u) == 0u;
+    if (outdoor_texel) {
+        float4 s = cells[SKY_AT];
+        float4 in_room = cells[INSIDE];
+        float outside = 1.0 - smoothstep(0.3, 0.55, in_room.a > 0.0 ? in_room.z : 0.0);
+        if (s.a > 0.0 && outside > 0.0) {
+            float3 sky_rgb = max(s.rgb, 0.0);
+            float3 tint = lerp(sky_rgb, dot(sky_rgb, LUMA) * float3(1.0, 0.98, 0.94), 0.5);
+            float up = 0.25 + 0.75 * saturate(0.5 + 0.5 * n.y);
+            found = max(found, tint * (sky * up * open * outside));
+        }
+    }
     // (VICTORY_AMBIENT_LEFTOVER=0) What the resolve left is not read: the
     // estimate alone. (From edsuuu/VIctory 48177f6a0.)
     float3 was = (flags & LEFTOVER) != 0 ? unpack(light[p]) : float3(0.0, 0.0, 0.0);
@@ -1301,7 +1406,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // `most` times it again: its history holds the place before.
     float ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
     float bound = fresh > 0.0 ? lerp(1.0, most, ramp) : most;
-    float estimate = max(dot(found, LUMA), 1e-6);
+    float estimate = max(before_sky, 1e-6);
     // (VICTORY_AMBIENT_TYPICAL) The title's own typical light, counted for
     // as much as it can be true (not at first after a jump: its history
     // holds the place before). What it left counts up to `most` times the
@@ -1337,10 +1442,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 4) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 5) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// The passes' root constants, in words (the `Set` buffer).
-const WORDS: usize = 20;
+const WORDS: usize = 21;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
@@ -1359,6 +1464,8 @@ struct Pass {
     reflect: ID3D12PipelineState,
     reflect_flat: ID3D12PipelineState,
     inside: ID3D12PipelineState,
+    /// (VICTORY_AMBIENT_SKY)
+    sky: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
@@ -1400,6 +1507,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let reflect_flat = pipeline("REFLECT", s!("reflect_flat"))?;
     let inside = pipeline("PLACE", s!("inside_share"))?;
+    let sky = pipeline("PLACE", s!("sky_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     let readback = {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
@@ -1442,6 +1550,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         reflect,
         reflect_flat,
         inside,
+        sky,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         stats: made(256)?,
@@ -1689,6 +1798,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let [key, most_gain] = key();
     words[18] = key.to_bits();
     words[19] = most_gain.to_bits();
+    // (VICTORY_AMBIENT_SKY: only with the stencil plane, to tell rooms.)
+    let sky_floor = sky_on() && views.stencil.is_some();
+    if sky_floor {
+        words[15] |= SKY;
+    }
+    words[20] = sky().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1720,7 +1835,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
-                if key > 0.0 {
+                if key > 0.0 || sky_on() {
                     report_mean(list, pass);
                 }
             }
@@ -1741,9 +1856,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(if views.raw_light.is_some() { &pass.tally_raw } else { &pass.tally }, 20, 45, 1);
                     run(&pass.typical, 1, 1, 1);
                 }
-                // (VICTORY_AMBIENT_KEY's `room`: the rooms on screen measured.)
-                if key > 0.0 && key_flags().room && views.stencil.is_some() {
+                // (VICTORY_AMBIENT_KEY's `room`: the rooms on screen measured;
+                // VICTORY_AMBIENT_SKY reads their share too.)
+                if ((key > 0.0 && key_flags().room) || sky_floor) && views.stencil.is_some() {
                     run(&pass.inside, 1, 1, 1);
+                }
+                // (VICTORY_AMBIENT_SKY: the sky's light, from the places
+                // just worked out.)
+                if sky_floor && constant == 0.0 {
+                    run(&pass.sky, 1, 1, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -1779,10 +1900,10 @@ fn report_mean(list: &HostList, pass: &Pass) {
     if COPIED.load(Relaxed) {
         let mut data = std::ptr::null_mut();
         // SAFETY: the copy was recorded 5 s ago and has run; the 256 bytes
-        // of the buffer mapped, 16 read.
+        // of the buffer mapped, 20 floats read.
         unsafe {
             if pass.readback.Map(0, None, Some(&mut data)).is_ok() {
-                let m = std::slice::from_raw_parts(data.cast::<f32>(), 16).to_vec();
+                let m = std::slice::from_raw_parts(data.cast::<f32>(), 20).to_vec();
                 pass.readback.Unmap(0, None);
                 let luma = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
                 let [key, most] = key();
@@ -1812,6 +1933,9 @@ fn report_mean(list: &HostList, pass: &Pass) {
                     air_hold = words.air,
                     by_geo = words.geo,
                     by_room = words.room,
+                    sky = ?[m[16], m[17], m[18]],
+                    sky_seen = m[19] > 0.0,
+                    sky_share = sky(),
                     "the indirect light's stand-in: slow mean of the light around and the key's gain (VICTORY_AMBIENT_KEY)"
                 );
             }
@@ -1832,6 +1956,8 @@ fn report_mean(list: &HostList, pass: &Pass) {
         l.CopyBufferRegion(&pass.readback, 16, &pass.cells, (2 * CELLS + 1) * 16, 16);
         // (The rooms' measures and share, and their mean.)
         l.CopyBufferRegion(&pass.readback, 32, &pass.cells, (2 * CELLS + 2) * 16, 32);
+        // (VICTORY_AMBIENT_SKY: the sky's light.)
+        l.CopyBufferRegion(&pass.readback, 64, &pass.cells, (2 * CELLS + 4) * 16, 16);
         l.ResourceBarrier(&[crate::host::transition(
             &pass.cells,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1966,6 +2092,28 @@ mod tests {
         assert_eq!(whole_gain(3.0, 0.5), 2.0);
     }
 
+    /// `VICTORY_AMBIENT_SKY=<share>`, and how much of it acts by the rooms'
+    /// share of the screen: all out of doors (run ow2: 0.14), none in the
+    /// prison's rooms (runs dz6/dz7: 0.6 to 1.0).
+    #[test]
+    fn the_sky_floor_is_for_out_of_doors() {
+        assert_eq!(sky_of(""), 0.0);
+        assert_eq!(sky_of("0"), 0.0);
+        assert_eq!(sky_of("x"), 0.0);
+        assert_eq!(sky_of("-1"), 0.0);
+        assert_eq!(sky_of(" 0.3 "), 0.3);
+        assert_eq!(outside_share(0.0), 1.0);
+        assert_eq!(outside_share(0.14), 1.0);
+        assert!(outside_share(0.42) > 0.0 && outside_share(0.42) < 1.0);
+        for share in [0.6, 0.65, 0.81, 0.98, 1.0] {
+            assert_eq!(outside_share(share), 0.0);
+        }
+        // The pass reads the same bounds, and the sky after the rooms'.
+        assert!(SOURCE.contains("1.0 - smoothstep(0.3, 0.55, in_room.a > 0.0 ? in_room.z : 0.0)"));
+        assert!(SOURCE.contains("#define SKY_AT (2 * CELLS + 4)"));
+        assert_eq!(CELL_BYTES, (2 * CELLS + 5) * 16);
+    }
+
     #[test]
     fn roles_by_name() {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve { cb: false }));
@@ -2017,6 +2165,7 @@ mod tests {
             ("KEEP", s!("mean")),
             ("PLACE", s!("place")),
             ("PLACE", s!("inside_share")),
+            ("PLACE", s!("sky_light")),
             ("GATHER", s!("gather")),
             ("TITLE", s!("tally")),
             ("TITLE", s!("tally_raw")),
