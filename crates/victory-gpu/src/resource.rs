@@ -1648,6 +1648,14 @@ pub(crate) fn has_alias(this: This) -> bool {
     alias_lookup(this, |_| Some(())).is_some()
 }
 
+/// `this` kept alive until what is returned is dropped, unless it is being
+/// released. The caller makes sure it is not freed yet (holds a lock its
+/// release waits for, as [`alias_lookup`] does).
+#[cfg(windows)]
+pub(crate) fn pin(this: This) -> Option<AliasHeld> {
+    (!this.is_null() && crate::object::add_ref_alive(this)).then_some(AliasHeld(this))
+}
+
 /// A title texture [`alias_of`] found, kept alive until this is dropped.
 #[cfg(windows)]
 pub(crate) struct AliasHeld(This);
@@ -3451,6 +3459,14 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
+        // Over a texture the host copied into, with its description: that
+        // one's texels (`crate::texture::made_over`; from xcl-dev/xcl
+        // 0b985d7e0).
+        {
+            // SAFETY: 56 bytes in the description's layout.
+            let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+            crate::texture::made_over(at, resource.data() as u64, &words);
+        }
         if !fills(&desc) {
             TARGETS_AT
                 .lock()

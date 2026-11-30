@@ -119,6 +119,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
         || super::host_wrote(resource as usize)
+        // (One made over such a texture takes its texels in the list,
+        // `super::inherit`.)
+        || super::heir(resource as usize)
         || crate::resource::has_alias(resource)
     {
         return turned_down();
