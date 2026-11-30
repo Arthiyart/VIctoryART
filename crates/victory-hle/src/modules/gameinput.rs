@@ -489,6 +489,12 @@ impl Ref {
         Ref(NonNull::from(Box::leak(Box::new(reading))))
     }
 
+    /// Another reference of ours.
+    fn again(&self) -> Ref {
+        reading_add_ref(self.0.as_ptr());
+        Ref(self.0)
+    }
+
     /// Another reference, for the title.
     fn share(&self) -> *const Reading {
         reading_add_ref(self.0.as_ptr());
@@ -553,6 +559,61 @@ struct Slot {
     connected: bool,
     sequence: u64,
     history: VecDeque<Ref>,
+    /// A pad's newest reading that pressed a button the title's last
+    /// `GetCurrentReading` here did not report ([`slow_reader`]).
+    missed: Option<Ref>,
+    /// The buttons that call answered, and when (0: never asked).
+    read_buttons: u32,
+    read_us: u64,
+}
+
+/// A title that reads a pad less often than this gets presses it would
+/// miss ([`slow_reader`]), microseconds.
+const SLOW_READER_US: u64 = 50_000;
+
+/// Whether a press that came and went between two slow reads of a pad is
+/// reported once (`VICTORY_GAMEINPUT_SLOW_READER=0`: never, as before). A
+/// title that reads a pad once a frame with `GetCurrentReading`, at a few
+/// frames a second (12 on a Series X profile outdoors), never saw a press
+/// shorter than a frame: now a read more than [`SLOW_READER_US`] after the
+/// previous one answers that press once, and the next read the pad's real
+/// state.
+// From ProjectLeonida/mandy 0e5e33bc4 + 045bb0fce (there from DadaCap's
+// boot-prototype fa497b930, RT-GAMEINPUT-SLOW-READER).
+fn slow_reader() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_GAMEINPUT_SLOW_READER").is_none_or(|v| v != "0"));
+    *ON
+}
+
+impl Slot {
+    /// The reading a `GetCurrentReading` of this slot answers with, `newest`
+    /// as found: a press missed since the last read if the read is slow
+    /// ([`slow_reader`]), else `newest`. Notes what it answered.
+    fn answer(&mut self, newest: Option<Ref>, now: u64) -> Option<Ref> {
+        let missed = self.missed.take();
+        let buttons = |r: &Ref| match r.value {
+            Value::Pad(pad) => Some(pad.buttons),
+            _ => None,
+        };
+        let Some(now_buttons) = newest.as_ref().and_then(buttons) else {
+            return newest;
+        };
+        let mut answer = newest;
+        let mut answered = now_buttons;
+        if let Some(missed) = missed
+            && slow_reader()
+            && now.saturating_sub(self.read_us) > SLOW_READER_US
+            && let Some(pressed) = buttons(&missed)
+            && pressed & !now_buttons != 0
+        {
+            answer = Some(missed);
+            answered = pressed;
+        }
+        self.read_buttons = answered;
+        self.read_us = now.max(1);
+        answer
+    }
 }
 
 struct State {
@@ -744,12 +805,26 @@ impl State {
                 timestamp: now,
                 value,
             }));
+            // A press the title has not been told of ([`slow_reader`]).
+            if let Some(newest) = slot.history.back()
+                && let Value::Pad(pad) = newest.value
+                && slot.read_us != 0
+                && pad.buttons & !slot.read_buttons != 0
+            {
+                slot.missed = Some(newest.again());
+            }
         }
         if was != slot.connected {
             tracing::info!(device = index, kind = kind(index), connected = !was, "input device");
             // The mouse's motion starts from nothing each time it appears.
             if index == MOUSE && !slot.connected {
                 slot.history.clear();
+            }
+            // A press missed before a pad went does not come back after.
+            if !slot.connected {
+                slot.missed = None;
+                slot.read_buttons = 0;
+                slot.read_us = 0;
             }
             let (current, previous) = if was {
                 (0, STATUS_CONNECTED)
@@ -849,32 +924,39 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
-    let newest = |i: usize| {
+    let mut state = hub.state();
+    let newest = |state: &State, i: usize| {
         state.slots[i]
             .history
             .back()
             .filter(|r| r.kind() & kind != 0)
+            .map(Ref::again)
     };
-    let found = if device.is_null() {
+    let at = if device.is_null() {
         (0..DEVICES)
             .filter(|&i| state.slots[i].connected)
-            .filter_map(newest)
-            .max_by_key(|r| r.timestamp)
+            .filter_map(|i| Some((i, newest(&state, i)?.timestamp)))
+            .max_by_key(|&(_, timestamp)| timestamp)
+            .map(|(i, _)| i)
     } else {
         match hub.index(device) {
             None => return fail(out, E_INVALIDARG),
             Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
-            Some(i) => newest(i),
+            Some(i) => Some(i),
         }
     };
+    // (A press missed by a slow reader, once: [`slow_reader`].)
+    let found = at.and_then(|i| {
+        let found = newest(&state, i);
+        state.slots[i].answer(found, now())
+    });
     tracing::trace!(
         kind = format_args!("{kind:#x}"),
         device = ?hub.index(device),
-        sequence = found.map(|r| r.sequence),
+        sequence = found.as_ref().map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    hand(out, found.as_ref())
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -1781,6 +1863,63 @@ mod tests {
 
     fn release(reading: *const Reading) {
         slot::<extern "system" fn(*const Reading) -> u32, _>(reading, 0x10)(reading);
+    }
+
+    /// A press that came and went between two reads more than
+    /// [`SLOW_READER_US`] apart is answered once, then the pad's real
+    /// state; one missed before an unplug does not come back after; each
+    /// pad keeps its own.
+    // From ProjectLeonida/mandy 0e5e33bc4 + 045bb0fce (sleeps of 3x the
+    // bound, for slow machines).
+    #[test]
+    fn a_slow_reader_gets_a_missed_press_once() {
+        let (hub, host) = fake();
+        let slow = || std::thread::sleep(Duration::from_micros(3 * SLOW_READER_US));
+        let set = |slot: usize, buttons: u32| {
+            host.lock().unwrap().pads[slot] = Some(PadState { buttons, ..Default::default() });
+            hub.poll();
+        };
+        let buttons = |slot: usize| {
+            let r = current(hub, GAMEPAD_KIND, slot).unwrap();
+            let b = pad(r).buttons;
+            release(r);
+            b
+        };
+        set(0, 0);
+        set(1, 0);
+        assert_eq!(buttons(0), 0);
+        assert_eq!(buttons(1), 0);
+        // A pressed and let go between two slow reads.
+        set(0, A);
+        set(0, 0);
+        slow();
+        assert_eq!(buttons(0), A, "the missed press, once");
+        assert_eq!(buttons(0), 0, "then the real state");
+        slow();
+        assert_eq!(buttons(0), 0, "not twice");
+        // A quick reader is not given it: it saw the pad often enough.
+        set(0, B);
+        set(0, 0);
+        assert_eq!(buttons(0), 0);
+        // Missed, then the pad goes and comes back: not reported after.
+        set(0, X);
+        set(0, 0);
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        set(0, 0);
+        slow();
+        assert_eq!(buttons(0), 0, "a press before an unplug stays there");
+        // Two pads: each its own press, once.
+        assert_eq!(buttons(0), 0);
+        set(0, Y);
+        set(0, 0);
+        set(1, MENU);
+        set(1, 0);
+        slow();
+        assert_eq!(buttons(1), MENU);
+        assert_eq!(buttons(0), Y);
+        slow();
+        assert_eq!((buttons(0), buttons(1)), (0, 0));
     }
 
     #[test]
