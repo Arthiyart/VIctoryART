@@ -2312,3 +2312,16 @@ fn bench_bvh64_intersect_on_gpu() {
         );
     }
 }
+
+/// Shadow-ray programs are told by name: the shadow programs, not the other
+/// tracers (reflections, probes, the collision rays).
+/// From trustno1-coder/VIctory-NVIDIA 8e53c2c512.
+#[test]
+fn shadow_ray_programs_are_told_by_name() {
+    use super::lower::intersect::occlusion_program;
+    assert!(occlusion_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
+    assert!(!occlusion_program(b"..CS_RaytraceVBuffer_0a1b2c3d_Wrapped.."));
+    assert!(!occlusion_program(b"..CS_ScreenProbes_TraceRays_BVH.."));
+    assert!(!occlusion_program(b"..CS_CollisionRaytraced.."));
+    assert!(!occlusion_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));
+}
