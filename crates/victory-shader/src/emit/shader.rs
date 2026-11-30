@@ -273,6 +273,10 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// The console program's own LDS allocation, in dwords, where the translator keeps words
+    /// of its own after it (`lds_dwords` then larger): the program's accesses are bounded by it
+    /// (`lower`'s LDS operations). None: the whole array. From ProjectLeonida/mandy 21633b328.
+    pub program_lds_dwords: Option<u32>,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -326,6 +330,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            program_lds_dwords: None,
             lds: None,
             main,
             entry,

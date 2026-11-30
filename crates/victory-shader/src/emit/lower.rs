@@ -109,8 +109,91 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 /// `VICTORY_NAN_SCRUB=1` (off by default; from rorodev6/victory-nvidia-megafork
 /// 77e13a97): see `Lower::scrub_nan`.
 pub(crate) fn nan_scrub() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`nan_scrub`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`nan_scrub_holds_infinity`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB_INF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`nan_scrub_stores_keep_infinity`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB_STORE_INF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the scrub (`VICTORY_NAN_SCRUB`) holds an infinity at the largest finite half-float
+/// of its sign, 65504, instead of making it 0 (on; `VICTORY_NAN_SCRUB_INF=0`: 0, as before).
+/// NaN is 0 either way. See `Lower::scrub_nan`. From ProjectLeonida/mandy 9c31718bc.
+fn nan_scrub_holds_infinity() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB_INF.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_INF").is_none_or(|v| v != "0"))
+}
+
+/// Whether the floats an image store writes keep an infinity, as on the console, while the
+/// scrub (`VICTORY_NAN_SCRUB`) still makes NaN 0 there (on; `VICTORY_NAN_SCRUB_STORE_INF=0`:
+/// as the colours, held at 65504 with its sign or 0 by [`nan_scrub_holds_infinity`], as
+/// before). The colours a pixel program writes are held as before. See
+/// `Lower::scrub_nan_stored`.
+///
+/// From ProjectLeonida/mandy b8bd37111 (after voidopcode/vilocity 767369a): the water's plain
+/// transmission volumetrics store an infinity for "nothing there" along a ray, toward the sun
+/// no surface; held at 65504 it was a surface 65 km off, the light went through that much
+/// volume and none was left: a black disc where the sun is. An image store is no way to an
+/// R9G9B9E5 target either (the title packs that format as integers in its compute programs),
+/// so an infinity stored is not one the tonemap meets as a colour.
+fn nan_scrub_stores_keep_infinity() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB_STORE_INF.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_STORE_INF").is_none_or(|v| v != "0"))
+}
+
+/// The bits of 65504.0, the largest finite 16-bit float.
+const HALF_MAX: u32 = 0x477F_E000;
+
+/// Whether the float colours a pixel program writes are held to what every HDR format of the
+/// console can hold, [-65024, 65024] (on; `VICTORY_HDR_CLAMP=0`: written as they are, as
+/// before). See `Lower::clamp_hdr`. Part of the shader cache key, as every switch read here.
+/// From ProjectLeonida/mandy 1411b6ca3 (after aki-gta6/aki-runtime 01f6f31).
+fn hdr_clamp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HDR_CLAMP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hdr_clamp`], for its thread only.
+    pub(super) static TEST_HDR_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The largest value [`hdr_clamp`] lets a colour be: R11G11B10_FLOAT's largest, the smallest
+/// maximum of the console's HDR formats (R9G9B9E5 ends at 65408, a 16-bit float at 65504).
+pub(super) const HDR_MAX: f32 = 65024.0;
+
+/// Whether a console program's LDS operations are bounded by its own allocation
+/// (`Shader::program_lds_dwords`): outside it a read gives 0 and a write or atomic is dropped, as
+/// on the console, so none reaches the translator's own words after it (the halves' counter, the
+/// wave64 exchange). `VICTORY_LDS_BOUNDS=0`: every address taken as in bounds, as before (a
+/// compare and a select fewer per access). From ProjectLeonida/mandy 21633b328.
+fn lds_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_BOUNDS").is_none_or(|v| v != "0"))
 }
 
 /// `VICTORY_SIGNED_SCC=0` leaves SCC unset after `s_add_i32`, `s_addk_i32`
@@ -2081,6 +2164,8 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            // From ProjectLeonida/mandy 21633b328 (`VICTORY_LDS_BOUNDS`).
+            s.program_lds_dwords = Some(s.lds_dwords);
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -2288,6 +2373,8 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            // From ProjectLeonida/mandy 21633b328 (`VICTORY_LDS_BOUNDS`).
+            s.program_lds_dwords = Some(s.lds_dwords);
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -6208,16 +6295,49 @@ impl<'a> Lower<'a> {
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
-        // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
-        let dword = |l: &mut Self, bytes: u32| -> V {
+        // shortcut: LDS addresses are taken as dword-aligned.
+        // From ProjectLeonida/mandy 21633b328 (after D33T0X/Native-Runtime 733b7cc and
+        // 745db9a): past the program's own LDS (a dword beyond its allocation), as on the
+        // console, a read gives 0 and a write or atomic is dropped, so that no access reaches
+        // the words the translator keeps after it (the halves' counter, the exchange) or runs
+        // off the host array. There a console wave64 program clearing 4,096 bytes of its 3,300
+        // wrote into the translator's exchange. `VICTORY_LDS_BOUNDS=0`: every address taken as
+        // in bounds, as before ([`lds_bounds`]).
+        let bound = lds_bounds().then(|| self.s.program_lds_dwords.unwrap_or(self.s.lds_dwords));
+        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let index = l.s.m.bin(c, Bin::LShr, at, two);
+            let (index, inside) = match bound {
+                Some(n) => {
+                    let (n, zero) = (l.s.m.i32(n), l.s.m.i32(0));
+                    let inside = l.s.m.cmp(c, pred::IULT, index, n);
+                    (l.s.m.select(c, inside, index, zero), Some(inside))
+                }
+                None => (index, None),
+            };
             let lds = l.s.lds();
-            l.s.m.element(c, lds, index)
+            (l.s.m.element(c, lds, index), inside)
+        };
+        // A lane's guard with its access's being inside.
+        let and = |l: &mut Self, guard: Option<V>, inside: Option<V>| -> Option<V> {
+            match (guard, inside) {
+                (Some(g), Some(i)) => Some(l.s.m.bin(l.cur, Bin::And, g, i)),
+                (g, None) => g,
+                (None, i) => i,
+            }
+        };
+        // A value read, 0 where the access was outside.
+        let zeroed = |l: &mut Self, x: V, inside: Option<V>| -> V {
+            match inside {
+                Some(i) => {
+                    let zero = l.s.m.i32(0);
+                    l.s.m.select(l.cur, i, x, zero)
+                }
+                None => x,
+            }
         };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
@@ -6251,7 +6371,7 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let p = dword(self, offset);
+            let (p, inside) = dword(self, offset);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -6261,6 +6381,7 @@ impl<'a> Lower<'a> {
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
                 let w = self.s.m.load(c, p);
+                let w = zeroed(self, w, inside);
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
@@ -6303,6 +6424,7 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
+                let guard = and(self, guard, inside);
                 let at = self.begin_guarded(guard);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
@@ -6322,8 +6444,9 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = dword(self, off + 4 * k);
+                    let (p, inside) = dword(self, off + 4 * k);
                     let x = self.s.m.load(self.cur, p);
+                    let x = zeroed(self, x, inside);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -6347,8 +6470,11 @@ impl<'a> Lower<'a> {
             }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
-                let p = dword(self, off);
+                let (p, inside) = dword(self, off);
+                // (each dword dropped on its own where it lies outside)
+                let one = self.begin_guarded(inside);
                 self.s.m.store(self.cur, p, x);
+                self.end_guarded(one, &[]);
             }
             self.end_guarded(at, &[]);
             return Ok(());
@@ -6383,7 +6509,9 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let p = dword(self, offset);
+        // (an atomic outside is dropped: its lane keeps the register as it was)
+        let (p, inside) = dword(self, offset);
+        let guard = and(self, guard, inside);
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),
@@ -12460,9 +12588,10 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
-            // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`).
+            // `VICTORY_NAN_SCRUB=1` (see `scrub_nan_stored`): an infinity stays one.
+            // From ProjectLeonida/mandy b8bd37111.
             for v in &mut vals {
-                *v = self.scrub_nan(*v);
+                *v = self.scrub_nan_stored(*v);
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
@@ -13610,7 +13739,9 @@ impl<'a> Lower<'a> {
     /// stores: a NaN that reaches the title's bloom, blur or temporal
     /// upscaler spreads into black patches that stay in its history (seen on
     /// NVIDIA as black blobs on faces and in the air). Not what the console
-    /// does, so it is a switch; part of the shader cache key when on.
+    /// does, so it is a switch; part of the shader cache key when on. An
+    /// infinity is held at 65504 with its sign (`VICTORY_NAN_SCRUB_INF=0`:
+    /// made 0 too, as before; also part of the key).
     fn scrub_nan(&mut self, f: V) -> V {
         if !nan_scrub() {
             return f;
@@ -13621,9 +13752,61 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let a = self.unary(6, f);
         let inf = self.s.m.f32(0x7f80_0000);
-        let bad = self.s.m.cmp(c, pred::UGE, a, inf);
         let zero = self.s.m.f32(0);
-        self.s.m.select(c, bad, zero, f)
+        if !nan_scrub_holds_infinity() {
+            let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+            return self.s.m.select(c, bad, zero, f);
+        }
+        // From ProjectLeonida/mandy 9c31718bc (after felicienradio/cold-project-vi
+        // ec62312): an infinity is the brightest a colour can be, and made 0 it
+        // was the darkest: the sun's disc came out black. It is held at the
+        // largest finite half-float of its sign instead: still the brightest
+        // thing in the picture, and nothing infinite reaches the bloom or the
+        // exposure. Only an infinity is changed, not every value past 65504:
+        // a large finite number (a far distance) is data.
+        let nan = self.s.m.cmp(c, pred::UNO, f, f);
+        let infinite = self.s.m.cmp(c, pred::OEQ, a, inf);
+        let below = self.s.m.cmp(c, pred::OLT, f, zero);
+        let (top, bottom) = (self.s.m.f32(HALF_MAX), self.s.m.f32(HALF_MAX | 0x8000_0000));
+        let held = self.s.m.select(c, below, bottom, top);
+        let x = self.s.m.select(c, infinite, held, f);
+        self.s.m.select(c, nan, zero, x)
+    }
+
+    /// [`Self::scrub_nan`] of a float an image store writes: NaN is 0, an infinity stays one
+    /// ([`nan_scrub_stores_keep_infinity`]; off: held as a colour is).
+    /// From ProjectLeonida/mandy b8bd37111.
+    fn scrub_nan_stored(&mut self, f: V) -> V {
+        if !nan_scrub() || !nan_scrub_stores_keep_infinity() {
+            return self.scrub_nan(f);
+        }
+        let c = self.cur;
+        let nan = self.s.m.cmp(c, pred::UNO, f, f);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, nan, zero, f)
+    }
+
+    /// A colour a pixel program writes, held to [-65024, 65024] ([`hdr_clamp`]). The title
+    /// renders light into R9G9B9E5 targets, which clamp at 65408 on the console; the host has
+    /// no such target and gives it a 16-bit float one, where a value past 65504 is stored as
+    /// infinity. The title's tonemap makes black of an infinity: the black sun, and black
+    /// glitter on water and bright sky. A NaN becomes the maximum here (an HDR value that
+    /// overflowed is the brightest thing, not the darkest); with `VICTORY_NAN_SCRUB` it is 0
+    /// before it gets here, as that switch says. The view's format is not known to the
+    /// translation, so every float colour output is held, a 32-bit float target's too.
+    ///
+    /// From ProjectLeonida/mandy 1411b6ca3 (after aki-gta6/aki-runtime 01f6f31, GPL-3.0).
+    fn clamp_hdr(&mut self, f: V) -> V {
+        if !hdr_clamp() {
+            return f;
+        }
+        let c = self.cur;
+        let min = self.s.m.f32((-HDR_MAX).to_bits());
+        let max = self.s.m.f32(HDR_MAX.to_bits());
+        let lo = self.binary(35, f, min); // FMax
+        let hi = self.binary(36, lo, max); // FMin
+        let nan = self.is_nan_f32(f);
+        self.s.m.select(c, nan, max, hi)
     }
 
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
@@ -13851,7 +14034,9 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
-                    (".f32", if colour { self.scrub_nan(f) } else { f })
+                    let f = if colour { self.scrub_nan(f) } else { f };
+                    // From ProjectLeonida/mandy 1411b6ca3 (`VICTORY_HDR_CLAMP`).
+                    (".f32", if colour { self.clamp_hdr(f) } else { f })
                 }
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -13862,6 +14047,9 @@ impl<'a> Lower<'a> {
                     // is 0 where it is NaN, so one bad value does not spread
                     // through the title's blur and temporal passes.
                     let f = if colour { self.scrub_nan(f) } else { f };
+                    // And held to the console's HDR range (`VICTORY_HDR_CLAMP`).
+                    // From ProjectLeonida/mandy 1411b6ca3.
+                    let f = if colour { self.clamp_hdr(f) } else { f };
                     (".f32", f)
                 }
                 _ => (".i32", x),
