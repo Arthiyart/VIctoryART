@@ -655,6 +655,19 @@ pub(crate) fn host_written(resource: This) {
     }
 }
 
+/// Whether a texture the host copied into keeps its host copy when a view
+/// asks for a larger level than the copy holds (`crate::resource::want_level`):
+/// on unless `VICTORY_GPU_WRITE_STAYS=0` (replaced by an empty copy that
+/// nothing fills, as before).
+// From xcl-dev/xcl c06cf4191
+pub(crate) fn gpu_write_stays() -> bool {
+    crate::toggled!("VICTORY_GPU_WRITE_STAYS")
+}
+
+/// Host copies of textures the host copied into kept over a view that asked
+/// for larger levels ([`gpu_write_stays`]), since the start.
+pub(crate) static STAYED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format).

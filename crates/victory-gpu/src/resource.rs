@@ -1549,6 +1549,29 @@ pub(crate) fn want_level(this: This, first: u32) {
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
+    // A texture the host copied into keeps its host copy: the replacement
+    // would be filled from title memory, which `crate::texture::upload_from`
+    // never does for such a texture (nor does the copy back reach memory
+    // from a host copy of a later level, `crate::texback::Target::copied`),
+    // so the copied texels gave way to an empty texture for good. The view
+    // shows the levels the copy has, as slots do while a replacement is
+    // made.
+    // From xcl-dev/xcl c06cf4191 (adapted: there a later page mapping took a
+    // GPU-written texture back; here a view of a larger level replaced its
+    // host copy), `VICTORY_GPU_WRITE_STAYS=0`: replaced as before.
+    if crate::texture::gpu_write_stays() && crate::texture::host_wrote(this as usize) {
+        let n = crate::texture::STAYED.fetch_add(1, Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                resource = ?this,
+                first,
+                held_from = host.base,
+                "a texture the host copied into keeps its host copy over a view of a larger level (VICTORY_GPU_WRITE_STAYS=0 replaces it)"
+            );
+        }
+        return;
+    }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
@@ -5550,5 +5573,32 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// A placed texture the host copied into keeps its host copy when a view
+    /// asks for a larger level (`VICTORY_GPU_WRITE_STAYS`, on by default):
+    /// nothing would fill the replacement. (After xcl-dev/xcl c06cf4191.)
+    #[cfg(windows)]
+    #[test]
+    fn a_host_written_texture_keeps_its_copy_over_a_larger_view() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !held_only() || !crate::texture::gpu_write_stays() {
+            return;
+        }
+        // 128x128 BC7, eight levels (another description than the test above).
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let texture = texture_at(at as u64, &desc).unwrap();
+        want_level(texture, 2);
+        let copy = host_copy(texture).unwrap();
+        assert_eq!(copy.base, 2);
+        crate::texture::host_written(texture);
+        let stayed = crate::texture::STAYED.load(std::sync::atomic::Ordering::Relaxed);
+        want_level(texture, 0);
+        let kept = host_copy(texture).unwrap();
+        assert_eq!((kept.serial, kept.base), (copy.serial, 2), "the host's texels stay");
+        assert!(crate::texture::STAYED.load(std::sync::atomic::Ordering::Relaxed) > stayed, "counted");
     }
 }
