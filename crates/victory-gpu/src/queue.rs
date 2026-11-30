@@ -769,6 +769,54 @@ fn planes_seen(planes: u32, parameters: *const Plane) -> bool {
     on
 }
 
+/// The plane under and the plane over, as the console's display stacks
+/// them: the plane whose format carries more alpha goes over; with equal
+/// alpha the second goes over the first, as before. On a present that lists
+/// the interface (8-bit, with alpha) first and the opaque 10-bit scene
+/// second, the scene laid over hid the interface (black start-up logos;
+/// voidopcode/vilocity saw it on Series X at 1440p).
+/// `VICTORY_PLANES_BY_ALPHA=0`: the second always over. From
+/// voidopcode/vilocity 8bd78f151b (its ordering only; the composite stays
+/// ours).
+#[cfg(windows)]
+fn ordered_planes(base: This, over: Option<This>) -> (This, Option<This>) {
+    let Some(over) = over else { return (base, None) };
+    if !crate::toggled!("VICTORY_PLANES_BY_ALPHA") {
+        return (base, Some(over));
+    }
+    let alpha = |r: This| {
+        crate::resource::host_resource(r).map_or(0, |t| {
+            // SAFETY: a live resource.
+            alpha_bits(unsafe { t.GetDesc() }.Format.0)
+        })
+    };
+    if alpha(base) > alpha(over) {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::info!("the first presented plane has more alpha than the second: it is composed over it");
+        }
+        (over, Some(base))
+    } else {
+        (base, Some(over))
+    }
+}
+
+/// Bits of alpha a DXGI format (its number) carries. From
+/// voidopcode/vilocity 8bd78f151b.
+fn alpha_bits(format: i32) -> u32 {
+    match format {
+        // R32G32B32A32
+        1..=4 => 32,
+        // R16G16B16A16
+        9..=14 => 16,
+        // R10G10B10A2
+        23..=25 => 2,
+        // R8G8B8A8, B8G8R8A8
+        27..=32 | 87 | 90 | 91 => 8,
+        _ => 0,
+    }
+}
+
 #[cfg(windows)]
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
     // Read only the second prefix at the 72-byte retail PresentX stride. A
@@ -1129,12 +1177,19 @@ extern "system" fn present(
                 (resource as usize, copy, state)
             })
         };
-        let texture = base_res.and_then(take_copy);
-        let overlay = (planes > 1 && !plane_parameters.is_null() && planes_seen(planes, plane_parameters))
+        let over_res = (planes > 1 && !plane_parameters.is_null() && planes_seen(planes, plane_parameters))
             .then(|| overlay_resource(plane_parameters))
             .flatten()
-            .filter(|&over_res| base_res != Some(over_res))
-            .and_then(take_copy);
+            .filter(|&over_res| base_res != Some(over_res));
+        let (base_res, over_res) = match base_res {
+            Some(base) => {
+                let (base, over) = ordered_planes(base, over_res);
+                (Some(base), over)
+            }
+            None => (None, over_res),
+        };
+        let texture = base_res.and_then(take_copy);
+        let overlay = over_res.and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
         behind::present(
             this,
@@ -1160,12 +1215,21 @@ extern "system" fn present(
         && let Some(host) = crate::host::host()
     {
         const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        let overlay = (planes > 1 && planes_seen(planes, plane_parameters))
+        let over_res = (planes > 1 && planes_seen(planes, plane_parameters))
             .then(|| overlay_resource(plane_parameters))
             .flatten()
-            .filter(|&over_res| over_res != resource)
+            .filter(|&over_res| over_res != resource);
+        // The plane with more alpha over the other (`ordered_planes`).
+        let (resource, texture, over_res) = match ordered_planes(resource, over_res) {
+            (under, over) if under != resource => match crate::resource::host_resource(under) {
+                Some(t) => (under, t, over),
+                None => (resource, texture, Some(under)),
+            },
+            (_, over) => (resource, texture, over),
+        };
+        let state = crate::resource::host_transition(resource, COPY_SOURCE)
+            .map_or(COPY_SOURCE, |(_, before)| before);
+        let overlay = over_res
             .and_then(|over_res| {
                 crate::resource::host_resource(over_res).map(|over_tex| {
                     let over_state = crate::resource::host_transition(over_res, COPY_SOURCE)
