@@ -857,17 +857,100 @@ pub(super) struct Taken {
 /// are learned, and a submission with any fill there waits as without card
 /// steps. The first time is drawn with the old bytes; from then on it is
 /// exact. Only with `VICTORY_CARD_STEPS_LEARN=1`; off by default.
+///
+/// A page learned in loading stays learned, and every submission with a fill
+/// there waits from then on, even when the title never writes it late again.
+/// With `VICTORY_LEARN_FORGET=N` (8 when unset, 0 never; from
+/// trustno1-coder/VIctory-NVIDIA 16dab1a4ea, 101Leafy) a submission refused
+/// for a learned page keeps what its fills there read when it was refused;
+/// once the wait is over that is compared with title memory, and a page found
+/// the same N times running is forgotten. A difference starts its count
+/// again. A forgotten page is back on the card, compared at landing, and
+/// learned again if it differs. Each time a page is learned again the waits
+/// it needs double.
 mod late {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     const PAGE: usize = 4096;
 
-    static PAGES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    /// Learned pages, and how many waits running each was found the same
+    /// after ([`waited`]).
+    static PAGES: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
+    /// Pages forgotten ([`waited`]), and how many times.
+    static FORGOTTEN: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
+    /// What the refused submission's fills of learned pages read (place,
+    /// bytes) when it was refused.
+    static HELD: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
     /// Fills done on the card compared, found written again, submissions
     /// refused for a learned page; pages learned in all; fills done on the CPU
-    /// compared, found written again.
-    pub(super) static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    /// compared, found written again; fills of learned pages compared after
+    /// a wait, found written; pages forgotten in all, learned again in all.
+    pub(super) static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+    /// `VICTORY_LEARN_FORGET`: the waits a learned page is found the same
+    /// after before it is forgotten the first time; 0 never.
+    fn forget() -> u32 {
+        static N: OnceLock<u32> = OnceLock::new();
+        *N.get_or_init(|| std::env::var("VICTORY_LEARN_FORGET").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8))
+    }
+
+    /// A submission is refused for a learned page: what its fill of
+    /// `[src, src + len)` reads now is kept for [`waited`].
+    pub(super) fn hold(src: usize, len: usize) {
+        if forget() == 0 {
+            return;
+        }
+        let mut now = vec![0; len];
+        if crate::host::read_into(src as *const u8, &mut now) {
+            HELD.lock().unwrap_or_else(|e| e.into_inner()).push((src, now));
+        }
+    }
+
+    /// The refused submission's wait is over (`waited`), or it did not wait:
+    /// what [`hold`] kept compared with title memory now.
+    pub(super) fn waited(waited: bool) {
+        let held = std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()));
+        if !waited || held.is_empty() {
+            return;
+        }
+        let n = forget();
+        let mut now = Vec::new();
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pages) = pages.as_mut() else { return };
+        for (src, then) in held {
+            now.clear();
+            now.resize(then.len(), 0);
+            if !crate::host::read_into(src as *const u8, &mut now) {
+                continue;
+            }
+            COUNTS[6].fetch_add(1, Ordering::Relaxed);
+            let same = now == then;
+            if !same {
+                COUNTS[7].fetch_add(1, Ordering::Relaxed);
+            }
+            for page in src / PAGE..(src + then.len()).div_ceil(PAGE) {
+                let Some(clean) = pages.get_mut(&page) else { continue };
+                *clean = if same { *clean + 1 } else { 0 };
+                let mut forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+                let times = forgotten.get_or_insert_with(Default::default).entry(page).or_insert(0);
+                if *clean < n.saturating_mul(1 << (*times).min(10)) {
+                    continue;
+                }
+                *times += 1;
+                drop(forgotten);
+                let waits = *clean;
+                pages.remove(&page);
+                COUNTS[8].fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    page = format_args!("{:#x}", page * PAGE),
+                    fill = format_args!("{src:#x}+{:#x}", then.len()),
+                    "card steps: a learned page was found the same after {waits} waits running (VICTORY_LEARN_FORGET); \
+                     fills there go on the card again"
+                );
+            }
+        }
+    }
 
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -877,7 +960,7 @@ mod late {
     /// Whether the title was found writing a page of `[from, to)` late.
     pub(super) fn written(from: usize, to: usize) -> bool {
         let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains(&page)))
+        pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains_key(&page)))
     }
 
     /// The submission has landed: what the fills of `sent` (place, length,
@@ -944,8 +1027,12 @@ mod late {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         let pages = pages.get_or_insert_with(Default::default);
         for page in from / PAGE..to.div_ceil(PAGE) {
-            if pages.insert(page) {
+            if pages.insert(page, 0).is_none() {
                 COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                let again = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|f| f.get(&page).is_some_and(|&t| t > 0));
+                if again {
+                    COUNTS[9].fetch_add(1, Ordering::Relaxed);
+                }
                 tracing::info!(
                     page = format_args!("{:#x}", page * PAGE),
                     fill = format_args!("{from:#x}+{:#x}", to - from),
@@ -955,6 +1042,14 @@ mod late {
                 );
             }
         }
+    }
+}
+
+/// The submission's wait for flights is over (`waited`), or it was sent
+/// without one ([`late::waited`], `VICTORY_LEARN_FORGET`).
+pub(super) fn waited(waited: bool) {
+    if late::on() {
+        late::waited(waited);
     }
 }
 
@@ -1098,6 +1193,13 @@ impl Host {
         // done now too, not after the wait ([`late`]).
         if late::on() && does.iter().any(|d| matches!(*d, Does::Fill { src, len, .. } if late::written(src, src + len))) {
             late::COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            for d in &does {
+                if let Does::Fill { src, len, .. } = *d
+                    && late::written(src, src + len)
+                {
+                    late::hold(src, len);
+                }
+            }
             return Err(WRITTEN_LATE);
         }
         if chosen.is_empty() {
@@ -1430,18 +1532,23 @@ pub(super) fn log(frames: f64) {
         let c: Vec<f64> = late::COUNTS
             .iter()
             .enumerate()
-            .map(|(i, c)| if i == 3 { 0.0 } else { c.swap(0, Ordering::Relaxed) as f64 / frames })
+            .map(|(i, c)| if matches!(i, 3 | 8 | 9) { 0.0 } else { c.swap(0, Ordering::Relaxed) as f64 / frames })
             .collect();
         tracing::info!(
             "card steps, places the title writes after sending (VICTORY_CARD_STEPS_LEARN), per frame: {:.1} fills on the card \
              and {:.1} on the CPU compared at landing, {:.2} and {:.2} found written again, {:.2} submissions waited for a \
-             learned page; {} pages learned",
+             learned page; {} pages learned; {:.1} fills of learned pages compared after a wait, {:.2} found written; {} pages \
+             forgotten, {} learned again (VICTORY_LEARN_FORGET)",
             c[0],
             c[4],
             c[1],
             c[5],
             c[2],
-            late::COUNTS[3].load(Ordering::Relaxed)
+            late::COUNTS[3].load(Ordering::Relaxed),
+            c[6],
+            c[7],
+            late::COUNTS[8].load(Ordering::Relaxed),
+            late::COUNTS[9].load(Ordering::Relaxed)
         );
     }
     #[cfg(feature = "diagnostics")]
