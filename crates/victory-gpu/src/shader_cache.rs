@@ -131,6 +131,8 @@ fn build() -> [u8; 32] {
             "VICTORY_QUAD_DIVERGENT_REFUSE",
             // Divergent pixel quad reads guarded (VIctory-NVIDIA c4cc5453d).
             "VICTORY_QUAD_GUARD",
+            // Where a program's constant table starts (brunofgmag 179497950).
+            "VICTORY_CODE_TABLE_AFTER",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
