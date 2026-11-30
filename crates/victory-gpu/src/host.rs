@@ -4333,6 +4333,36 @@ struct Sent {
 // From trustno1/VIctory-NVIDIA ebcb7ce69 (Biskwit/VIctory-reloaded d5bd9d8,
 // GPL-3.0-or-later): the submission's preparing and its sending on two
 // threads in a row.
+/// Whether the descriptor slots a published submission's steps on the card
+/// fill ([`card_steps::Slots`]) are written by [`sender`], not by the line's
+/// thread (opt-in with `VICTORY_OFF_LINE=1`, and only with [`split_send`];
+/// unset: written on the line's thread, exactly as before).
+///
+/// From readmet3xt-lab/foxhound 1af17abf3, a port of Biskwit/VIctory-reloaded
+/// 821867c ("perf(host): the card steps' slots and list closes off the
+/// line", GPL-3.0-or-later). Only its slots half: this tree leaves host
+/// lists open for the title's next reset already.
+///
+/// Why: there the line's thread was 37 of a 39 ms frame, 1.9 ms of it these
+/// slots (11,000 a frame), while the sender was idle 30 ms; frames came out
+/// about 1.7 ms shorter (i9-12900K + RTX 4090). Not measured here.
+///
+/// The sender writes them after the submission's heaps' records and before
+/// its lists go to the queue, in the order submissions were published.
+/// Nothing of the next submission's preparing reads host heap slots; the
+/// title writes such a slot again only once the submission ran (its
+/// fence); a slot two submissions fill is written in their order (both by
+/// the sender, or the later one by the line's thread once every published
+/// one was sent, [`wait_sent`]).
+pub(crate) fn off_line() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_OFF_LINE") {
+        return on && split_send();
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_OFF_LINE")) && split_send()
+}
+
 /// Whether a submission's preparing and its sending are done by two threads
 /// in a row (opt-in with `VICTORY_SUBMIT_SPLIT=1`, or its phase of
 /// `VICTORY_AB`; unset: one thread does both, exactly as before): the line's
@@ -4466,6 +4496,8 @@ struct Handoff {
     flown: bool,
     heaps: crate::descriptor::SyncedHeaps,
     heaps_on: bool,
+    /// The slots its steps on the card fill ([`off_line`]).
+    slots: Option<card_steps::Slots>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -7730,6 +7762,12 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // The slots its steps on the card fill, after the records
+        // (`VICTORY_OFF_LINE`). From readmet3xt-lab/foxhound 1af17abf3.
+        if let Some(slots) = h.slots.take() {
+            stage.next("sending: the slots steps on the card fill");
+            slots.write();
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         stage.next("sending: the lists");
@@ -8049,12 +8087,24 @@ impl Host {
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // `VICTORY_ASK_FIRST`: the submission's one asking begun now, on a
+        // thread of its own, beside the planning and the look at flights
+        // below; it is waited for where it was made before.
+        // From readmet3xt-lab/foxhound 1af17abf3 (trustno1-coder/VIctory-NVIDIA edbf86e8).
+        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| crate::watch::ask_first(asked_ranges(runs)));
+        // Whether flights were waited for or settled meanwhile (what they
+        // landed is title memory written: the asking is made again).
+        let mut waited_for_flights = false;
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let mut own = if late { self.card_steps(runs, publish && off_line()) } else { None };
+        // The slots it fills, kept for the thread that sends it
+        // (`VICTORY_OFF_LINE`); written here if it is not published.
+        let mut card_slots = own.as_mut().and_then(card_steps::Taken::slots);
+        let own = own;
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
@@ -8063,6 +8113,7 @@ impl Host {
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
         {
+            waited_for_flights = true;
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
@@ -8111,6 +8162,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
+            waited_for_flights = true;
             if upcheck::full() {
                 upcheck::at_rest(self);
             }
@@ -8173,7 +8225,24 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&ranges);
+            match asked_first {
+                // Begun beside the first steps: waited for here. Made again,
+                // whole, if flights were waited for or settled since; else
+                // only what it does not hold is asked (the ranges of the list
+                // of steps done on the card, made after it was begun).
+                // From readmet3xt-lab/foxhound 1af17abf3.
+                Some(first) => {
+                    first.wait();
+                    ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
+                    if waited_for_flights {
+                        ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
+                        crate::watch::ask_once(&ranges);
+                    } else if crate::watch::ask_more(&ranges) {
+                        ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                None => crate::watch::ask_once(&ranges),
+            }
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -8299,6 +8368,11 @@ impl Host {
                 // as without the switch.
                 publish = false;
                 wait_sent();
+                // The slots kept for the sender (`VICTORY_OFF_LINE`) are
+                // written here, as without the switch.
+                if let Some(slots) = card_slots.take() {
+                    slots.write();
+                }
                 if flown && self.card_results_low() {
                     let settling = std::time::Instant::now();
                     self.settle(&mut submitted, WHY_MOST);
@@ -8365,6 +8439,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 heaps_on,
+                slots: card_slots,
             };
             let sent = Sent {
                 number: this_submission,
@@ -10682,6 +10757,33 @@ impl std::hash::Hasher for AddressHash {
 #[cfg(feature = "diagnostics")]
 static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
+/// Since the last frame line, with `VICTORY_ASK_FIRST` (`crate::watch::first`):
+/// submissions whose asking was begun beside their first steps; those that
+/// made it again after flights were waited for or settled; and those that
+/// asked for more where it was made before.
+// From readmet3xt-lab/foxhound 1af17abf3.
+static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Per host copy, the span of what `runs` refresh of copies asked ahead
+/// (`Shadow::asked_ahead`): what a submission's one asking is of, for
+/// [`crate::watch::ask_first`] (the walk of [`Host::submit`]'s asking
+/// without [`batch_kept`]).
+// From readmet3xt-lab/foxhound 1af17abf3.
+fn asked_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, address, len) = step
+                && shadow.asked_ahead()
+            {
+                let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((*address, *address + *len));
+                *span = (span.0.min(*address), span.1.max(*address + *len));
+            }
+        }
+    }
+    spans.into_values().collect()
+}
+
 /// [`SPLIT`]'s parts of a published submission done by the thread that sends
 /// it ([`Host::send_published`]), apart from the submitting thread's: what
 /// goes up to copies in the card's memory recorded (4), the wait for the
@@ -10773,6 +10875,14 @@ fn split_line(frames: f64) {
             sent[4],
             sent[15],
             sent[5],
+        );
+    }
+    // From readmet3xt-lab/foxhound 1af17abf3.
+    let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if begun > 0.0 {
+        tracing::info!(
+            "the submissions' asking begun beside their first steps, per frame (VICTORY_ASK_FIRST=1): {begun:.1}, {made_again:.1} \
+             made again after flights were waited for, {more:.1} asked for more where it was made before"
         );
     }
     tracing::info!(
