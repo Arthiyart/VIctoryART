@@ -5906,7 +5906,12 @@ impl Shadow {
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let (slots, memo) = copied.ranged_parts(from, to);
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots.max(memo));
-        // What the memo alone answered (8ab3c0342c's count).
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = slots;
+        // What the memo alone answered (8ab3c0342c's count). Diagnostics
+        // only: the count looks again with the slots alone (From
+        // trustno1-coder/VIctory-NVIDIA 7ada6b2745).
+        #[cfg(feature = "diagnostics")]
         if same && memo > slots && !crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots) {
             MEMO_SAVED[0].fetch_add(1, Ordering::Relaxed);
             MEMO_SAVED[1].fetch_add((to - from) as u64, Ordering::Relaxed);
