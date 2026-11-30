@@ -83,6 +83,12 @@ cargo build --locked --profile diag -p victory --features diagnostics
 scripts\play.ps1 -Exe <path of your copy's executable>
 ```
 
+Launcher window (console, ray tracing, frame generation, game folder): build
+it with `cargo build --release -p victory-launcher`, then double-click
+`VIctory.cmd`, which starts `VIctory-Launcher.exe` (next to it, or in
+`target\release\`). "Jouer" runs `Play-VIctory.cmd` with those choices; they
+are kept in `%LOCALAPPDATA%\VIctory\launcher.json`.
+
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
