@@ -141,6 +141,14 @@ pub use host::RAM_CENSUS;
 #[cfg(windows)]
 pub use host::trim_spare_chunks;
 
+/// The default of an on/off switch that follows the host's RAM: the value
+/// set decides (`0` off, anything else on), else on with 20 GiB of RAM or
+/// less. For the switches of other crates.
+#[cfg(windows)]
+pub fn on_small_host(name: &str) -> bool {
+    residency::on_small_host(name)
+}
+
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
 #[cfg(all(windows, feature = "diagnostics"))]

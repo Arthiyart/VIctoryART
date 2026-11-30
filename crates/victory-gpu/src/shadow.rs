@@ -4145,6 +4145,9 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
+    // From vix0e0e/VIctory-LITE e66dcc254 (`VICTORY_WINDOW_IDLE_MS`, the 70 %
+    // shared eviction).
+    idle_ms = window_idle_cap(idle_ms, window_idle_ms_set(), shared_fast() && shared_full(70));
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -4192,6 +4195,41 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// The most milliseconds a window stays unused before it goes
+/// (`VICTORY_WINDOW_IDLE_MS`; unset or 0: by free memory alone, as before).
+// From vix0e0e/VIctory-LITE e66dcc254
+fn window_idle_ms_set() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0)
+    })
+}
+
+/// Whether windows unused for 2 s go while the memory shared with the card
+/// is 70 % full or more (`VICTORY_WINDOW_SHARED_FAST`; unset: on with 20 GiB
+/// of RAM or less). What Windows moves off a full card, upload buffers
+/// and windows outside the card's room all live there, capped at half the
+/// RAM; the RAM bands look at the process's own memory and the system's.
+// From vix0e0e/VIctory-LITE e66dcc254
+fn shared_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::residency::on_small_host("VICTORY_WINDOW_SHARED_FAST"))
+}
+
+/// Whether the memory shared with the card is `percent` % of its budget or more.
+fn shared_full(percent: u64) -> bool {
+    crate::host::host_if_made()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[_, _, budget, used]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * u128::from(percent))
+}
+
+/// `idle_ms` capped by [`window_idle_ms_set`] and, with the shared memory
+/// full, by 2 s.
+fn window_idle_cap(idle_ms: u64, set: Option<u64>, shared_full: bool) -> u64 {
+    let idle_ms = set.map_or(idle_ms, |ms| idle_ms.min(ms));
+    if shared_full { idle_ms.min(2_000) } else { idle_ms }
+}
+
 /// With more than this many bytes of windows, those unused for
 /// [`window_idle_s`] go.
 pub(crate) const WINDOWS_MANY: u64 = 4 << 30;
@@ -4227,6 +4265,16 @@ fn windows_go_sooner_once_there_are_many() {
     assert_eq!(window_idle_ms(2_000, 8_368 << 20, 60), 2_000);
     // Off.
     assert_eq!(window_idle_ms(300_000, 8_368 << 20, 0), 300_000);
+}
+
+// From vix0e0e/VIctory-LITE e66dcc254
+#[test]
+fn windows_go_sooner_when_set_or_when_the_shared_memory_fills() {
+    assert_eq!(window_idle_cap(300_000, None, false), 300_000);
+    assert_eq!(window_idle_cap(300_000, Some(5_000), false), 5_000);
+    assert_eq!(window_idle_cap(2_000, Some(5_000), false), 2_000);
+    assert_eq!(window_idle_cap(10_000, None, true), 2_000);
+    assert_eq!(window_idle_cap(1_000, Some(5_000), true), 1_000);
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
