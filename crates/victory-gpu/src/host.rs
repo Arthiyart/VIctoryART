@@ -138,6 +138,93 @@ pub(crate) fn coarse_ms() -> u64 {
     now.saturating_sub(*BEGAN.get_or_init(|| now.saturating_sub(now_ms())))
 }
 
+/// Whether the line about refused buffers of a kind is due at `now` (the
+/// coarse clock, in milliseconds): the first one, then one a second at most.
+/// `before` is when the last line was written, 0 for none yet.
+/// From Kemerd/VIctory-NVIDIA-RT 4d8b04cf0
+fn refusal_line_due(now: u64, before: u64) -> bool {
+    before == 0 || now >= before.saturating_add(1000)
+}
+
+/// What is known of the buffers of one kind the system refused: how many since
+/// the last line about them and the size of the latest, so a PC that is out of
+/// memory asks thousands of times a second and the log still gets a line a
+/// second for each kind ([`Refusals::note_at`]). Every refusal is counted.
+/// From Kemerd/VIctory-NVIDIA-RT 4d8b04cf0 (17,000 "no upload buffer" and "no unordered-access
+/// buffer" lines in five seconds of a 16 GB PC's log).
+struct Refusals {
+    /// Refusals since the last line.
+    since: std::sync::atomic::AtomicU64,
+    /// Size in bytes of the latest refused buffer.
+    size: std::sync::atomic::AtomicU64,
+    /// When the last line was written (`coarse_ms`, at least 1), 0 for none.
+    last: std::sync::atomic::AtomicU64,
+}
+
+impl Refusals {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self { since: AtomicU64::new(0), size: AtomicU64::new(0), last: AtomicU64::new(0) }
+    }
+
+    /// Counts a refused buffer of `size` bytes seen at `now`. When a line is
+    /// due, returns the refusals counted since the last one (this included) and
+    /// the latest size, and starts a new count; one thread wins each line.
+    fn note_at(&self, now: u64, size: u64) -> Option<(u64, u64)> {
+        self.since.fetch_add(1, Ordering::Relaxed);
+        self.size.store(size, Ordering::Relaxed);
+        let before = self.last.load(Ordering::Relaxed);
+        if refusal_line_due(now, before)
+            && self.last.compare_exchange(before, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            return Some((self.since.swap(0, Ordering::Relaxed), self.size.load(Ordering::Relaxed)));
+        }
+        None
+    }
+
+    /// Takes the refusals counted since the last line and returns them with
+    /// the latest size, or `None` when there are none; the count starts again.
+    /// From Kemerd/VIctory-NVIDIA-RT a353de774
+    fn drain(&self) -> Option<(u64, u64)> {
+        let refused = self.since.swap(0, Ordering::Relaxed);
+        (refused != 0).then(|| (refused, self.size.load(Ordering::Relaxed)))
+    }
+
+    /// Writes the refusals no line has reported yet, if there are any, so the
+    /// last burst before a run ends (or before memory comes back) is not lost
+    /// to the one-line-a-second limit.
+    fn flush(&self, what: &str) {
+        if let Some((refused, size)) = self.drain() {
+            tracing::warn!(size, refused, "{what}");
+        }
+    }
+
+    /// [`Refusals::note_at`] now, and the warning when a line is due: `what`
+    /// is the old line's text, `error` what the system said, `size` the latest
+    /// refused size and `refused` the count since the last line.
+    fn warn(&self, what: &str, error: &windows::core::Error, size: u64) {
+        if let Some((refused, size)) = self.note_at(coarse_ms(), size) {
+            tracing::warn!(error = %error, size, refused, "{what}");
+        }
+    }
+}
+
+static REFUSED_READ_BACK: Refusals = Refusals::new();
+static REFUSED_UPLOAD: Refusals = Refusals::new();
+static REFUSED_SHARED: Refusals = Refusals::new();
+static REFUSED_CARD_MAPPED: Refusals = Refusals::new();
+static REFUSED_UAV: Refusals = Refusals::new();
+
+/// Writes what every kind of refused buffer has counted since its last line
+/// ([`Refusals::flush`]); the run is ending, or memory is back.
+fn flush_refusals() {
+    REFUSED_READ_BACK.flush("no read-back buffer");
+    REFUSED_UPLOAD.flush("no upload buffer");
+    REFUSED_SHARED.flush("no shared buffer");
+    REFUSED_CARD_MAPPED.flush("no buffer in card memory the CPU maps");
+    REFUSED_UAV.flush("no unordered-access buffer");
+}
+
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
 /// frames begun so far (high half, `crate::frame::current`) and tenths of a
 /// second since the start. Host copies of title memory, staging buffers and
@@ -1494,6 +1581,9 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    // The refusals counted since each kind's last line go first: nothing
+    // after this one would write them. From Kemerd/VIctory-NVIDIA-RT a353de774
+    flush_refusals();
     let mut text = what.to_string();
     if let Some(host) = host() {
         // SAFETY: a plain query.
@@ -12967,7 +13057,8 @@ impl Host {
                 buffer
             }
             Err(e) => {
-                tracing::warn!(error = %e, size, "no read-back buffer");
+                // From Kemerd/VIctory-NVIDIA-RT 4d8b04cf0: a line a second, every refusal counted.
+                REFUSED_READ_BACK.warn("no read-back buffer", &e, size);
                 None
             }
         }
@@ -13036,7 +13127,8 @@ impl Host {
                 crate::residency::allocation_error(&e);
                 // From vix0e0e/VIctory-LITE bd392f0fa
                 emergency_reclaim(&e);
-                tracing::warn!(error = %e, size, "no upload buffer");
+                // From Kemerd/VIctory-NVIDIA-RT 4d8b04cf0: a line a second, every refusal counted.
+                REFUSED_UPLOAD.warn("no upload buffer", &e, size);
                 None
             }
         }
@@ -13371,6 +13463,10 @@ impl Meter {
             if !five {
                 return;
             }
+            // Refusals that came after a kind's last line and were not followed
+            // by another (memory is back): reported with this interval.
+            // From Kemerd/VIctory-NVIDIA-RT a353de774
+            flush_refusals();
                 tracing::info!(
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -14316,7 +14412,8 @@ impl Host {
                 crate::residency::allocation_error(&e);
                 // From vix0e0e/VIctory-LITE bd392f0fa
                 emergency_reclaim(&e);
-                tracing::warn!(error = %e, size, "no shared buffer");
+                // From Kemerd/VIctory-NVIDIA-RT 4d8b04cf0: a line a second, every refusal counted.
+                REFUSED_SHARED.warn("no shared buffer", &e, size);
                 None
             }
         }
@@ -14406,7 +14503,8 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
-                tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
+                // From Kemerd/VIctory-NVIDIA-RT 4d8b04cf0: a line a second, every refusal counted.
+                REFUSED_CARD_MAPPED.warn("no buffer in card memory the CPU maps", &e, size);
                 None
             }
         }
@@ -14462,7 +14560,8 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
-                tracing::warn!(error = %e, size, "no unordered-access buffer");
+                // From Kemerd/VIctory-NVIDIA-RT 4d8b04cf0: a line a second, every refusal counted.
+                REFUSED_UAV.warn("no unordered-access buffer", &e, size);
                 None
             }
         }
@@ -14750,6 +14849,34 @@ mod trail {
 #[cfg(test)]
 mod spare {
     use super::Spare;
+
+    /// Every refused buffer is counted, a line is written the first time and
+    /// then once a second, with the count since the last line and the last size.
+    /// From Kemerd/VIctory-NVIDIA-RT 4d8b04cf0 and a353de774
+    #[test]
+    fn refused_buffers_are_logged_once_a_second_and_all_counted() {
+        use super::{Refusals, refusal_line_due};
+        assert!(refusal_line_due(5, 0));
+        assert!(!refusal_line_due(1_999, 1_000));
+        assert!(refusal_line_due(2_000, 1_000));
+        let log = Refusals::new();
+        // The first refusal writes a line at once.
+        assert_eq!(log.note_at(10_000, 4096), Some((1, 4096)));
+        // 4,500 more within the second: no line, all counted.
+        for i in 0..4_500u64 {
+            assert_eq!(log.note_at(10_000 + i / 10, 100 + i), None);
+        }
+        // The next second's first one: the line has the 4,501 since the last and its own size.
+        assert_eq!(log.note_at(11_000, 777), Some((4_501, 777)));
+        // Counting starts again.
+        assert_eq!(log.note_at(11_500, 1), None);
+        assert_eq!(log.note_at(12_000, 2), Some((2, 2)));
+        // A burst after the last line, then nothing: the drain still has it, once.
+        assert_eq!(log.note_at(12_100, 9), None);
+        assert_eq!(log.note_at(12_200, 10), None);
+        assert_eq!(log.drain(), Some((2, 10)));
+        assert_eq!(log.drain(), None);
+    }
 
     /// Kept things come back by size, the last given first, and nothing is
     /// kept past the limit.
