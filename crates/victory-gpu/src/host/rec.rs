@@ -31,7 +31,61 @@ pub(crate) fn on() -> bool {
 /// Barriers held. Their resources are borrowed: the list's states hold the
 /// textures (`HostList::transition`), and the title's barriers name what
 /// the title keeps alive until the list has run.
-struct Held(Vec<D3D12_RESOURCE_BARRIER>);
+#[derive(Default)]
+struct Held {
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    names: Names,
+}
+
+/// The resources the held calls already name. Small groups need no heap;
+/// large ones are not scanned and decoded again for every call (it was a
+/// scan of every held barrier per call). An index only: neither the
+/// descriptions nor their order change. (From vix0e0e/VIctory-LITE
+/// f2340228c.)
+#[derive(Default)]
+struct Names {
+    small: [usize; 8],
+    len: usize,
+    large: std::collections::HashSet<usize, std::hash::BuildHasherDefault<super::AddressHash>>,
+}
+
+impl Names {
+    fn contains(&self, name: usize) -> bool {
+        if self.len > self.small.len() {
+            self.large.contains(&name)
+        } else {
+            self.small[..self.len].contains(&name)
+        }
+    }
+
+    fn insert(&mut self, name: usize) {
+        if self.len > self.small.len() {
+            self.large.insert(name);
+        } else if !self.small[..self.len].contains(&name) {
+            if self.len == self.small.len() {
+                self.large.extend(self.small);
+                self.large.insert(name);
+            } else {
+                self.small[self.len] = name;
+            }
+            self.len += 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.len > self.small.len() {
+            self.large.clear();
+        }
+        self.len = 0;
+    }
+}
+
+impl Held {
+    fn clear(&mut self) {
+        self.barriers.clear();
+        self.names.clear();
+    }
+}
 
 // SAFETY: borrowed interface pointers of free-threaded objects.
 unsafe impl Send for Held {}
@@ -48,7 +102,7 @@ pub(crate) struct Rec {
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held::default()) }
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -71,15 +125,18 @@ impl Rec {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         // A resource whose state changes again: what is held goes first, so
         // that no call holds two changes of one resource.
-        if barriers.iter().filter_map(named).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
+        if barriers.iter().filter_map(named).any(|r| held.names.contains(r)) {
             // SAFETY: as in `flush`.
-            unsafe { self.list.ResourceBarrier(&held.0) };
-            held.0.clear();
+            unsafe { self.list.ResourceBarrier(&held.barriers) };
+            held.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
         // SAFETY: a plain copy of the descriptions; nothing is released
         // through them (their pointers are borrowed, `ManuallyDrop`).
-        held.0.extend(barriers.iter().map(|b| unsafe { std::ptr::read(b) }));
+        held.barriers.extend(barriers.iter().map(|b| unsafe { std::ptr::read(b) }));
+        for name in barriers.iter().filter_map(named) {
+            held.names.insert(name);
+        }
         STATS[0].fetch_add(1, Relaxed);
         self.any.store(true, Relaxed);
     }
@@ -88,15 +145,58 @@ impl Rec {
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         self.any.store(false, Relaxed);
-        if held.0.is_empty() {
+        if held.barriers.is_empty() {
             return;
         }
         // SAFETY: the barriers were asked for on this open list, in order;
         // their resources are alive (`Held`).
-        unsafe { self.list.ResourceBarrier(&held.0) };
-        held.0.clear();
+        unsafe { self.list.ResourceBarrier(&held.barriers) };
+        held.clear();
         STATS[1].fetch_add(1, Relaxed);
     }
+}
+
+// From vix0e0e/VIctory-LITE f2340228c.
+#[cfg(test)]
+#[test]
+fn names_index_preserves_conflict_boundaries() {
+    let mut index = Names::default();
+    let mut reference = Vec::new();
+    let mut seed = 123u64;
+    for i in 0..4096usize {
+        // Many distinct resources and repeated ones, duplicates within one
+        // incoming call included.
+        let mut incoming = Vec::new();
+        for _ in 0..(i % 7 + 1) {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            incoming.push(((seed >> 32) as usize % 128 + 1) * 16);
+        }
+        let old_conflict = incoming.iter().any(|r| reference.contains(r));
+        let new_conflict = incoming.iter().any(|&r| index.contains(r));
+        assert_eq!(new_conflict, old_conflict, "call {i}");
+        if old_conflict || i % 37 == 0 {
+            index.clear();
+            reference.clear();
+        }
+        for r in incoming {
+            index.insert(r);
+            reference.push(r);
+        }
+        for r in 1..=128 {
+            assert_eq!(index.contains(r * 16), reference.contains(&(r * 16)));
+        }
+    }
+    index.clear();
+    for r in 1..=32 {
+        index.insert(r);
+    }
+    assert!(index.len > index.small.len());
+    assert!((1..=32).all(|r| index.contains(r)));
+    index.clear();
+    assert!((1..=32).all(|r| !index.contains(r)));
+    index.insert(32);
+    assert!(index.contains(32));
+    assert!(!index.contains(1));
 }
 
 /// The resource a state change or aliasing names (its interface pointer).
