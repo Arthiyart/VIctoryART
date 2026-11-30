@@ -57,6 +57,14 @@ rem light (a fifth of it on ground facing up, less on walls and in creases);
 rem rooms (the stencil's inside, or a screen mostly rooms) are untouched.
 rem Set VICTORY_AMBIENT_SKY=0 to turn it off; 0.1 darker, 0.35 brighter.
 if not defined VICTORY_AMBIENT_SKY set "VICTORY_AMBIENT_SKY=0.2"
+rem Open world (runs r8a-r8e on the RX 9070 XT): texture read-backs no longer
+rem wait for the mapping lock (19 ms a frame -> 0), the per-frame texture pass
+rem is capped at 8 ms (trustno1), and a slot keeps its old texture of the same
+rem kind up to 1 s instead of a gray stand-in (ReVIctory, vegetation flicker).
+rem 14.5 -> 16.5 fps, 161 -> 122 frames over 100 ms. Set any to 0 to turn it off.
+if not defined VICTORY_TEXBACK_NO_WAIT set "VICTORY_TEXBACK_NO_WAIT=1"
+if not defined VICTORY_TEXSPK_PASS_MS set "VICTORY_TEXSPK_PASS_MS=8"
+if not defined VICTORY_KEEP_OTHER set "VICTORY_KEEP_OTHER=1"
 if not defined VICTORY_THIN set "VICTORY_THIN=1"
 if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
