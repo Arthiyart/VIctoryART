@@ -1453,6 +1453,8 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // From voidopcode/vilocity 9b29c08c9: raw twins in list slots moved on AMD's cards.
+        crate::descriptor::host::set_amd(crate::indirect::amd(&device));
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
