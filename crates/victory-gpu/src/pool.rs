@@ -79,6 +79,17 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    // The blocks of small upload and shared buffers: fewer kept on a small
+    // host and under commit pressure (`small::kept`).
+    // From ProjectLeonida/mandy 0a2c75d84
+    small::room(
+        now(),
+        small::kept(
+            crate::commit::pressed() || crate::residency::critical_commit(),
+            crate::commit::low() || (crate::residency::pressured() && crate::residency::trims()),
+            crate::residency::small_host_ram(),
+        ),
+    );
     // Under the commit lines (`crate::commit`, From ReTerryDavis/ReVIctory
     // 3a4aeb18e): the card's memory counts against the PC's commit as well,
     // so empty blocks go whatever room the card has: two of textures and one
@@ -129,6 +140,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         }
     }
 }
+
+pub(crate) mod small;
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
@@ -681,6 +694,15 @@ impl<B: Clone> Pool<B> {
     fn give(&mut self, piece: Piece, now: u64) {
         self.resting_bytes += piece.len;
         self.resting.push_back((now + REST, 0, piece));
+    }
+
+    /// Gives `piece` back to be used again from `ready` (ms) on (a pool of
+    /// pieces that waited for their submissions elsewhere, [`small`]: at
+    /// once).
+    // From ProjectLeonida/mandy 0a2c75d84
+    fn give_at(&mut self, piece: Piece, ready: u64) {
+        self.resting_bytes += piece.len;
+        self.resting.push_back((ready, 0, piece));
     }
 
     /// [`Pool::give`] for a piece used again once submission `after` has

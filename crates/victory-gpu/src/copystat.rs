@@ -823,6 +823,7 @@ fn log_memory() {
     let copies = crate::shadow::memory();
     let staged = crate::texture::memory();
     let pool = crate::pool::memory();
+    let small = crate::pool::small::memory();
     let textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
     let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Relaxed)).collect();
     let windows = crate::shadow::windows();
@@ -888,7 +889,11 @@ fn log_memory() {
     );
     {
         let [textures, staging] = pool;
-        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let [uploads, shared, uploads_held, shared_held] = small.map(|b| b >> 20);
+        // From ProjectLeonida/mandy 0a2c75d84
+        tracing::info!(
+            "memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers;              small buffers (VICTORY_SMALL_BUFFER_POOL): {uploads} MB of upload buffers ({uploads_held} MB held), {shared} MB of shared              buffers ({shared_held} MB held)"
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(
@@ -1051,6 +1056,9 @@ fn log_memory() {
             ("texture title-fill copies", census[5]),
             ("texture pool", pool[0] << 20),
             ("staging pool", pool[1] << 20),
+            ("small upload buffer blocks", small[0]),
+            ("small shared buffer blocks", small[1]),
+            ("small buffers held in blocks", small[2] + small[3]),
             ("live texture staging", staged[1]),
             ("descriptor views", views[2]),
             ("shader containers", kept[1]),
