@@ -24,9 +24,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 // instead of the Windows process heap: Rust's heap only, title memory and
 // our VirtualAlloc reservations are untouched (from kyokyotosh/VIctory-6700XT
 // 882eced1a).
+// Blocks of 1 MiB and more go straight to the system's virtual memory,
+// outside the process heap's lock (`victory_core::bigalloc`,
+// `VICTORY_BIG_DIRECT`; from ReTerryDavis/ReVIctory be01a442d).
 #[cfg(all(windows, not(feature = "diagnostics"), not(feature = "mimalloc")))]
 #[global_allocator]
-static HEAP: victory_core::oom::Reporting = victory_core::oom::Reporting::SYSTEM;
+static HEAP: victory_core::oom::Reporting<victory_core::bigalloc::Direct> =
+    victory_core::oom::Reporting(victory_core::bigalloc::Direct::SYSTEM);
 
 #[cfg(all(windows, not(feature = "diagnostics"), feature = "mimalloc"))]
 #[global_allocator]

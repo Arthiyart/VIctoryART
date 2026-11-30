@@ -428,6 +428,29 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            // (`crate::host::allocator_cap`) The list of ours keeps no host
+            // lists while it waits in `BACKS`: its next recording's reset
+            // takes one. (7ccc94f also frees lists past 64 with
+            // `Box::from_raw`; not done: a list is a few KiB of our memory and
+            // one never freed cannot be used after it is.)
+            // From voidopcode/vilocity 4ea5b295a
+            #[cfg(all(windows, not(test)))]
+            if crate::host::allocator_cap().is_some() {
+                // SAFETY: a list of ours (`back_list`, never freed) that
+                // nobody else uses: this was the last share of its
+                // recording, so no thread translates into it, the title
+                // never sees it, and a submission of it took the host lists
+                // it ran (`super::detach`). What is let go here was never
+                // submitted (a list left in the middle, or an empty one), and
+                // goes behind the submissions running now all the same.
+                let back = unsafe { &mut *(inner.back as *mut List) };
+                if let Some(host) = back.host.take() {
+                    crate::host::retire(host);
+                }
+                for part in back.earlier.drain(..) {
+                    crate::host::retire(part.host);
+                }
+            }
             held(&BACKS).push(inner.back);
         }
     }
