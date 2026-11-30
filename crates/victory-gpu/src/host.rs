@@ -11564,6 +11564,20 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
 }
 
+/// Copies `len` bytes from `src` (ours) into title memory at `dst` in one
+/// go, without waiting for a change of mapping beside it to end (as
+/// [`copy_mapped`] does when the copy fails): for a caller that holds what
+/// such a change may wait for (`crate::texback`'s write without the mapping
+/// lock). Whether all of it went; if not, the first pages may have.
+pub(crate) fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    // The kernel writes the destination: it must not be guarded.
+    crate::watch::writing(dst as usize, len);
+    read(src, dst, len)
+}
+
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {

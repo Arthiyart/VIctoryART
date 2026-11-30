@@ -541,6 +541,128 @@ fn stale() {
     }
 }
 
+/// Whether a texture read-back that finds the runtime changing a mapping is
+/// written without waiting for it (`VICTORY_TEXBACK_NO_WAIT=1`; off unless
+/// set). Ours.
+///
+/// Open world, outdoors (run ow2, 16 GB, RX 9070 XT): the water's ~18
+/// read-backs a frame are written by the thread that lands flights, and
+/// each first waited for the lock the runtime takes alone while it remaps
+/// title memory (`crate::watch::title_memory_reading`): 0.2-21 ms a frame,
+/// about 9 on average, against 0.0 in the prison (r6a). The present's
+/// flight lands only after them, and with `VICTORY_FRAMES_IN_FLIGHT=1` the
+/// next frame's first submission waits for that landing: frame lines with
+/// the long waits are the 68-86 ms ones, those without 62-63.
+///
+/// With the switch the write asks for the lock without waiting. If the
+/// runtime has it, the read-back is written under [`TICKETS`] alone, through
+/// a copy that fails rather than faults ([`crate::host::copy_mapped_now`]).
+/// That is enough for the memory of this read-back: every change of mapping
+/// that takes a page of it away or puts another there invalidates its
+/// ticket under `TICKETS` before it unmaps (`title_memory_unmapping`, for the
+/// whole view that held the page), so while the write holds `TICKETS` and
+/// finds its ticket valid no page of it changes. A page away only for the
+/// moment of a change beside it (a view split) makes the read or the copy
+/// fail: then the write takes the lock as before and is done again (the
+/// same bytes), with the ticket looked at again. Nothing here waits for a
+/// change to end while holding `TICKETS`, which the change may be waiting
+/// for. The order of landings is as without the switch (unlike
+/// `VICTORY_TEXBACK_ASYNC`).
+pub(crate) fn no_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXBACK_NO_WAIT"))
+}
+
+/// What [`land_once`] left.
+enum Step {
+    /// Written, or left out for good (stale, the title's since, not tilable).
+    Done,
+    /// Nothing written: title memory could not be read without the lock.
+    Redo,
+    /// Looked at and tiled; the copy into title memory failed without the
+    /// lock (maybe in part): to be put again with it.
+    Put(Put),
+}
+
+/// A read-back tiled and ready to go into title memory.
+struct Put {
+    at: usize,
+    tiled: Vec<u8>,
+    /// For a copy: the runs of pages that change; else the whole range.
+    runs: Option<Vec<(usize, usize)>>,
+    check: bool,
+}
+
+impl Put {
+    /// Into title memory; `locked`: the lock against mapping changes is
+    /// held (the copy waits out a change beside it), else the copy fails
+    /// rather than wait. Whether it all went (always with `locked`).
+    fn copy(&self, locked: bool) -> bool {
+        let go = |from: usize, to: usize| {
+            let (dst, src) = ((self.at + from) as *mut u8, self.tiled[from..].as_ptr());
+            if locked {
+                crate::host::copy_mapped(dst, src, to - from, true);
+                true
+            } else {
+                crate::host::copy_mapped_now(dst, src, to - from)
+            }
+        };
+        match &self.runs {
+            Some(runs) => runs.iter().all(|&(from, to)| go(from, to)),
+            None => go(0, self.tiled.len()),
+        }
+    }
+
+    /// What follows a write that went: the checks', the counts.
+    fn done(self, working: std::time::Instant) {
+        use crate::land::{count, spent, stat};
+        static COPIED: AtomicU64 = AtomicU64::new(0);
+        let size = self.tiled.len();
+        match &self.runs {
+            Some(runs) => {
+                let mut pages = 0u64;
+                for &(start, end) in runs {
+                    crate::host::upcheck::wrote("a copy into a title texture", 0, 0, self.at + start, &self.tiled[start..end], None);
+                    pages += (end - start).div_ceil(PAGE) as u64;
+                }
+                count(stat::TB_COPY_BACKS, 1);
+                count(stat::TB_COPY_PAGES, pages);
+            }
+            None => {
+                crate::host::upcheck::wrote("a texture read-back", 0, 0, self.at, &self.tiled, None);
+            }
+        }
+        let copy = self.runs.is_some();
+        // What this left is ours, not the title's, for the next landing's
+        // look (VICTORY_TEXBACK_CHECK; with VICTORY_COPY_BACK too).
+        if self.check {
+            let mut landed = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+            let landed = landed.get_or_insert_with(HashMap::new);
+            if landed.len() >= LANDED_MOST && !landed.contains_key(&self.at) {
+                landed.clear();
+            }
+            if landed.insert(self.at, self.tiled).is_none() && !copy {
+                tracing::info!(at = format_args!("{:#x}", self.at), bytes = size, "a texture read-back range");
+            }
+        }
+        spent(stat::TB_WORK, working);
+        if copy {
+            return;
+        }
+        count(stat::TB_WRITTEN, 1);
+        let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+        if copied == 1 || copied.is_multiple_of(128) {
+            tracing::info!(
+                copied,
+                bytes = size,
+                buffers_reused = SPARE_STATS[0].load(Ordering::Relaxed),
+                buffers_made = SPARE_STATS[1].load(Ordering::Relaxed),
+                "texture readback landed"
+            );
+        }
+    }
+}
+
 /// Tiles a read-back's texels (`texels`: the read-back buffer's bytes from 0,
 /// asked for once the allocation is known to be the same) into its title
 /// allocation.
@@ -554,30 +676,94 @@ fn write<'a>(
     texels: impl FnOnce() -> Option<&'a [u8]>,
 ) {
     use crate::land::{count, spent, stat};
-    static COPIED: AtomicU64 = AtomicU64::new(0);
+    // Asked for once, whichever way it is written.
+    let mut texels = Some(texels);
+    let mut data: Option<Option<&'a [u8]>> = None;
+    let mut texels = move || *data.get_or_insert_with(|| texels.take().and_then(|f| f()));
     let asked = std::time::Instant::now();
+    let mapping = if no_wait() { crate::watch::title_memory_reading_now() } else { Some(crate::watch::title_memory_reading()) };
+    let locked = mapping.is_some();
+    let step = {
+        let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        let working = spent(stat::TB_WAIT, asked);
+        if !ticket.valid.load(Ordering::Acquire) {
+            stale();
+            return;
+        }
+        if !locked {
+            count(stat::TB_UNLOCKED, 1);
+        }
+        match land_once(footprints, rows, mips, layout, ticket, before, &mut texels) {
+            Ok(put) if put.copy(locked) => {
+                put.done(working);
+                Step::Done
+            }
+            Ok(put) => Step::Put(put),
+            Err(Unput::Unread) if !locked => Step::Redo,
+            Err(_) => Step::Done,
+        }
+        // (`TICKETS` goes before the lock is waited for below: a change of
+        // mapping holding that lock may be waiting for `TICKETS`.)
+    };
+    drop(mapping);
+    if matches!(step, Step::Done) {
+        return;
+    }
+    // Without the lock a page was away for the moment: with it, again.
+    count(stat::TB_RELOCKED, 1);
+    let again = std::time::Instant::now();
     let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    let working = spent(stat::TB_WAIT, asked);
+    let working = spent(stat::TB_WAIT, again);
     if !ticket.valid.load(Ordering::Acquire) {
         stale();
         return;
     }
+    let put = match step {
+        Step::Put(put) => Ok(put),
+        _ => land_once(footprints, rows, mips, layout, ticket, before, &mut texels),
+    };
+    if let Ok(put) = put {
+        put.copy(true);
+        put.done(working);
+    }
+}
+
+/// Why [`land_once`] has nothing to put.
+enum Unput {
+    /// Left out for good: the title's since, no texels, not tilable.
+    LeftOut,
+    /// Title memory could not be read (a page away; without the lock maybe
+    /// only for the moment of a change beside it).
+    Unread,
+}
+
+/// Of [`write`], with `TICKETS` held and the ticket valid: title memory read,
+/// looked at and the texels tiled into it.
+fn land_once<'a>(
+    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+    rows: &[u32],
+    mips: u32,
+    layout: &victory_formats::texture::Layout,
+    ticket: &Ticket,
+    before: &[u8],
+    texels: &mut impl FnMut() -> Option<&'a [u8]>,
+) -> Result<Put, Unput> {
     let (at, end) = (ticket.at, ticket.end);
     let size = end - at;
     let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
+    // Keep title bytes the subresources do not cover. (Without the lock a
+    // page away for the moment fails this; the caller tries again with it.)
     if !crate::host::read_into(at as *const u8, &mut tiled) {
-        return;
+        return Err(Unput::Unread);
     }
     // From kyokyotosh/VIctory-6700XT cdb1b9ac2: not over memory the title
     // took for something else since the list was prepared.
     // (No snapshot: the target was made with the look off, a live A/B.)
     let check = check() && !before.is_empty();
-    let mut landed = LANDED.lock().unwrap_or_else(|e| e.into_inner());
     if check {
-        let landed = landed.get_or_insert_with(HashMap::new);
-        let ours = landed.get(&at).map(Vec::as_slice).filter(|o| o.len() == size);
+        let landed = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+        let ours = landed.as_ref().and_then(|l| l.get(&at)).map(Vec::as_slice).filter(|o| o.len() == size);
         if !untouched(&tiled, before, ours) {
             static TAKEN: AtomicU64 = AtomicU64::new(0);
             let skipped = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -589,14 +775,14 @@ fn write<'a>(
                     "a texture read-back left out: the title wrote its memory after the list was prepared (VICTORY_TEXBACK_CHECK)"
                 );
             }
-            return;
+            return Err(Unput::LeftOut);
         }
     }
-    let Some(data) = texels() else { return };
+    let Some(data) = texels() else { return Err(Unput::LeftOut) };
     // Only the subresources written, and for a copy only the pages that
     // change (vilocity ee93826c8): what title memory held, to compare.
     let subs = ticket.subs.load(Ordering::Relaxed);
-    let before = ticket.copy.then(|| tiled.clone());
+    let old = ticket.copy.then(|| tiled.clone());
     for (i, (footprint, &rows)) in footprints.iter().zip(rows).enumerate() {
         if !has(subs, i) {
             continue;
@@ -612,55 +798,11 @@ fn write<'a>(
             ONCE.call_once(|| {
                 tracing::warn!(?e, mip, slice, swizzle = ?layout.desc.swizzle, "a texture copied back could not be tiled")
             });
-            return;
+            return Err(Unput::LeftOut);
         }
     }
-    if let Some(before) = before {
-        let mut pages = 0u64;
-        for (start, end) in changed_pages(&before, &tiled) {
-            crate::host::copy_mapped((at + start) as *mut u8, tiled[start..].as_ptr(), end - start, true);
-            crate::host::upcheck::wrote("a copy into a title texture", 0, 0, at + start, &tiled[start..end], None);
-            pages += (end - start).div_ceil(PAGE) as u64;
-        }
-        // What this copy left is ours too, not the title's, for the next
-        // landing's look (VICTORY_TEXBACK_CHECK with VICTORY_COPY_BACK).
-        if check {
-            let landed = landed.get_or_insert_with(HashMap::new);
-            if landed.len() >= LANDED_MOST && !landed.contains_key(&at) {
-                landed.clear();
-            }
-            landed.insert(at, tiled);
-        }
-        drop(landed);
-        spent(stat::TB_WORK, working);
-        count(stat::TB_COPY_BACKS, 1);
-        count(stat::TB_COPY_PAGES, pages);
-        return;
-    }
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
-    crate::host::upcheck::wrote("a texture read-back", 0, 0, at, &tiled[..size.min(tiled.len())], None);
-    if check {
-        let landed = landed.get_or_insert_with(HashMap::new);
-        if landed.len() >= LANDED_MOST && !landed.contains_key(&at) {
-            landed.clear();
-        }
-        if landed.insert(at, tiled).is_none() {
-            tracing::info!(at = format_args!("{at:#x}"), bytes = size, "a texture read-back range");
-        }
-    }
-    drop(landed);
-    spent(stat::TB_WORK, working);
-    count(stat::TB_WRITTEN, 1);
-    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-    if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(
-            copied,
-            bytes = size,
-            buffers_reused = SPARE_STATS[0].load(Ordering::Relaxed),
-            buffers_made = SPARE_STATS[1].load(Ordering::Relaxed),
-            "texture readback landed"
-        );
-    }
+    let runs = old.map(|old| changed_pages(&old, &tiled));
+    Ok(Put { at, tiled, runs, check })
 }
 
 const PAGE: usize = 4096;

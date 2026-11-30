@@ -141,7 +141,12 @@ pub(crate) mod stat {
     pub(crate) const TB_COPY_BACKS: usize = 36;
     pub(crate) const TB_COPY_READ: usize = 37;
     pub(crate) const TB_COPY_PAGES: usize = 38;
-    pub(crate) const COUNT: usize = 39;
+    /// With `VICTORY_TEXBACK_NO_WAIT=1`: read-backs written without the
+    /// lock against mapping changes (it was taken alone), and of them those
+    /// that had to wait for it after all (a page away for the moment).
+    pub(crate) const TB_UNLOCKED: usize = 39;
+    pub(crate) const TB_RELOCKED: usize = 40;
+    pub(crate) const COUNT: usize = 41;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -217,6 +222,14 @@ pub(crate) fn log(frames: f64) {
         ms(stat::TB_WAIT),
         ms(stat::TB_WORK),
     );
+    if crate::texback::no_wait() {
+        tracing::info!(
+            "texture read-backs written without waiting for a change of mapping per frame (VICTORY_TEXBACK_NO_WAIT=1): {:.1}, \
+             {:.1} of them waited for it after all",
+            s[stat::TB_UNLOCKED],
+            s[stat::TB_RELOCKED],
+        );
+    }
     if crate::texback::copies_back() {
         tracing::info!(
             "copies into textures the title fills, put into title memory per frame (VICTORY_COPY_BACK): {:.1}, {:.2} MB read back \
