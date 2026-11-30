@@ -287,10 +287,12 @@ pub fn run(
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
-    if execute && fsr.is_none() {
+    // With FSR only the output size: it follows the screen (the launcher sets
+    // VICTORY_OUTPUT), FSR its own render scale.
+    if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size, fsr.is_some()) };
     }
     // The title's watchdog (on unless VICTORY_NO_WATCHDOG=0): it ends the
     // process after about 30 s without a step of the main thread, which a

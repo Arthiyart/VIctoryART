@@ -1,4 +1,5 @@
-//! Series X SDR 4K profiles for the title's PC FidelityFX dispatch.
+//! Series X SDR profiles for the title's PC FidelityFX dispatch (output
+//! 3840x2160, or `VICTORY_OUTPUT`'s size).
 use anyhow::{Context, Result, ensure};
 use victory_loader::PreparedImage;
 
@@ -141,13 +142,16 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
         let displacement = local_scale as i32 - (QUALITY_LOAD as i32 + 8);
         *field::<4>(image, QUALITY_LOAD + 4)? = displacement.to_le_bytes();
     }
+    // The output is the title's (3840x2160 as a Series X wrote it) unless
+    // VICTORY_OUTPUT gives another (the launcher's: the screen's).
+    let output = victory_loader::resolution::asked_output().unwrap_or((3840, 2160));
     tracing::info!(
         renderer = 7,
         preset = preset.name(),
         quality = preset.mode(),
-        expected_render = ?preset.render_size(),
-        output = ?[3840, 2160],
-        "Selected Series X FSR with the stock 4K frontend"
+        expected_render = ?[output.0, output.1].map(|size| (size as f32 * preset.render_scale()) as u32),
+        output = ?[output.0, output.1],
+        "Selected Series X FSR"
     );
     Ok(())
 }

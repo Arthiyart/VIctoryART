@@ -21,6 +21,26 @@ pub const FSR_CHOICES: [(&str, &str); 6] = [
 ];
 pub const DEFAULT_GAME_FOLDER: &str = "game";
 
+/// The output sizes the title has a display mode for (its own list).
+pub const OUTPUT_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
+
+/// The largest of the title's output sizes that fits a screen of
+/// `width` x `height` pixels (1280x720 on a smaller one).
+pub fn output_for_screen(width: u32, height: u32) -> (u32, u32) {
+    OUTPUT_MODES
+        .iter()
+        .rev()
+        .copied()
+        .find(|&(w, h)| w <= width && h <= height)
+        .unwrap_or(OUTPUT_MODES[0])
+}
+
+/// The title's own upscaler's render scale for an output height: native
+/// up to 1440 lines, 2/3 above (4K renders 2560x1440, as before).
+pub fn own_render_scale(height: u32) -> f32 {
+    if height <= 1440 { 1.0 } else { 2.0 / 3.0 }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
     /// `series-s` or `series-x`.
@@ -395,6 +415,19 @@ mod tests {
         std::fs::write(root.path().join(PLAY_SCRIPT), "@echo off\r\n").unwrap();
         assert_eq!(find_repo(&release).as_deref(), Some(root.path()));
         assert_eq!(find_repo(root.path()).as_deref(), Some(root.path()));
+    }
+
+    #[test]
+    fn output_follows_the_screen() {
+        assert_eq!(output_for_screen(1920, 1080), (1920, 1080));
+        assert_eq!(output_for_screen(2560, 1440), (2560, 1440));
+        assert_eq!(output_for_screen(3840, 2160), (3840, 2160));
+        assert_eq!(output_for_screen(3440, 1440), (2560, 1440));
+        assert_eq!(output_for_screen(1920, 1200), (1920, 1080));
+        assert_eq!(output_for_screen(1366, 768), (1280, 720));
+        assert_eq!(output_for_screen(1024, 600), (1280, 720));
+        assert_eq!(own_render_scale(1080), 1.0);
+        assert_eq!(own_render_scale(2160), 2.0 / 3.0);
     }
 
     #[test]

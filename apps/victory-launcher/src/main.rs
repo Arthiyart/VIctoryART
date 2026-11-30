@@ -536,6 +536,34 @@ mod gui {
     }
 
     /// FSR 4 needs the Series X profile and AMD's upscaler DLL.
+    /// The primary screen's size in pixels (the game opens there).
+    fn screen_size() -> (u32, u32) {
+        unsafe {
+            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut mi) == 0 {
+                return (1920, 1080);
+            }
+            let r = mi.rcMonitor;
+            ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
+        }
+    }
+
+    /// The output size the game gets: `VICTORY_OUTPUT` if set, else the
+    /// title's mode that fits the screen.
+    fn output_size() -> (u32, u32) {
+        if let Ok(v) = std::env::var("VICTORY_OUTPUT") {
+            if let Some((w, h)) = v.trim().split_once(['x', 'X']) {
+                if let (Ok(w), Ok(h)) = (w.trim().parse(), h.trim().parse()) {
+                    return (w, h);
+                }
+            }
+        }
+        let (w, h) = screen_size();
+        state::output_for_screen(w, h)
+    }
+
     fn update_fsr_line(hwnd: HWND) {
         let fsr_ok = with_app(|a| a.fsr_ok).unwrap_or(false);
         let series_x = checked(hwnd, ID_CON_X);
@@ -543,12 +571,13 @@ mod gui {
         set_text(
             hwnd,
             ID_FSR_NOTE,
-            if !fsr_ok {
-                "Indisponible : DLL absente de fidelityfx\\"
+            &if !fsr_ok {
+                "Indisponible : DLL absente de fidelityfx\\".to_string()
             } else if !series_x {
-                "Xbox Series X seulement (sortie 4K)"
+                "Xbox Series X seulement".to_string()
             } else {
-                "Sortie 4K, rendu plus bas selon le niveau"
+                let (w, h) = output_size();
+                format!("Sortie {w}x{h} (écran), rendu plus bas")
             },
         );
         unsafe { InvalidateRect(hwnd, null(), 1) };
@@ -716,6 +745,16 @@ mod gui {
                 std::env::set_var("VICTORY_FSR_4K", &st.fsr);
             } else {
                 std::env::remove_var("VICTORY_FSR_4K");
+            }
+            // The output follows the screen (VICTORY_OUTPUT, unless set
+            // already); without FSR the title's own upscaler renders native
+            // up to 1440 lines (VICTORY_RENDER_SCALE, unless set already).
+            if std::env::var_os("VICTORY_OUTPUT").is_none() {
+                let (w, h) = output_size();
+                std::env::set_var("VICTORY_OUTPUT", format!("{w}x{h}"));
+                if !fsr_on && std::env::var_os("VICTORY_RENDER_SCALE").is_none() {
+                    std::env::set_var("VICTORY_RENDER_SCALE", format!("{}", state::own_render_scale(h)));
+                }
             }
             if fsr_on || st.frame_gen {
                 std::env::set_var("VICTORY_FIDELITYFX_DIR", repo.join("fidelityfx"));
