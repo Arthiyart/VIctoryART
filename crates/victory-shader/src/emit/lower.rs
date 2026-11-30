@@ -122,6 +122,13 @@ pub(crate) fn nan_scrub() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_SIGNED_DOT4_IMM` (on unless `=0`): see `Lower::signed_dot4`.
+/// From RAZDA4A/victory 60c32be13e.
+fn signed_dot4_imm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SIGNED_DOT4_IMM").is_none_or(|v| v != "0"))
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`nan_scrub`], for its thread only.
@@ -10200,6 +10207,44 @@ impl<'a> Lower<'a> {
         Ok((r, enable))
     }
 
+    /// DXIL's Dot4AddI8Packed of `acc`, `a` and `b`; spelled out byte by
+    /// byte (sign-extended) when a multiplicand is an inline constant or a
+    /// literal, so its 0x80-0xff bytes stay negative weights even on a host
+    /// compiler that folds a constant's bytes as unsigned (the RX 5700 XT's;
+    /// FidelityFX's first network layer). `VICTORY_SIGNED_DOT4_IMM=0`: the
+    /// packed operation always. From RAZDA4A/victory 60c32be13e (after
+    /// Ajamix/victory-rdna1 f511bead4219).
+    fn signed_dot4(&mut self, inst: &Inst, acc: V, a: V, b: V) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            return Err("a packed dot without operands");
+        };
+        let c = self.cur;
+        let immediate = v
+            .src
+            .iter()
+            .take(2)
+            .any(|o| matches!(o, Operand::Const(_) | Operand::Literal(_)));
+        if !immediate || !signed_dot4_imm() {
+            let i32_ty = self.s.t.i32;
+            return Ok(self
+                .s
+                .op(c, "dot4AddPacked.i32", Attr::ReadNone, i32_ty, 163, &[acc, a, b]));
+        }
+        let mut sum = acc;
+        for k in 0..4 {
+            let left = self.s.m.i32(24 - 8 * k);
+            let right = self.s.m.i32(24);
+            let byte = |this: &mut Self, x| {
+                let shifted = this.s.m.bin(c, Bin::Shl, x, left);
+                this.s.m.bin(c, Bin::AShr, shifted, right)
+            };
+            let (x, y) = (byte(self, a), byte(self, b));
+            let product = self.s.m.bin(c, Bin::Mul, x, y);
+            sum = self.s.m.bin(c, Bin::Add, sum, product);
+        }
+        Ok(sum)
+    }
+
     fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -10405,15 +10450,8 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let acc = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                let i32_ty = self.s.t.i32;
-                let r = self.s.op(
-                    c,
-                    "dot4AddPacked.i32",
-                    Attr::ReadNone,
-                    i32_ty,
-                    163,
-                    &[acc, a, bb],
-                );
+                // From RAZDA4A/victory 60c32be13e.
+                let r = self.signed_dot4(inst, acc, a, bb)?;
                 int(self, r)
             }
             "v_dot4_i32_i8" => {
@@ -10441,15 +10479,8 @@ impl<'a> Lower<'a> {
                     xs.push(self.s.m.bin(c, Bin::Or, if lo { top } else { bottom }, hi));
                 }
                 let acc = s(self, 2)?;
-                let i32_ty = self.s.t.i32;
-                let r = self.s.op(
-                    c,
-                    "dot4AddPacked.i32",
-                    Attr::ReadNone,
-                    i32_ty,
-                    163,
-                    &[acc, xs[0], xs[1]],
-                );
+                // From RAZDA4A/victory 60c32be13e.
+                let r = self.signed_dot4(inst, acc, xs[0], xs[1])?;
                 int(self, r)
             }
             "v_mov_b32" => {
