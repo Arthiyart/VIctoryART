@@ -1716,6 +1716,43 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+// From eikkapine/victory-amd a5e58c74a1 (after MJ26gaming 54437e26).
+/// The title asked the structure builder to unpack packed structures whose
+/// unpacking reads these title ranges (their geometry: vertices, indices,
+/// transforms, boxes; `victory_hle::rehydrate_prep`). With `apply` they are
+/// made ready now, before the builder records its stages: those read them
+/// by address through pointers in their inputs, which nothing else here
+/// sees, and a page without a copy reads 0 at a stage that runs once (static
+/// structures unpacked with zero or stale floats for the rest of the run).
+/// Returns the pages without a copy before, and after, and the frame.
+pub fn prepare_inputs(ranges: &[(u64, u64)], apply: bool) -> (u32, u32, u64) {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else {
+        return (0, 0, 0);
+    };
+    let missing = |m: &Memory, at: u64, len: u64| {
+        (at / PAGE..=(at + len - 1) / PAGE)
+            .filter(|&p| m.copy_of(p).is_none())
+            .count() as u32
+    };
+    let (mut before, mut after) = (0, 0);
+    for &(at, len) in ranges {
+        if len == 0 || at < 1 << 32 {
+            continue;
+        }
+        let len = len.min(PACKED);
+        if at.checked_add(len).is_none() {
+            continue;
+        }
+        before += missing(m, at, len);
+        if apply {
+            m.ready(at, len);
+        }
+        after += missing(m, at, len);
+    }
+    (before, after, m.frame)
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the

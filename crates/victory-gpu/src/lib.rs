@@ -140,6 +140,9 @@ pub use wc::title_memory_write_combined;
 
 #[cfg(windows)]
 pub use host::on_failure;
+// From eikkapine/victory-amd a5e58c74a1 (`VICTORY_REHYDRATE_PREP`).
+#[cfg(windows)]
+pub use memory::prepare_inputs;
 #[cfg(windows)]
 pub use host::RAM_CENSUS;
 /// Lets go of the idle upload scratch chunks, giving their committed memory
