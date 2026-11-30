@@ -2061,9 +2061,12 @@ impl Staging {
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
                 return self.refresh_unlocked(last, size);
             };
-            mapped
+            crate::watch::RangeReading::Whole(mapped)
         } else {
-            waited(2, crate::watch::title_memory_reading)
+            // Only a change of mapping that touches this texture's memory is
+            // waited for (`VICTORY_REMAP_SPANS=0`: every change, as before;
+            // ProjectLeonida/mandy 8f54f8371).
+            waited(2, || crate::watch::title_memory_reading_range(self.memory as usize, size))
         };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages

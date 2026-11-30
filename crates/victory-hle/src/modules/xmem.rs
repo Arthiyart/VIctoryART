@@ -1630,8 +1630,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
-    // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
+    // into that gap (`victory_gpu::title_memory_remapping`). The gap is
+    // said: reads in place of other memory go on beside it
+    // (ProjectLeonida/mandy 8f54f8371).
+    let touched = views_of(&physical, (0..n).map(|k| base + k * PAGE));
+    let _changing = victory_gpu::title_memory_remapping_of(&touched);
     unmap(&mut physical, base, n * PAGE);
     let (Some(pages), Some(slices)) = (pages, slices) else {
         return address;
@@ -1715,8 +1718,10 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         MAP_SKIPPED.fetch_add(len.div_ceil(PAGE) as u64, Ordering::Relaxed);
         return true;
     }
-    // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    // As in `XMemMapPhysicalPages`: no read in place meets the gap. The gap
+    // is said: reads in place of other memory go on beside it.
+    let touched = views_of(&physical, (to..to + len).step_by(PAGE));
+    let _changing = victory_gpu::title_memory_remapping_of(&touched);
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1769,7 +1774,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        // The gap is said (ProjectLeonida/mandy 8f54f8371).
+        let touched = views_of(&physical, ops.iter().map(|op| op.at));
+        let _changing = victory_gpu::title_memory_remapping_of(&touched);
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1807,7 +1814,9 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        // The gap is said (ProjectLeonida/mandy 8f54f8371).
+        let touched = views_of(&physical, ops.iter().map(|op| op.at));
+        let _changing = victory_gpu::title_memory_remapping_of(&touched);
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1815,6 +1824,22 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
 
 /// Pages changed under the locks at once.
 const GROUP: usize = 64;
+
+/// What changing the mapping of the pages at `pages` may take away for its
+/// moment (first byte, past the last): each page, and the whole of the view
+/// it lies in ([`unmap`] unmaps a view to take a page out of it and maps the
+/// rest again). From ProjectLeonida/mandy 8f54f8371.
+fn views_of(physical: &Physical, pages: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
+    pages
+        .map(|at| {
+            let view = physical.views.range(..=at).next_back().filter(|(base, (size, _))| at < **base + *size);
+            match view {
+                Some((base, (size, _))) => (*base, (*base + *size).max(at + PAGE)),
+                None => (at, at + PAGE),
+            }
+        })
+        .collect()
+}
 
 /// Whether every mapping call passes over pages that show already what it
 /// asks of them, and an unmapping where nothing is mapped

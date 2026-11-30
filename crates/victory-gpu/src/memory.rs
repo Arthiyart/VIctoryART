@@ -1099,6 +1099,9 @@ pub(crate) fn ready(
         *sum += n;
     }
     let key = std::ptr::from_ref(heap) as usize;
+    // Slots held for the heap's life keep what they show themselves, not the
+    // list that binds now (`crate::descriptor::host::keep_by_list`).
+    let _not_keeping = crate::descriptor::host::not_keeping();
     let (base, made) = match m.heaps.get(&key) {
         Some(&run) => run,
         None => {

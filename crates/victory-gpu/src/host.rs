@@ -2087,6 +2087,10 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// How often the list was reset: what it keeps
+    /// ([`HostList::keep_once`]) is kept until the next. From
+    /// ProjectLeonida/mandy 9899a9801.
+    resets: std::sync::atomic::AtomicU64,
     /// Moves on each time a texture state the list tracks (`states`)
     /// changes ([`HostList::state_moves`]).
     state_moves: std::sync::atomic::AtomicU64,
@@ -3143,6 +3147,9 @@ struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
+    /// In the card's own memory, which the CPU maps ([`scratch_card`]); else
+    /// upload memory in the PC's. From ProjectLeonida/mandy 7b907de52.
+    card: bool,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -3257,18 +3264,72 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
+/// Scratch chunks in the card's memory no list holds ([`scratch_card`]), at
+/// most [`SPARE_CARD_MOST`] bytes of them. From ProjectLeonida/mandy 7b907de52.
+static SPARE_CARD: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// The most bytes of chunks in the card's memory kept while no list holds
+/// them.
+const SPARE_CARD_MOST: u64 = 256 << 20;
+
+/// Whether lists' scratch memory lies in the card's own memory, which the CPU
+/// maps and writes through the bus (`D3D12_HEAP_TYPE_GPU_UPLOAD`, a resizable
+/// BAR), instead of upload memory in the PC's: on where the card's budget is
+/// 9 GiB or more at the first ask (cards of 12 GB and up; it holds some
+/// hundreds of MB more of the card's memory, at most [`SPARE_CARD_MOST`] of
+/// them idle), `VICTORY_SCRATCH_CARD=1` or `0` either way, `VICTORY_AB` by
+/// turns.
+///
+/// What lists put there is read by the card at the head of a draw's work: the
+/// constant buffers of tables made afresh (`port_cbv.rs`), root constant
+/// buffers not on 256 bytes, the batch pass's job table, expanded vertices. In
+/// the PC's memory each first read of them crosses the bus. The same bytes go
+/// to the same offsets; the CPU only writes this memory. It also takes those
+/// chunks out of the PC's commit (16 GB machines).
+///
+/// From ProjectLeonida/mandy 7b907de52 (LEONIDA_SCRATCH_CARD; RTX 4060 Ti 16
+/// GB, Series X, turns of 4 s: the card's busy time a frame -1.70 +-0.41 ms
+/// moving, -0.92 +-0.44 standing, the frame's mean -1.47 +-0.65).
+fn scratch_card(host: &Host) -> bool {
+    const SWITCH: &str = "VICTORY_SCRATCH_CARD";
+    #[cfg(feature = "diagnostics")]
+    if let Some(bit) = crate::ab::bit(SWITCH) {
+        return crate::ab::on(bit);
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var(SWITCH).as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => host.video_memory().is_some_and(|[budget, ..]| budget >= 9 << 30),
+        };
+        tracing::info!(on, "lists' scratch memory in the card's own memory (VICTORY_SCRATCH_CARD)");
+        on
+    })
+}
+
+/// A scratch chunk of `size` bytes: one kept ([`SPARE`], or [`SPARE_CARD`]
+/// with [`scratch_card`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+    // From ProjectLeonida/mandy 7b907de52.
+    let card = scratch_card(host) && host.mapped_card_memory();
+    let spare = if card { &SPARE_CARD } else { &SPARE };
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+        && let Some(chunk) = spare.lock().unwrap_or_else(|e| e.into_inner()).take(size)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
-    name(&buffer, || "list scratch".into());
+    // (In the PC's memory after all if the card's could not be had.)
+    let made = if card { host.mapped_card_buffer(size, false) } else { None };
+    let card = made.is_some();
+    let (buffer, data) = match made {
+        Some(made) => made,
+        None => host.upload_buffer(size)?,
+    };
+    name(&buffer, || if card { "list scratch in the card's memory".into() } else { "list scratch".into() });
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     // SAFETY: a live buffer.
@@ -3277,6 +3338,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         buffer,
         data: data as usize,
         gpu,
+        card,
     })
 }
 
@@ -3290,8 +3352,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare_card = SPARE_CARD.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            let back = if scratch_pool() {
+            let back = if scratch_pool() && chunk.card {
+                // From ProjectLeonida/mandy 7b907de52.
+                spare_card.give(chunk, size, SPARE_CARD_MOST)
+            } else if scratch_pool() {
                 // (Under the commit's low line, `crate::commit`, the fewer.)
                 let keep = keep_freed() && !crate::residency::limited_host_ram() && !crate::commit::low();
                 let limit = if keep { SPARE_KEPT } else { SPARE_MOST };
@@ -3349,9 +3415,12 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomi
 fn spare_what_fits(chunks: Vec<(Chunk, u64)>) -> Vec<(Chunk, u64)> {
     let mut kept = Vec::new();
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut spare_card = SPARE_CARD.lock().unwrap_or_else(|e| e.into_inner());
     let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
     for (chunk, size) in chunks {
-        match spare.give(chunk, size, limit) {
+        // (Chunks in the card's memory to their own pool, ProjectLeonida/mandy 7b907de52.)
+        let given = if chunk.card { spare_card.give(chunk, size, SPARE_CARD_MOST) } else { spare.give(chunk, size, limit) };
+        match given {
             None => {
                 ALIVE[3].fetch_add(1, Ordering::Relaxed);
                 ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -3748,6 +3817,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// The resources [`HostList::keep_once`] kept, by address (the standard
+    /// hash: COM objects' addresses are spread badly by [`AddressHash`]).
+    /// From ProjectLeonida/mandy 9899a9801.
+    kept_once: std::collections::HashSet<usize>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3786,9 +3859,20 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// With [`list_fronts`]: what the list's steps say of its refreshes, made
+    /// when the list is closed ([`Fronts`]); the submission's refreshes in
+    /// front take them out ([`Batch::refresh_front`]). From
+    /// ProjectLeonida/mandy 7b907de52.
+    fronts: Option<Box<Fronts>>,
 }
 
 impl Deferred {
+    /// The list's [`Fronts`] kept at its close, while its steps are still the
+    /// ones they were made of (none added or put in since).
+    fn kept_fronts(&self) -> Option<&Fronts> {
+        self.fronts.as_deref().filter(|f| f.steps == self.copies.len())
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -3816,6 +3900,7 @@ impl Deferred {
             uploads,
             upload_bytes,
             kept,
+            kept_once,
             bound,
             refreshed,
             gpu_written,
@@ -3828,11 +3913,13 @@ impl Deferred {
             texture_backs,
             budget_zeroed,
             indirect_readable,
+            fronts,
         } = self;
         copies.clear();
         uploads.clear();
         *upload_bytes = 0;
         kept.clear();
+        kept_once.clear();
         bound.clear();
         refreshed.clear();
         gpu_written.clear();
@@ -3845,6 +3932,7 @@ impl Deferred {
         texture_backs.clear();
         *budget_zeroed = false;
         *indirect_readable = 0;
+        *fronts = None;
     }
 }
 
@@ -6364,6 +6452,7 @@ impl Host {
                 coming: Mutex::default(),
                 picks: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                resets: std::sync::atomic::AtomicU64::new(0),
                 state_moves: std::sync::atomic::AtomicU64::new(0),
                 write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 plane_recorded: std::sync::atomic::AtomicBool::new(false),
@@ -6614,6 +6703,15 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    // (`send::take`'s long copies run beside this recording,
+                    // which names offsets only; with the up-copy check they
+                    // are waited for first, as before. From
+                    // ProjectLeonida/mandy 7b907de52.)
+                    if let Some(own) = &own
+                        && upcheck::on()
+                    {
+                        own.settle();
+                    }
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -6628,6 +6726,11 @@ impl Host {
                         // the copy queue; the sends come from there.
                         // (Memory in more than one part, `send::most`, has
                         // no one source: the sends come from the parts.)
+                        // (The copy queue reads the memory now: the copies
+                        // beside are waited for first, `send::take_beside`.)
+                        if looks.is_none() && upq::on() {
+                            own.settle();
+                        }
                         if looks.is_none() && upq::on()
                             && let Some((memory, used)) = own.source()
                         {
@@ -6741,6 +6844,15 @@ impl Host {
                         for run in runs {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
+                    }
+                    // The bytes the list sends are all there before it can
+                    // run (`send::take_beside`), and before the CPU sides
+                    // they come from are written again (the copies at their
+                    // place behind this, the next submission's refreshes).
+                    // From ProjectLeonida/mandy 7b907de52.
+                    if let Some(own) = &own {
+                        let _settling = crate::timeline::span("copies in the card's memory: taken, waited for");
+                        own.settle();
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -8249,7 +8361,11 @@ impl Host {
             if kept {
                 batch.copy_spans(runs);
             }
-            for list in if kept { &[] } else { runs } {
+            // (`list_fronts`: each list's refreshes per copy, found at its
+            // close; a list with none kept is gone through by its steps.
+            // From ProjectLeonida/mandy 7b907de52.)
+            let mode = if kept { FrontsMode::Off } else { list_fronts() };
+            let by_steps = |list: &HostList, spans: &mut ByCopy<(usize, usize)>| {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
                         && shadow.asked_ahead()
@@ -8258,6 +8374,48 @@ impl Host {
                             .entry(std::sync::Arc::as_ptr(shadow) as usize)
                             .or_insert((*address, *address + *len));
                         *span = (span.0.min(*address), span.1.max(*address + *len));
+                    }
+                }
+            };
+            for list in if kept { &[] } else { runs } {
+                if mode == FrontsMode::On {
+                    let deferred = list.deferred();
+                    if let Some(fronts) = deferred.kept_fronts() {
+                        for ((_, shadow), (from, to)) in fronts.front.shadows.iter().zip(&fronts.asked) {
+                            if shadow.asked_ahead() {
+                                let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((*from, *to));
+                                *span = (span.0.min(*from), span.1.max(*to));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                by_steps(list, &mut spans);
+            }
+            if mode == FrontsMode::Check {
+                let mut kept_spans: ByCopy<(usize, usize)> = ByCopy::default();
+                for list in runs {
+                    let deferred = list.deferred();
+                    match deferred.kept_fronts() {
+                        Some(fronts) => {
+                            for ((_, shadow), (from, to)) in fronts.front.shadows.iter().zip(&fronts.asked) {
+                                if shadow.asked_ahead() {
+                                    let span = kept_spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((*from, *to));
+                                    *span = (span.0.min(*from), span.1.max(*to));
+                                }
+                            }
+                        }
+                        None => {
+                            drop(deferred);
+                            by_steps(list, &mut kept_spans);
+                        }
+                    }
+                }
+                FRONTS_CHECK[1].fetch_add(1, Ordering::Relaxed);
+                if kept_spans.len() != spans.len() || kept_spans.iter().any(|(k, v)| spans.get(k) != Some(v)) {
+                    let n = FRONTS_CHECK[0].fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 8 || n.is_power_of_two() {
+                        tracing::warn!(n, "a submission's lists' kept spans differ from their steps: what is asked about (VICTORY_LIST_FRONTS=check)");
                     }
                 }
             }
@@ -8405,6 +8563,12 @@ impl Host {
         // From trustno1/VIctory-NVIDIA ebcb7ce69.
         let (card, take) = if publish {
             let take = self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())), crossed);
+            // Recorded later by the sender, while this thread writes the CPU
+            // sides again (`placed_copy` below): the copies beside are waited
+            // for here (`send::take_beside`, ProjectLeonida/mandy 7b907de52).
+            if let Some(own) = take.as_ref().and_then(|t| t.own.as_ref()) {
+                own.settle();
+            }
             if take.as_ref().is_some_and(CardTake::reads_cpu_sides) {
                 // Nothing taken into its own memory (`send::take` could not):
                 // the card would copy from CPU sides the next submission
@@ -9133,6 +9297,16 @@ impl HostList {
         // it is submitted ([`HostList::take_given`]), not here.
         if self.picks.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             self.take_coming();
+            // The steps are all there: what they refresh, found once, here,
+            // by the thread that closes the list ([`list_fronts`]). (A list
+            // that picks is given refreshes at its submission: gone through
+            // by its steps then.) From ProjectLeonida/mandy 7b907de52.
+            if list_fronts_kept() {
+                let _fronts = crate::timeline::span("closing a host list: what its steps refresh");
+                let mut deferred = self.deferred();
+                let fronts = fronts_of(&deferred.copies);
+                deferred.fronts = Some(Box::new(fronts));
+            }
         }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -9289,6 +9463,8 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
+        // (What `keep_once` kept goes with this reset.)
+        self.resets.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -10483,6 +10659,25 @@ impl HostList {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
     }
 
+    /// How often the list was reset (what [`HostList::keep_once`] kept stays
+    /// kept until this moves). From ProjectLeonida/mandy 9899a9801.
+    pub(crate) fn resets(&self) -> u64 {
+        self.resets.load(Ordering::Relaxed)
+    }
+
+    /// [`HostList::keep`] of a resource the list may be asked to keep many
+    /// times (what its dynamic descriptor slots show,
+    /// `crate::descriptor::host::keep_by_list`): kept the first time. Whether
+    /// this was the first. From ProjectLeonida/mandy 9899a9801.
+    pub(crate) fn keep_once(&self, resource: &ID3D12Resource) -> bool {
+        let mut deferred = self.deferred();
+        if !deferred.kept_once.insert(resource.as_raw() as usize) {
+            return false;
+        }
+        deferred.kept.push(windows::core::IUnknown::from(resource.clone()));
+        true
+    }
+
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
@@ -10579,7 +10774,9 @@ impl HostList {
                         copies += 1;
                     }
                     batch.fill();
-                    batch.title_written();
+                    // From ProjectLeonida/mandy 1d22590b9: only the copies
+                    // refreshed ahead that this write touches (VICTORY_COPY_SCOPED).
+                    batch.title_written_at(dst, len);
                     crate::port::copied(dst, src, len);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
@@ -10625,7 +10822,8 @@ impl HostList {
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
-                        batch.title_written();
+                        // From ProjectLeonida/mandy 1d22590b9 (VICTORY_COPY_SCOPED).
+                        batch.title_written_at(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -10929,6 +11127,20 @@ fn split_line(frames: f64) {
              made again after flights were waited for, {more:.1} asked for more where it was made before"
         );
     }
+    // From ProjectLeonida/mandy 1d22590b9.
+    let scoped: Vec<f64> = SCOPED.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if copy_scoped() || scoped.iter().any(|&n| n > 0.0) {
+        tracing::info!(
+            "title writes of the steps per frame (VICTORY_COPY_SCOPED is {}): {:.0} forgot only the copies refreshed ahead that they \
+             touch (a forgetting of all of them not made), {:.0} copies kept, {:.0} forgotten; {:.0} forgot all of them (shown at too \
+             many places)",
+            if copy_scoped() { "on" } else { "off" },
+            scoped[0],
+            scoped[1],
+            scoped[3],
+            scoped[2],
+        );
+    }
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
@@ -11047,6 +11259,44 @@ struct Batch {
     /// copy (by address) is in it.
     spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     spans_at: ByCopy<usize>,
+}
+
+/// Whether a step that writes title memory at a known place (a title's buffer
+/// copy, a copy at its place in a list) forgets only the copies refreshed ahead
+/// of the steps whose range it may change: the bytes at its place and wherever
+/// else the title shows their pages (`VICTORY_COPY_SCOPED`, on unless `=0`;
+/// `VICTORY_AB` can name it). Only with the submission's one asking
+/// (`crate::watch::once`): what a later refresh would find otherwise is what
+/// that asking and the write's own note (`crate::watch::wrote`) say, and for
+/// the copies left alone they say nothing new.
+///
+/// Every such step forgot all of them ([`Batch::title_written`]): the
+/// refreshes behind it were gathered, asked about and flushed again, for
+/// copies whose bytes it cannot have changed. A step that runs our code
+/// (`Step::Run`) writes where is not known, and still forgets all of them.
+/// From ProjectLeonida/mandy 1d22590b9 (LEONIDA_COPY_SCOPED; RX 6800, the
+/// frame -2.2 +-1.0 ms median, ~13 scoped forgettings a frame kept ~1,600
+/// copies).
+fn copy_scoped() -> bool {
+    crate::toggled!("VICTORY_COPY_SCOPED") && crate::watch::once()
+}
+
+/// Since the last frame-rate line, of steps that wrote title memory with
+/// copies refreshed ahead ([`copy_scoped`]): those that kept some (a forgetting
+/// of all of them not made), the copies kept, those that forgot all of them
+/// as the place was shown at too many others, and the copies forgotten.
+static SCOPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The title memory a write of `[at, at + len)` may change, in order and
+/// joined: those bytes, and every 64 KiB page at another address that shows
+/// one of their pages; `None` if that is more than a few pages (then any).
+fn written_places(at: usize, len: usize) -> Option<Vec<(usize, usize)>> {
+    const MOST: usize = 256;
+    let end = at.checked_add(len)?;
+    let others = crate::inplace::shown_anywhere_else(at, end, MOST)?;
+    let mut places = Vec::with_capacity(1 + others.len());
+    join_ranges(&mut places, std::iter::once((at, end)).chain(others.into_iter().map(|page| (page, page.saturating_add(crate::watch::PAGE)))));
+    Some(places)
 }
 
 /// Whether a submission's [`Batch`] is kept on its thread for the next one,
@@ -11192,6 +11442,163 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
 /// each list's part beside the submitting thread (renderer port #6).
 const WIDE_PLAN_STEPS: usize = 4096;
 
+/// What a closed list's steps say of its refreshes, kept with them
+/// ([`list_fronts`]): its part of what a submission refreshes in front
+/// ([`ListFront`]), and per copy the span of all its refreshes, which is what
+/// the submission asks the write watch about. From ProjectLeonida/mandy
+/// 7b907de52.
+#[derive(Default)]
+struct Fronts {
+    front: ListFront,
+    /// The span of all the list's refreshes of each of `front.shadows`, in
+    /// their order.
+    asked: Vec<(usize, usize)>,
+    /// The number of the list's steps it was made of ([`Deferred::kept_fronts`]).
+    steps: usize,
+}
+
+/// A list's [`Fronts`], from its steps in one pass: [`list_front`]'s part,
+/// and the spans asked about beside it, with one counted reference per copy.
+fn fronts_of(steps: &[Step]) -> Fronts {
+    let textures = wide_textures();
+    let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
+    let mut asked: Vec<(usize, usize)> = Vec::new();
+    let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
+    let mut at: ByCopy<usize> = ByCopy::default();
+    let mut last = usize::MAX;
+    let touches = steps.iter().filter_map(|step| match step {
+        Step::Refresh(shadow, from, len) => {
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            // (Most come several times on end.)
+            let i = if shadows.get(last).is_some_and(|s| s.0 == key) {
+                last
+            } else {
+                *at.entry(key).or_insert_with(|| {
+                    shadows.push((key, shadow.clone()));
+                    asked.push((usize::MAX, 0));
+                    shadows.len() - 1
+                })
+            };
+            last = i;
+            let a = &mut asked[i];
+            *a = (a.0.min(*from), a.1.max(*from + *len));
+            Some(Touch::Refresh(key, *from, *from + *len))
+        }
+        Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+        Step::Texture(upload) if textures => {
+            staged.push(upload.staging.clone());
+            None
+        }
+        _ => None,
+    });
+    let copies = fold_touches(touches);
+    Fronts { front: ListFront { copies, shadows, textures: staged }, asked, steps: steps.len() }
+}
+
+/// Whether a list's steps are gone through for what they refresh once, when
+/// the list is closed, by the thread that closes it (`VICTORY_LIST_FRONTS=0`:
+/// by the thread that prepares the submission, for every submission, as
+/// before; `check`: both, compared; `VICTORY_AB` can turn it on and off while
+/// the title runs).
+///
+/// The submitting thread went over every step of a submission's lists twice
+/// before its first refresh: for the spans it asks the write watch about
+/// ([`crate::watch::ask_once`]) and for the spans refreshed in front of the
+/// steps ([`Batch::refresh_front`]). Both are sums of what each list's steps
+/// say by themselves ([`Fronts`]), which the thread that closes a list now
+/// finds; the submitting thread joins them. A list whose steps changed since
+/// its close (refreshes given at its submission), or named twice by a
+/// submission, is gone through by its steps as before.
+///
+/// From ProjectLeonida/mandy 7b907de52 (after ReZOnGithub/VIctory-lap
+/// 0ced255, GPL-3.0-or-later): `check` moving, 78,426 compared, 0 that
+/// differed; standing, the submitting thread worked -0.81 +-0.27 ms a frame.
+fn list_fronts() -> FrontsMode {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LIST_FRONTS") {
+        return if on { FrontsMode::On } else { FrontsMode::Off };
+    }
+    static MODE: OnceLock<FrontsMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_LIST_FRONTS").as_deref() {
+        Ok("0") => FrontsMode::Off,
+        Ok("check") => FrontsMode::Check,
+        _ => FrontsMode::On,
+    })
+}
+
+/// What [`list_fronts`] asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrontsMode {
+    /// Every submission goes through its lists' steps, as before.
+    Off,
+    /// The lists' [`Fronts`], kept at their close, where a list has them.
+    On,
+    /// Both, compared ([`FRONTS_CHECK`]): what is asked about and refreshed
+    /// goes by the steps.
+    Check,
+}
+
+/// Whether lists keep their [`Fronts`] at their close: [`list_fronts`], or an
+/// A/B run that may come to use them.
+fn list_fronts_kept() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_LIST_FRONTS").is_some() {
+        return true;
+    }
+    list_fronts() != FrontsMode::Off
+}
+
+/// Since the start: submissions whose [`Fronts`] gave other spans than their
+/// steps (`VICTORY_LIST_FRONTS=check`; must be 0), and those compared.
+static FRONTS_CHECK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the lists' [`Fronts`] are joined without a table of their copies
+/// ([`join_fronts`]) and let go of on a thread of their own
+/// ([`fronts_let_go`]), not on the submitting thread
+/// (`VICTORY_FRONTS_LEAN=0`: as before; `VICTORY_AB` can name it).
+///
+/// The join made a table of every list's copies, each a counted reference,
+/// only to give the joined spans their copies back. A span's key is the
+/// address of a copy one of the lists refreshes, which that list's `shadows`
+/// holds, so the reference is taken from the key.
+///
+/// From ProjectLeonida/mandy 7b907de52 (after ReZOnGithub/VIctory-lap
+/// 91ca3fd, with 9ea4cac's single-list join, GPL-3.0-or-later): the
+/// submitting thread worked -0.68 +-0.27 ms a frame standing.
+fn fronts_lean() -> bool {
+    crate::toggled!("VICTORY_FRONTS_LEAN")
+}
+
+/// Lets go of a submission's lists' fronts once they are joined, on a thread
+/// of their own (dropped here if it could not be made).
+fn fronts_let_go(fronts: Vec<ListFront>) {
+    struct Gone(Vec<ListFront>);
+    // SAFETY: counted references to copies and staging buffers, which any
+    // thread lets go of (`wide_each` hands lists' steps to other threads).
+    unsafe impl Send for Gone {}
+    static TX: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Gone>>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Gone>();
+        std::thread::Builder::new()
+            .name("victory-fronts-drop".into())
+            .spawn(move || {
+                for gone in rx {
+                    let _dropping = crate::timeline::span("lists' fronts dropped");
+                    drop(gone.0);
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(tx))
+    });
+    match tx {
+        Some(tx) => {
+            // (Given back, and dropped here, if the thread is gone.)
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(Gone(fronts));
+        }
+        None => drop(fronts),
+    }
+}
+
 /// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
 #[derive(Default)]
 struct ListFront {
@@ -11282,8 +11689,11 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
                 spans.len() - 1
             });
             // What the list refreshes before it writes the copy counts unless
-            // an earlier list of this part gave the copy to shaders.
-            if given[i] != part && from < to {
+            // an earlier list of this part gave the copy to shaders. (A refresh
+            // of no bytes too, as `front_spans` takes it: it widens the span.
+            // A copy only written has none, `usize::MAX, 0`. From
+            // ProjectLeonida/mandy 7b907de52.)
+            if given[i] != part && from <= to {
                 (spans[i].1, spans[i].2) = (spans[i].1.min(from), spans[i].2.max(to));
             }
             if written {
@@ -11295,8 +11705,37 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
     spans
 }
 
+/// [`join_keys`] of the lists' parts. One list's part is its own join (each
+/// copy is in it once): its spans as they are, no table asked (after
+/// ReZOnGithub/VIctory-lap 9ea4cac via ProjectLeonida/mandy 7b907de52).
+fn joined_keys(fronts: &[ListFront], parts: &[usize]) -> Vec<(usize, usize, usize)> {
+    match fronts {
+        [one] => one.copies.iter().filter(|c| c.1 < c.2).map(|c| (c.0, c.1, c.2)).collect(),
+        _ => join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts),
+    }
+}
+
 /// [`join_keys`] of the lists' parts, with their copies.
 fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    // From ProjectLeonida/mandy 7b907de52 (VICTORY_FRONTS_LEAN).
+    if fronts_lean() {
+        return joined_keys(fronts, parts)
+            .into_iter()
+            .map(|(key, from, to)| {
+                let at = key as *const crate::shadow::Shadow;
+                // SAFETY: a key with a span is the address of a copy that one
+                // of the lists refreshes (`fold_touches` and `join_keys` make
+                // spans of refreshes only), which that list's `shadows` holds
+                // while `fronts` is borrowed: one more reference to it is
+                // counted, and taken.
+                let shadow = unsafe {
+                    std::sync::Arc::increment_strong_count(at);
+                    std::sync::Arc::from_raw(at)
+                };
+                (shadow, from, to)
+            })
+            .collect();
+    }
     let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
     for front in fronts {
         for (key, shadow) in &front.shadows {
@@ -11311,7 +11750,7 @@ fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<cra
 
 #[cfg(test)]
 mod front_tests {
-    use super::{Touch, fold_touches, front_spans, join_keys};
+    use super::{ListFront, Touch, fold_touches, front_spans, join_keys, joined_keys};
 
     /// Random submissions of lists (refreshes and shaders' writes of a few
     /// copies, new parts now and then): each list folded on its own and the
@@ -11342,8 +11781,11 @@ mod front_tests {
                         mine.push(Touch::Write(key));
                         whole.push(Touch::Write(key));
                     } else {
+                        // (Refreshes of no bytes too: `Shadow::refresh` clamps
+                        // a range to the copy's end. ProjectLeonida/mandy
+                        // 7b907de52.)
                         let from = next(100);
-                        let to = from + 1 + next(50);
+                        let to = from + next(51);
                         mine.push(Touch::Refresh(key, from, to));
                         whole.push(Touch::Refresh(key, from, to));
                     }
@@ -11353,6 +11795,10 @@ mod front_tests {
             let want = front_spans(whole.into_iter());
             let got = join_keys(folds.iter().map(|f| f.as_slice()), &parts);
             assert_eq!(got, want, "parts {parts:?}");
+            // And as the lists' kept parts are joined (`joined_keys`): one
+            // list's part as it is, more joined.
+            let fronts: Vec<ListFront> = folds.iter().map(|f| ListFront { copies: f.clone(), ..ListFront::default() }).collect();
+            assert_eq!(joined_keys(&fronts, &parts), want, "lists {lists}, parts {parts:?}");
         }
     }
 }
@@ -11624,6 +12070,42 @@ impl Batch {
         self.textures.clear();
     }
 
+    /// [`Batch::title_written`] before a step that writes title memory
+    /// `[at, at + len)` and nothing else (a title's buffer copy, a copy at its
+    /// place): with [`copy_scoped`] only the copies refreshed ahead whose range
+    /// that write may change are refreshed again by the steps behind it.
+    /// From ProjectLeonida/mandy 1d22590b9.
+    fn title_written_at(&mut self, at: usize, len: usize) {
+        if !copy_scoped() {
+            self.title_written();
+            return;
+        }
+        self.flush();
+        self.textures.clear();
+        self.forget_ahead(written_places(at, len).as_deref());
+    }
+
+    /// The copies refreshed ahead whose range touches `places` (in order,
+    /// joined) are not any more; all of them if `places` is `None`.
+    /// From ProjectLeonida/mandy 1d22590b9.
+    fn forget_ahead(&mut self, places: Option<&[(usize, usize)]>) {
+        let Some(places) = places else {
+            if !self.ahead.is_empty() {
+                SCOPED[2].fetch_add(1, Ordering::Relaxed);
+            }
+            self.ahead.clear();
+            return;
+        };
+        if self.ahead.is_empty() {
+            return;
+        }
+        let before = self.ahead.len();
+        self.ahead.retain(|_, &mut (from, to)| !touches(places, from, to));
+        SCOPED[0].fetch_add(1, Ordering::Relaxed);
+        SCOPED[1].fetch_add(self.ahead.len() as u64, Ordering::Relaxed);
+        SCOPED[3].fetch_add((before - self.ahead.len()) as u64, Ordering::Relaxed);
+    }
+
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
@@ -11633,6 +12115,71 @@ impl Batch {
         // joined here in order (`list_front`, `join_fronts`): one submission
         // a frame has most of the frame's steps, 3-6 ms of this alone (run
         // guard-4).
+        // `list_fronts`: each list's part, made when it was closed (a list
+        // without one kept made here); not if a list is named twice (its
+        // part is taken out of it once). From ProjectLeonida/mandy 7b907de52.
+        // (Only where the lists without one are short: a long one goes the
+        // way below, beside the submitting thread where it can.)
+        const FEW_STEPS: usize = 512;
+        let mode = list_fronts();
+        if mode != FrontsMode::Off
+            && runs.iter().enumerate().all(|(n, a)| !runs[..n].iter().any(|b| std::ptr::eq(*a, *b)))
+            && runs.iter().all(|list| {
+                let deferred = list.deferred();
+                deferred.kept_fronts().is_some() || deferred.copies.len() <= FEW_STEPS
+            })
+        {
+            let fronts: Vec<ListFront> = runs
+                .iter()
+                .map(|list| {
+                    let mut deferred = list.deferred();
+                    let kept = deferred.kept_fronts().is_some();
+                    match deferred.fronts.take() {
+                        Some(f) if kept => f.front,
+                        _ => list_front(&deferred.copies, wide_textures()),
+                    }
+                })
+                .collect();
+            if mode == FrontsMode::Check {
+                // What the steps give, as below, span for span.
+                let mut touches = Vec::new();
+                for (n, list) in runs.iter().enumerate() {
+                    if parts.contains(&n) {
+                        touches.push(Touch::Part);
+                    }
+                    for step in &list.deferred().copies {
+                        match step {
+                            Step::Refresh(shadow, at, len) => touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len)),
+                            Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                            _ => {}
+                        }
+                    }
+                }
+                let by_steps = front_spans(touches.into_iter());
+                let by_fronts = joined_keys(&fronts, parts);
+                FRONTS_CHECK[1].fetch_add(1, Ordering::Relaxed);
+                if by_steps != by_fronts {
+                    let n = FRONTS_CHECK[0].fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 8 || n.is_power_of_two() {
+                        tracing::warn!(n, steps = by_steps.len(), kept = by_fronts.len(), "a submission's lists' kept spans differ from their steps: what is refreshed in front (VICTORY_LIST_FRONTS=check)");
+                    }
+                }
+            }
+            planning.next("refreshes in front: the spans");
+            for front in &fronts {
+                for staging in &front.textures {
+                    if self.texture_due(staging) {
+                        due.push(staging.clone());
+                    }
+                }
+            }
+            let spans = join_fronts(&fronts, parts);
+            if fronts_lean() {
+                fronts_let_go(fronts);
+            }
+            self.refresh_spans(spans, due, planning);
+            return;
+        }
         let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
         if crate::watch::port_guard_plan() && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
             #[derive(Clone, Copy)]
@@ -14910,6 +15457,75 @@ mod refresh_tests {
         );
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
+    }
+
+    /// `VICTORY_COPY_SCOPED`: a title write forgets the copies refreshed ahead
+    /// whose range it touches, and keeps the others; a refresh of a kept one is
+    /// not gathered again, one of a forgotten one is. Without a place known,
+    /// all are forgotten. From ProjectLeonida/mandy 1d22590b9.
+    #[test]
+    fn a_scoped_title_write_keeps_the_copies_it_does_not_touch() {
+        let data = memory(4 * PAGE);
+        let region = title(4 * PAGE, false);
+        // SAFETY: inside the test's memory.
+        let copy = |i: usize| Shadow::unbacked((region + i * PAGE) as u64, unsafe { data.add(i * PAGE) }, PAGE as u64, false);
+        let (a, b, c) = (copy(0), copy(1), copy(2));
+        let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
+        let mut batch = Batch::default();
+        batch.front = true;
+        for s in [&a, &b, &c] {
+            let start = s.span().0 as usize;
+            batch.ahead.insert(key(s), (start, start + PAGE));
+        }
+        // A write of 16 bytes in the middle of b's range.
+        let places = super::written_places(region + PAGE + 100, 16).expect("no views here");
+        batch.forget_ahead(Some(&places));
+        let mut kept: Vec<usize> = batch.ahead.keys().copied().collect();
+        kept.sort_unstable();
+        let mut want = vec![key(&a), key(&c)];
+        want.sort_unstable();
+        assert_eq!(kept, want);
+        // One that ends where a's range begins touches nothing.
+        batch.forget_ahead(Some(&[(region - 16, region)]));
+        assert_eq!(batch.ahead.len(), 2);
+        // Behind the write: a's refresh is known done, b's is gathered.
+        batch.add(&a, region + 10, 100);
+        batch.add(&b, region + PAGE + 10, 100);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert!(Arc::ptr_eq(&batch.refreshes[0].0, &b));
+        batch.refreshes.clear();
+        batch.index.clear();
+        batch.forget_ahead(None);
+        assert!(batch.ahead.is_empty());
+    }
+
+    /// `VICTORY_COPY_SCOPED`: a page the title shows at two addresses, written
+    /// through one, forgets a copy refreshed ahead at the other.
+    /// From ProjectLeonida/mandy 1d22590b9.
+    #[test]
+    fn a_scoped_title_write_forgets_copies_of_its_pages_elsewhere() {
+        const LEN: usize = 2 * PAGE;
+        // SAFETY: a section of our own, shown twice.
+        let (one, two) = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, LEN as u32, std::ptr::null());
+            let one = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+            let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+            assert!(one != 0 && two != 0);
+            crate::title_memory_section(section as usize, LEN as u64, true);
+            for at in [one, two] {
+                crate::title_memory_remapped(at, LEN);
+                crate::title_memory_view(at, LEN, section as usize, 0);
+            }
+            (one, two)
+        };
+        let places = super::written_places(one + PAGE + 8, 8).expect("two views only");
+        assert!(super::touches(&places, two + PAGE, two + PAGE + 1), "the page at the other view");
+        assert!(!super::touches(&places, two, two + PAGE), "not the other page there");
+        let mut batch = Batch::default();
+        batch.ahead.insert(1, (two + PAGE + 4000, two + PAGE + 5000));
+        batch.ahead.insert(2, (two, two + 100));
+        batch.forget_ahead(Some(&places));
+        assert_eq!(batch.ahead.keys().copied().collect::<Vec<_>>(), [2]);
     }
 }
 

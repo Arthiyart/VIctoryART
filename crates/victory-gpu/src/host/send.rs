@@ -314,8 +314,51 @@ struct Copy {
     held: (usize, u64, u32),
 }
 
+/// Whether the long copies of [`take`] run on the kept threads while the
+/// list that sends them is recorded, and are waited for before that list is
+/// closed or anything reads the memory ([`Own::settle`];
+/// `VICTORY_SEND_TAKE_BESIDE=0`: waited for in `take`, as before; `check`:
+/// the bytes are compared with where they came from when they are waited
+/// for, which reads upload memory and is slow; `VICTORY_AB` can name it).
+///
+/// The list names offsets only, and until it is closed nothing reads the
+/// memory or writes the CPU sides the bytes come from on this thread: the
+/// copies at their place (`Shadow::placed_copy`) and the next submission's
+/// refreshes come after `Host::card_before`; a published submission
+/// (`VICTORY_SUBMIT_SPLIT`) waits for them right after its take. A take of
+/// less than 512 KiB is copied at once (`crate::shadow::copy_all_beside`).
+///
+/// From ProjectLeonida/mandy 7b907de52 (after ReZOnGithub/VIctory-lap
+/// 003e55a, GPL-3.0-or-later): `check` moving, 21,883 takes of 49,572 MB
+/// compared, 0 that differed; the submitting thread worked -0.54 +-0.33 ms a
+/// frame standing.
+fn take_beside() -> u8 {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SEND_TAKE_BESIDE") {
+        return u8::from(on);
+    }
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_SEND_TAKE_BESIDE").as_deref() {
+        Ok("0") => 0,
+        Ok("check") => 2,
+        _ => 1,
+    })
+}
+
+/// `VICTORY_SEND_TAKE_BESIDE=check`, since the start: takes compared when
+/// they were waited for, bytes compared, and takes that were not the bytes
+/// they came from (must be 0).
+static BESIDE_CHECK: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
+    /// The long copies into the memory, while they are not waited for
+    /// ([`take_beside`]). (First: dropped, it waits, before the memory
+    /// goes.) From ProjectLeonida/mandy 7b907de52.
+    beside: Option<crate::shadow::Beside>,
+    /// With `VICTORY_SEND_TAKE_BESIDE=check`: those copies (from, to,
+    /// bytes).
+    moved: Vec<(usize, usize, usize)>,
     memory: Memory,
     copies: Vec<Copy>,
     /// Bytes used of each part.
@@ -497,12 +540,51 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.2)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    // From ProjectLeonida/mandy 7b907de52 (VICTORY_SEND_TAKE_BESIDE).
+    let mode = take_beside();
+    let moved = if mode == 2 { moves.clone() } else { Vec::new() };
+    let beside = if mode == 0 {
+        crate::shadow::copy_all(moves);
+        None
+    } else {
+        Some(crate::shadow::copy_all_beside(moves))
+    };
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies, used })
+    Some(Own { beside, moved, memory, copies, used })
 }
 
 impl Own {
+    /// The bytes are all in the memory when this returns ([`take_beside`]):
+    /// called before anything reads the memory, the card included (the list
+    /// that sends them goes to the queue), and before the CPU sides they
+    /// came from are written again. From ProjectLeonida/mandy 7b907de52.
+    pub(super) fn settle(&self) {
+        let Some(beside) = &self.beside else {
+            return;
+        };
+        let began = std::time::Instant::now();
+        beside.join();
+        STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if !self.moved.is_empty() {
+            let mut bytes = 0;
+            let same = self.moved.iter().all(|&(src, dst, len)| {
+                bytes += len as u64;
+                // SAFETY: both sides of a copy of `take`: a copy's CPU side
+                // (the caller holds the copy) and the memory; no one writes
+                // either now.
+                unsafe { std::slice::from_raw_parts(src as *const u8, len) == std::slice::from_raw_parts(dst as *const u8, len) }
+            });
+            BESIDE_CHECK[0].fetch_add(1, Ordering::Relaxed);
+            BESIDE_CHECK[1].fetch_add(bytes, Ordering::Relaxed);
+            if !same {
+                let n = BESIDE_CHECK[2].fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::warn!(n, "a submission's own bytes, copied beside, are not the bytes they came from when waited for (VICTORY_SEND_TAKE_BESIDE=check)");
+                }
+            }
+        }
+    }
+
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
     /// left readable by compute shaders.
@@ -623,8 +705,11 @@ impl Own {
         self.memory.bytes()
     }
 
-    /// The memory, to be kept until the submission has run.
+    /// The memory, to be kept until the submission has run. (The copies
+    /// given to the kept threads are waited for before it returns, if
+    /// [`Own::settle`] has not.)
     pub(super) fn memory(self) -> Memory {
+        self.settle();
         self.memory
     }
 }

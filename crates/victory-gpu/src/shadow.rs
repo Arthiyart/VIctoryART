@@ -2249,6 +2249,14 @@ fn wide(jobs: Vec<Job>) {
     // Helpers woken ([`wake_few`]): one for each job beyond the one this
     // thread takes first, at most all of them.
     let wake = if wake_few() { jobs.len() - 1 } else { usize::MAX };
+    let left = wide_queue(workers, jobs, wake);
+    wide_help(workers, &left);
+}
+
+/// The first half of [`wide`]: `jobs` queued, each counting itself done in
+/// what is returned, and kept threads woken for `wake` of them. (Split out
+/// for [`copy_all_beside`], after ProjectLeonida/mandy 7b907de52.)
+fn wide_queue(workers: &'static Workers, jobs: Vec<Job>, wake: usize) -> Arc<Latch> {
     let left = Arc::new(Latch::new(jobs.len()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -2262,6 +2270,12 @@ fn wide(jobs: Vec<Job>) {
     } else {
         (0..wake).for_each(|_| workers.more.notify_one());
     }
+    left
+}
+
+/// The second half of [`wide`]: this thread runs queued jobs while there are
+/// any, then waits until all of `left`'s are done.
+fn wide_help(workers: &'static Workers, left: &Latch) {
     loop {
         let item = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match item {
@@ -2274,6 +2288,56 @@ fn wide(jobs: Vec<Job>) {
         }
     }
     left.wait();
+}
+
+/// Copies of memory given to the kept threads and not waited for yet
+/// ([`copy_all_beside`]). Dropped, it waits. From ProjectLeonida/mandy
+/// 7b907de52 (after ReZOnGithub/VIctory-lap 003e55a, GPL-3.0-or-later).
+pub(crate) struct Beside(Option<Arc<Latch>>);
+
+impl Beside {
+    /// Returns when the copies are done; this thread runs what is left of
+    /// the queue meanwhile. Done already, it returns at once.
+    pub(crate) fn join(&self) {
+        let Some(left) = &self.0 else {
+            return;
+        };
+        if left.left.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        wide_help(workers(), left);
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+/// Bytes from which [`copy_all_beside`] gives its copies to the kept
+/// threads: less is copied by the caller, sooner than a thread is woken.
+const BESIDE_LEAST: usize = 512 << 10;
+
+/// [`copy_all`], not waited for: the copies go to the kept threads, all of
+/// them (the caller helps only when it joins), and are done when what is
+/// returned has been joined (or dropped). Until then the caller keeps both
+/// sides of every copy as they are. (For the bytes a submission sends up:
+/// `crate::host`'s `send::take`.) From ProjectLeonida/mandy 7b907de52.
+pub(crate) fn copy_all_beside(copies: Vec<(usize, usize, usize)>) -> Beside {
+    let bytes: usize = copies.iter().map(|c| c.2).sum();
+    if bytes < BESIDE_LEAST {
+        for (src, dst, len) in copies {
+            // SAFETY: the caller's ranges.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+        return Beside(None);
+    }
+    let jobs = copy_jobs(copies);
+    let workers = workers();
+    let _wide = crate::timeline::span("work given to threads, not waited for");
+    let wake = jobs.len();
+    Beside(Some(wide_queue(workers, jobs, wake)))
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -2625,7 +2689,7 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{BESIDE_LEAST, Job, PIECE, WIDE_JOB, copy_all_beside, copy_jobs, find_pieces, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2663,6 +2727,34 @@ mod wide_tests {
         assert!(jobs.len() >= 3);
         wide(jobs);
         assert!(src == dst);
+    }
+
+    /// Copies given to the kept threads are all made once joined, joined
+    /// again at once, and made as well when dropped unjoined; under
+    /// [`BESIDE_LEAST`] before the call returns. From ProjectLeonida/mandy
+    /// 7b907de52.
+    #[test]
+    fn copies_beside_are_made_when_joined_or_dropped() {
+        let len = 2 * WIDE_JOB + 4321;
+        let src: Vec<u8> = (0..len).map(|i| (i * 13 + i / 511) as u8).collect();
+        let cuts = [0, 7, 4096, WIDE_JOB + 1, len];
+        for join in [true, false] {
+            let mut dst = vec![0u8; len];
+            let (s, d) = (src.as_ptr() as usize, dst.as_mut_ptr() as usize);
+            let copies: Vec<(usize, usize, usize)> = cuts.windows(2).map(|w| (s + w[0], d + w[0], w[1] - w[0])).collect();
+            let beside = copy_all_beside(copies);
+            if join {
+                beside.join();
+                beside.join();
+            }
+            drop(beside);
+            assert!(src == dst, "joined: {join}");
+        }
+        let short = BESIDE_LEAST - 1;
+        let mut dst = vec![0u8; short];
+        let beside = copy_all_beside(vec![(src.as_ptr() as usize, dst.as_mut_ptr() as usize, short)]);
+        assert!(src[..short] == dst[..]);
+        drop(beside);
     }
 
     /// The pieces found on several threads are the ones a walk piece by
