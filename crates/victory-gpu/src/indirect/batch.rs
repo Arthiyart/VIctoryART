@@ -43,8 +43,14 @@ RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
-groupshared uint costs[64];
-groupshared uint fits[64];
+// Threads of a group: 64; a run's pass (`super::open_run`) is one group as
+// wide as its table, which charges every job in lane order: as the
+// executions charged it one after another.
+#ifndef THREADS
+#define THREADS 64
+#endif
+groupshared uint costs[THREADS];
+groupshared uint fits[THREADS];
 groupshared uint largest_asked;
 groupshared uint all_asked;
 uint load(uint source, uint at) {
@@ -54,7 +60,7 @@ uint load(uint source, uint at) {
     return src3.Load(at);
 }
 [RootSignature(RS)]
-[numthreads(64, 1, 1)]
+[numthreads(THREADS, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
     bool active = id.x < count;
@@ -118,7 +124,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
     uint first = id.x - gi;
-    uint n = count > first ? min(64u, count - first) : 0u;
+    uint n = count > first ? min((uint)THREADS, count - first) : 0u;
     if (gi == 0 && n > 0) {
         uint before;
         budget.InterlockedOr(0, 0, before);
@@ -208,6 +214,9 @@ pub(crate) struct Table {
     times: Vec<u32>,
     /// The job of a record (source, offset, kind).
     known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// A run's table ([`Table::new_run`]): every execution a job of its
+    /// own, in the order they come, never one read by several.
+    each: bool,
 }
 
 impl Table {
@@ -223,6 +232,25 @@ impl Table {
         Table { at: at as usize, base, sources, ..Table::default() }
     }
 
+    /// [`Table::new`] for a run (`super::open_run`): each execution added is
+    /// a job of its own, charged once at its own place in the order, as the
+    /// clamp of each alone charged the budget one after another (a record
+    /// read twice is two jobs: one job charged twice would charge both
+    /// times at the first one's place).
+    ///
+    /// # Safety
+    /// As [`Table::new`].
+    pub(crate) unsafe fn new_run(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
+        // SAFETY: the caller's.
+        Table { each: true, ..unsafe { Table::new(at, base, sources) } }
+    }
+
+    /// The jobs in the table.
+    #[cfg(test)]
+    pub(crate) fn jobs(&self) -> u32 {
+        self.times.len() as u32
+    }
+
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
@@ -234,7 +262,8 @@ impl Table {
         let key = (source, offset, kind);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
-        if let Some(&i) = self.known.get(&key)
+        if !self.each
+            && let Some(&i) = self.known.get(&key)
             && self.times[i as usize] < TIMES
         {
             self.times[i as usize] += 1;
@@ -268,10 +297,24 @@ impl Table {
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+) {
+    record_groups(c, l, dst, budget, sources, jobs, JOBS.div_ceil(64));
+}
+
+/// [`record`] in `groups` groups: a run's pass (`super::open_run`) is one
+/// group of [`JOBS`] threads.
+pub(super) fn record_groups(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
+    groups: u32,
 ) {
     let after = transition(
         dst,
@@ -293,7 +336,7 @@ pub(super) fn record(
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
-        l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        l.Dispatch(groups, 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         l.ResourceBarrier(&[after]);
