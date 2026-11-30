@@ -6061,6 +6061,42 @@ fn buffer_uav(
     Some(Some(shadow.buffer.clone()))
 }
 
+/// Whether unordered views are checked against the host's typed store
+/// support ([`typed_store`]): on unless `VICTORY_UAV_TYPED_STORE=0`.
+fn uav_typed_store_check() -> bool {
+    crate::toggled!("VICTORY_UAV_TYPED_STORE")
+}
+
+/// Whether the host can make a typed unordered view in `format` (its
+/// format support says so), asked once per format.
+/// From ITzNomadic/VIctory ea488a9f9 (#2462).
+fn typed_store(format: u32) -> bool {
+    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+        return ok;
+    }
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    // No host: nothing is made either way; say yes so nothing changes.
+    let ok = host().is_none_or(|h| {
+        // SAFETY: a plain query into a struct of its size.
+        unsafe {
+            h.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        }
+        .is_ok()
+            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+    });
+    known.push((format, ok));
+    ok
+}
+
 /// Whether the host can make a shader (or unordered access) view of
 /// `texture` in `format` (none: the texture's own). The console allows any
 /// view; the host refuses (and removes the device for) views without the
@@ -6102,6 +6138,19 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
+    // A typed unordered view in a format the host cannot store to
+    // (B5G5R5A1_UNORM on NVIDIA) removes the device when made: the slot
+    // stays null, its writes dropped. The format checked is the one the view
+    // is made in: a typed texture's own (a view of its family takes it, as
+    // below), a typeless one's the view's. `VICTORY_UAV_TYPED_STORE=0`: not
+    // checked, as before. From ITzNomadic/VIctory ea488a9f9 (#2462).
+    if unordered && !(view == 0 && typeless) && uav_typed_store_check() {
+        let typed = if view == 0 || !typeless { own } else { view };
+        if !typed_store(typed) {
+            once!(view = typed, own, "an unordered view in a format the host cannot store");
+            return false;
+        }
+    }
     if view == 0 {
         return !typeless;
     }
@@ -7299,6 +7348,20 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host's typed store support is asked per format, and kept: every
+    /// D3D12 device stores R32_UINT and R8G8B8A8_UNORM typed; typeless
+    /// formats take no typed view. From ITzNomadic/VIctory ea488a9f9.
+    #[test]
+    fn typed_stores_follow_the_hosts_format_support() {
+        if host().is_none() {
+            return;
+        }
+        assert!(typed_store(DXGI_FORMAT_R32_UINT.0 as u32));
+        assert!(typed_store(DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32));
+        assert!(!typed_store(DXGI_FORMAT_R8G8B8A8_TYPELESS.0 as u32));
+        assert!(typed_store(DXGI_FORMAT_R32_UINT.0 as u32), "kept");
+    }
 
     /// A round asks for one pass, however many slots it wrote; none where it
     /// wrote none; and what it wrote with the switch off is not asked for
