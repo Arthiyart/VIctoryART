@@ -782,6 +782,15 @@ pub enum Root {
     /// transform, ID 0, mask 0xff, no flags) of a bottom level of these
     /// triangles, one opaque geometry.
     Structure(Vec<[[f32; 3]; 3]>),
+    /// A root SRV over a default-heap (VRAM) buffer of these dwords
+    /// ([`Host::dispatch`] only).
+    DeviceSrv(Vec<u32>),
+    /// A zeroed raw root UAV of this many dwords, returned after heap UAVs
+    /// ([`Host::dispatch`] only).
+    Uav(u32),
+    /// A zeroed raw root UAV in host-visible L0 system RAM (matching
+    /// `victory-gpu`'s `SLOT_FAULTS` `shared_buffer`), returned after heap UAVs.
+    SharedUav(u32),
 }
 
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
@@ -1019,7 +1028,9 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } | Root::Structure(_) => return Err("root views in a draw".into()),
+                    Root::View { .. } | Root::Structure(_) | Root::DeviceSrv(_) | Root::Uav(_) | Root::SharedUav(_) => {
+                        return Err("root views in a draw".into());
+                    }
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -1150,6 +1161,12 @@ pub enum View<'a> {
     Cube(u32, u16, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
+    /// A raw buffer UAV in VRAM pre-filled with `data` (not read back).
+    RawUavData(&'a [u32]),
+    /// A raw buffer SRV in VRAM pre-filled with `data`.
+    DeviceRawSrv(&'a [u32]),
+    /// A null raw buffer UAV descriptor (reads zeros, drops writes).
+    NullRawUav,
     /// An RGBA32F texture UAV (width, height), zeroed.
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
@@ -1188,13 +1205,38 @@ pub struct Dispatch<'a> {
 #[cfg(test)]
 impl Host {
     /// Runs a compute pipeline and returns each UAV's contents in heap
-    /// order (texels as float bits, row by row).
+    /// order (texels as float bits, row by row), followed by any root UAVs.
     pub fn dispatch(
         &self,
         root: &ID3D12RootSignature,
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatch_inner(root, pso, d, 0, 1).map(|(out, _)| out)
+    }
+
+    /// Runs `warmup` untimed dispatches followed by `iters` GPU-timestamped
+    /// dispatches of the same compute pipeline, returning the final UAV
+    /// readbacks and per-dispatch GPU durations in milliseconds.
+    pub fn dispatch_timed(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        warmup: u32,
+        iters: u32,
+    ) -> Result<(Vec<Vec<u32>>, Vec<f64>), String> {
+        self.dispatch_inner(root, pso, d, warmup, iters)
+    }
+
+    fn dispatch_inner(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        warmup: u32,
+        iters: u32,
+    ) -> Result<(Vec<Vec<u32>>, Vec<f64>), String> {
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
@@ -1431,6 +1473,82 @@ impl Host {
                         )?;
                         uavs.push((b, None, n, rb));
                     }
+                    View::RawUavData(data) => {
+                        let n = data.len() as u32;
+                        let bytes = u64::from(n) * 4;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let up = upload(data)?;
+                        list.CopyBufferRegion(&b, 0, &up, 0, bytes);
+                        list.ResourceBarrier(&[transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        keep.push(up);
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    NumElements: n,
+                                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
+                        keep.push(b);
+                    }
+                    View::DeviceRawSrv(data) => {
+                        let n = data.len() as u32;
+                        let bytes = u64::from(n) * 4;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let up = upload(data)?;
+                        list.CopyBufferRegion(&b, 0, &up, 0, bytes);
+                        list.ResourceBarrier(&[transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        keep.push(up);
+                        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_SRV {
+                                    FirstElement: 0,
+                                    NumElements: n,
+                                    StructureByteStride: 0,
+                                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                },
+                            },
+                        };
+                        dev.CreateShaderResourceView(&b, Some(&desc), at);
+                        keep.push(b);
+                    }
+                    View::NullRawUav => {
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    NumElements: 0,
+                                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateUnorderedAccessView(None, None, Some(&desc), at);
+                    }
                     View::TextureUav(w, h) => {
                         let t = make(
                             D3D12_HEAP_TYPE_DEFAULT,
@@ -1653,10 +1771,138 @@ impl Host {
                         keep.push(vertices);
                         keep.push(instances);
                     }
+                    Root::DeviceSrv(data) => {
+                        let bytes = (data.len() * 4).max(4) as u64;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let up = upload(data)?;
+                        list.CopyBufferRegion(&b, 0, &up, 0, bytes);
+                        list.ResourceBarrier(&[transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        list.SetComputeRootShaderResourceView(*param, b.GetGPUVirtualAddress());
+                        keep.push(up);
+                        keep.push(b);
+                    }
+                    Root::Uav(n) => {
+                        let bytes = u64::from(*n) * 4;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let zeros = vec![0u32; *n as usize];
+                        let up = upload(&zeros)?;
+                        list.CopyBufferRegion(&b, 0, &up, 0, bytes);
+                        list.ResourceBarrier(&[transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
+                        keep.push(up);
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((b, None, *n, rb));
+                    }
+                    Root::SharedUav(n) => {
+                        let bytes = u64::from(*n) * 4;
+                        let mut b: Option<ID3D12Resource> = None;
+                        dev.CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_CUSTOM,
+                                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                                ..Default::default()
+                            },
+                            D3D12_HEAP_FLAG_NONE,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COMMON,
+                            None,
+                            &mut b,
+                        )
+                        .map_err(err)?;
+                        let b = b.ok_or_else(|| "no shared uav".to_string())?;
+                        let mut p = std::ptr::null_mut();
+                        b.Map(0, None, Some(&mut p)).map_err(err)?;
+                        std::ptr::write_bytes(p.cast::<u8>(), 0, bytes as usize);
+                        b.Unmap(0, None);
+                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((b, None, *n, rb));
+                    }
                 }
             }
             let [x, y, z] = d.groups;
-            list.Dispatch(x, y, z);
+            let timed = warmup > 0 || iters > 1;
+            let (query_heap, query_rb) = if timed {
+                let mut qh: Option<ID3D12QueryHeap> = None;
+                dev.CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: iters * 2,
+                        NodeMask: 0,
+                    },
+                    &mut qh,
+                )
+                .map_err(err)?;
+                let qh = qh.ok_or_else(|| "no query heap".to_string())?;
+                let qrb = make(
+                    D3D12_HEAP_TYPE_READBACK,
+                    &buffer(u64::from(iters) * 16, D3D12_RESOURCE_FLAG_NONE),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?;
+                (Some(qh), Some(qrb))
+            } else {
+                (None, None)
+            };
+            let uav_barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            };
+            for _ in 0..warmup {
+                list.Dispatch(x, y, z);
+                list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+            }
+            for it in 0..iters {
+                if let Some(qh) = &query_heap {
+                    list.EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, it * 2);
+                }
+                list.Dispatch(x, y, z);
+                if let Some(qh) = &query_heap {
+                    list.EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, it * 2 + 1);
+                }
+                if it + 1 < iters {
+                    list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+                }
+            }
+            if let (Some(qh), Some(qrb)) = (&query_heap, &query_rb) {
+                list.ResolveQueryData(
+                    qh,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    0,
+                    iters * 2,
+                    qrb,
+                    0,
+                );
+            }
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1686,6 +1932,18 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
+            let mut times_ms = Vec::new();
+            if let Some(qrb) = &query_rb {
+                let freq = queue.GetTimestampFrequency().map_err(err)? as f64;
+                let mut p = std::ptr::null_mut();
+                qrb.Map(0, None, Some(&mut p)).map_err(err)?;
+                let stamps = std::slice::from_raw_parts(p.cast::<u64>(), (iters * 2) as usize);
+                for it in 0..iters as usize {
+                    let dt = stamps[it * 2 + 1].saturating_sub(stamps[it * 2]) as f64;
+                    times_ms.push(dt * 1000.0 / freq);
+                }
+                qrb.Unmap(0, None);
+            }
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
@@ -1710,7 +1968,7 @@ impl Host {
                 out.push(words);
             }
             drop(keep);
-            Ok(out)
+            Ok((out, times_ms))
         }
     }
 }

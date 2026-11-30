@@ -63,7 +63,11 @@ pub mod structure;
 /// ray-tracing forms of ReTerryDavis/ReVIctory d6b7c52d4 and 925ac0a32:
 /// `VICTORY_BVH_PAGE_REUSE`, `VICTORY_BVH_ONE_FETCH`,
 /// `VICTORY_MEMORY_CLUSTERS`, `VICTORY_MEMORY_SMEM_UNIFORM`,
-/// `VICTORY_MEMORY_FAULT_MASK`.)
+/// `VICTORY_MEMORY_FAULT_MASK`; the first-lane read within a DispatchX count
+/// on 32-lane hosts, fxceless/victory-fork 1320dfd74,
+/// `VICTORY_FIRSTLANE_COUNTED`; inactive rays and grown boxes in the node
+/// test, raylitebull's XCL f9fd4bfbc, `VICTORY_BVH_INACTIVE`,
+/// `VICTORY_BVH_GROW`.)
 pub const TRANSLATOR_VERSION: u32 = 11;
 
 pub use dxbc::{Container, FourCC, Part};

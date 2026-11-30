@@ -78,6 +78,15 @@ pub const TRIANGLE_VERTICES: [[u32; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [
 
 /// Descriptor dword 1: boxes are returned nearest first.
 pub const BOX_SORT: u32 = 1 << 31;
+/// Descriptor dword 1, bits 30:23: by how many units in the last place
+/// each box is grown outwards before the test (0: not grown). From
+/// raylitebull's XCL f9fd4bfbc (GPL-3.0-or-later since 06f90c198).
+pub const BOX_GROW_SHIFT: u32 = 23;
+
+/// The box growth a descriptor's dword 1 asks for ([`BOX_GROW_SHIFT`]).
+pub fn box_grow(word1: u32) -> u32 {
+    (word1 >> BOX_GROW_SHIFT) & 0xff
+}
 /// Descriptor dword 3: triangles return the numerators of I and J (clear:
 /// a triangle id and a hit status, which nothing here produces).
 pub const RETURN_BARYCENTRICS: u32 = 1 << 24;
@@ -124,16 +133,69 @@ pub fn node_address(word0: u32, word1: u32, pointer: u64) -> u64 {
 /// of this `kind`, with box sorting as `sort` says and the triangle return
 /// mode set.
 pub fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> [u32; 4] {
-    match kind & 7 {
-        4 => boxes(&children(words), &boxes16(words), ray, sort),
-        5 => boxes(&children(words), &boxes32(words), ray, sort),
-        k @ 0..=3 => triangle(&triangle_vertices(words, k), ray).map(f32::to_bits),
-        // From trustno1-coder/VIctory-NVIDIA a26579867: an instance or a
-        // procedural node: the hardware answers -1 in all four dwords (AMD
-        // GPURT IntersectCommon.hlsl: "User defined node. HW returns -1");
-        // the traversal handles the node itself.
-        _ => [u32::MAX; 4],
+    intersect_grown(words, kind, ray, sort, 0)
+}
+
+/// [`intersect`] with boxes grown by `grow` units in the last place
+/// ([`box_grow`]). A ray with a NaN in its origin, direction, inverse
+/// direction or extent, or an infinite origin, is inactive: a box node
+/// returns no child and a triangle the triangle miss ([`inactive`]).
+pub fn intersect_grown(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool, grow: u32) -> [u32; 4] {
+    let kind = kind & 7;
+    if inactive(ray) {
+        return if kind < 4 { MISS.map(f32::to_bits) } else { [NONE; 4] };
     }
+    match kind {
+        4 => boxes(&children(words), &grown(&boxes16(words), grow), ray, sort),
+        5 => boxes(&children(words), &grown(&boxes32(words), grow), ray, sort),
+        k @ 0..=3 => triangle(&triangle_vertices(words, k), ray).map(f32::to_bits),
+        // An instance or a procedural node: the hardware answers -1 in all
+        // four dwords (AMD GPURT IntersectCommon.hlsl: "User defined node.
+        // HW returns -1"); the traversal handles the node itself. From
+        // trustno1-coder/VIctory-NVIDIA a26579867 (fxceless 9a9091d18 too).
+        _ => [NONE; 4],
+    }
+}
+
+/// Whether the hardware leaves the ray out: a NaN in its origin, direction,
+/// inverse direction or extent, or an infinite origin. From raylitebull's
+/// XCL f9fd4bfbc. Without it a NaN inverse direction was held to the
+/// largest finite float and could enter boxes.
+pub fn inactive(ray: &Ray) -> bool {
+    ray.extent.is_nan()
+        || ray.origin.iter().any(|o| !o.is_finite())
+        || ray.direction.iter().any(|d| d.is_nan())
+        || ray.inverse.iter().any(|d| d.is_nan())
+}
+
+/// `x` moved `g` units in the last place towards +infinity (a NaN, an
+/// infinity or `g` of 0: unchanged). From raylitebull's XCL f9fd4bfbc.
+pub fn grow_up(x: f32, g: u32) -> f32 {
+    let u = x.to_bits();
+    let mag = u & 0x7fff_ffff;
+    if g == 0 || mag >= 0x7f80_0000 {
+        return x;
+    }
+    let negative = u & 0x8000_0000 != 0 && mag != 0;
+    let r = if negative {
+        if mag > g { 0x8000_0000 | (mag - g) } else { g - mag }
+    } else {
+        (mag + g).min(0x7f80_0000)
+    };
+    f32::from_bits(r)
+}
+
+/// `x` moved `g` units in the last place towards -infinity.
+pub fn grow_down(x: f32, g: u32) -> f32 {
+    if g == 0 { x } else { -grow_up(-x, g) }
+}
+
+/// Boxes grown outwards by `g` units in the last place.
+fn grown(boxes: &[[f32; 6]; 4], g: u32) -> [[f32; 6]; 4] {
+    if g == 0 {
+        return *boxes;
+    }
+    boxes.map(|b| std::array::from_fn(|a| if a < 3 { grow_down(b[a], g) } else { grow_up(b[a], g) }))
 }
 
 /// A box node's four child pointers.
@@ -297,6 +359,39 @@ pub(crate) mod tests {
 
     /// An empty slot's inverted infinite bounds do not come before the
     /// children a ray enters (after DexNom/VIctory bc3cd4b0).
+    /// From raylitebull's XCL f9fd4bfbc: an inactive ray, and boxes grown.
+    #[test]
+    fn a_ray_with_a_nan_is_inactive_and_boxes_grow_outwards() {
+        let unit = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let far = [5.0, 5.0, 5.0, 6.0, 6.0, 6.0];
+        let node = box32([0x10, 0x20, NONE, NONE], [unit, far, far, far]);
+        let mut ray = Ray::new([0.5, 0.5, -1.0], [0.0, 0.0, 1.0], 100.0);
+        assert_eq!(intersect(&node, 5, &ray, true)[0], 0x10);
+        // A NaN inverse direction was held to the largest float and entered.
+        ray.inverse[0] = f32::NAN;
+        assert!(inactive(&ray));
+        assert_eq!(intersect(&node, 5, &ray, true), [NONE; 4]);
+        let tri = triangles(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 0x8);
+        assert_eq!(intersect(&tri, 0, &ray, true), MISS.map(f32::to_bits));
+        let mut ray = Ray::new([0.5, 0.5, -1.0], [0.0, 0.0, 1.0], 100.0);
+        ray.origin[1] = f32::INFINITY;
+        assert!(inactive(&ray));
+        // Units in the last place, across zero and to infinity.
+        assert_eq!(grow_up(1.0, 1), f32::from_bits(1.0f32.to_bits() + 1));
+        assert_eq!(grow_down(1.0, 1), f32::from_bits(1.0f32.to_bits() - 1));
+        assert_eq!(grow_up(-f32::from_bits(1), 3), f32::from_bits(2));
+        assert_eq!(grow_down(0.0, 2), -f32::from_bits(2));
+        assert_eq!(grow_up(f32::MAX, 9), f32::INFINITY);
+        assert!(grow_up(f32::NAN, 1).is_nan());
+        assert_eq!(box_grow(0x8000_0000 | 3 << 23 | 0x12), 3);
+        // A ray along a box's face, one unit in the last place outside it,
+        // enters it grown by one.
+        let past = f32::from_bits(1.0f32.to_bits() + 1);
+        let ray = Ray::new([past, 0.5, 0.5], [0.0, 0.0, 1.0], 100.0);
+        assert_eq!(intersect(&node, 5, &ray, true)[0], NONE);
+        assert_eq!(intersect_grown(&node, 5, &ray, true, 1)[0], 0x10);
+    }
+
     #[test]
     fn an_empty_slot_is_never_entered() {
         let inside = |x: f32| [x - 1.0, -1.0, -1.0, x + 1.0, 1.0, 1.0];

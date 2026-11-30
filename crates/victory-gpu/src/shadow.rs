@@ -113,6 +113,10 @@ pub(crate) struct Shadow {
     changes_only: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// A copy by address ([`by_address`]) whose card side lies in the card's
+    /// own memory: its bytes are counted in [`BY_ADDRESS_CARD_BYTES`] until
+    /// it goes. From AnyXboxX (KainanP) d13ab9a9d.
+    by_address_card: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -4141,6 +4145,10 @@ impl Drop for Shadow {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
+            // From AnyXboxX (KainanP) d13ab9a9d.
+            if self.by_address_card && by_address_live() {
+                BY_ADDRESS_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            }
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
@@ -4873,6 +4881,7 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             mapped: false,
+            by_address_card: false,
             place: None,
             title_cannot_write: false,
         }
@@ -7737,6 +7746,15 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the side shaders see is in the PC's memory. `len` more counted, if there
 /// is room for it: the count, to give it back if the memory is not made.
 /// (Shared with [`by_address_in`], From ReTerryDavis/ReVIctory 925ac0a32.)
+/// `VICTORY_MEMORY_CARD_LIVE` (on unless `0`): [`by_address_budget`]'s bound
+/// on the card (`VICTORY_MEMORY_CARD_MB`) counts the copies alive, given back
+/// when one goes; `0`: every byte ever put there, as before (from the 65th
+/// 64 MiB arena of a run every arena then went to the PC's memory with the
+/// card nearly empty). From AnyXboxX (KainanP) d13ab9a9d.
+fn by_address_live() -> bool {
+    crate::toggled!("VICTORY_MEMORY_CARD_LIVE")
+}
+
 fn by_address_budget(host: &crate::host::Host, len: u64) -> Option<&'static AtomicU64> {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static USED: AtomicU64 = AtomicU64::new(0);
@@ -7744,12 +7762,15 @@ fn by_address_budget(host: &crate::host::Host, len: u64) -> Option<&'static Atom
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
+    // The live bytes, given back when a copy goes (`Drop for Shadow`), or
+    // every byte ever taken ([`by_address_live`]).
+    let counter: &'static AtomicU64 = if by_address_live() { &BY_ADDRESS_CARD_BYTES } else { &USED };
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        Some(&USED)
+    if room && counter.fetch_add(len, Ordering::Relaxed) + len <= most {
+        Some(counter)
     } else {
         if room {
-            USED.fetch_sub(len, Ordering::Relaxed);
+            counter.fetch_sub(len, Ordering::Relaxed);
         }
         None
     }
@@ -7781,7 +7802,9 @@ pub(crate) fn by_address_in(
         used.fetch_sub(len, Ordering::Relaxed);
         return None;
     };
-    BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    if !by_address_live() {
+        BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     if let Some(staging) = &staging {
         crate::host::name(staging, || format!("title memory {start:#x}+{len:#x} by address in a pool, the CPU's side"));
     }
@@ -7791,6 +7814,7 @@ pub(crate) fn by_address_in(
     let gpu = unsafe { reserved.GetGPUVirtualAddress() } + offset;
     let mut shadow = Shadow::new(reserved.clone(), data, gpu, start, len);
     shadow.window = true;
+    shadow.by_address_card = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,
@@ -7827,14 +7851,23 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             None
         })
     });
+    let by_address_card = on_card.is_some();
     // The CPU's side: with `plain_sides`, plain memory whether the side
     // shaders see is on the card or in the PC's memory (`crate::host::send`
     // takes what goes up out of it either way), so a copy past the card's
     // room is one buffer in memory shared with the card, not two.
-    let (staging, plain, data) = cpu_side(len, true)?;
+    let Some((staging, plain, data)) = cpu_side(len, true) else {
+        // (The room taken is given back: no copy holds it.)
+        if by_address_card && by_address_live() {
+            BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+        }
+        return None;
+    };
     let buffer = match on_card {
         Some(buffer) => {
-            BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+            if !by_address_live() {
+                BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+            }
             buffer
         }
         None => host.shared_buffer(len)?.0,
@@ -7849,6 +7882,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.by_address_card = by_address_card;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,
