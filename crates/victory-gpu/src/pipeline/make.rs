@@ -161,10 +161,12 @@ fn resolve_limit_of(workers: usize) -> usize {
 const MOTION_BLUR_DOWNSAMPLE: [&str; 4] = ["9f3ecb8d133084bf", "2a00e6082220d9a5", "51e19585b4753814", "aaabcd7a8ec90db8"];
 
 /// `VICTORY_MOTION_BLUR=0` leaves the title's motion blur out
-/// ([`MOTION_BLUR_DOWNSAMPLE`]); unset or anything else keeps it. Off by
-/// default: since 2026-11-28 23:43 our runs (ow2 included) bind none of
-/// the four, which suggests the title's own setting already turns it off. Kept
-/// for an A/B.
+/// ([`MOTION_BLUR_DOWNSAMPLE`]); unset or anything else keeps it here.
+/// Play-VIctory.cmd sets it to 0 (as ProjectLeonida/mandy's launcher leaves
+/// the blur out unless `-MotionBlur`, c0e16af85): the Series X runs of
+/// 2026-11-30 (x9 to x22) all make `51e19585b4753814`, the title's
+/// `advancedGraphics/motionBlur` in its settings.xml was still `true`, and
+/// the user saw a constant blur with the blur off in the game's menu.
 fn motion_blur() -> bool {
     crate::toggled!("VICTORY_MOTION_BLUR")
 }
