@@ -194,6 +194,16 @@ pub struct Io {
 
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
 /// stages whose stage data is not read and on constructs not covered yet.
+/// `VICTORY_PAIR_REWRITE_UNREAD` (on unless `0`): a later write of an
+/// interpolation pair's first-half register, under the same EXEC as the value
+/// it replaces, is no read of that value ([`raise`]; from voidopcode/vilocity
+/// cc50d058c). `0`: counted as a read, as before (the pair evaluated on its
+/// own, its attribute read per vertex).
+fn pair_rewrite_unread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAIR_REWRITE_UNREAD").is_none_or(|v| v != "0"))
+}
+
 pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
     let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
     let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
@@ -475,6 +485,26 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         .iter()
         .filter_map(|(s, i)| matches!(i, Interp::Interpolated { .. }).then_some(*s))
         .collect();
+    // A later write of the register reads the old value only to keep it in the lanes EXEC leaves
+    // alone: none, when the value was written under the same EXEC. Counted as a use, it made
+    // every f16 pair whose register the next instruction reuses read per vertex (56 vertex
+    // copies, too many registers, on a host without barycentrics: the title's vehicle livery
+    // and textured deferred programs; elsewhere attributeAtVertex sums instead of one
+    // interpolation). (From voidopcode/vilocity cc50d058c; `VICTORY_PAIR_REWRITE_UNREAD`.)
+    let rewrite_unread = pair_rewrite_unread();
+    let exec = |i: &Inst| -> Vec<Value> {
+        let ours = |r: &Reg| matches!(*r, Reg::S(c) if c == crate::ir::EXEC || c == crate::ir::EXEC + 1);
+        i.reads.iter().filter(|r| ours(&r.0)).map(|r| r.1).collect()
+    };
+    let kept_only = |inst: &Inst, (reg, value): (Reg, Value)| {
+        rewrite_unread
+            && inst.write(reg).is_some()
+            && !operand_reads(p, inst).contains(&reg)
+            && defs.get(&value).is_some_and(|&(b, i)| {
+                let mask = exec(&p.blocks[b].insts[i]);
+                !mask.is_empty() && mask == exec(inst)
+            })
+    };
     let mut used: std::collections::HashSet<_> = p
         .blocks
         .iter()
@@ -486,7 +516,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .map(move |(i, inst)| ((b, i), inst))
         })
         .filter(|(s, _)| !folded.contains(s))
-        .flat_map(|(_, inst)| inst.reads.iter().map(|r| r.1))
+        .flat_map(|(_, inst)| inst.reads.iter().filter(move |&&r| !kept_only(inst, r)).map(|r| r.1))
         .collect();
     loop {
         let before = used.len();
@@ -816,6 +846,34 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(&io.interps[..], [(_, Interp::Weighted { .. })]));
+    }
+
+    // From voidopcode/vilocity cc50d058c
+    /// A write of the first half's register right after its pair (the console compiler reuses it)
+    /// reads the old value only for lanes EXEC leaves alone: with EXEC unchanged since, none, so
+    /// the pair stays one host interpolation. After an EXEC write the first half still counts as read.
+    #[test]
+    fn a_first_half_whose_register_is_written_again_is_not_read() {
+        let pair = [
+            0xD742_0002,
+            0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+            0xD75A_0003,
+            0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+        ];
+        let rest = [
+            0x7E04_1703, // v_cvt_f32_f16 v2, v3
+            0xF800_180F,
+            0x0202_0202, // exp mrt0, v2, v2, v2, v2 done vm
+            S_ENDPGM,
+        ];
+        let exec = 0xBEFE_0400; // s_mov_b64 exec, s[0:1]
+        let fp16 = || pixel(vec![PsInput { fp16: true, ..TEXCOORD }], 2);
+        let plain = program(&[&pair[..], &rest[..]].concat());
+        let io = raise(&plain, &fp16()).unwrap();
+        assert!(matches!(&io.interps[..], [((0, 1), Interp::Interpolated { .. })]), "{:?}", io.interps);
+        let masked = program(&[&pair[..], &[exec], &rest[..]].concat());
+        let io = raise(&masked, &fp16()).unwrap();
+        assert!(io.interps.iter().any(|(s, i)| *s == (0, 0) && matches!(i, Interp::Weighted { .. })), "{:?}", io.interps);
     }
 
     #[test]

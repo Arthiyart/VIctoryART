@@ -2040,8 +2040,8 @@ fn twinned(view: &View) -> bool {
 /// Whether views off their copy's elements get a copy of their own bytes. On by
 /// default; `VICTORY_VIEW_BYTES=0` leaves them null, as before.
 fn view_bytes() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_BYTES").is_none_or(|v| v != "0"))
+    // From voidopcode/vilocity e5b372fc9: A/B'able with `VICTORY_AB`.
+    crate::toggled!("VICTORY_VIEW_BYTES")
 }
 
 /// Whether constant buffer views off 256 bytes get a copy of their own bytes
@@ -8203,7 +8203,7 @@ void main() { target.Store4(0, source.Load4(0)); }
         desc[4] = 1; // FirstElement, at byte offset 456 in the copy
         desc[6] = 3; // NumElements
         let key = start as usize;
-        crate::shadow::register(key, start, 4 * 456);
+        crate::shadow::register(key, start, 4 * 456, false);
         let made = make(&v, at);
         let refreshed = buffer_copy(&v);
         crate::shadow::unregister(key, start);

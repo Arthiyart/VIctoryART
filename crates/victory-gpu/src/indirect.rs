@@ -136,7 +136,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        // The counts after the first mean nothing (`one_dim`; from
+        // The counts after the first mean nothing (`one_dim`, off on AMD:
+        // voidopcode/vilocity 7a729834f; from
         // ReTerryDavis/ReVIctory f16547564).
         bool one = ONE_DIM && g.x > 0;
         g = uint3(min(g.x, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
@@ -320,18 +321,41 @@ fn rest() -> u32 {
 /// tessellated terrain draws). `CS_CalcChunkOffsets` stores the literal
 /// `(n, 0, 0, 0)`, the record of the console's `DISPATCH_MESH_X` (a count,
 /// two reserved words, the payload's address).
-fn one_dim() -> u32 {
-    u32::from(std::env::var("VICTORY_MESH_ONE_DIM").map_or(true, |v| v != "0"))
+///
+/// From voidopcode/vilocity 7a729834f: unset, it is off on AMD's cards
+/// (PCI vendor 0x1002), whose records keep Y and Z as the title wrote them,
+/// each at most 1. An RX 9070 XT player had no black ground before the
+/// one-dimensional records and a problem after them (2026-11-30), so AMD's
+/// cards keep the records as they were until what their driver does with
+/// them is known. `VICTORY_MESH_ONE_DIM=1` / `=0` forces either path on any
+/// card; the log says at the start which one runs.
+fn one_dim(amd: bool) -> u32 {
+    // From voidopcode/vilocity 7a729834f
+    let on = match std::env::var("VICTORY_MESH_ONE_DIM").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => !amd,
+    };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            one_dim = on,
+            amd,
+            "indirect mesh dispatches: records run as [X, 1, 1] (one_dim) or with Y, Z as the title wrote them (VICTORY_MESH_ONE_DIM=1/0; unset: off on AMD)"
+        )
+    });
+    u32::from(on)
 }
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let amd = amd(device);
     let source = &format!(
         "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
-        widest(amd(device)),
+        widest(amd),
         rest(),
-        one_dim()
+        one_dim(amd)
     );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
