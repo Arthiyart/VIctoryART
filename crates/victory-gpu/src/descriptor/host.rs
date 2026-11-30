@@ -898,6 +898,9 @@ pub(crate) struct Spans {
     /// out once for each (a title writes the views of a few thousand
     /// descriptions, thousands of times a frame).
     sizes: std::collections::HashMap<[u32; 14], Option<u64>>,
+    /// Views at address 0 make one another stale as any ([`zero_views_clash`]
+    /// says so for every heap; this, for one).
+    zero_clash: bool,
 }
 
 /// When a view the title writes makes an older view of other memory stale.
@@ -988,11 +991,14 @@ impl Spans {
         // stale views were these). From trustno1 71add4c99 and ReVIctory
         // 6a5eb5672.
         // From cxchhh/victory-gta6 9bbd30e1f: views at address 0 are noted
-        // as any, so they make one another stale (`VICTORY_ZERO_VIEWS_CLASH`,
-        // on unless `0`). Left out, their slots kept views of no memory, and
-        // host copies made for them took the card's memory past its budget
-        // within a minute of the world (their run lt1: 18 GB of 11).
-        if end <= start || start == 0 && !zero_views_clash() {
+        // as any, so they make one another stale (`VICTORY_ZERO_VIEWS_CLASH=1`;
+        // off by default). Left out there, their slots kept views of no
+        // memory, and host copies made for them took the card's memory past
+        // its budget within a minute of the world (their run lt1: 18 GB of
+        // 11). Here such a view shows the neutral texture
+        // (`VICTORY_PLACED_NULL_NEUTRAL`), not a host copy, and a stale slot
+        // is unmade: so it stays off unless asked for.
+        if end <= start || start == 0 && !(self.zero_clash || zero_views_clash()) {
             return Vec::new();
         }
         let rule = self.rule;
@@ -6887,7 +6893,8 @@ mod tests {
     /// 0, inside one another's heads), as before the head rule.
     #[test]
     fn views_of_address_zero_still_clash() {
-        let mut spans = Spans::default();
+        // (With `VICTORY_ZERO_VIEWS_CLASH=1`.)
+        let mut spans = Spans { zero_clash: true, ..Default::default() };
         assert!(spans.note(1, 0, 0x2000, true).is_empty());
         assert_eq!(spans.note(2, 0, 0x100, true), vec![1]);
     }
@@ -8297,11 +8304,12 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 }
 
 /// Whether views at address 0 make one another stale ([`Spans::note`];
-/// `VICTORY_ZERO_VIEWS_CLASH=0`: they are left out, as before).
+/// `VICTORY_ZERO_VIEWS_CLASH=1`; off by default: they are left out, as
+/// trustno1 71add4c99 has it).
 // From cxchhh/victory-gta6 9bbd30e1f
 fn zero_views_clash() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::toggled!("VICTORY_ZERO_VIEWS_CLASH"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ZERO_VIEWS_CLASH"))
 }
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:
