@@ -636,7 +636,35 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     // The rejected bytes are let go (a mapped file is unmapped) before the
     // empty library is made: nothing reads them any more.
     drop(blob);
-    let library = make(&[]).ok()?;
+    // Canonical VIctory #1722 (ee84a448): vkd3d-proton rejects the
+    // non-null dangling pointer of an empty Rust slice with E_INVALIDARG.
+    let empty = || -> windows::core::Result<ID3D12PipelineLibrary1> {
+        let mut out = std::ptr::null_mut();
+        // SAFETY: null plus zero length requests a new empty library; a
+        // successful call transfers one owned COM reference into `out`.
+        unsafe {
+            (Interface::vtable(device).CreatePipelineLibrary)(
+                Interface::as_raw(device),
+                std::ptr::null(),
+                0,
+                &ID3D12PipelineLibrary::IID,
+                &mut out,
+            )
+            .ok()?;
+            ID3D12PipelineLibrary::from_raw(out).cast()
+        }
+    };
+    // From readmet3xt-lab/foxhound 113ac68d3 (pickles976, foxhound PR #66).
+    // `VICTORY_LIBRARY_NULL_BLOB=0`: from an empty slice, as before. If the
+    // null blob is refused, the empty slice is tried before giving up.
+    let made = if crate::toggled!("VICTORY_LIBRARY_NULL_BLOB") { empty().or_else(|_| make(&[])) } else { make(&[]) };
+    let library = match made {
+        Ok(library) => library,
+        Err(e) => {
+            tracing::info!(error = %e, "empty host pipeline library refused");
+            return None;
+        }
+    };
     Some(Library {
         library,
         _blob: Blob::None,
@@ -1038,10 +1066,18 @@ mod tests {
         let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
             return; // no host GPU here
         };
-        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16))).expect("an empty library");
-        // SAFETY: a plain query on a live library.
-        assert!(unsafe { library.library.GetSerializedSize() } > 0);
-        assert!(matches!(library._blob, Blob::None));
+        for blob in [Blob::None, Blob::Held(b"not a pipeline library".repeat(16))] {
+            let library = open(&device, blob).expect("an empty library");
+            // SAFETY: queries and serialization on a live library into its
+            // exact-sized destination.
+            let size = unsafe { library.library.GetSerializedSize() };
+            assert!(size > 0);
+            assert!(matches!(library._blob, Blob::None));
+            let mut bytes = vec![0; size];
+            unsafe { library.library.Serialize(&mut bytes) }.expect("serialize");
+            let reopened = open(&device, Blob::Held(bytes)).expect("reopen");
+            assert!(matches!(reopened._blob, Blob::Held(_)), "serialized blob was rejected");
+        }
     }
 
     /// A mapped file reads as the file's bytes, a file written through a
