@@ -29,10 +29,8 @@ const HIT_KIND_FRONT: u32 = 0xfe;
 impl<'a> Lower<'a> {
     /// The site at `(b, i)`, which stands for the walk `q` describes.
     pub(super) fn ray_query(&mut self, inst: &Inst, b: usize, i: usize, q: &Query) -> Result<(), Why> {
-        if self.paired.is_some() {
-            // (each host lane carries two console lanes: one query a lane)
-            return Err("a host ray query in the paired form");
-        }
+        // (The fork refuses its paired form here, VICTORY_WAVE_PAIRED, where a
+        // host lane carries two console lanes; this tree has no such form.)
         // Where the title's structure view is: the descriptor's table and dword.
         let p = self.x.p;
         let site = p

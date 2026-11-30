@@ -2617,8 +2617,11 @@ impl State {
             };
             // The host's structure where a ray query of the translation
             // reads the title's (`VICTORY_RT_QUERY`, `crate::dxr::query`).
-            let structure = match (stage.structure, crate::dxr::query::asked(&t.host)) {
-                (Some(param), Some((slot, dword))) => {
+            // From edsuuu/VI-BR-PORT fdc2a2bad (the shader's user data is
+            // searched only for a stage whose root signature has the slot).
+            let asked = stage.structure.and_then(|param| crate::dxr::query::asked(&t.host).map(|a| (param, a)));
+            let structure = match asked {
+                Some((param, (slot, dword))) => {
                     let view = self.view_address(compute, slot, dword);
                     let mark = self.structures_mark();
                     let Some(mut bound) = crate::dxr::query::bind(view, mark) else {

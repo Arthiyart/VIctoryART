@@ -1735,7 +1735,9 @@ fn create() -> windows::core::Result<Host> {
         }
         // whether the host could walk ray-tracing structures itself (tier 1.1: ray queries in
         // translated programs) (From edsuuu/VI-BR-PORT 9c26dbc44)
-        crate::dxr::log_tier(&device);
+        if crate::dxr::enabled() {
+            crate::dxr::log_tier(&device);
+        }
         // From voidopcode/vilocity 9b29c08c9: raw twins in list slots moved on AMD's cards.
         crate::descriptor::host::set_amd(crate::indirect::amd(&device));
         // From ProjectLeonida/mandy 1bb188cf5: raw twins off 16 bytes kept

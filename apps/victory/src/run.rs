@@ -183,7 +183,7 @@ pub fn run(
     // way to the title's own, and with VICTORY_DXR_NATIVE handed to the
     // host's own structures after it (both off: bound as above).
     let with_dlls = victory_hle::modules::bvh_builder::Interpose { inner: &with_dlls };
-    let show =|name: &str, report: BindReport| {
+    let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
             report.hle,

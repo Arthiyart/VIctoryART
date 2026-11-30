@@ -53,7 +53,10 @@ pub mod structure;
 /// `VICTORY_PAIR_REWRITE_UNREAD`; the GPU particle emitters from models
 /// widened by default on hosts of 32-lane waves, readmet3xt-lab/foxhound
 /// 4ec928a61, `VICTORY_WAVE_WIDE`.)
-pub const TRANSLATOR_VERSION: u32 = 10;
+/// (11: walks of the title's ray-tracing structure made host DXR ray
+/// queries, edsuuu/VI-BR-PORT eb7978fa1 and 0264232cf, `VICTORY_RT_QUERY`,
+/// only with `VICTORY_BVH_BUILDER=1` and `VICTORY_DXR_NATIVE`.)
+pub const TRANSLATOR_VERSION: u32 = 11;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

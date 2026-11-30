@@ -182,6 +182,13 @@ pub fn native() -> Native {
             tracing::warn!("VICTORY_RT_MISS=1 turns VICTORY_DXR_NATIVE off: the host builds no structures");
             return Native::Off;
         }
+        // This tree: only with ray tracing asked for (`VICTORY_BVH_BUILDER=1`,
+        // the launcher's ray-tracing toggle); with it off nothing of the
+        // host's own ray tracing runs.
+        if asked != Native::Off && !victory_shader::emit::walk::rt_asked() {
+            tracing::warn!("VICTORY_DXR_NATIVE needs VICTORY_BVH_BUILDER=1: the host builds no structures");
+            return Native::Off;
+        }
         if asked != Native::Off {
             tracing::info!(
                 mode = ?asked,

@@ -139,10 +139,6 @@ fn build() -> [u8; 32] {
             "VICTORY_LOOP_LANES",
             // Interpolation pairs' rewritten first halves (voidopcode/vilocity cc50d058c).
             "VICTORY_PAIR_REWRITE_UNREAD",
-            // Whether the ray-tracing node test always misses.
-            "VICTORY_RT_MISS",
-            // Which walks of the title's structure become host ray queries.
-            "VICTORY_RT_QUERY",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -167,6 +163,21 @@ fn build() -> [u8; 32] {
             if std::env::var_os(name).is_some_and(|v| v == "1") {
                 bytes.extend_from_slice(name.as_bytes());
                 bytes.extend_from_slice(b"=1");
+                bytes.push(0);
+            }
+        }
+        // The host's own ray tracing (edsuuu/VI-BR-PORT eb7978fa1): which
+        // walks become host ray queries (`VICTORY_RT_QUERY`), which acts only
+        // with `VICTORY_BVH_BUILDER=1` and `VICTORY_DXR_NATIVE`, and not with
+        // `VICTORY_RT_MISS=1`. Only when `VICTORY_RT_QUERY` is set, so the
+        // translations cached without it keep their key.
+        if std::env::var_os("VICTORY_RT_QUERY").is_some() {
+            for name in ["VICTORY_RT_QUERY", "VICTORY_DXR_NATIVE", "VICTORY_BVH_BUILDER", "VICTORY_RT_MISS"] {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                if let Some(value) = std::env::var_os(name) {
+                    bytes.extend_from_slice(value.as_encoded_bytes());
+                }
                 bytes.push(0);
             }
         }

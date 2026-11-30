@@ -57,7 +57,29 @@ pub fn extended() -> bool {
 
 fn selection() -> &'static (Vec<Family>, bool) {
     static ON: std::sync::OnceLock<(Vec<Family>, bool)> = std::sync::OnceLock::new();
-    ON.get_or_init(|| parse_families(std::env::var("VICTORY_RT_QUERY").ok().as_deref()))
+    ON.get_or_init(|| {
+        // This tree: also needs ray tracing asked for ([`rt_asked`]) and the
+        // host's own structures (`VICTORY_DXR_NATIVE`): a query without them
+        // would read an empty structure, every ray a miss.
+        if !rt_asked() || !native_asked() {
+            return (Vec::new(), false);
+        }
+        parse_families(std::env::var("VICTORY_RT_QUERY").ok().as_deref())
+    })
+}
+
+/// `VICTORY_BVH_BUILDER=1`: ray tracing asked for (the launcher's toggle).
+/// Every part of the host's own ray tracing (`VICTORY_DXR_NATIVE`,
+/// `VICTORY_RT_QUERY`) stays off without it.
+pub fn rt_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_DXR_NATIVE` is `shadow` or `1` (what `victory_gpu::dxr::native`
+/// reads).
+fn native_asked() -> bool {
+    matches!(std::env::var("VICTORY_DXR_NATIVE").as_deref().map(str::trim), Ok("shadow" | "1"))
 }
 
 /// `VICTORY_RT_QUERY`'s families, and whether it names `a0f`. Pure, for
