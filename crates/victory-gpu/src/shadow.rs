@@ -8035,15 +8035,43 @@ const WINDOW: u64 = 4 << 20;
 /// window ends nearer to what is read. An ask without a length keeps the
 /// 4 MiB grid whatever is set: a root view reads from its address to its
 /// window's end, and mesh streams bound that way reach megabytes.
-/// shortcut: the default stays 4 MiB until a run with the memory line's
-/// window counts has shown what the finer grids give; the same memory
-/// asked for with different ranges then lies in more than one window.
+/// Unset, the grid is 4 MiB, or [`SMALL_HOST_WINDOW`] on a PC with 20 GiB of
+/// RAM or less ([`crate::residency::small_host_ram`]): Windows lets a card
+/// share at most half the RAM there, and windows are most of what it shares.
+/// Upstream on a 16 GB laptop (RTX 3070 Laptop 8 GB, 2026-11-29) the intro's
+/// flashback ran that shared memory out on the 4 MiB grid (host command lists
+/// failed with `0x8007000E` at 500-560 s) and got through the whole intro on
+/// 256 KiB with no other switch (windows held 2.2-3.9 GB against 3.6-6.0 GB
+/// on 4 MiB). The same memory asked for with different ranges can then lie
+/// in more than one window, which costs less than the cells nothing reads.
+/// (`Play-VIctory.cmd` sets 1024 on such PCs, which still decides.)
+// From ScarlettPort 3c0553e737 (letstalkaboutdune, #842).
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        grid(kb)
+        let small = crate::residency::small_host_ram();
+        let grid = grid_or(kb, default_grid(small));
+        tracing::info!(window_kb = grid >> 10, asked = kb.is_some(), small_host = small, "window grid for asks with a length");
+        grid
     })
+}
+
+/// The grid of [`window`] on a PC with 20 GiB of RAM or less.
+const SMALL_HOST_WINDOW: u64 = 256 << 10;
+
+/// The grid [`window`] takes when `VICTORY_WINDOW_KB` is not set.
+fn default_grid(small_host: bool) -> u64 {
+    if small_host { SMALL_HOST_WINDOW } else { WINDOW }
+}
+
+/// [`grid`] of a setting, or `default` when there is none: a setting that is
+/// set (even one [`grid`] does not take) decides as before.
+fn grid_or(kb: Option<u64>, default: u64) -> u64 {
+    match kb {
+        None => default,
+        set => grid(set),
+    }
 }
 
 /// The window grid in bytes for a setting in KiB: a power of two from
@@ -8733,9 +8761,26 @@ mod gpu_readonly_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
+        WINDOW, cover, default_card_limits_mb, default_grid, grid, grid_or, holder, longest_tail, resolve_card_limits,
         tail_of, window_of, window_victims,
     };
+
+    /// Unset, a small host cuts windows on 256 KiB and a larger one on
+    /// 4 MiB; a setting, taken or not, decides as before on either.
+    /// From ScarlettPort 3c0553e737.
+    #[test]
+    fn a_small_host_defaults_to_a_finer_grid() {
+        assert_eq!(default_grid(true), 256 << 10);
+        assert_eq!(default_grid(false), WINDOW);
+        for small in [true, false] {
+            let default = default_grid(small);
+            assert_eq!(grid_or(None, default), default);
+            assert_eq!(grid_or(Some(4096), default), WINDOW);
+            assert_eq!(grid_or(Some(1024), default), 1 << 20);
+            assert_eq!(grid_or(Some(64), default), 64 << 10);
+            assert_eq!(grid_or(Some(100), default), WINDOW, "a setting it does not take");
+        }
+    }
 
     #[test]
     fn window_budget_evicts_oldest_only_until_it_fits() {
