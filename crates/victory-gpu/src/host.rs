@@ -2138,6 +2138,8 @@ pub(crate) struct HostList {
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    pub(crate) queries: Mutex<crate::query::Recording>,
+    query_readback: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -6794,6 +6796,8 @@ impl Host {
                 indirects,
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
+                queries: Mutex::default(),
+                query_readback: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
@@ -9847,6 +9851,11 @@ impl HostList {
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open.store(0, Ordering::Release);
+        // From trustno1-coder/VIctory-NVIDIA 471d05c492: open measured
+        // occlusion queries are ended before the list closes.
+        if crate::query::enabled() {
+            self.queries.lock().unwrap_or_else(|e| e.into_inner()).close(&self.list);
+        }
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -10034,6 +10043,10 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.picks.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.deferred().clear();
+        // From trustno1-coder/VIctory-NVIDIA 471d05c492.
+        if crate::query::enabled() {
+            *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.state_moves.fetch_add(1, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10916,6 +10929,19 @@ impl HostList {
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.deferred().writes.push((dst as usize, what, bytes));
+    }
+
+    // From trustno1-coder/VIctory-NVIDIA 471d05c492.
+    pub(crate) fn query_readback(&self) -> Option<(&ID3D12Resource, usize)> {
+        self.query_readback.get_or_init(crate::query::readback).as_ref().map(|(buffer, data)| (buffer, *data))
+    }
+
+    /// A draw this list leaves out: the occlusion queries open around it
+    /// measure nothing true (their results are not published).
+    pub(crate) fn taint_queries(&self) {
+        if crate::query::enabled() {
+            self.queries.lock().unwrap_or_else(|e| e.into_inner()).taint();
+        }
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -13924,6 +13950,7 @@ impl Meter {
                 "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
             );
             crate::shadow::exact_line(frames);
+            crate::shadow::class_line(frames);
             crate::draw::constant_views_line(frames);
             crate::descriptor::sync_line(frames);
             late_line(frames);
@@ -14152,6 +14179,20 @@ impl Meter {
                     placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                     objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
                 );
+                {
+                    // What the copies' memo of ranges taken whole saved
+                    // (`crate::shadow::range_memo`). From
+                    // trustno1-coder/VIctory-NVIDIA 8ab3c0342c.
+                    let [looks, look_bytes, kept] =
+                        [0, 1, 2].map(|i| crate::shadow::MEMO_SAVED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    if looks != 0.0 || kept != 0.0 {
+                        tracing::info!(
+                            "ranges of copies known as taken whole by the memo alone, per frame (VICTORY_RANGE_MEMO=1; unset: the last and the longest only): {looks:.0} refreshes found to copy nothing ({:.1} MB not read again), {:.1} MB more left out of refreshes that copied",
+                            look_bytes / 1e6,
+                            kept / 1e6
+                        );
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);

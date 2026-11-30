@@ -98,9 +98,18 @@ pub(crate) fn dwords() -> bool {
 /// (`VICTORY_WC_NO_BACK_MIN_KB`, 1024 unset). The declared range, not the
 /// copy as in the trustno1 fork: with `VICTORY_WINDOW_KB=1024` every copy
 /// here is a window of 1 MiB.
-fn min_range() -> u64 {
+///
+/// `VICTORY_WC_NO_BACK_MIN_BYTES` takes precedence (From
+/// trustno1-coder/VIctory-NVIDIA 44c473be93): what the title reads back
+/// from write-combined memory (the exposure) lies in ranges of 64 to 256
+/// bytes; a floor of 64 overexposed their opening, 256 or 1024 kept it
+/// right.
+pub(crate) fn min_range() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
+        if let Some(bytes) = std::env::var("VICTORY_WC_NO_BACK_MIN_BYTES").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            return bytes;
+        }
         std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) * 1024
     })
 }
