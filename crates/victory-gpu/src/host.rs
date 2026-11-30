@@ -2138,6 +2138,8 @@ pub(crate) struct HostList {
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    pub(crate) queries: Mutex<crate::query::Recording>,
+    query_readback: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -6794,6 +6796,8 @@ impl Host {
                 indirects,
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
+                queries: Mutex::default(),
+                query_readback: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
@@ -9847,6 +9851,11 @@ impl HostList {
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open.store(0, Ordering::Release);
+        // From trustno1-coder/VIctory-NVIDIA 471d05c492: open measured
+        // occlusion queries are ended before the list closes.
+        if crate::query::enabled() {
+            self.queries.lock().unwrap_or_else(|e| e.into_inner()).close(&self.list);
+        }
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -10034,6 +10043,10 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.picks.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.deferred().clear();
+        // From trustno1-coder/VIctory-NVIDIA 471d05c492.
+        if crate::query::enabled() {
+            *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.state_moves.fetch_add(1, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10916,6 +10929,19 @@ impl HostList {
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.deferred().writes.push((dst as usize, what, bytes));
+    }
+
+    // From trustno1-coder/VIctory-NVIDIA 471d05c492.
+    pub(crate) fn query_readback(&self) -> Option<(&ID3D12Resource, usize)> {
+        self.query_readback.get_or_init(crate::query::readback).as_ref().map(|(buffer, data)| (buffer, *data))
+    }
+
+    /// A draw this list leaves out: the occlusion queries open around it
+    /// measure nothing true (their results are not published).
+    pub(crate) fn taint_queries(&self) {
+        if crate::query::enabled() {
+            self.queries.lock().unwrap_or_else(|e| e.into_inner()).taint();
+        }
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
