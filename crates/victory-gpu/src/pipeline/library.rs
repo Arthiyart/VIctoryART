@@ -814,6 +814,21 @@ pub(crate) fn save_while_busy() {
 /// stalled on page faults). The save at exit (`now`) is unchanged.
 /// (From trustno1-coder/VIctory-NVIDIA a162ae7f9.)
 pub(crate) fn save(now: bool) {
+    // One save at a time in this process (they share the `tmp` file and its
+    // rename): the one at exit waits for another, the others leave it to it.
+    // From TaynanGT/Vice-Tay e9b0d0e014.
+    let ack = snapshot_ack();
+    let _publication = if !ack {
+        None
+    } else if now {
+        Some(SNAPSHOT_SAVE.lock().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        match SNAPSHOT_SAVE.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+    };
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     static PRESSURED_EVERY: OnceLock<std::time::Duration> = OnceLock::new();
@@ -846,7 +861,7 @@ pub(crate) fn save(now: bool) {
     }
     let mut held_ms = 0.0;
     let handed_in;
-    let bytes = {
+    let (bytes, captured) = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
@@ -859,27 +874,42 @@ pub(crate) fn save(now: bool) {
             return;
         }
         if added == 0 {
-            0
+            (0, 0)
         } else {
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
             let _call = call("serialise", "the whole library");
             let _writing = crate::timeline::span("pipeline: serialize the library to disk");
             if let Err(e) = serialise(&library.library, &tmp, size) {
+                if ack {
+                    // The early list stays to be written too.
+                    USED_CHANGED.store(true, Ordering::Relaxed);
+                }
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
                 return;
             }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
+            if !ack {
+                library.added.store(0, Ordering::Relaxed);
+                SAVED.store(size as u64, Ordering::Relaxed);
+            }
             held_ms = held.elapsed().as_secs_f64() * 1e3;
-            size
+            (size, added)
         }
     };
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    if ack && bytes > 0 {
+        // Only what this snapshot published stops counting as added: a
+        // refused rename, and stores made since the snapshot, stay for the
+        // next save. From TaynanGT/Vice-Tay e9b0d0e014.
+        acknowledge_snapshot(&library.added, captured, library_written.is_ok());
+        if library_written.is_ok() {
+            SAVED.store(bytes as u64, Ordering::Relaxed);
+        }
+    }
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
@@ -911,8 +941,48 @@ pub(crate) fn save(now: bool) {
             stores_waited_ms = WAITED_US.swap(0, Ordering::Relaxed) / 1000,
             "host pipeline library saved (held_ms: the library held alone while written; stores_left: pipelines made meanwhile, stored by the next save)"
         ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Err(e) => {
+            if ack {
+                USED_CHANGED.store(true, Ordering::Relaxed);
+            }
+            tracing::warn!(error = %e, "host pipeline library not saved")
+        }
     }
+}
+
+/// `VICTORY_LIBRARY_SNAPSHOT_ACK` (on unless `=0`): saves are one at a time
+/// ([`SNAPSHOT_SAVE`]) and a save takes off the count of added pipelines
+/// only what its snapshot held, once that snapshot is in place; the early
+/// list is written again after a failed save. Off: the count is zeroed when
+/// the snapshot is taken, as before (a refused rename lost those pipelines
+/// until more were added). From TaynanGT/Vice-Tay e9b0d0e014.
+fn snapshot_ack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_SNAPSHOT_ACK").is_none_or(|v| v != "0"))
+}
+
+/// Saves of this process, one at a time. From TaynanGT/Vice-Tay e9b0d0e014.
+static SNAPSHOT_SAVE: Mutex<()> = Mutex::new(());
+
+/// Takes `captured` (the added count a published snapshot held) off
+/// `added`; a failed publication leaves it, and later stores, counted.
+/// From TaynanGT/Vice-Tay e9b0d0e014.
+fn acknowledge_snapshot(added: &AtomicU64, captured: u64, published: bool) {
+    if published {
+        added.fetch_sub(captured, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_receipt_keeps_new_stores_and_failed_publications_dirty() {
+    let added = AtomicU64::new(2);
+    let captured = added.load(Ordering::Relaxed);
+    added.fetch_add(3, Ordering::Relaxed);
+    acknowledge_snapshot(&added, captured, false);
+    assert_eq!(added.load(Ordering::Relaxed), 5);
+    acknowledge_snapshot(&added, captured, true);
+    assert_eq!(added.load(Ordering::Relaxed), 3);
 }
 
 /// Writes the library's `size` serialised bytes to the file `tmp`: through
