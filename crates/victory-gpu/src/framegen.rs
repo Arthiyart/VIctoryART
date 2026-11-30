@@ -555,6 +555,28 @@ unsafe impl Send for Noted {}
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 static NOTE_ID: AtomicU64 = AtomicU64::new(0);
+/// The upscaler's depth or motion vectors came in other textures (another
+/// size or format: [`note`] made our copies again): the next prepare from
+/// them is a reset ([`reset_stale`]). From ProjectLeonida/mandy daa3f47a9.
+static NOTED_REPLACED: AtomicBool = AtomicBool::new(false);
+/// Prepares told as resets because nothing joined them to the picture
+/// before ([`reset_stale`]).
+static STALE_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_FG_RESET_STALE` (on unless `0`): a prepare whose depth and
+/// motion vectors do not join its picture to the one before is told as a
+/// reset, so that no frame is made between two pictures the vectors do not
+/// join: the first after presents with frame generation off (no upscaling
+/// since the last one: a menu, the map, a loading screen), the first from
+/// inputs of the other kind (the upscaler's after ours, or ours after the
+/// upscaler's), and the first after the upscaler's inputs came in other
+/// textures. `0`: only the upscaler's own reset, as before. From
+/// ProjectLeonida/mandy daa3f47a9 (its `LEONIDA_FG_RESET_STALE`, for DLSS-G:
+/// generated frames across the pause menu were made along stale vectors,
+/// 6 against 204 in the menu phases once told).
+fn reset_stale() -> bool {
+    crate::toggled!("VICTORY_FG_RESET_STALE")
+}
 /// Copies replaced while a list may still read them; let go at a resize
 /// (everything sent has run then).
 static KEPT: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
@@ -612,6 +634,8 @@ pub(crate) fn note(host: &crate::host::HostList, depth: (&ID3D12Resource, u32), 
             "FSR 3 frame generation: takes the host upscaler's depth and motion vectors"
         );
         *noted = Some(Noted { depth: d, motion: m, camera, id: 0 });
+        // From ProjectLeonida/mandy daa3f47a9.
+        NOTED_REPLACED.store(true, Relaxed);
     }
     let Some(n) = noted.as_mut() else { return };
     let state = |s: u32| D3D12_RESOURCE_STATES(s as i32);
@@ -665,6 +689,10 @@ struct Live {
     last_present: Option<Instant>,
     /// The next prepare starts the generation's history again.
     reset: bool,
+    /// The last present was prepared, and from the upscaler's inputs
+    /// (`Some(true)`) or ours; `None`: frame generation was off for it
+    /// ([`reset_stale`]). From ProjectLeonida/mandy daa3f47a9.
+    last_prepared: Option<bool>,
     /// The generation rectangle (`VICTORY_FG_RECT`; the whole back buffer by
     /// default).
     bars: fg_rect::Bars,
@@ -724,6 +752,7 @@ pub(crate) fn swap_chain(
         still: None,
         last_present: None,
         reset: true,
+        last_prepared: None,
         bars: fg_rect::Bars::new(),
     });
     SWAP_CHAIN.store(true, Release);
@@ -929,6 +958,7 @@ pub(crate) fn before_present(
         }
     }
     let Some((context, ..)) = live.framegen.as_mut() else {
+        live.last_prepared = None;
         PRESENTS_OFF.fetch_add(1, Relaxed);
         return;
     };
@@ -944,6 +974,22 @@ pub(crate) fn before_present(
         // SAFETY: live textures.
         let (dd, md) = unsafe { (depth.0.GetDesc(), motion.0.GetDesc()) };
         live.bars.note(size, [dd.Width as u32, dd.Height], [md.Width as u32, md.Height]);
+        // Nothing joins this picture to the one before: a reset
+        // ([`reset_stale`]). From ProjectLeonida/mandy daa3f47a9.
+        let replaced = inputs.upscaled && NOTED_REPLACED.swap(false, Relaxed);
+        let stale = reset_stale() && (replaced || live.last_prepared != Some(inputs.upscaled));
+        if stale && !(camera.reset || live.reset) {
+            let n = STALE_RESETS.fetch_add(1, Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    upscaled = inputs.upscaled,
+                    last = ?live.last_prepared,
+                    replaced,
+                    "FSR 3 frame generation: a present told as a reset (its vectors do not join it to the picture before)"
+                );
+            }
+        }
         let mut prepare = PrepareV2 {
             header: Header::new(DISPATCH_PREPARE_V2),
             frame_id,
@@ -953,7 +999,7 @@ pub(crate) fn before_present(
             jitter_offset: Floats { x: camera.jitter[0], y: camera.jitter[1] },
             motion_vector_scale: Floats { x: camera.motion_scale[0], y: camera.motion_scale[1] },
             frame_time_delta: camera.frame_ms,
-            reset: camera.reset || live.reset,
+            reset: camera.reset || live.reset || stale,
             // As the title gives them to its upscaler (FidelityFX's terms).
             camera_near: camera.near,
             camera_far: camera.far,
@@ -990,6 +1036,7 @@ pub(crate) fn before_present(
             once!(warn, code, "FSR 3 frame generation: the prepare dispatch failed");
         }
     }
+    live.last_prepared = prepared.then(|| fresh.as_ref().is_some_and(|i| i.upscaled));
     let on = prepared;
     let mut configure = ConfigureFrameGeneration {
         header: Header::new(CONFIGURE_FRAMEGENERATION),
