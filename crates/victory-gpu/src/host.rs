@@ -12560,6 +12560,8 @@ impl Meter {
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
                 );
                 crate::tiles::status();
+                // From cxchhh/victory-gta6 9bbd30e1f.
+                crate::resource::small_status();
                 // From edsuuu/VI-BR-PORT 8cb9a0d74.
                 crate::water::report();
                 {

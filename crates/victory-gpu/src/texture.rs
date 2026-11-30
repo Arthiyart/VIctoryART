@@ -2664,13 +2664,17 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first.max(copy.base)
-        && s.serial == copy.serial
+    // The table is looked at, and let go while the staging is made (its
+    // upload memory may take long to come: one thread making it held every
+    // other that wanted staging), then taken again to note it; one another
+    // thread noted meanwhile is taken instead. (From cxchhh/victory-gta6
+    // d9cc1cf99.)
+    let fits = |s: &Arc<Staging>| s.first <= first.max(copy.base) && s.serial == copy.serial;
     {
-        return Some(s.clone());
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.get_or_insert_with(HashMap::new).get(&(resource as usize)).filter(|s| fits(s)) {
+            return Some(s.clone());
+        }
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
@@ -2788,6 +2792,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         why: if PICKING.get().is_some() { crate::upstat::CAUSE.get() } else { crate::upstat::TABLE },
         same: std::sync::atomic::AtomicBool::new(false),
     });
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if let Some(other) = map.get(&(resource as usize)).filter(|o| fits(o)) {
+        return Some(other.clone());
+    }
     map.insert(resource as usize, s.clone());
     Some(s)
 }

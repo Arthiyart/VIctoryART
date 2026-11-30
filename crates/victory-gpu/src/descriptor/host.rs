@@ -932,6 +932,9 @@ pub(crate) struct Spans {
     /// out once for each (a title writes the views of a few thousand
     /// descriptions, thousands of times a frame).
     sizes: std::collections::HashMap<[u32; 14], Option<u64>>,
+    /// Views at address 0 make one another stale as any ([`zero_views_clash`]
+    /// says so for every heap; this, for one).
+    zero_clash: bool,
 }
 
 /// When a view the title writes makes an older view of other memory stale.
@@ -1021,7 +1024,15 @@ impl Spans {
         // and it takes no other view's place (108,157 of a run's 139,485
         // stale views were these). From trustno1 71add4c99 and ReVIctory
         // 6a5eb5672.
-        if end <= start || start == 0 {
+        // From cxchhh/victory-gta6 9bbd30e1f: views at address 0 are noted
+        // as any, so they make one another stale (`VICTORY_ZERO_VIEWS_CLASH=1`;
+        // off by default). Left out there, their slots kept views of no
+        // memory, and host copies made for them took the card's memory past
+        // its budget within a minute of the world (their run lt1: 18 GB of
+        // 11). Here such a view shows the neutral texture
+        // (`VICTORY_PLACED_NULL_NEUTRAL`), not a host copy, and a stale slot
+        // is unmade: so it stays off unless asked for.
+        if end <= start || start == 0 && !(self.zero_clash || zero_views_clash()) {
             return Vec::new();
         }
         let rule = self.rule;
@@ -6741,7 +6752,7 @@ mod tests {
         let view = |first, levels, clamp| {
             let mut desc = srv_desc(&[98, 4, 5768, 0, first, levels, 0, 0, 0, 0]);
             desc.Anonymous.Texture2D.ResourceMinLODClamp = clamp;
-            from_base(&mut desc, 3, 10);
+            from_base(&mut desc, 3, 9);
             // SAFETY: the member its dimension says.
             let t = unsafe { desc.Anonymous.Texture2D };
             (t.MostDetailedMip, t.MipLevels, t.ResourceMinLODClamp)
@@ -6750,6 +6761,42 @@ mod tests {
         assert_eq!(view(5, u32::MAX, 5.5), (2, u32::MAX, 2.5));
         // (Two levels the copy has not.)
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
+        // Never more levels than the copy has (9).
+        assert_eq!(view(3, 12, 0.0), (0, 9, 0.0));
+        // A copy made small for want of room (`resource::make_small`): the
+        // title's level 8 on, 4 levels; a view of the whole texture shows
+        // all of it, one of its last level that one.
+        let small = |first, levels| {
+            let mut desc = srv_desc(&[98, 4, 5768, 0, first, levels, 0, 0, 0, 0]);
+            from_base(&mut desc, 8, 4);
+            // SAFETY: the member its dimension says.
+            let t = unsafe { desc.Anonymous.Texture2D };
+            (t.MostDetailedMip, t.MipLevels)
+        };
+        assert_eq!(small(0, 12), (0, 4));
+        assert_eq!(small(0, u32::MAX), (0, u32::MAX));
+        assert_eq!(small(11, 1), (3, 1));
+        assert_eq!(small(13, 1), (3, 1), "past the copy: its last level");
+        // A 2D array view of it shifts the same way.
+        let mut array = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_BC7_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: 5768,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 2,
+                    MipLevels: 10,
+                    FirstArraySlice: 0,
+                    ArraySize: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        from_base(&mut array, 8, 4);
+        // SAFETY: the member its dimension says.
+        let t = unsafe { array.Anonymous.Texture2DArray };
+        assert_eq!((t.MostDetailedMip, t.MipLevels), (0, 4));
     }
 
     /// Title records of views (tag, index, generation) at stable addresses,
@@ -6854,6 +6901,60 @@ mod tests {
             assert!(neutral_for(&view(8), at).is_none());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// Memory past the levels a slot's view shows is not its texture's.
+    #[test]
+    fn packed_little_textures_leave_their_neighbours_alone() {
+        let mut spans = Spans::default();
+        assert_eq!(spans.rule, Rule::Start);
+        // Four 512-byte textures one after another in one 4 KiB block.
+        let base = 0x7_2000_0000u64;
+        let little = |n: u64| (base + n * 0x200, base + n * 0x200 + 0x200);
+        for n in 0..4u32 {
+            let (a, b) = little(u64::from(n));
+            assert!(spans.note(10 + n, a, b, true).is_empty(), "texture {n}");
+        }
+        // Each written again: still nobody else made stale.
+        for n in (0..4u32).rev() {
+            let (a, b) = little(u64::from(n));
+            assert!(spans.note(10 + n, a, b, true).is_empty());
+        }
+        assert_eq!(spans.slots_at(little(2).0), vec![12]);
+        // A view starting inside one of them (not at its start) takes its
+        // place, and only its while it ends inside it too; one reaching into
+        // the next takes that one's as well.
+        assert_eq!(spans.note(20, little(1).0 + 0x40, little(1).0 + 0x1c0, true), vec![11]);
+        assert_eq!(spans.note(21, little(2).0 + 0x40, little(2).0 + 0x240, true), vec![12, 13]);
+        assert_eq!(spans.slots_at(little(0).0), vec![10]);
+        // A large texture keeps its whole 4 KiB head: a view 2 KiB in is
+        // inside it, one 8 KiB in is not.
+        let big = 0x7_3000_0000u64;
+        assert!(spans.note(30, big, big + 0x40000, true).is_empty());
+        assert_eq!(spans.note(31, big + 0x800, big + 0x40800, true), vec![30]);
+        assert!(spans.note(32, big + 0x2000, big + 0x42000, true).is_empty());
+    }
+
+    /// Views of address 0 still make one another stale (they all begin at
+    /// 0, inside one another's heads), as before the head rule.
+    #[test]
+    fn views_of_address_zero_still_clash() {
+        // (With `VICTORY_ZERO_VIEWS_CLASH=1`.)
+        let mut spans = Spans { zero_clash: true, ..Default::default() };
+        assert!(spans.note(1, 0, 0x2000, true).is_empty());
+        assert_eq!(spans.note(2, 0, 0x100, true), vec![1]);
+    }
+
+    /// The head rule's test: the later view begins within the earlier one's
+    /// first 4 KiB, or within all of it if it is shorter.
+    #[test]
+    fn heads_meet_inside_the_shorter_head() {
+        assert!(heads_meet(0x1000, 0x5000, 0x1800, 0x2000));
+        assert!(heads_meet(0x1800, 0x2000, 0x1000, 0x5000), "either order");
+        assert!(!heads_meet(0x1000, 0x5000, 0x2000, 0x3000), "past the 4 KiB head");
+        assert!(!heads_meet(0x1000, 0x1100, 0x1100, 0x1200), "right after a short one");
+        assert!(heads_meet(0x1000, 0x1100, 0x10ff, 0x1200));
+        assert!(heads_meet(0x1000, 0x1100, 0x1000, 0x1080), "the same start");
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.
@@ -8246,6 +8347,15 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
             made.listed = listed;
         }
     });
+}
+
+/// Whether views at address 0 make one another stale ([`Spans::note`];
+/// `VICTORY_ZERO_VIEWS_CLASH=1`; off by default: they are left out, as
+/// trustno1 71add4c99 has it).
+// From cxchhh/victory-gta6 9bbd30e1f
+fn zero_views_clash() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ZERO_VIEWS_CLASH"))
 }
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:

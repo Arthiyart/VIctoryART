@@ -481,6 +481,33 @@ const TYPICAL: u32 = 512;
 const SKY: u32 = 1024;
 /// (`VICTORY_AMBIENT_SKY=<share>:add`: added, as edsuuu/VIctory ba6fd93b8.)
 const SKY_ADD: u32 = 2048;
+/// The stencil plane is bound (it tells rooms: [`hue`]).
+const STENCIL_BOUND: u32 = 4096;
+/// [`hue`] acts inside rooms too (`VICTORY_AMBIENT_HUE_INDOORS=1`).
+const HUE_INDOORS: u32 = 8192;
+
+/// How far the hue of the title's own diffuse light may be from the
+/// estimate's before it is dropped (`VICTORY_AMBIENT_HUE`, 0.15 unless set;
+/// 0: kept whatever its hue): the largest difference of the two hues, as
+/// shares of the sum of the channels. Without the ray-tracing structure
+/// builder the screen probes' temporal resolve leaves, in blocks of tiles,
+/// what the probes' memory held: slowly changing false colour on diffuse
+/// surfaces (teal, cyan, violet low on posts and hulls by the water), which
+/// went through `max(was, found)`. Here it acts only out of doors (the
+/// stencil plane's "inside a room" bit clear; nowhere without the plane), so
+/// that the rooms' tuning stays as it was; `VICTORY_AMBIENT_HUE_INDOORS=1`:
+/// everywhere, as upstream.
+// From cxchhh/victory-gta6 38e1f91f7
+fn hue() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_HUE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|v: &f32| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.15)
+    })
+}
 
 /// `VICTORY_AMBIENT_TYPICAL=1` (off unless set and not `0`): the title's own
 /// typical light (the median of what its diffuse resolve left) bounds and
@@ -759,7 +786,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=21, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1)), DescriptorTable(SRV(t2))"
+#define RS "RootConstants(num32BitConstants=22, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1)), DescriptorTable(SRV(t2))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -803,6 +830,9 @@ cbuffer Set : register(b0) {
     // VICTORY_AMBIENT_SKY: the share of the sky's light that is a floor out
     // of doors (with the SKY flag).
     float sky;
+    // VICTORY_AMBIENT_HUE: how far the title's diffuse light's hue may be
+    // from the estimate's (0: not looked at).
+    float hue;
 };
 // `flags` bits.
 #define NEAR_AIR 1u
@@ -817,6 +847,8 @@ cbuffer Set : register(b0) {
 #define TYPICAL 512u
 #define SKY 1024u
 #define SKY_ADD 2048u
+#define STENCIL_BOUND 4096u
+#define HUE_INDOORS 8192u
 Texture2D<float> depth : register(t0);
 // The scene's stencil plane (the resolve's view of plane 1): bit 3 "inside
 // a room" in its second channel. Bound only with KEY_INSIDE (and the rooms'
@@ -1424,6 +1456,24 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // (VICTORY_AMBIENT_DROP_VIOLET) And the bluer kind the line above leaves
     // as a faint violet. (From nvidiart 4abf99d17, edsuuu 86e24c640.)
     if ((flags & DROP_VIOLET) != 0 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    // (VICTORY_AMBIENT_HUE) Any other hue of it (teal, cyan, green, in
+    // blocks, slowly changing): the title's value is kept only with the hue
+    // of the estimate, the light this frame shows. Out of doors only (the
+    // stencil plane's room bit clear), unless HUE_INDOORS. (From
+    // cxchhh/victory-gta6 38e1f91f7.)
+    bool hue_here = false;
+    if (hue > 0.0) {
+        if ((flags & HUE_INDOORS) != 0) hue_here = true;
+        else if ((flags & STENCIL_BOUND) != 0) hue_here = (stencil.Load(int3(p, 0)).y & 8u) == 0u;
+    }
+    if (hue_here) {
+        float ws = was.r + was.g + was.b;
+        float fs = found.r + found.g + found.b;
+        if (ws > 0.02 && fs > 1e-4) {
+            float3 d = abs(was / ws - found / fs);
+            if (max(d.r, max(d.g, d.b)) > hue) was = 0.0;
+        }
+    }
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -1471,7 +1521,7 @@ const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 5) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// The passes' root constants, in words (the `Set` buffer).
-const WORDS: usize = 21;
+const WORDS: usize = 22;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
@@ -1833,6 +1883,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     }
     words[20] = sky().to_bits();
+    words[21] = hue().to_bits();
+    if views.stencil.is_some() {
+        words[15] |= STENCIL_BOUND;
+    }
+    static HUE_IN: OnceLock<bool> = OnceLock::new();
+    if *HUE_IN.get_or_init(|| crate::switch::on("VICTORY_AMBIENT_HUE_INDOORS")) {
+        words[15] |= HUE_INDOORS;
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
