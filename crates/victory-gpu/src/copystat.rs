@@ -894,6 +894,13 @@ fn log_memory() {
         tracing::info!(
             "memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers;              small buffers (VICTORY_SMALL_BUFFER_POOL): {uploads} MB of upload buffers ({uploads_held} MB held), {shared} MB of shared              buffers ({shared_held} MB held)"
         );
+        // From trustno1-coder/VIctory-NVIDIA 409d3a7c24.
+        tracing::info!(
+            "texture memory kept: soft budget {} (VICTORY_TEXTURE_SOFT_MB), sweeps past it {}; empty texture blocks kept now at most {} (VICTORY_SPARE_BLOCKS)",
+            crate::resource::soft_budget().map_or("off".to_owned(), |b| format!("{} MB", b >> 20)),
+            crate::resource::SOFT_SWEEPS.load(Relaxed),
+            crate::pool::spares_now(),
+        );
         // From trustno1-coder/VIctory-NVIDIA b4c33f1b7e.
         let stood = crate::descriptor::host::NEUTRAL_KINDS.each_ref().map(|n| n.load(Relaxed));
         tracing::info!(
