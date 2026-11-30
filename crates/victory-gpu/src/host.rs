@@ -460,8 +460,49 @@ fn mapped_turn(covered: &mut (u64, u64), ticket: u64, signal: impl FnOnce() -> (
     (true, value)
 }
 
+/// What new memory [`resident`] waits for: its log line counts by kind, to
+/// tell which maker churns (open world, 30 Nov: some 1,000 waits every 3 s,
+/// 0.3 ms each, as Series X in run x1; every 6.5 s as Series S in r8g).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NewMemory {
+    UploadBuffer,
+    SharedBuffer,
+    MappedCardBuffer,
+    UnorderedAccessBuffer,
+    TextureBlock,
+    DepthTwin,
+    DepthPlaneTwin,
+    HostTexture,
+}
+
+impl NewMemory {
+    const ALL: [NewMemory; 8] = [
+        NewMemory::UploadBuffer,
+        NewMemory::SharedBuffer,
+        NewMemory::MappedCardBuffer,
+        NewMemory::UnorderedAccessBuffer,
+        NewMemory::TextureBlock,
+        NewMemory::DepthTwin,
+        NewMemory::DepthPlaneTwin,
+        NewMemory::HostTexture,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            NewMemory::UploadBuffer => "upload buffers",
+            NewMemory::SharedBuffer => "shared buffers",
+            NewMemory::MappedCardBuffer => "mapped card buffers",
+            NewMemory::UnorderedAccessBuffer => "unordered access buffers",
+            NewMemory::TextureBlock => "blocks of textures",
+            NewMemory::DepthTwin => "depth twins",
+            NewMemory::DepthPlaneTwin => "depth plane twins",
+            NewMemory::HostTexture => "host textures",
+        }
+    }
+}
+
 /// New memory (made with [`not_resident`]) is resident when this returns.
-pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface, what: NewMemory) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
@@ -473,14 +514,24 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
+    RESIDENT_BY[what as usize][0].fetch_add(1, Ordering::Relaxed);
+    RESIDENT_BY[what as usize][1].fetch_add(us, Ordering::Relaxed);
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RESIDENT[0].load(Ordering::Relaxed);
     if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
         SAID.store(n / 1000, Ordering::Relaxed);
+        let by: Vec<String> = NewMemory::ALL
+            .iter()
+            .filter_map(|&k| {
+                let [count, us] = [0, 1].map(|i| RESIDENT_BY[k as usize][i].load(Ordering::Relaxed));
+                (count > 0).then(|| format!("{} {count} ({:.1} ms)", k.name(), us as f64 / 1000.0))
+            })
+            .collect();
         tracing::info!(
-            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms; by kind: {}",
             RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0
+            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0,
+            by.join(", ")
         );
     }
     made
@@ -488,6 +539,8 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
 
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// [`resident`]'s times and microseconds by [`NewMemory`].
+static RESIDENT_BY: [[std::sync::atomic::AtomicU64; 2]; 8] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 8];
 
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader
@@ -12148,7 +12201,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident(&self.device, b, NewMemory::UploadBuffer)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -13410,7 +13463,7 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     if !later {
-                        resident(&self.device, b)?;
+                        resident(&self.device, b, NewMemory::SharedBuffer)?;
                         mapped(&self.device)?;
                     }
                     b.Map(0, None, Some(&mut data))
@@ -13508,7 +13561,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident(&self.device, b, NewMemory::MappedCardBuffer)?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -13568,7 +13621,7 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b, NewMemory::UnorderedAccessBuffer))).and_then(|()| mapped(&self.device));
         if made.is_ok()
             && let Some(b) = &buffer
         {

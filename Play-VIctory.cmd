@@ -131,5 +131,14 @@ if /i not "%VICTORY_CONSOLE%"=="series-s" if /i not "%VICTORY_CONSOLE%"=="series
   echo VICTORY_CONSOLE must be series-s or series-x. 1>&2
   exit /b 2
 )
+rem Series X on hosts with 20 GB of RAM or less: the title sizes its pools by
+rem the console (24 GB of graphics memory asked for against 16 GB, a 2.2 GB
+rem write-combined pool against 1.3 GB) and the process commits 21.5-24 GB
+rem against 19.3 GB as Series S. In the open world that is 7-14 fps against
+rem 18 fps as Series S, whatever the output size (runs x1 4K, x2 1080p, x3
+rem 1440p against r8g, 30 Nov). Said here; the choice stays the user's.
+if /i "%VICTORY_CONSOLE%"=="series-x" if defined VICTORY_HOST_RAM_GB if %VICTORY_HOST_RAM_GB% LEQ 20 (
+  echo Series X on %VICTORY_HOST_RAM_GB% GB of RAM: the title's Series X memory pools do not fit; Series S runs faster here ^(about 18 fps against 12 in the open world^).
+)
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console %VICTORY_CONSOLE% --execute
 exit /b %errorlevel%

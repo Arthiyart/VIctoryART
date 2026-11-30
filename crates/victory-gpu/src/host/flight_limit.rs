@@ -24,6 +24,30 @@ pub(super) fn limit() -> Option<usize> {
     })
 }
 
+/// `VICTORY_FRAMES_IN_FLIGHT_LEAD=<n>` (0 unset, at most 64): with
+/// [`limit`] frames unfinished, the next frame still sends its first `n`
+/// submissions ahead instead of waiting at its first one for the oldest
+/// frame to land. With `VICTORY_FRAMES_IN_FLIGHT=1` the submitting thread
+/// otherwise prepares nothing while the card finishes the frame before:
+/// Series X run x1 stood 28.7 ms a frame waiting there with the card 29 ms
+/// busy, against 20 ms on Series S (r8g). Off by default: `=2` brought the
+/// stretches back (ff4), and a lead is between 1 and 2; the byte cap still
+/// holds.
+pub(super) fn lead() -> usize {
+    static LEAD: OnceLock<usize> = OnceLock::new();
+    *LEAD.get_or_init(|| {
+        let lead = std::env::var("VICTORY_FRAMES_IN_FLIGHT_LEAD")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(64);
+        if lead > 0 {
+            tracing::info!(lead, "submissions of the next frame sent before the unfinished one lands (VICTORY_FRAMES_IN_FLIGHT_LEAD)");
+        }
+        lead
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Pending {
     submissions: VecDeque<(u64, u64)>,
@@ -66,8 +90,21 @@ impl Pending {
     /// the next present. Bound the retained working set between presents
     /// as well, but always allow progress once the pending prefix is gone.
     pub(super) fn wait_through(&self, frames: usize, submissions: usize) -> Option<u64> {
-        if self.frames.len() >= frames {
+        self.wait_through_lead(frames, submissions, lead())
+    }
+
+    /// [`Self::wait_through`] with `lead` submissions of the next frame let
+    /// go before the oldest unfinished frame has landed ([`lead`]).
+    pub(super) fn wait_through_lead(&self, frames: usize, submissions: usize, lead: usize) -> Option<u64> {
+        if self.frames.len() > frames {
             return self.frames.front().copied();
+        }
+        if self.frames.len() == frames {
+            let last = self.frames.back().copied().unwrap_or(0);
+            let ahead = self.submissions.iter().rev().take_while(|&&(number, _)| number > last).count();
+            if ahead >= lead {
+                return self.frames.front().copied();
+            }
         }
         let max_bytes = self
             .headroom
@@ -95,4 +132,28 @@ fn completed_submissions_make_room_for_a_frame_or_for_its_uploads() {
     pending.submitted(4, MIB);
     assert_eq!(pending.wait_through(1, 1), Some(4));
     assert_eq!(pending.wait_through(1, 2), None);
+}
+
+#[test]
+fn a_lead_lets_the_next_frames_first_submissions_go() {
+    let mut pending = Pending::default();
+    pending.submitted(1, MIB);
+    pending.presented(1, None);
+    // Without a lead the next frame waits at once for the present.
+    assert_eq!(pending.wait_through_lead(1, 256, 0), Some(1));
+    // With 2, two submissions of the next frame go first.
+    assert_eq!(pending.wait_through_lead(1, 256, 2), None);
+    pending.submitted(2, MIB);
+    assert_eq!(pending.wait_through_lead(1, 256, 2), None);
+    pending.submitted(3, MIB);
+    assert_eq!(pending.wait_through_lead(1, 256, 2), Some(1));
+    // A second frame presented ahead always waits.
+    pending.presented(3, None);
+    assert_eq!(pending.wait_through_lead(1, 256, 64), Some(1));
+    // The byte cap still holds within the lead.
+    let mut big = Pending::default();
+    big.submitted(1, MIB);
+    big.presented(1, None);
+    big.submitted(2, 300 * MIB);
+    assert_eq!(big.wait_through_lead(1, 256, 8), Some(1));
 }
