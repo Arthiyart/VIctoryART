@@ -36,6 +36,13 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// Taken by a worker from the resolves' own line ([`Queue::resolves`]).
+    /// From fxceless/victory-fork 52dfd12ea.
+    as_resolve: AtomicBool,
+    /// A per-material ray-tracing resolve (`*:CS_RaytracingResolve`) whose
+    /// dispatches are dropped at once while it is being made, never waited
+    /// for ([`resolves_not_waited`]). From fxceless/victory-fork 52dfd12ea.
+    no_wait: bool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -99,6 +106,52 @@ fn named_left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
+/// Whether `shaders` are one of the per-material ray-tracing resolves
+/// (`*:CS_RaytracingResolve`, about a thousand programs).
+fn is_resolve(shaders: &[Arc<Shader>]) -> bool {
+    let name = b"CS_RaytracingResolve";
+    shaders
+        .iter()
+        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+}
+
+/// Dispatches dropped because their resolve was still being made
+/// ([`Pending::no_wait`]), since the start.
+static NOT_WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_RT_RESOLVE_NO_WAIT` (on unless `0`): a dispatch of a
+/// per-material ray-tracing resolve whose pipeline is still being made is
+/// dropped at once instead of waiting for it, and those pipelines are made
+/// in a line of their own behind the ones draws ask for, by at most three
+/// quarters of the workers ([`resolve_limit`]). With ray tracing off they are
+/// left out anyway (`ray_tracing`), so this only acts with
+/// `VICTORY_BVH_BUILDER=1`.
+///
+/// Why: there are about a thousand of them and the driver takes seconds for
+/// one; a compute dispatch waits up to its budget (8 s a frame,
+/// [`compute_budget`]) for its pipeline, and the resolves run every frame,
+/// so what one drops is drawn again in the next. fxceless's run 403 (ray
+/// tracing on): 279 ms a frame while some were being made against 54 once
+/// none was; ours (rt0): 3.8 s a frame at the median, waits of 8,000 ms on
+/// compute pipelines. In the one line of requested pipelines every other
+/// pipeline a draw asked for stood behind them (fxceless run 405). From
+/// fxceless/victory-fork 52dfd12ea (its `no_wait` and `Queue::resolves`).
+fn resolves_not_waited() -> bool {
+    crate::toggled!("VICTORY_RT_RESOLVE_NO_WAIT")
+}
+
+/// How many workers may make ray-tracing resolves at once: all but a quarter
+/// of them, which stay free for the pipelines draws ask for. From
+/// fxceless/victory-fork 52dfd12ea.
+fn resolve_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| resolve_limit_of(configured_workers()))
+}
+
+fn resolve_limit_of(workers: usize) -> usize {
+    (workers - workers / 4).max(1)
+}
+
 /// The title's motion-blur velocity downsample, its four variants
 /// (`CS_MotionBlurDownSample`, `_VBDOnly`, `_WithVBD`, `_WithVBDAndColor`).
 /// Left out, no tile is marked as moving and nothing is blurred; the motion
@@ -136,8 +189,12 @@ impl Pending {
             }
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        // From fxceless/victory-fork 52dfd12ea.
+        let no_wait = resolves_not_waited() && is_resolve(&shaders);
         Pending {
             left_out: named_left_out(&shaders).or_else(|| super::ray_tracing::omission(&shaders)),
+            no_wait,
+            as_resolve: AtomicBool::new(false),
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
             variant: OnceLock::new(),
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
@@ -446,6 +503,11 @@ fn lost(slot: usize) {
         queue.slow_now = queue.slow_now.saturating_sub(1);
         AVAILABLE.notify_all();
     }
+    if p.as_resolve.swap(false, Ordering::Relaxed) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.resolves_now = queue.resolves_now.saturating_sub(1);
+        AVAILABLE.notify_all();
+    }
     {
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -547,7 +609,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // until its pause is over.)
     if p.made.get().is_none() && !p.retry_waits() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.no_wait {
+            // From fxceless/victory-fork 52dfd12ea.
+            let n = NOT_WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    being_made = WAITING.load(Ordering::Relaxed),
+                    "ray-tracing resolves dropped while their pipeline is being made, not waited for (VICTORY_RT_RESOLVE_NO_WAIT=0: waited for)"
+                );
+            }
+        } else {
+            wait(p, crate::frame::current());
+        }
     }
     p.made.get()?.as_ref()
 }
@@ -975,6 +1049,12 @@ struct Queue {
     /// in `slow_now`, and before the early ones known to take long.
     slow_screen: VecDeque<Arc<Pending>>,
     slow_requested: VecDeque<Arc<Pending>>,
+    /// Requested per-material ray-tracing resolves ([`Pending::no_wait`]),
+    /// and how many are being made ([`resolve_limit`]): hundreds at once,
+    /// seconds each, behind every other requested pipeline. From
+    /// fxceless/victory-fork 52dfd12ea.
+    resolves: VecDeque<Arc<Pending>>,
+    resolves_now: usize,
 }
 
 impl Queue {
@@ -987,6 +1067,8 @@ impl Queue {
             requested: VecDeque::new(),
             slow_screen: VecDeque::new(),
             slow_requested: VecDeque::new(),
+            resolves: VecDeque::new(),
+            resolves_now: 0,
         }
     }
 
@@ -1012,6 +1094,11 @@ impl Queue {
         }
         p.queue_state.store(priority, Ordering::Relaxed);
         let limited = slow && (priority != REQUESTED || low_memory);
+        // From fxceless/victory-fork 52dfd12ea.
+        if priority == REQUESTED && p.no_wait {
+            self.resolves.push_back(p.clone());
+            return Some(prev == NOT_QUEUED);
+        }
         let list = match (priority == REQUESTED, p.screen && screens_first(), limited) {
             (true, true, false) => &mut self.screen,
             (true, true, true) => &mut self.slow_screen,
@@ -1046,6 +1133,14 @@ impl Queue {
             if p.is_none() && free {
                 p = unclaimed(&mut self.slow_requested, REQUESTED);
                 slow = p.is_some();
+            }
+            // From fxceless/victory-fork 52dfd12ea.
+            if p.is_none() && self.resolves_now < resolve_limit() {
+                p = unclaimed(&mut self.resolves, REQUESTED);
+                if let Some(p) = &p {
+                    p.as_resolve.store(true, Ordering::Relaxed);
+                    self.resolves_now += 1;
+                }
             }
             if p.is_none() {
                 p = unclaimed(&mut self.early, EARLY);
@@ -1174,6 +1269,11 @@ fn spawn_worker(screens_only: bool) -> bool {
                     queue.slow_now -= 1;
                     AVAILABLE.notify_all();
                 }
+                if p.as_resolve.swap(false, Ordering::Relaxed) {
+                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.resolves_now = queue.resolves_now.saturating_sub(1);
+                    AVAILABLE.notify_all();
+                }
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                     drained();
                 } else {
@@ -1236,6 +1336,35 @@ mod low_memory_tests {
         let own: OnceLock<Option<u32>> = OnceLock::new();
         assert!(settle(&own, None, false));
         assert_eq!(own.get(), Some(&None));
+    }
+
+    /// Requested ray-tracing resolves stand in a line of their own, behind
+    /// every other requested pipeline, at most [`resolve_limit`] made at once
+    /// (From fxceless/victory-fork 52dfd12ea).
+    #[test]
+    fn resolves_stand_behind_requested_pipelines_in_a_line_of_their_own() {
+        let mut queue = Queue::new();
+        let mut resolves = Vec::new();
+        for _ in 0..resolve_limit() + 1 {
+            let mut p = Pending::new(Vec::new(), None);
+            p.no_wait = true;
+            let p = Arc::new(p);
+            assert_eq!(queue.push_as(&p, REQUESTED, false), Some(true));
+            resolves.push(p);
+        }
+        let asked = job(false);
+        queue.push_as(&asked, REQUESTED, false);
+        assert!(pops(&mut queue, false, 1, &asked), "a draw's pipeline first");
+        for p in &resolves[..resolve_limit()] {
+            assert!(pops(&mut queue, false, 1, p));
+            assert!(p.as_resolve.load(Ordering::Relaxed));
+        }
+        assert!(queue.pop(false, 1).is_none(), "no more than the limit at once");
+        queue.resolves_now -= 1;
+        assert!(pops(&mut queue, false, 1, &resolves[resolve_limit()]));
+        assert!(queue.pop(true, 1).is_none(), "workers for the screen take none");
+        assert_eq!(resolve_limit_of(16), 12);
+        assert_eq!(resolve_limit_of(1), 1);
     }
 
     #[test]
