@@ -155,6 +155,8 @@ fn build() -> [u8; 32] {
             "VICTORY_VMEM_ALIGN4",
             // Constant-trip loops past the stage cap (trustno1-coder/VIctory-NVIDIA 1d5362804a).
             "VICTORY_LOOP_TRIPS",
+            // Packed words stored as integers (trustno1-coder/VIctory-NVIDIA 033c372cbb).
+            "VICTORY_PACKED_STORE",
             // Shadow rays occluded under VICTORY_BVH_MISS (trustno1-coder/VIctory-NVIDIA 8e53c2c512).
             "VICTORY_SHADOW_RAYS_LIT",
         ] {

@@ -85,7 +85,9 @@ pub mod structure;
 /// signed, `VICTORY_SIGNED_DOT4_IMM`; on RDNA, the legacy multiply-add
 /// compares its factors with 0 only where the legacy product can differ,
 /// ProjectLeonida/mandy 3c2bfd429.)
-pub const TRANSLATOR_VERSION: u32 = 13;
+/// (14: trustno1-coder/VIctory-NVIDIA 033c372cbb: a packed word written to
+/// all four channels is stored as an integer, `VICTORY_PACKED_STORE`.)
+pub const TRANSLATOR_VERSION: u32 = 14;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
