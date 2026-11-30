@@ -3211,6 +3211,20 @@ impl State {
                 crate::texture::live_staging_bytes(),
             )
         };
+        // From trustno1-coder/VIctory-NVIDIA 64d4931b3 (also voidopcode
+        // f72092a2b): a frame's runs of the pass (its own and the early ones,
+        // not those before a bake) within `VICTORY_TEXSPK_PASS_MS` together
+        // ([`texspk_pass_ms`]).
+        let frame_pass = !required && !baking;
+        let span = match texspk_pass_ms() {
+            Some(cap) if frame_pass => {
+                if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                    PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
+                }
+                pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
+            }
+            _ => span,
+        };
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
@@ -3782,6 +3796,9 @@ impl State {
         }
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+        }
+        if frame_pass && texspk_pass_ms().is_some() {
+            PASS_FRAME_NANOS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         // What a bake samples and does not find on the card is baked as
         // nothing until the title bakes it again: the log says when the pass
@@ -6361,9 +6378,58 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// The frame [`PASS_FRAME_NANOS`] counts for, and the nanoseconds its runs
+/// of the pass over textures picked by index took ([`texspk_pass_ms`]).
+/// From trustno1-coder/VIctory-NVIDIA 64d4931b3 (GPL-3.0-or-later).
+static PASS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// The milliseconds a frame's runs of the pass over textures picked by index
+/// take together at most (`VICTORY_TEXSPK_PASS_MS=<n>`, 1 to 1000; unset or
+/// 0: each run within `VICTORY_TEXTURE_STAGE_MS` or its early budget alone,
+/// as before). The slots left wait for the next frame's runs, as those past a
+/// run's time do now; runs before a bake keep their own budget.
+///
+/// From trustno1-coder/VIctory-NVIDIA 64d4931b3 (voidopcode/vilocity
+/// f72092a2b is the same port under another name). There, walking through
+/// the world, the pass took 2.2-2.7 s of each 5 s in stretches of frames over
+/// 50 ms; with 8 ms (RTX 4090) the mean went from 39.4 to 47.0 fps. Here
+/// (ow2 run, open world, ~16 fps) the frame's own and early runs took
+/// 1.3-1.7 s of each 5 s, about 18 ms a frame. What changes for the picture:
+/// a texture picked by index may show a frame or more later in a burst.
+fn texspk_pass_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXSPK_PASS_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(|ms| ms.min(1000))
+    })
+}
+
+/// A run's time within the frame's cap of `cap_ms` milliseconds when the
+/// frame's runs took `spent_ns` nanoseconds already: no more than `span`.
+fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
+    let cap = std::time::Duration::from_millis(cap_ms);
+    span.min(cap.saturating_sub(std::time::Duration::from_nanos(spent_ns)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{depth_companion, staging_budget_per_frame, stencil_view};
+    use super::{depth_companion, pass_span_left, staging_budget_per_frame, stencil_view};
+
+    /// A frame's runs of the texture pass share the cap; a run never gets
+    /// more than its own time. (From trustno1-coder/VIctory-NVIDIA 64d4931b3.)
+    #[test]
+    fn a_frames_pass_runs_share_the_texspk_cap() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        assert_eq!(pass_span_left(ms(16), 8, 0), ms(8));
+        assert_eq!(pass_span_left(ms(4), 8, 0), ms(4));
+        assert_eq!(pass_span_left(ms(16), 8, 5_000_000), ms(3));
+        assert_eq!(pass_span_left(ms(16), 8, 9_000_000), Duration::ZERO);
+    }
 
     /// A stencil-plane view takes only the depth plane of the same levels as
     /// its companion. (After TaynanGT/Vice-Tay 292adb5's test.)
