@@ -1692,7 +1692,7 @@ mod tests {
         // SAFETY: private committed test pages kept alive for the registered Shadow.
         let start = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(start, 0);
-        crate::shadow::register(start, start as u64, LEN as u64);
+        crate::shadow::register(start, start as u64, LEN as u64, false);
         let shadow = crate::shadow::find(start as u64, 64).expect("registered shadow");
         // Without an in-flight texture readback, the registered Shadow holds `[start + 256, start + 320)`.
         assert!(holder(&[], start + 256, start + 320).is_ok());
@@ -1804,8 +1804,8 @@ mod tests {
             (unsafe { std::slice::from_raw_parts_mut(base, LEN) }, base as usize)
         };
         const HALF: usize = LEN / 2;
-        crate::shadow::register(0x1111, start as u64, HALF as u64);
-        crate::shadow::register(0x2222, (start + HALF) as u64, HALF as u64);
+        crate::shadow::register(0x1111, start as u64, HALF as u64, false);
+        crate::shadow::register(0x2222, (start + HALF) as u64, HALF as u64, false);
         let first = crate::shadow::find(start as u64, 64).unwrap();
         let (slow_from, slow_to) = (host.uav_buffer(64 << 20).unwrap(), host.uav_buffer(64 << 20).unwrap());
         let before = DONE[1].load(Ordering::Relaxed);

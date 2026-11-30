@@ -4154,7 +4154,11 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        // Committed in a default heap: memory the console's CPU cannot reach
+        // (from voidopcode/vilocity 9dfacff1b).
+        const DEFAULT_HEAP: u32 = 1;
+        let title_cannot_write = matches!(resource.backing, Backing::Committed(_)) && resource.heap.kind == DEFAULT_HEAP;
+        crate::shadow::register(at, resource.data() as u64, desc.width, title_cannot_write);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }

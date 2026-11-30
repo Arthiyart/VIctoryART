@@ -8140,7 +8140,7 @@ void main() { target.Store4(0, source.Load4(0)); }
         desc[4] = 1; // FirstElement, at byte offset 456 in the copy
         desc[6] = 3; // NumElements
         let key = start as usize;
-        crate::shadow::register(key, start, 4 * 456);
+        crate::shadow::register(key, start, 4 * 456, false);
         let made = make(&v, at);
         let refreshed = buffer_copy(&v);
         crate::shadow::unregister(key, start);

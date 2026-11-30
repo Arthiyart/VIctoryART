@@ -119,6 +119,24 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// A title buffer committed in a default heap, which the console's CPU
+    /// cannot reach (GDK, D3D12_HEAP_TYPE_DEFAULT: "cannot provide CPU
+    /// access"): only we write its title memory ([`unwatched_changes`]).
+    /// From voidopcode/vilocity 9dfacff1b.
+    title_cannot_write: bool,
+}
+
+/// Whether a refresh of a title buffer committed in a default heap (memory
+/// nobody watches) sends up to its copy in the card's memory only what
+/// differs from the copy's CPU side ([`Shadow::copy_changed`];
+/// `VICTORY_UNWATCHED_CHANGES=1`, off by default: sent whole, as before).
+/// Sent whole, it went up at every refresh, also right after its landing had
+/// put the card's own bytes into it: the game's own FSR history, 20 MB,
+/// round trip every frame. Only for memory the title cannot write: where it
+/// can, and a shader stores what was not declared, a title write of the old
+/// value would not go up. From voidopcode/vilocity 9dfacff1b (on there).
+fn unwatched_changes() -> bool {
+    crate::switch::on("VICTORY_UNWATCHED_CHANGES")
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4075,6 +4093,34 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
 mod landing_tests {
     use super::{KERNEL_PAGE, Shadow};
 
+    // From voidopcode/vilocity 9dfacff1b
+    /// A refresh by compare sends up, piece by piece, only the stretch
+    /// that differs from the CPU's side, and the CPU's side takes it.
+    #[test]
+    fn a_compared_refresh_sends_only_what_differs() {
+        const PIECE: usize = 64 << 10;
+        const LEN: usize = 3 * PIECE + 100;
+        let mut title = vec![5u8; LEN];
+        let mut side = title.clone();
+        let start = title.as_ptr() as usize;
+        let copy = Shadow::unbacked(start as u64, side.as_mut_ptr(), LEN as u64, true);
+        assert_eq!(copy.copy_changed(start, start + LEN), 0);
+        assert_eq!(copy.take_dirty(), []);
+        title[10] = 1;
+        title[20] = 2;
+        title[PIECE + 5] = 3;
+        title[LEN - 1] = 4;
+        assert_eq!(copy.copy_changed(start, start + LEN), 11 + 1 + 1);
+        assert_eq!(copy.take_dirty(), [(10, 21), (PIECE + 5, PIECE + 6), (LEN - 1, LEN)]);
+        assert_eq!(side, title);
+        // Part of the copy: only what lies in it.
+        title[2 * PIECE] = 6;
+        title[30] = 7;
+        assert_eq!(copy.copy_changed(start + PIECE, start + LEN), 1);
+        assert_eq!(copy.take_dirty(), [(2 * PIECE, 2 * PIECE + 1)]);
+        assert_eq!(side[30], 5);
+    }
+
     /// A page that only a landing wrote is not sent up again; one the title
     /// wrote too is, and so is every page no landing was noted in.
     #[test]
@@ -4619,6 +4665,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            title_cannot_write: false,
         }
     }
 
@@ -5619,6 +5666,10 @@ impl Shadow {
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
+        // From voidopcode/vilocity 9dfacff1b
+        if self.card.is_some() && self.title_cannot_write && unwatched_changes() && !crate::host::upcheck::on() {
+            return self.copy_changed(from, to);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
@@ -6012,6 +6063,59 @@ impl Shadow {
         SEND[2].fetch_add(sent, Ordering::Relaxed);
         SEND[3].fetch_add(count, Ordering::Relaxed);
         to - from
+    }
+
+    /// [`Shadow::update_free`] of memory that is not watched, for a copy in
+    /// the card's memory ([`unwatched_changes`]): title memory is compared
+    /// with the CPU's side, and only what differs is taken and goes up.
+    /// Where no shader writes, the CPU's side holds what the card holds
+    /// (what went up, or what a landing merged into both). Returns the
+    /// bytes taken. From voidopcode/vilocity 9dfacff1b.
+    fn copy_changed(&self, from: usize, to: usize) -> usize {
+        // Read in parts of a megabyte, compared by the card's 64 KiB pieces.
+        const PART: usize = 1 << 20;
+        const PIECE: usize = 64 << 10;
+        let start = self.start as usize;
+        let (from, to) = (from.max(start), to.min(start + self.len as usize));
+        let mut title = vec![0u8; PART.min(to.saturating_sub(from))];
+        let mut taken = 0;
+        let mut at = from;
+        while at < to {
+            let n = (PART - (at - start) % PART).min(to - at);
+            let part = &mut title[..n];
+            if !crate::host::read_into(at as *const u8, part) {
+                // A page is not there: copied whole, as before.
+                taken += self.copy(at, at + n);
+                at += n;
+                continue;
+            }
+            // SAFETY: inside the mapping (`at + n` is within the buffer); a
+            // range no shader writes is written only by its refreshes.
+            let ours = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+            let mut i = 0;
+            while i < n {
+                let m = (PIECE - (at - start + i) % PIECE).min(n - i);
+                let (new, old) = (&part[i..i + m], &mut ours[i..i + m]);
+                if let Some(first) = first_difference(new, old) {
+                    let last = last_difference(new, old).unwrap_or(first);
+                    old[first..=last].copy_from_slice(&new[first..=last]);
+                    let a = at - start + i;
+                    self.changed(a + first, a + last + 1);
+                    self.card_changed(a + first, a + last + 1);
+                    taken += last + 1 - first;
+                }
+                i += m;
+            }
+            at += n;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::WholeBytes, taken as u64);
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, (to - from).saturating_sub(taken) as u64);
+        }
+        taken
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
@@ -6832,6 +6936,8 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// Committed in a default heap ([`Shadow::title_cannot_write`]).
+    title_cannot_write: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -6907,13 +7013,15 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A title buffer exists at `start` (`len` bytes).
-pub(crate) fn register(resource: usize, start: u64, len: u64) {
+/// A title buffer exists at `start` (`len` bytes); `title_cannot_write`: it
+/// is committed in a default heap (voidopcode/vilocity 9dfacff1b).
+pub(crate) fn register(resource: usize, start: u64, len: u64, title_cannot_write: bool) {
     let before = buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
+            title_cannot_write,
         },
     );
     // From Belobug 40b8b9b55: a buffer made again at the same place and
@@ -7030,7 +7138,7 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// [`BUFFERS`] yet: in place if it can be, else made (in the card's memory
 /// with `cards` for a big one). A copy in the card's memory has not joined
 /// [`CARDED`] yet ([`card_joins`]).
-fn make_copy(start: u64, len: u64) -> Option<Arc<Shadow>> {
+fn make_copy(start: u64, len: u64, title_cannot_write: bool) -> Option<Arc<Shadow>> {
     // Rounded up so that views ending in the buffer's last 256 bytes fit.
     // Shaders write some buffers (unordered access), so not upload memory.
     let size = len.next_multiple_of(1 << 16);
@@ -7104,6 +7212,7 @@ fn make_copy(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.card = card;
+    shadow.title_cannot_write = title_cannot_write;
     Some(Arc::new(shadow))
 }
 
@@ -7125,7 +7234,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
-    let (key, entry_end) = {
+    let (key, entry_end, title_cannot_write) = {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
@@ -7136,8 +7245,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 }
                 return Some(shadow.clone());
             }
-            Some((key, entry)) if copy_made_unlocked() => (*key, entry.end),
-            Some(_) => ((0, 0), 0),
+            Some((key, entry)) if copy_made_unlocked() => (*key, entry.end, entry.title_cannot_write),
+            Some(_) => ((0, 0), 0, false),
             None => {
                 drop(map);
                 return loose(address, end, len <= 1, any);
@@ -7146,7 +7255,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     };
     if copy_made_unlocked() && entry_end != 0 {
         // From ReTerryDavis/ReVIctory 3e5cb1d44: made outside the lock.
-        let made = make_copy(key.0, entry_end - key.0)?;
+        let made = make_copy(key.0, entry_end - key.0, title_cannot_write)?;
         let lost = {
             let mut map = buffers();
             let Some(entry) = map.get_mut(&key) else {
@@ -7182,7 +7291,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
-        let shadow = make_copy(key.0, entry.end - key.0)?;
+        let shadow = make_copy(key.0, entry.end - key.0, entry.title_cannot_write)?;
         if shadow.card.is_some() {
             card_joins(&shadow);
         }
