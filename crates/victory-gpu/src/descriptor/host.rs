@@ -3380,6 +3380,10 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                // From ReTerryDavis/ReVIctory 3e5cb1d44: made from its record
+                // and staying so, as `mirror` tells a slot made at once
+                // ([`quick_mirror`]): later asks skip the slot's lock.
+                self.quick_is(f.index, f.key);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3835,6 +3839,11 @@ impl HostHeap {
     /// `texture`, whether it now holds a view of a texture the title may
     /// fill; `seen` as for [`HostHeap::note_buffer`].
     fn queue_texture(&self, index: u32, texture: bool, seen: bool, frame: u64) {
+        // From ReTerryDavis/ReVIctory 3e5cb1d44: not a texture and never
+        // queued, the end below whatever the stamp says.
+        if !texture && !self.queued.may(index) {
+            return;
+        }
         let stamp = if tabled_out() { self.tabled_stamp(index) } else { 0 };
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         // A table's slot lately: the draw that reads it uploads its
@@ -4589,6 +4598,12 @@ impl HostHeap {
             && let Some(view) = view_at(i, generation)
         {
             return Some(view);
+        }
+        // From ReTerryDavis/ReVIctory 3e5cb1d44: no view of ours, the slot
+        // made from no record and not for a draw: nothing is done below, so
+        // the slot's lock is not taken for it.
+        if tag != VIEW_TAG && !for_draw && self.made.get(index) == Some(0) {
+            return None;
         }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
