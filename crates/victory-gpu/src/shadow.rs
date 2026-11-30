@@ -2635,13 +2635,17 @@ impl Latch {
 
     fn wait(&self) {
         spin(|| self.left.load(Ordering::Acquire) == 0);
-        if self.left.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        while self.left.load(Ordering::Acquire) > 0 {
-            held = self.done.wait(held).unwrap_or_else(|e| e.into_inner());
-        }
+        // (Awake a little first, `crate::join`; then asleep, as before.)
+        crate::join::wait(
+            crate::join::WIDE,
+            || self.left.load(Ordering::Acquire) == 0,
+            || {
+                let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                while self.left.load(Ordering::Acquire) > 0 {
+                    held = self.done.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+            },
+        );
     }
 }
 
