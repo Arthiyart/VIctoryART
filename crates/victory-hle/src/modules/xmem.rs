@@ -192,18 +192,25 @@ pub extern "system" fn XMemVirtualAlloc(
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
+    // A reservation at an address of the title's own is watched too, with
+    // `VICTORY_WATCH_LARGE_XMEM=1` (placeholder operations and requests that
+    // already ask for watching are left as asked). From edsuuu 39e18efaf.
+    let watch_placement = watch_large()
+        && !constrained
+        && kind & MEM_RESERVE != 0
+        && kind & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH) == 0;
     if constrained {
         kind |= MEM_RESERVE;
-        // The GPU side copies only the pages the title wrote since its last
-        // copy (`victory_gpu`, decision 0007); placeholders cannot be
-        // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
-            kind |= MEM_WRITE_WATCH;
-        }
+    }
+    // The GPU side copies only the pages the title wrote since its last
+    // copy (`victory_gpu`, decision 0007); placeholders cannot be
+    // watched (their physical-page views are copied whole).
+    if watch_placement || constrained && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        kind |= MEM_WRITE_WATCH;
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let mut allocate = |kind| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -218,6 +225,15 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    let mut at = allocate(kind);
+    if at.is_null() && watch_placement {
+        // The title's placement stays usable if the host refuses to watch it.
+        kind &= !MEM_WRITE_WATCH;
+        at = allocate(kind);
+        if !at.is_null() {
+            tracing::warn!(size, at = format_args!("{at:p}"), "XMemVirtualAlloc placement taken unwatched");
+        }
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -352,6 +368,44 @@ fn watched_alloc() -> bool {
     *ON
 }
 
+/// `VICTORY_WATCH_LARGE_XMEM=1` (off by default): the write-watched blocks of
+/// [`XMemAllocDefault`] come from a reservation inside `address_range(0)`
+/// (below 2^40, above the low 4 GiB), at any alignment, noted to the GPU side
+/// as title memory; and the title's reservations at an address of its own
+/// are write-watched too. From edsuuu 39e18efaf (after
+/// trustno1-coder/VIctory-NVIDIA #1038, on by default there).
+fn watch_large() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_WATCH_LARGE_XMEM").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// A committed, write-watched reservation for `layout` inside
+/// `address_range(0)`. From edsuuu 39e18efaf.
+fn watched_reservation(layout: Layout) -> *mut c_void {
+    let (lowest, highest) = address_range(0);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: if layout.align() > WATCHED_ALIGN { layout.align() } else { 0 },
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: the host chooses an address within `requirements`, which
+    // outlives the call via `parameter`.
+    unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null_mut(),
+            layout.size().next_multiple_of(WATCHED_ALIGN),
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    }
+}
+
 fn layout(size: usize, attributes: u64) -> Option<Layout> {
     // An alignment of at least 16 leaves room for the header.
     let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
@@ -418,6 +472,12 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
+    alloc_default(size, attributes, watch_large())
+}
+
+/// [`XMemAllocDefault`]; `large`: [`watch_large`]'s way for its watched
+/// blocks.
+fn alloc_default(size: usize, attributes: u64, large: bool) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -441,10 +501,19 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     // at every refresh (run diag11: a committed buffer of 21 MB twice a
     // frame, 42 MB and 4.5 ms of the submitting thread).
     // `VICTORY_WATCHED_ALLOC=0`: from the host heap, as before.
-    if size >= WATCHED_FROM && layout.align() <= WATCHED_ALIGN && watched_alloc() {
-        // SAFETY: a plain allocation of committed, zeroed pages.
-        let block = unsafe {
-            VirtualAlloc(std::ptr::null(), layout.size(), MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+    if size >= WATCHED_FROM && (large || layout.align() <= WATCHED_ALIGN && watched_alloc()) {
+        let block = if large {
+            // From edsuuu 39e18efaf (`VICTORY_WATCH_LARGE_XMEM=1`).
+            let block = watched_reservation(layout);
+            if !block.is_null() {
+                victory_gpu::title_memory_allocated(block as usize, layout.size());
+            }
+            block
+        } else {
+            // SAFETY: a plain allocation of committed, zeroed pages.
+            unsafe {
+                VirtualAlloc(std::ptr::null(), layout.size(), MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            }
         }
         .cast::<u8>();
         if !block.is_null() {
@@ -497,6 +566,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
         if size & WATCHED_BIT != 0 {
+            if watch_large() {
+                victory_gpu::title_memory_freed(user.sub(align) as usize, size & !WATCHED_BIT);
+            }
             VirtualFree(user.sub(align).cast(), 0, MEM_RELEASE);
             return;
         }
@@ -2396,6 +2468,49 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
+    }
+
+    /// `VICTORY_WATCH_LARGE_XMEM=1`'s blocks: inside `address_range(0)`, at
+    /// alignments up to 2 MiB, write-watched, released whole. Adapted from
+    /// edsuuu 39e18efaf to this tree's header.
+    #[test]
+    fn large_default_allocations_come_watched_from_the_title_range() {
+        use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_FREE};
+
+        let size = MIB + 17;
+        let (lowest, highest) = address_range(0);
+        for (field, align) in [(0u64, 16usize), (16, 64 << 10), (21, 2 * MIB)] {
+            let attributes = field << ALIGNMENT_SHIFT;
+            let p = alloc_default(size, attributes, true);
+            assert!(!p.is_null(), "field {field:#x}");
+            assert_eq!(p as usize % align, 0, "field {field:#x}");
+            // SAFETY: a block from `alloc_default` carries this header.
+            let [bytes, block_align] = unsafe { p.cast::<u8>().sub(HEADER).cast::<[usize; 2]>().read() };
+            assert_ne!(bytes & WATCHED_BIT, 0, "field {field:#x}");
+            assert_eq!((bytes & !WATCHED_BIT) - block_align, size);
+            // SAFETY: the first and last bytes of the allocation.
+            unsafe {
+                p.cast::<u8>().write(0xab);
+                p.cast::<u8>().add(size - 1).write(0xcd);
+            }
+            let base = query(p).host.AllocationBase;
+            assert!(base as usize >= lowest && p as usize + size - 1 <= highest, "field {field:#x} base {base:p}");
+            let last = p as usize + size - 1;
+            let from = (p as usize) & !(PAGE - 1);
+            let to = (last + 1).next_multiple_of(PAGE);
+            let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
+            // SAFETY: the output has room for `count` addresses.
+            let result = unsafe {
+                GetWriteWatch(0, from as *const _, to - from, found.as_mut_ptr().cast(), &mut count, &mut granularity)
+            };
+            assert_eq!(result, 0, "field {field:#x}");
+            let granularity = granularity as usize;
+            for at in [p as usize, last] {
+                assert!(found[..count].contains(&(at / granularity * granularity)), "field {field:#x}");
+            }
+            XMemFreeDefault(p, attributes);
+            assert_eq!(query(base).host.State, MEM_FREE, "field {field:#x}");
+        }
     }
 
     #[test]
