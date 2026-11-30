@@ -21,6 +21,12 @@
 //!   them). From edsuuu/VI-BR-PORT ab4571df and 1556de82 (same lineage,
 //!   GPL-3.0-or-later), where they were the largest share of the card's
 //!   time in a cutscene;
+//! - the programs that copy animated vertices into the structures' arenas
+//!   for their update (`CopyForBVHUpdate`, told by `CopyForBVH`), which
+//!   only the builder reads (`VICTORY_BVH_COPY=1` keeps them). From
+//!   vix0e0e/VIctory-LITE 99099e9bd (`left_out` of its `pipeline/make.rs`;
+//!   reverted once there in 1d3507cb6 with two other changes while chasing
+//!   a missing scene, then put back);
 //! - only with `VICTORY_RT_TRAVERSAL=0` (off by default, as in the source):
 //!   the compute programs that walk the structures (they have a ray and box
 //!   test, `image_bvh_intersect_ray` or `image_bvh64_intersect_ray`) and the
@@ -61,6 +67,8 @@ pub(super) enum Work {
     ActivateRays,
     /// Poses animated meshes for the structures.
     Skinning,
+    /// Copies animated vertices for the structures' update.
+    BvhCopy,
     /// Walks the structures.
     Traversal,
     /// Sorts rays into bins for the walk.
@@ -84,6 +92,8 @@ struct Kept {
     activate: bool,
     /// `VICTORY_RT_SKIN=1`.
     skin: bool,
+    /// `VICTORY_BVH_COPY=1`.
+    copy: bool,
     /// Not `VICTORY_RT_TRAVERSAL=0`: the walk and the ray bins.
     walk: bool,
 }
@@ -96,6 +106,7 @@ fn kept() -> Kept {
             resolve: is("VICTORY_RT_RESOLVE", "1"),
             activate: is("VICTORY_ACTIVATE_RAYS", "1"),
             skin: is("VICTORY_RT_SKIN", "1"),
+            copy: is("VICTORY_BVH_COPY", "1"),
             walk: !is("VICTORY_RT_TRAVERSAL", "0"),
         };
         if !asked_on() {
@@ -103,8 +114,9 @@ fn kept() -> Kept {
                 resolve = !kept.resolve,
                 activate_rays = !kept.activate,
                 skinning = !kept.skin,
+                bvh_copy = !kept.copy,
                 traversal_and_ray_bins = !kept.walk,
-                "ray tracing is off: these of its compute passes are left out (VICTORY_RT_RESOLVE=1, VICTORY_ACTIVATE_RAYS=1, VICTORY_RT_SKIN=1 keep the first three; VICTORY_RT_TRAVERSAL=0 leaves the last out)"
+                "ray tracing is off: these of its compute passes are left out (VICTORY_RT_RESOLVE=1, VICTORY_ACTIVATE_RAYS=1, VICTORY_RT_SKIN=1, VICTORY_BVH_COPY=1 keep the first four; VICTORY_RT_TRAVERSAL=0 leaves the last out)"
             );
         }
         kept
@@ -238,6 +250,7 @@ fn reason(work: Work, on: bool, kept: Kept) -> Option<&'static str> {
         Work::Resolve if !kept.resolve => Some("a pass that shades ray-tracing hits, left out with ray tracing off"),
         Work::ActivateRays if !kept.activate => Some("the screen probes' ray activation, left out with ray tracing off"),
         Work::Skinning if !kept.skin => Some("a skinning pass for the ray-tracing structures, left out with ray tracing off"),
+        Work::BvhCopy if !kept.copy => Some("copies vertices for the ray-tracing structures' update, left out with ray tracing off"),
         Work::Traversal if !kept.walk => Some("a walk of the ray-tracing structures, left out with ray tracing off"),
         Work::RayBins if !kept.walk => Some("a sorting of rays into bins, left out with ray tracing off"),
         _ => None,
@@ -271,6 +284,10 @@ fn classify(container: &[u8], walks: bool) -> Work {
     }
     if named(container, b"CSComputeSkinning") {
         return Work::Skinning;
+    }
+    // From vix0e0e/VIctory-LITE 99099e9bd
+    if named(container, b"CopyForBVH") {
+        return Work::BvhCopy;
     }
     if !walks {
         return Work::Other;
@@ -332,6 +349,7 @@ mod tests {
         assert_eq!(classify(b"\0CS_ScreenProbes_TemporalResolve_3\0", false), Work::Other);
         assert_eq!(classify(b"\0CSComputeSkinning_4Bones_2\0", false), Work::Skinning);
         assert_eq!(classify(b"\0CS_PedStandardSkinning_1\0", false), Work::Other);
+        assert_eq!(classify(b"\0CopyForBVHUpdate_2\0", false), Work::BvhCopy);
         // Not asked, the ray bins are not looked for.
         assert_eq!(classify(b"\0CS_GenerateRayBins_1\0", false), Work::Other);
     }
@@ -341,10 +359,10 @@ mod tests {
     /// asked.
     #[test]
     fn nothing_is_left_out_with_ray_tracing_on() {
-        let all = [Work::Resolve, Work::ActivateRays, Work::Skinning, Work::Traversal, Work::RayBins, Work::Other];
-        let default = Kept { resolve: false, activate: false, skin: false, walk: true };
-        let none = Kept { resolve: false, activate: false, skin: false, walk: false };
-        let every = Kept { resolve: true, activate: true, skin: true, walk: true };
+        let all = [Work::Resolve, Work::ActivateRays, Work::Skinning, Work::BvhCopy, Work::Traversal, Work::RayBins, Work::Other];
+        let default = Kept { resolve: false, activate: false, skin: false, copy: false, walk: true };
+        let none = Kept { resolve: false, activate: false, skin: false, copy: false, walk: false };
+        let every = Kept { resolve: true, activate: true, skin: true, copy: true, walk: true };
         for work in all {
             for kept in [default, none, every] {
                 assert_eq!(reason(work, true, kept), None);
@@ -353,7 +371,7 @@ mod tests {
             assert_eq!(reason(work, false, none).is_some(), work != Work::Other);
             assert_eq!(
                 reason(work, false, default).is_some(),
-                matches!(work, Work::Resolve | Work::ActivateRays | Work::Skinning)
+                matches!(work, Work::Resolve | Work::ActivateRays | Work::Skinning | Work::BvhCopy)
             );
         }
     }
