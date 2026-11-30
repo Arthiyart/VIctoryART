@@ -1060,6 +1060,8 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         // asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        // Nor memory whose owner tells its writes (trustno1 59e7a0133).
+        .filter(|&(first, last)| !owned(first, last))
         .collect();
     if pieces.len() < 2 {
         return;
@@ -1497,7 +1499,8 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !held_ahead.holds(first, last) {
+        // (Nor memory whose owner tells its writes.)
+        if !held_ahead.holds(first, last) && !owned(first, last) {
             alone_ranges.push((first, last));
         }
     }
@@ -1607,6 +1610,101 @@ pub(crate) fn ask_once_end() {
     }
 }
 
+/// From trustno1-coder/VIctory-NVIDIA 59e7a0133. Page ranges `(first, last)`
+/// of memory of ours that only its owner writes, and whose owner tells every
+/// write ([`owner_wrote`]): the kernel is not asked about them, the journal
+/// alone answers.
+///
+/// The arenas of title memory by address (`crate::memory`) are such memory:
+/// 64 MiB each, and every list that reaches them refreshes all of them whole.
+/// Asked of the kernel that was 5-9 GB of page tables walked a frame,
+/// 6.5-11 ms of the submitting thread (upstream, i7-13700K), to find the few
+/// pages `crate::memory` itself had just written.
+static OWNED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// Whether memory of ours is taken out of the kernel's askings when its
+/// owner tells its writes (`VICTORY_MEMORY_OWNED=1`; off by default here,
+/// on upstream: the kernel is asked, as before).
+fn owned_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_OWNED").is_some_and(|v| v == "1"))
+}
+
+/// `[start, start + len)` (whole pages) is written by its owner alone from
+/// here on, and every write of it is told with [`owner_wrote`], after the
+/// bytes are in. Whether it was taken: if not, the kernel goes on answering.
+pub(crate) fn own(start: usize, len: usize) -> bool {
+    if !owned_on() || len == 0 || !start.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
+        return false;
+    }
+    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    owned.push((start / PAGE, (start + len) / PAGE));
+    true
+}
+
+/// [`own`] undone: the memory is given back.
+pub(crate) fn disown(start: usize) {
+    if !owned_on() {
+        return;
+    }
+    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    owned.retain(|r| r.0 != start / PAGE);
+}
+
+/// Whether the pages `[first, last)` lie in one range that is [`own`]ed.
+fn owned(first: usize, last: usize) -> bool {
+    if !owned_on() {
+        return false;
+    }
+    let owned = OWNED.read().unwrap_or_else(|e| e.into_inner());
+    owned.iter().any(|&(a, b)| a <= first && last <= b)
+}
+
+/// The owner of memory wrote `[at, at + len)` of it: noted as a write found
+/// by an asking of its own, so the refreshes that follow copy it. For memory
+/// that is not [`own`]ed this is [`wrote`].
+///
+/// Called after the bytes are in. A copy that began before them took its
+/// asking's number before this one was counted, so it finds the pages
+/// written since and takes them again; one that began after has the bytes.
+pub(crate) fn owner_wrote(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / PAGE, (at + len).div_ceil(PAGE));
+    if !owned(first, last) {
+        return wrote(at, len);
+    }
+    owner_note(first, last, at, len);
+}
+
+/// [`owner_wrote`] where the kernel's write watch tells the write when the
+/// memory is not [`own`]ed: nothing then.
+pub(crate) fn owner_told(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / PAGE, (at + len).div_ceil(PAGE));
+    if owned(first, last) {
+        owner_note(first, last, at, len);
+    }
+}
+
+fn owner_note(first: usize, last: usize, at: usize, len: usize) {
+    let mut j = journal_mut();
+    let now = next_asking();
+    // As in `wrote`: what is copied from now on is copied after this write.
+    if j.kept {
+        j.ahead_asked = now;
+    }
+    for page in first..last {
+        let (from, to) = (at.max(page * PAGE) - page * PAGE, (at + len).min((page + 1) * PAGE) - page * PAGE);
+        let (a, b) = (from / KERNEL_PAGE, to.div_ceil(KERNEL_PAGE));
+        let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b - a)) - 1) << a) as u16 };
+        j.notes.note(page, parts, now);
+    }
+}
+
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
@@ -1680,7 +1778,11 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
+    if j.ahead.holds(first, last) {
+        return Some((j.ahead_asked, j.notes.range(first, last)));
+    }
+    // Its owner tells its writes: an asking of its own, with nothing asked.
+    owned(first, last).then(|| (next_asking(), j.notes.range(first, last)))
 }
 
 /// Whether [`writes_with`] gives the journal's notes in a list each thread
@@ -1770,6 +1872,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     };
     if let Some(known) = ahead(&journal()) {
         return Some(known);
+    }
+    // Memory of ours whose owner tells its writes: the journal has them.
+    if owned(first, last) {
+        return Some(fresh());
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
@@ -1880,6 +1986,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
+    let known = known || owned(first, last);
     let j = journal();
     if !known && !j.ahead.holds(first, last) {
         return false;
@@ -1914,7 +2021,7 @@ pub(crate) fn nothing_new_all(looks: &[(usize, usize, Vec<u64>, u64)]) -> Vec<bo
         .zip(known)
         .map(|((start, end, taken, ranged), known)| {
             let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-            (known || j.ahead.holds(first, last))
+            (known || j.ahead.holds(first, last) || owned(first, last))
                 && taken.len() == last - first
                 && (*ranged != 0 || taken.iter().all(|&at| at != 0))
                 && j.notes.each(first, last, |page, write| write <= taken[page - first].max(*ranged))
