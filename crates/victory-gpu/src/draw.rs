@@ -3215,7 +3215,8 @@ impl State {
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let catching_up = catchup && on_time >= 1024;
+        let (per_frame, span) = if catching_up { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -3250,6 +3251,8 @@ impl State {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
+                // A backlog gets its catch-up here too (`VICTORY_TEXSPK_CATCHUP`).
+                let cap = if catching_up { cap.saturating_mul(u64::from(texspk_catchup())).min(1000) } else { cap };
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
@@ -6439,6 +6442,43 @@ fn texspk_pass_ms() -> Option<u64> {
     })
 }
 
+/// How many times [`texspk_pass_ms`]' cap a frame's runs may take while the
+/// pass catches up on a backlog (`VICTORY_TEXTURE_CATCHUP`: 1,024 slots due
+/// or more), `VICTORY_TEXSPK_CATCHUP=<n>` (1 to 8; unset: 3 on Series X, as
+/// the catch-up's own time, 1 on Series S; 0 or 1: the plain cap, as before).
+///
+/// The catch-up gives a backlog three times the run's time, and the cap
+/// then took it all back: with `VICTORY_TEXSPK_PASS_MS=8` (the launcher's)
+/// a frame's runs had 8 ms backlog or not. On the Series X profile (runs
+/// x1-x3, the open-world save) the frame rate is 9-14 against 18 on Series
+/// S (run r8g, same save): 0.9-1.0 s of pass a five seconds against 1.5,
+/// about 1,100 uploads in both, but 25,000 slots reached against 159,000.
+/// The due slots came to 57,000-79,000 (the oldest written 680 to 1,980
+/// frames before) against 14,000, and the textures they wait for showed
+/// nothing: black ceilings, floors, walls and faces.
+// From the catch-up above and trustno1-coder/VIctory-NVIDIA 64d4931b3 (the
+// cap); the factor is ours.
+fn texspk_catchup() -> u32 {
+    static FACTOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FACTOR.get_or_init(|| {
+        texspk_catchup_from(
+            std::env::var("VICTORY_TEXSPK_CATCHUP").ok().and_then(|v| v.trim().parse::<u32>().ok()),
+            crate::console::current() == crate::console::Console::SeriesX,
+        )
+    })
+}
+
+/// [`texspk_catchup`] from what `VICTORY_TEXSPK_CATCHUP` says; unset, 3 on
+/// the Series X profile and 1 (the plain cap) on Series S, whose frame rate
+/// kept up.
+fn texspk_catchup_from(asked: Option<u32>, series_x: bool) -> u32 {
+    match asked {
+        Some(n) => n.clamp(1, 8),
+        None if series_x => 3,
+        None => 1,
+    }
+}
+
 /// A run's time within the frame's cap of `cap_ms` milliseconds when the
 /// frame's runs took `spent_ns` nanoseconds already: no more than `span`.
 fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
@@ -6448,7 +6488,19 @@ fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std:
 
 #[cfg(test)]
 mod tests {
-    use super::{depth_companion, pass_span_left, staging_budget_per_frame, stencil_view};
+    use super::{depth_companion, pass_span_left, staging_budget_per_frame, stencil_view, texspk_catchup_from};
+
+    /// A backlog's catch-up multiplies the texture pass cap: three times on
+    /// Series X unless told, the plain cap on Series S; what is asked is
+    /// held to 1-8.
+    #[test]
+    fn the_texspk_cap_catches_up_on_series_x() {
+        assert_eq!(texspk_catchup_from(None, true), 3);
+        assert_eq!(texspk_catchup_from(None, false), 1);
+        assert_eq!(texspk_catchup_from(Some(0), true), 1);
+        assert_eq!(texspk_catchup_from(Some(5), false), 5);
+        assert_eq!(texspk_catchup_from(Some(40), true), 8);
+    }
 
     /// A frame's runs of the texture pass share the cap; a run never gets
     /// more than its own time. (From trustno1-coder/VIctory-NVIDIA 64d4931b3.)
