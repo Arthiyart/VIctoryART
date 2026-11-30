@@ -124,7 +124,8 @@ fn traced() -> bool {
 /// One line, before the first import is bound, saying how the builder's
 /// imports will be bound and what the two switches held: the log of a run
 /// then shows that they reached the process (and that it runs this code)
-/// even if the title never calls its builder. Values other than those
+/// even if the title never calls its builder. Said only when one of them is
+/// on, so a run with both off logs as one without this code. Values other than those
 /// [`rtcalls::trace`] and `dxr::native` take leave them off, and so said.
 fn say_switches() {
     let raw = |name| match std::env::var(name) {
@@ -148,10 +149,13 @@ fn say_switches() {
 
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        if !interposed() {
+            return self.inner.resolve(dll, symbol);
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(say_switches);
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(BUILDER_DLL) || !interposed() {
+        if !dll.eq_ignore_ascii_case(BUILDER_DLL) {
             return found;
         }
         // Only what the title's DLL itself provides is wrapped: a stub for a

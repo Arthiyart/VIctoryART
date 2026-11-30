@@ -53,14 +53,17 @@ pub const PREFER_FAST_TRACE: u32 = 0x4;
 pub const PREFER_FAST_BUILD: u32 = 0x8;
 pub const MINIMIZE_MEMORY: u32 = 0x10;
 pub const PERFORM_UPDATE: u32 = 0x20;
+/// The console's own: build a structure to be shipped and unpacked later.
+pub const DEHYDRATE: u32 = 0x4000_0000;
 
-const BUILD_FLAGS: [(u32, &str); 6] = [
+const BUILD_FLAGS: [(u32, &str); 7] = [
     (ALLOW_UPDATE, "ALLOW_UPDATE"),
     (ALLOW_COMPACTION, "ALLOW_COMPACTION"),
     (PREFER_FAST_TRACE, "PREFER_FAST_TRACE"),
     (PREFER_FAST_BUILD, "PREFER_FAST_BUILD"),
     (MINIMIZE_MEMORY, "MINIMIZE_MEMORY"),
     (PERFORM_UPDATE, "PERFORM_UPDATE"),
+    (DEHYDRATE, "DEHYDRATE"),
 ];
 
 // D3D12_ELEMENTS_LAYOUT.
@@ -303,7 +306,7 @@ pub enum Record {
     /// 16 and a surface-area ratio for isolating, which the batched build
     /// keeps in the build's record (0x18000cc00; 0.2 and 0.75 without the
     /// record, plausibly the builder's own values for the GDK's "internal
-    /// default" -1 and 0 [inf]). The prebuild skips this kind.
+    /// default" -1 and 0 `[inf]`). The prebuild skips this kind.
     Split { extra: u32, split16: f32, isolate: f32 },
     /// Any other kind: the builder stops reading the list here.
     Other { kind: u32, words: [u32; 3] },
@@ -553,7 +556,7 @@ pub fn describe_extensions(stream: &Stream, records: Option<&[Record]>, inputs: 
 /// `SourceAccelerationStructureData` when `p` is null. The rehydrate first
 /// copies a header of this size from the description's source to its
 /// destination on the card, so (if `p[i]` holds what the source does
-/// [inf]) its +0x30 and +0x3c are the words a ray program reads at +48
+/// `[inf]`) its +0x30 and +0x3c are the words a ray program reads at +48
 /// (the root node) and +60 of the structure.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Dehydrated {
@@ -562,7 +565,7 @@ pub struct Dehydrated {
     /// "level n" of [`Record::Sizes`]).
     pub first: u32,
     /// +0xc: what the leaf stage is dispatched over, 2048 a group (its
-    /// leaves [inf]).
+    /// leaves `[inf]`).
     pub leaves: u32,
     /// +0x10..+0x27: the structure's box, its lower corner then its upper
     /// (what the centring of [`Placement`] reads).
@@ -1070,7 +1073,7 @@ pub fn plausible_two_floats(memory: &dyn Memory, g: &Geometry) -> Option<bool> {
     else {
         return None;
     };
-    if vertex_buffer == 0 || vertex_count == 0 || vertex_stride < 8 || vertex_stride >= 0x8000 {
+    if vertex_buffer == 0 || vertex_count == 0 || !(8..0x8000).contains(&vertex_stride) {
         return None;
     }
     let n = (vertex_count as usize).min(PEEKED_VERTICES);
@@ -1233,6 +1236,7 @@ mod tests {
             "ALLOW_COMPACTION|PREFER_FAST_TRACE"
         );
         assert_eq!(build_flags(0), "NONE");
+        assert_eq!(build_flags(DEHYDRATE | ALLOW_COMPACTION), "ALLOW_COMPACTION|DEHYDRATE");
         assert_eq!(
             build_flags(PERFORM_UPDATE | ALLOW_UPDATE | 0x100),
             "ALLOW_UPDATE|PERFORM_UPDATE|0x100"

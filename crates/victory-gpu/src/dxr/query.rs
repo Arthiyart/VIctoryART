@@ -39,6 +39,11 @@ use super::table::{Reading, Shape};
 use victory_shader::RootType;
 use victory_shader::emit::{HostShader, USER_STRUCTURE};
 
+/// Whether translation can replace a walk with an inline ray query.
+pub(super) fn enabled() -> bool {
+    !victory_shader::emit::walk::families().is_empty() && !victory_shader::emit::rt_miss()
+}
+
 /// The title's structure a shader asks the host for: the root slot of the
 /// descriptor table and the dword in it of the structure's view (`None`: it
 /// asks for none).

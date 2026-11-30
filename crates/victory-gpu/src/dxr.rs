@@ -72,17 +72,27 @@ mod walk;
 
 pub(crate) use native::in_recording;
 
+/// The host's tier matters to native builds and translated ray queries,
+/// and is logged for the builder trace.
+pub(crate) fn enabled() -> bool {
+    native_on() || query::enabled() || crate::rtcalls::trace() != crate::rtcalls::Trace::Off
+}
+
 /// A presented frame.
 pub(crate) fn frame() {
     native::frame();
-    query::frame();
+    if query::enabled() {
+        query::frame();
+    }
 }
 
 /// The five-second lines: the host's builds (with [`native_on`]) and what
 /// programs that ask the host's hardware were given (once one asked).
 pub(crate) fn line() {
     native::line();
-    query::line();
+    if query::enabled() {
+        query::line();
+    }
 }
 
 /// `D3D12_RAYTRACING_TIER_1_1`: inline ray tracing (ray queries in any

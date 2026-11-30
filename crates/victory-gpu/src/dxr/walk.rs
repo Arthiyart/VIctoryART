@@ -29,7 +29,7 @@
 //!   without them;
 //! - a bottom level's header keeps its frame at `+60` (the critic's item 3);
 //!   the walks do not read it, the instance node's turn already takes the
-//!   ray there [inf], and the walk here only hands it on with each hit.
+//!   ray there `[inf]`, and the walk here only hands it on with each hit.
 //!
 //! The walk takes every triangle the ray meets (no culling, no judging, as
 //! the probe's ray queries do) and keeps the nearest. The bottom level's own

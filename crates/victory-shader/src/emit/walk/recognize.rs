@@ -256,7 +256,7 @@ pub struct Walk {
     /// region; `None` when none is found.
     pub t_min: Option<Bound>,
     /// The constant the walk multiplies an instance's facing by: the ray's
-    /// face culling (0 none, 1 back faces, -1 front faces [inf]); `None` when
+    /// face culling (0 none, 1 back faces, -1 front faces `[inf]`); `None` when
     /// no single one is found.
     pub cull: Option<i32>,
     /// Per block of the program: inside the region.
