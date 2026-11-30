@@ -1,5 +1,6 @@
 //! The title's output size and render scale (`VICTORY_OUTPUT`,
-//! `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`; each off
+//! `VICTORY_RENDER_SCALE`, `VICTORY_DYNAMIC_RES`, `VICTORY_FFX_SCALE`,
+//! `VICTORY_UPSCALER`; each off
 //! without it): places
 //! in the title's code changed at load, each compared byte for byte first
 //! and left alone, said so, if it differs (another build of the title).
@@ -30,7 +31,13 @@
 //!   its own (+0x7e9440) multiplies by a scale at +0x90 of it, set to 2/3 at
 //!   +0x28f1e78 (so 2560x1440 for 4K, 1280x720 for 1080p);
 //!   `VICTORY_RENDER_SCALE` replaces that constant (Series X; run res-4 at
-//!   1.0). FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
+//!   1.0). That constant is the lowest scale of the title's own dynamic
+//!   resolution: right after it, +0x94 = max(the title's pick, +0x90)
+//!   (`vmaxss` at +0x28f1e87), so the title may render more above it, as the
+//!   console does (ProjectLeonida/mandy fc48622c2, its
+//!   `LEONIDA_RENDER_SCALE_MIN`, the same one patch; its pinned scale also
+//!   makes that `vmaxss` a `vmovss`). `VICTORY_DYNAMIC_RES=<lines>` sets it
+//!   from a lowest height instead. FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
 //!   2/3 on Series S; `VICTORY_FFX_SCALE` points its two loads at a constant
 //!   in its padding (as pull request #53 did). That one is not safe: at 0.5
 //!   on Series S (run res-6) FidelityFX's jitter phase count came back 0 and
@@ -76,6 +83,39 @@ pub fn asked_render_scale() -> Option<f32> {
 
 pub fn parse_render_scale(spec: &str) -> Option<f32> {
     spec.trim().parse::<f32>().ok().filter(|s| (0.5..=1.0).contains(s))
+}
+
+/// `VICTORY_DYNAMIC_RES=<lines>` (off unless set; `0` off): the title's own
+/// dynamic resolution from this height up, as on the console: the lowest
+/// scale of its own upscaler ([`OWN_SCALE`]) becomes `lines` over the
+/// output's height (`VICTORY_OUTPUT`'s, else 2160, the title's Series X
+/// output), and the title picks the scale above it frame by frame. With a
+/// 2560x1440 output, `1080` renders 1080 to 1440 lines. It wins over
+/// `VICTORY_RENDER_SCALE` (which the launcher sets to native at 1440 lines
+/// and fewer). On an RTX 4060 Ti, Series X at a 1440p output, mandy's runs
+/// of 2026-11-29: 57.0 and 59.6 ms a frame against 66.0 and 67.9 at a fixed
+/// 1440 (the frames sat at 1080). From ProjectLeonida/mandy fc48622c2
+/// (`play-X-1080-1440p.ps1`, `-Lowest 1080`). `None` if unset, `0`, or the
+/// scale it gives is below 0.5 (said why).
+pub fn asked_dynamic_res() -> Option<f32> {
+    let spec = std::env::var("VICTORY_DYNAMIC_RES").ok()?;
+    if matches!(spec.trim(), "" | "0") {
+        return None;
+    }
+    let height = asked_output().map_or(2160, |(_, h)| h);
+    let scale = parse_dynamic_res(&spec, height);
+    if scale.is_none() {
+        eprintln!("VIctory: VICTORY_DYNAMIC_RES={spec}: expected a lowest height of lines, at least half the output's {height}");
+    }
+    scale
+}
+
+/// The lowest scale for a lowest height of `spec` lines over an output of
+/// `height` lines: at most 1.0, at least 0.5 (`None` below).
+pub fn parse_dynamic_res(spec: &str, height: u32) -> Option<f32> {
+    let lines: u32 = spec.trim().parse().ok().filter(|&l| l > 0)?;
+    let scale = (lines as f32 / height.max(1) as f32).min(1.0);
+    (scale >= 0.5).then_some(scale)
 }
 
 /// `VICTORY_FFX_SCALE=<s>`, 0.5 to 1.0: FidelityFX's render scale (Series
@@ -307,7 +347,11 @@ pub unsafe fn apply_asked(base: usize, size: usize, output_only: bool) {
     // With FSR (VICTORY_FSR_4K) the output size alone: FSR sets its own
     // render scale and upscaler.
     if !output_only {
-        if let Some(s) = asked_render_scale() {
+        // From ProjectLeonida/mandy fc48622c2: the lowest scale of the
+        // title's dynamic resolution, over VICTORY_RENDER_SCALE.
+        if let Some(s) = asked_dynamic_res() {
+            asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}, the title's dynamic resolution above it (VICTORY_DYNAMIC_RES)")));
+        } else if let Some(s) = asked_render_scale() {
             asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
         }
         if let Some(s) = asked_ffx_scale() {
@@ -336,6 +380,13 @@ mod tests {
 
     #[test]
     fn switches_parse() {
+        // From ProjectLeonida/mandy fc48622c2.
+        assert_eq!(parse_dynamic_res("1080", 1440), Some(0.75));
+        assert_eq!(parse_dynamic_res(" 1440 ", 2160), Some(2.0 / 3.0));
+        assert_eq!(parse_dynamic_res("2160", 1440), Some(1.0));
+        assert_eq!(parse_dynamic_res("720", 2160), None);
+        assert_eq!(parse_dynamic_res("0", 1440), None);
+        assert_eq!(parse_dynamic_res("lots", 1440), None);
         assert_eq!(parse_output("1920x1080"), Some((1920, 1080)));
         assert_eq!(parse_output(" 2560X1440 "), Some((2560, 1440)));
         assert_eq!(parse_output("1600x900"), None);

@@ -133,6 +133,10 @@ rem   only AMD-signed copies are loaded. With series-s and the title's upscaler
 rem   it has no depth or motion: the frame between comes from the pictures alone
 rem   (smearing on rain and edges). Real inputs only with VICTORY_FSR_4K.
 rem     set "VICTORY_FSR_FRAMEGEN=1"
+rem   The title's own dynamic resolution from a lowest height up (the title's
+rem   upscaler, not with VICTORY_FSR_4K; mandy fc48622c2: 1080 to 1440 lines
+rem   at a 2560x1440 output, about 13% shorter frames than a fixed 1440):
+rem     set "VICTORY_DYNAMIC_RES=1080"
 rem   ReVIctory's raw light slot for the typical-light tally (needs both):
 rem     set "VICTORY_AMBIENT_TYPICAL=1" and set "VICTORY_RAW_LIGHT=1"
 rem The console profile: series-x (the default) or series-s (VIctory.cmd's
