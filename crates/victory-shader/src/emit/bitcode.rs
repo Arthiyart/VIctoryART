@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod census;
 pub mod opt;
@@ -226,6 +226,10 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Float divisions that may be computed as a multiplication by the
+    /// divisor's reciprocal (LLVM's `arcp` fast-math flag): see
+    /// [`Module::fdiv_arcp`].
+    arcp: HashSet<u32>,
 }
 
 impl Module {
@@ -478,6 +482,17 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    /// `a / b` on floats with the `arcp` fast-math flag: the host may divide
+    /// by multiplying with its reciprocal instruction (`v_rcp_f32`) rather than
+    /// with the correctly rounded division sequence. For `1.0 / x` that is the
+    /// reciprocal the console computes.
+    pub fn fdiv_arcp(&mut self, block: usize, a: V, b: V) -> V {
+        let v = self.bin(block, Bin::SDiv, a, b);
+        if let V::Inst(i) = v {
+            self.arcp.insert(i);
+        }
+        v
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -898,6 +913,8 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    // LLVM 3.7's FastMathFlags: bit 4, AllowReciprocal (`arcp`).
+                    Op::Bin(op, a, b) if self.arcp.contains(&i) => w.record(2, &[rel(*a), rel(*b), *op as u64, 1 << 4]),
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),

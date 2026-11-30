@@ -145,6 +145,30 @@ fn packed_store() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PACKED_STORE").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_RCP_ARCP` (off unless `1`): `v_rcp_f32` as a division flagged
+/// `arcp` (LLVM's allow-reciprocal fast-math flag) instead of a plain one.
+/// DXIL's plain `fdiv` is the correctly rounded division, which the host
+/// compiles to a sequence of about ten instructions (scale, reciprocal, four
+/// fused multiply-adds, fix-ups); the flag lets it use its own `v_rcp_f32`,
+/// the 1-ULP reciprocal the console instruction is. 10 to 48 per program in
+/// the costliest passes (CS_Gather_Classified 48, the mesh programs 19 to
+/// 38). Results may differ from before in the last bit. Part of the
+/// translation: the shader cache keys on it.
+pub(super) fn rcp_arcp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RCP_ARCP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RCP_ARCP").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`rcp_arcp`] for the tests of one thread.
+    pub(super) static TEST_RCP_ARCP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_SIGNED_DOT4_IMM` (on unless `=0`): see `Lower::signed_dot4`.
 /// From RAZDA4A/victory 60c32be13e.
 fn signed_dot4_imm() -> bool {
@@ -516,6 +540,9 @@ struct Lower<'a> {
     numbers: OnceCell<HashSet<Value>>,
     /// The instructions reading each value, made on first use ([`Self::computed_with`]).
     readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
+    /// Per IR block: a pixel quad is whole on the host there ([`alike_lane_blocks`]), made on
+    /// first use with `VICTORY_QUAD_GUARD_UNIFORM=1` ([`Self::quad_read_guarded`]).
+    quad_whole: OnceCell<Option<Vec<bool>>>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -684,6 +711,59 @@ fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
         }
     }
     Some(all)
+}
+
+/// `VICTORY_QUAD_GUARD_UNIFORM` (off unless `1`): a pixel quad read takes no guard
+/// ([`Lower::quad_read_guarded`]) in a block that only branches on conditions every lane holds
+/// alike separate from the entry ([`alike_lane_blocks`]): a compare of scalars
+/// (`v_cmp_lg_f32 s[0:1], s10, 0`, then `s_cbranch_vccz`) splits no quad, so the ballot, the
+/// lane arithmetic and the select per read are dead weight there (28 quad reads in
+/// PS_PropFoliageDeferredTo_GBuffer). A quad there reads its helper lanes as the console does
+/// (whole-quad mode) instead of its own value. Part of the translation: the shader cache keys
+/// on it.
+pub(super) fn quad_guard_uniform() -> bool {
+    #[cfg(test)]
+    if let Some(on) = QUAD_GUARD_UNIFORM_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_GUARD_UNIFORM").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`quad_guard_uniform`] for the tests of one thread.
+    pub(super) static QUAD_GUARD_UNIFORM_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Per IR block: no branch on a condition the lanes may hold differently separates it from the
+/// entry: [`all_lane_blocks`], and also the regions of lane branches whose condition is made of
+/// values every lane holds alike ([`lane_uniform`]: compares of scalars and constants, and of
+/// VGPR values made from them). Every lane of a quad that runs the program runs such a block
+/// with the others. None with an indirect exit (not followed).
+fn alike_lane_blocks(p: &Program, st: &Structured) -> Option<Vec<bool>> {
+    let all = all_lane_blocks(st)?;
+    let regions = lane_regions(st)?;
+    let same = lane_uniform(p, st, &all, None);
+    let alike = |a: &Atom| match *a {
+        Atom::Uniform(_) => true,
+        Atom::Lane(v) => same.contains(&v),
+        _ => false,
+    };
+    let mut whole = vec![true; st.exits.len()];
+    for (d, region) in regions {
+        if let LaneExit::Branch { when, .. } = st.exits[d]
+            && st.bools.support(when).iter().all(alike)
+        {
+            continue;
+        }
+        for (b, r) in region.iter().enumerate() {
+            if *r {
+                whole[b] = false;
+            }
+        }
+    }
+    Some(whole)
 }
 
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
@@ -2678,6 +2758,7 @@ impl<'a> Lower<'a> {
             scalar: x.res.scalar.iter().copied().collect(),
             numbers: OnceCell::new(),
             readers: OnceCell::new(),
+            quad_whole: OnceCell::new(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -6675,11 +6756,19 @@ impl<'a> Lower<'a> {
     /// or mip, and the bloom spread the bright or NaN pixels over the screen (the sun's glare).
     /// Its own value makes that derivative 0. A helper lane is not in the host's ballot, so a
     /// read of one in such code takes its own value too. `VICTORY_QUAD_GUARD=0`: the host's
-    /// read as it comes.
+    /// read as it comes. `VICTORY_QUAD_GUARD_UNIFORM=1`: none past branches on conditions every
+    /// lane holds alike either ([`alike_lane_blocks`]).
     // From trustno1-coder/VIctory-NVIDIA c4cc5453d (ScarlettPort 4b4adf4d8).
     fn quad_read_guarded(&mut self, x: V, r: V, lanes: [u8; 4]) -> V {
         if !self.s.pixel || !quad_guard_on() || all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir]) {
             return r;
+        }
+        if quad_guard_uniform() {
+            let (p, st) = (self.x.p, self.x.st);
+            let whole = self.quad_whole.get_or_init(|| alike_lane_blocks(p, st));
+            if whole.as_ref().is_some_and(|w| w.get(self.cur_ir).copied().unwrap_or(false)) {
+                return r;
+            }
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -10847,9 +10936,14 @@ impl<'a> Lower<'a> {
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // `VICTORY_RCP_ARCP=1`: a division the host may make its own reciprocal.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if rcp_arcp() {
+                    self.s.m.fdiv_arcp(c, one, a)
+                } else {
+                    self.s.m.bin(c, Bin::SDiv, one, a)
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -11945,7 +12039,11 @@ impl<'a> Lower<'a> {
                 "v_rcp_f16" => {
                     let a = self.half_fsrc(inst, 0)?;
                     let one = self.s.m.f32(1.0f32.to_bits());
-                    self.s.m.bin(c, Bin::SDiv, one, a)
+                    if rcp_arcp() {
+                        self.s.m.fdiv_arcp(c, one, a)
+                    } else {
+                        self.s.m.bin(c, Bin::SDiv, one, a)
+                    }
                 }
                 _ => {
                     let a = self.half_fsrc(inst, 0)?;
@@ -16697,6 +16795,66 @@ mod tests {
         let x = l.s.m.i32(7);
         l.quad_read(x, [0, 1, 2, 3]);
         assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
+    }
+
+    #[test]
+    fn a_quad_read_past_a_branch_on_scalars_is_unguarded_with_quad_guard_uniform() {
+        use super::Lower;
+
+        let words = [
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0xD405_0000, 0x0001_000A, // v_cmp_lg_f32 s[0:1], s10, 0
+            0x87EA_007E, // s_and_b64 vcc, exec, s[0:1]
+            0xBF86_0001, // s_cbranch_vccz past the one-word body
+            0x7E04_0282, // v_mov_b32 v2, 1
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code,
+        };
+        let p = ir::build(&native.code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        // The compare is a lane condition to the region analysis...
+        let all = super::all_lane_blocks(&st).expect("a structured program");
+        let body = all.iter().position(|&a| !a).expect("a block past the branch");
+        // ...whose value every lane holds alike.
+        assert!(super::alike_lane_blocks(&p, &st).expect("a structured program")[body]);
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let bad = std::collections::HashMap::new();
+        let ballot = "dx.op.waveActiveBallot";
+        for (on, ballots) in [(false, 1), (true, 0)] {
+            super::QUAD_GUARD_UNIFORM_TEST.set(Some(on));
+            let mut l = Lower::new(&parts, &bad);
+            l.cur_ir = body;
+            let x = l.s.m.i32(7);
+            l.quad_read(x, [1, 1, 1, 1]);
+            super::QUAD_GUARD_UNIFORM_TEST.set(None);
+            assert_eq!(l.s.m.call_args(ballot).count(), ballots, "VICTORY_QUAD_GUARD_UNIFORM={on}");
+        }
     }
 
     // From voidopcode/vilocity c8c9e804e
