@@ -22,8 +22,8 @@
 //!   +0xd8c3a0 if the height changed). Everything that reads the settings
 //!   after it (the device parameters +0x1e0fb30, the render size +0x7b4e10)
 //!   sees the same size. The back buffers' pool (64 MB on Series X) is
-//!   checked to be used up but for 2 MB (+0x247af25, an `int3`); for another
-//!   size that check is jumped over.
+//!   checked to be used up but for 2 MB (+0x247af25, an `int3`); with
+//!   `VICTORY_OUTPUT` that check is jumped over (`pool_check_always`).
 //! - **Render scale.** The upscaler the title picks (+0x7e93f0: 6, its own,
 //!   except on Series S with a flag, 7, AMD FidelityFX) gives the render
 //!   size from the output size (+0x7e92f0 → the upscaler's +0x50 method):
@@ -143,6 +143,22 @@ pub const POOL_CHECK: Site = Site {
     what: "back buffer pool's left-over check",
     bytes: &[0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc], // cmp rax, 1FFFFFh ; jbe +1 ; int3
 };
+
+/// Whether [`POOL_CHECK`] is jumped over at every `VICTORY_OUTPUT`, 3840x2160
+/// included (`VICTORY_POOL_CHECK_ALWAYS`, on unless `=0`; off: at every
+/// other size only, as before). This is the assert TaynanGT/Vice-Tay
+/// 0ba02ea2ef met (`int3` at +0x247af2d, every start, on monitors below 1440
+/// lines or taller than 16:9): its output path sizes the pool for its
+/// targets and keeps the check, so targets smaller than the pool's left more
+/// than 2 MB over. Ours only ever asks for one of the title's 16:9
+/// [`MODES`] (the launcher picks the largest that fits the screen) and
+/// jumps over the check below 4K, so a size cannot stop there; at 4K the
+/// check holds on Series X (the title's own size), and jumping over an
+/// assert that holds changes nothing, while the pool's own size (82 MB on
+/// Series S) is no longer a way to stop at start.
+fn pool_check_always() -> bool {
+    std::env::var_os("VICTORY_POOL_CHECK_ALWAYS").is_none_or(|v| v != "0")
+}
 
 /// What goes at [`POOL_CHECK`]: `jmp +1` in place of `jbe +1`.
 pub fn pool_check_code() -> Vec<u8> {
@@ -300,7 +316,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, output_only: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
+        if (w, h) != (3840, 2160) || pool_check_always() {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         }
     }
