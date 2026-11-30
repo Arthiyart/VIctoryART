@@ -93,7 +93,27 @@ fn named_left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !hashes.is_empty() && shaders.iter().any(|s| hashes.contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
+    if !motion_blur() && shaders.iter().any(|s| MOTION_BLUR_DOWNSAMPLE.contains(&s.hash.as_str())) {
+        return Some("the title's motion blur, left out (VICTORY_MOTION_BLUR=0)");
+    }
     None
+}
+
+/// The title's motion-blur velocity downsample, its four variants
+/// (`CS_MotionBlurDownSample`, `_VBDOnly`, `_WithVBD`, `_WithVBDAndColor`).
+/// Left out, no tile is marked as moving and nothing is blurred; the motion
+/// vectors the temporal upscaler reads are kept. Leaving out `CS_MainBlur`
+/// instead leaves stale tiles, and `CS_GenBlurArgs` a black shirt (vilocity's
+/// camera sweeps). // From vilocity a0aa988cd (there only 51e19585b4753814)
+const MOTION_BLUR_DOWNSAMPLE: [&str; 4] = ["9f3ecb8d133084bf", "2a00e6082220d9a5", "51e19585b4753814", "aaabcd7a8ec90db8"];
+
+/// `VICTORY_MOTION_BLUR=0` leaves the title's motion blur out
+/// ([`MOTION_BLUR_DOWNSAMPLE`]); unset or anything else keeps it. Off by
+/// default: since 2026-11-28 23:43 our runs (ow2 included) bind none of
+/// the four, which suggests the title's own setting already turns it off. Kept
+/// for an A/B.
+fn motion_blur() -> bool {
+    crate::toggled!("VICTORY_MOTION_BLUR")
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -1425,6 +1445,15 @@ mod tests {
             vec!["5dc3b25986622949".to_owned(), "6f225b641c5b0708".to_owned()]
         );
         assert!(parse_leave_out("").is_empty());
+    }
+
+    /// The motion blur's hashes are in the form `VICTORY_LEAVE_OUT` takes,
+    /// and include vilocity's one.
+    #[test]
+    fn motion_blur_hashes_are_leave_out_hashes() {
+        let joined = MOTION_BLUR_DOWNSAMPLE.join(",");
+        assert_eq!(parse_leave_out(&joined).len(), 4);
+        assert!(MOTION_BLUR_DOWNSAMPLE.contains(&"51e19585b4753814"));
     }
 
     /// A draw into other formats than its pipeline declares finds the
