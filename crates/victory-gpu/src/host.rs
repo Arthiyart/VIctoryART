@@ -8772,7 +8772,7 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
@@ -11659,6 +11659,15 @@ fn split_line(frames: f64) {
     aside::log(frames);
 }
 
+/// `VICTORY_NOTHING_FIRST=1` (off by default): a flush of many refreshes
+/// leaves out those known to copy nothing, on all threads, before the write
+/// watch is asked ahead (`Batch::refresh_spans`). From tshadofr/Leila
+/// aa1c8154b (its patch 0030).
+fn nothing_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_NOTHING_FIRST"))
+}
+
 /// Whether a submission's refreshes of host copies run on several threads,
 /// a copy to a thread (`VICTORY_WIDE_REFRESH=0` disables it; `=1` forces it).
 ///
@@ -12762,8 +12771,42 @@ impl Batch {
         // VICTORY_NEW_BATCH: all of them here, the journal read once
         // (from trustno1-coder/VIctory-NVIDIA c2121de9b).
         let batch = crate::shadow::new_batch();
-        let many = !batch && (spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4);
-        if !many {
+        let mut many = !batch && (spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4);
+        // VICTORY_NOTHING_FIRST=1: when many, those known to copy nothing are
+        // looked at on all threads before the write watch is asked ahead, so
+        // their ranges are not asked about (after the asking, it took in every
+        // one of them: 6,516 of a frame's 7,593 refreshes copied nothing on an
+        // RTX 2060 SUPER). From tshadofr/Leila aa1c8154b (its patch 0030).
+        if many && nothing_first() {
+            let _known = crate::timeline::span("refreshes in front: those known to copy nothing, on all threads");
+            let all = spans.len();
+            let shared = std::sync::Arc::new(std::mem::take(&mut spans));
+            let nothing: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>> =
+                std::sync::Arc::new((0..all).map(|_| std::sync::atomic::AtomicBool::new(false)).collect());
+            {
+                let (shared, nothing) = (shared.clone(), nothing.clone());
+                crate::shadow::wide_each(all, move |i| {
+                    let (shadow, from, to) = &shared[i];
+                    if shadow.nothing_new(*from, *to - *from) {
+                        nothing[i].store(true, Ordering::Relaxed);
+                    }
+                });
+            }
+            spans = std::sync::Arc::try_unwrap(shared).unwrap_or_else(|s| (*s).clone());
+            let mut at = 0;
+            spans.retain(|_| {
+                let keep = !nothing[at].load(Ordering::Relaxed);
+                at += 1;
+                keep
+            });
+            #[cfg(feature = "diagnostics")]
+            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            many = false;
+            if spans.is_empty() && due.is_empty() {
+                PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                return;
+            }
+        } else if !many {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
@@ -14590,6 +14633,39 @@ mod reservation_tests {
 }
 
 impl Host {
+    /// How long, in ms, between two sweeps behind flights (the present sent
+    /// ahead: nothing else brings a moment with nothing in the air). Each
+    /// settles everything in the air first, and Leila measured that frame at
+    /// 36 to 82 ms instead of ~31 on an RTX 5070 Ti: at every 1.5 s, 0.7
+    /// frames a second over 50 ms (p99 60 -> 39 ms without). So with
+    /// `VICTORY_SWEEP_EVERY_MS` (1,500 unless set, as before; Leila takes
+    /// 15,000) they come that often while memory is not pressed, and every
+    /// 1.5 s while it is: the PC's memory under the residency thresholds
+    /// ([`crate::residency::pressured`]) or the card with no room for more
+    /// textures ([`crate::resource::room`]), where the sweep is what lets
+    /// idle ones go. Looked at twice a second. From tshadofr/Leila aa1c8154b
+    /// (its patch 0007).
+    fn sweep_every_ms(&self) -> u64 {
+        const PRESSED_MS: u64 = 1500;
+        static EVERY: OnceLock<u64> = OnceLock::new();
+        let every = *EVERY
+            .get_or_init(|| std::env::var("VICTORY_SWEEP_EVERY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(PRESSED_MS));
+        if every <= PRESSED_MS {
+            return every;
+        }
+        static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        let now = now_ms();
+        if now >= LOOKED.load(Ordering::Relaxed) + 500 {
+            LOOKED.store(now, Ordering::Relaxed);
+            let pressed = crate::residency::pressured() || !crate::resource::room(self.video_memory());
+            if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
+                tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
+            }
+        }
+        if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does

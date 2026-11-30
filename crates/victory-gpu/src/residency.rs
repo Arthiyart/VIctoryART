@@ -195,8 +195,166 @@ fn next_pressure_for_host(was: bool, physical: u64, commit: u64, total: u64) -> 
     }
 }
 
+/// Below this much of the PC's memory available, the process's working set is
+/// emptied ([`trim`]): `VICTORY_TRIM_BELOW_MB` (unset or 0: never; Leila takes
+/// 8192 unless set). From tshadofr/Leila aa1c8154b (its patch 0012), off here
+/// by default: on a 16 GB PC that line is crossed for the whole run, and what
+/// a trim takes out comes back by page faults.
+fn trim_below() -> u64 {
+    static BELOW: OnceLock<u64> = OnceLock::new();
+    *BELOW.get_or_init(|| std::env::var("VICTORY_TRIM_BELOW_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |mb| mb * MIB))
+}
+
+/// Seconds at least between two trims.
+const TRIM_EVERY_S: u64 = 30;
+/// How much the working set grows from what came back after a trim before
+/// the next.
+const TRIM_GROWTH: u64 = 2 * GIB;
+
+/// Whether a trim goes a piece at a time ([`trim_gently`]; `VICTORY_TRIM_GENTLE=0`:
+/// the whole working set in one call).
+fn gently() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRIM_GENTLE").is_none_or(|v| v != "0"))
+}
+
+/// Takes the pages of the process's memory out of its working set a piece
+/// at a time, pausing between pieces: everything committed but programs and
+/// libraries, write-combined memory (buffers shared with the card) and
+/// guarded pages (the write watch's). Returns the calls made.
+///
+/// Leila: one call emptying the working set took 1-2 s, the process's page
+/// faults waiting all that time. `VirtualUnlock` of pages that are not
+/// locked takes them out of the working set; asked for 16 MiB at a time,
+/// with a pause of 2 ms after every 64 MiB or 256 calls, no thread waits
+/// long. From tshadofr/Leila aa1c8154b.
+fn trim_gently() -> u64 {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_WRITECOMBINE, VirtualQuery, VirtualUnlock,
+    };
+    const PIECE: usize = 16 << 20;
+    const PAUSE_BYTES: usize = 64 << 20;
+    const PAUSE_CALLS: u64 = 256;
+    let mut regions: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0usize;
+    loop {
+        // SAFETY: plain data filled in by the query.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
+            break;
+        }
+        let (base, len) = (m.BaseAddress as usize, m.RegionSize);
+        // (`& 0xff > 1`: not PAGE_NOACCESS.)
+        if m.State == MEM_COMMIT
+            && m.Type != MEM_IMAGE
+            && m.Protect & (PAGE_WRITECOMBINE | PAGE_GUARD) == 0
+            && m.Protect & 0xff > 1
+        {
+            regions.push((base, len));
+        }
+        match base.checked_add(len) {
+            Some(next) if next > at => at = next,
+            _ => break,
+        }
+    }
+    let (mut calls, mut since_bytes, mut since_calls) = (0u64, 0usize, 0u64);
+    for (base, len) in regions {
+        let mut from = base;
+        while from < base + len {
+            let n = PIECE.min(base + len - from);
+            // SAFETY: committed pages of ours; they leave the working set
+            // only (they are not locked, so the call "fails" as documented).
+            unsafe { VirtualUnlock(from as *const _, n) };
+            calls += 1;
+            since_calls += 1;
+            since_bytes += n;
+            from += n;
+            if since_bytes >= PAUSE_BYTES || since_calls >= PAUSE_CALLS {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                (since_bytes, since_calls) = (0, 0);
+            }
+        }
+    }
+    calls
+}
+
+/// The process's working set, in bytes (0 if not known).
+fn working_set() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain data the call fills in, of the size given.
+    unsafe {
+        let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        c.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) == 0 {
+            return 0;
+        }
+        c.WorkingSetSize as u64
+    }
+}
+
+/// Gives the pages of the process back to the system while the PC is short
+/// of memory ([`trim_below`]), on a thread of its own (started once, by
+/// [`refresh`]): at most once in [`TRIM_EVERY_S`] and only after the working
+/// set grew [`TRIM_GROWTH`] since the last trim. Most of what the process
+/// holds is touched once while loading and streaming; Windows itself takes
+/// such pages back only when it is nearly out of memory. Leila, run mem-trim
+/// on a 32 GB PC: 6 GB more free after a trim, the frame rate unchanged
+/// (27.4-27.6 fps). From tshadofr/Leila aa1c8154b.
+fn trim() {
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let below = trim_below();
+    let mut last: Option<std::time::Instant> = None;
+    let mut kept = 0u64;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let Some(status) = memory_status() else { continue };
+        if status.ullAvailPhys >= below || last.is_some_and(|t| t.elapsed().as_secs() < TRIM_EVERY_S) {
+            continue;
+        }
+        let set = working_set();
+        if set < kept + TRIM_GROWTH {
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let frame = crate::frame::current();
+        let (ok, calls) = if gently() {
+            (true, trim_gently())
+        } else {
+            // SAFETY: our own process; pages leave the working set only.
+            (unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0, 1)
+        };
+        let ms = started.elapsed().as_millis() as u64;
+        let frames = crate::frame::current().saturating_sub(frame);
+        last = Some(std::time::Instant::now());
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        kept = working_set();
+        let after = memory_status().map_or(0, |s| s.ullAvailPhys);
+        tracing::info!(
+            ok,
+            ms,
+            calls,
+            frames,
+            working_set_before_mib = set >> 20,
+            working_set_5s_after_mib = kept >> 20,
+            available_before_mib = status.ullAvailPhys >> 20,
+            available_after_mib = after >> 20,
+            "working set emptied: the PC was short of memory (VICTORY_TRIM_BELOW_MB, 0: never)"
+        );
+    }
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    // From tshadofr/Leila aa1c8154b: the trimming thread, with VICTORY_TRIM_BELOW_MB.
+    static TRIMMER: std::sync::Once = std::sync::Once::new();
+    TRIMMER.call_once(|| {
+        if trim_below() > 0 {
+            let _ = std::thread::Builder::new().name("victory-trim".into()).stack_size(64 << 10).spawn(trim);
+        }
+    });
     if !on() {
         return;
     }

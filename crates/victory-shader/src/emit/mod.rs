@@ -3785,6 +3785,26 @@ mod barycentric_tests {
         assert_eq!(lower::HDR_MAX, 65024.0);
     }
 
+    /// The clamp writes a NaN colour as it is with `VICTORY_HDR_NAN_AS_IS=1` (held at the
+    /// maximum unless set): two programs, both valid. From tshadofr/Leila aa1c8154b (patch 0013).
+    #[test]
+    fn the_hdr_clamp_writes_a_nan_colour_as_it_is() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let translated = |as_is: bool| {
+            let clamp = lower::TEST_HDR_CLAMP.replace(Some(true));
+            let was = lower::TEST_HDR_NAN_AS_IS.replace(Some(as_is));
+            let shader = pixel(&words, PERSP_CENTER);
+            lower::TEST_HDR_NAN_AS_IS.set(was);
+            lower::TEST_HDR_CLAMP.set(clamp);
+            shader.expect("the pixel program translates")
+        };
+        let (as_is, topped) = (translated(true), translated(false));
+        assert_ne!(as_is.dxil, topped.dxil);
+        validate(&as_is);
+        validate(&topped);
+    }
+
     /// Pixel quad swizzles and DPP translate (pixel helpers read through
     /// quad operations); DPP8 within quads does too, DPP8 across quads is
     /// refused (after DexNom/VIctory 921d8d3b).

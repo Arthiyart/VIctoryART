@@ -71,7 +71,11 @@ pub mod structure;
 /// (Also in 11, with the builder only and off unless set: Whiplash-AMD
 /// 2026.11.30's `VICTORY_MEMORY_WATERFALL`, `VICTORY_WALK_LIMIT`,
 /// `VICTORY_RT_NAN_KEEP`, `VICTORY_BVH_CLONE_BOUND`.)
-pub const TRANSLATOR_VERSION: u32 = 11;
+/// (12: tshadofr/Leila aa1c8154b: legacy multiply-add with flushed sources
+/// and one rounding, `VICTORY_LEGACY_MAD`; a null view's size fields read as
+/// one texel, `VICTORY_NULL_VIEW_SIZE`; off unless set, the HDR clamp writes
+/// a NaN colour as it is, `VICTORY_HDR_NAN_AS_IS=1`.)
+pub const TRANSLATOR_VERSION: u32 = 12;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

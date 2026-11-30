@@ -144,6 +144,11 @@ fn build() -> [u8; 32] {
             // The ray node test's inactive rays and grown boxes (XCL f9fd4bfbc).
             "VICTORY_BVH_INACTIVE",
             "VICTORY_BVH_GROW",
+            // A NaN colour written as it is by the HDR clamp (tshadofr/Leila aa1c8154b).
+            "VICTORY_HDR_NAN_AS_IS",
+            // Legacy multiply-add as RDNA 2 runs it, a null view's size (tshadofr/Leila aa1c8154b).
+            "VICTORY_LEGACY_MAD",
+            "VICTORY_NULL_VIEW_SIZE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

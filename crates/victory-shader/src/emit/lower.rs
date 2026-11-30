@@ -187,6 +187,64 @@ thread_local! {
     pub(super) static TEST_HDR_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether [`hdr_clamp`] writes a NaN colour as it is (`VICTORY_HDR_NAN_AS_IS=1`; unset: held
+/// at the maximum, as mandy's clamp does). Leila: held at 65024 behind no scrub
+/// (`VICTORY_NAN_SCRUB`, off by default), every NaN a pixel program wrote became the brightest
+/// value, and where the title averages a pass for its exposure the whole picture went dark
+/// (cutscenes black on an RTX 2060 SUPER, 2026-11-29). Off here: a NaN written as it is can
+/// spread through the title's blur and temporal passes as black blocks, and neither form is
+/// proven better on this tree. Part of the shader cache key.
+/// From tshadofr/Leila aa1c8154b (its patch 0013).
+fn hdr_nan_as_is() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HDR_NAN_AS_IS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_NAN_AS_IS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hdr_nan_as_is`], for its thread only.
+    pub(super) static TEST_HDR_NAN_AS_IS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `v_mac_legacy_f32` / `v_mad_legacy_f32` run as RDNA 2 runs them: sources with
+/// subnormals flushed, one rounding, +0 for the product where either factor is a zero (on;
+/// `VICTORY_LEGACY_MAD=0`: the legacy product, then a separate addition, as before). A
+/// subnormal times infinity was infinity: black pixels. See `Lower::legacy_mad`. Part of the
+/// shader cache key. From tshadofr/Leila aa1c8154b (its patch 0011).
+fn legacy_mad() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_MAD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEGACY_MAD").is_none_or(|v| v != "0"))
+}
+
+/// Whether the size fields a program reads from a descriptor count a view that shows nothing
+/// as one texel and one level, as the console's empty descriptor reads (on;
+/// `VICTORY_NULL_VIEW_SIZE=0`: the host's zeros less one, as before). Part of the shader cache
+/// key. From tshadofr/Leila aa1c8154b (its patch 0011).
+fn null_view_size() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NULL_VIEW_SIZE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_VIEW_SIZE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`legacy_mad`], for its thread only.
+    pub(super) static TEST_LEGACY_MAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`null_view_size`], for its thread only.
+    pub(super) static TEST_NULL_VIEW_SIZE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The largest value [`hdr_clamp`] lets a colour be: R11G11B10_FLOAT's largest, the smallest
 /// maximum of the console's HDR formats (R9G9B9E5 ends at 65408, a 16-bit float at 65504).
 pub(super) const HDR_MAX: f32 = 65024.0;
@@ -5597,6 +5655,39 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, z, zero, m)
     }
 
+    /// `x` with a subnormal made a zero of the same sign, as the console's legacy
+    /// multiply-add reads its sources. (A subnormal times a tiny value is 0 by the
+    /// zero-factor rule there; on the PC it was a subnormal times infinity = infinity,
+    /// a black pixel after the title's colour passes.) From tshadofr/Leila aa1c8154b.
+    fn flush_subnormal(&mut self, x: V) -> V {
+        let c = self.cur;
+        let magnitude = self.unary(6, x);
+        // The smallest normal f32, 2^-126.
+        let smallest = self.s.m.f32(0x0080_0000);
+        let tiny = self.s.m.cmp(c, pred::OLT, magnitude, smallest);
+        let zero = self.s.m.f32(0);
+        // x * 0 is a zero with x's sign for every finite x.
+        let signed = self.s.m.bin(c, Bin::Mul, x, zero);
+        self.s.m.select(c, tiny, signed, x)
+    }
+
+    /// `v_mac_legacy_f32` / `v_mad_legacy_f32` as RDNA 2 runs them (it decodes both as
+    /// `v_fma_legacy_f32`): sources flushed, one rounding, and a product of +0 where either
+    /// factor is a zero, whatever the other is ([`legacy_mad`]). From tshadofr/Leila
+    /// aa1c8154b (its patch 0011).
+    fn legacy_mad(&mut self, a: V, b: V, addend: V) -> V {
+        let (a, b, addend) = (self.flush_subnormal(a), self.flush_subnormal(b), self.flush_subnormal(addend));
+        let fused = self.fmad(a, b, addend);
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+        let either = self.s.m.bin(c, Bin::Or, az, bz);
+        // +0 + addend: a zero addend's sign comes out as an addition makes it.
+        let plain = self.s.m.bin(c, Bin::Add, zero, addend);
+        self.s.m.select(c, either, plain, fused)
+    }
+
     // ---- lane booleans ----
 
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
@@ -8589,7 +8680,18 @@ impl<'a> Lower<'a> {
                     _ => (field(self, 1), field(self, 2)),
                 };
                 let levels = if uav { one } else { field(self, 3) };
-                let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
+                // A slot that shows nothing (a null view: a texture not there yet, a view the
+                // host refused) reports no texels and no levels, and 0 - 1 filled every bit of
+                // these fields: 65,536 texels each way, sixteen levels and a type of all ones.
+                // The console's empty descriptor holds 0 in them, which reads as one texel and
+                // one level, so each count is taken as at least 1 (`VICTORY_NULL_VIEW_SIZE=0`:
+                // as it comes, as before). From tshadofr/Leila aa1c8154b (patch 0011).
+                let floor = null_view_size();
+                let less = |l: &mut Self, x: V| {
+                    // (UMax)
+                    let x = if floor && x != one { l.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[x, one]) } else { x };
+                    l.s.m.bin(c, Bin::Sub, x, one)
+                };
                 let (w, height, depth, levels) = (
                     less(self, w),
                     less(self, height),
@@ -10546,11 +10648,19 @@ impl<'a> Lower<'a> {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
+                    // From tshadofr/Leila aa1c8154b (`VICTORY_LEGACY_MAD`).
+                    _ if legacy_mad() => self.legacy_mad(a, bb, acc),
                     _ => {
                         let m = self.legacy_mul(a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
+                float(self, r)
+            }
+            // From tshadofr/Leila aa1c8154b (`VICTORY_LEGACY_MAD`).
+            "v_mad_legacy_f32" if legacy_mad() => {
+                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                let r = self.legacy_mad(a, bb, cc);
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
@@ -14410,10 +14520,10 @@ impl<'a> Lower<'a> {
     /// renders light into R9G9B9E5 targets, which clamp at 65408 on the console; the host has
     /// no such target and gives it a 16-bit float one, where a value past 65504 is stored as
     /// infinity. The title's tonemap makes black of an infinity: the black sun, and black
-    /// glitter on water and bright sky. A NaN becomes the maximum here (an HDR value that
-    /// overflowed is the brightest thing, not the darkest); with `VICTORY_NAN_SCRUB` it is 0
-    /// before it gets here, as that switch says. The view's format is not known to the
-    /// translation, so every float colour output is held, a 32-bit float target's too.
+    /// glitter on water and bright sky. A NaN becomes the maximum, or is written as it is with
+    /// [`hdr_nan_as_is`] (with `VICTORY_NAN_SCRUB` it is 0 before it gets here). The view's
+    /// format is not known to the translation, so every float colour output is held, a 32-bit
+    /// float target's too.
     ///
     /// From ProjectLeonida/mandy 1411b6ca3 (after aki-gta6/aki-runtime 01f6f31, GPL-3.0).
     fn clamp_hdr(&mut self, f: V) -> V {
@@ -14426,7 +14536,9 @@ impl<'a> Lower<'a> {
         let lo = self.binary(35, f, min); // FMax
         let hi = self.binary(36, lo, max); // FMin
         let nan = self.is_nan_f32(f);
-        self.s.m.select(c, nan, max, hi)
+        // From tshadofr/Leila aa1c8154b (patch 0013): the NaN itself, not the maximum.
+        let kept = if hdr_nan_as_is() { f } else { max };
+        self.s.m.select(c, nan, kept, hi)
     }
 
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
