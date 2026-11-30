@@ -77,7 +77,9 @@ pub mod structure;
 /// a NaN colour as it is, `VICTORY_HDR_NAN_AS_IS=1`; 64-bit integer compares on their dwords,
 /// ITzNomadic/VIctory cc7ec2a53, `VICTORY_I64_CMP_DWORDS`.)
 /// (13: trustno1-coder/VIctory-NVIDIA 844200e93b: dword scalar and buffer
-/// accesses drop the two low address bits, `VICTORY_VMEM_ALIGN4`.)
+/// accesses drop the two low address bits, `VICTORY_VMEM_ALIGN4`; 1d5362804a,
+/// 04ad99757d: a loop of constant trip count runs it past the stage cap,
+/// `VICTORY_LOOP_TRIPS`.)
 pub const TRANSLATOR_VERSION: u32 = 13;
 
 pub use dxbc::{Container, FourCC, Part};
