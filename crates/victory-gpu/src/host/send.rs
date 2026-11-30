@@ -217,6 +217,74 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
+/// Whether send memory past [`STEP`] is made in steps of it rather than by
+/// doubles (`VICTORY_SEND_STEPS=1`; off: by doubles, as before): at most
+/// 64 MiB more than asked for, where by doubles a request just past 128 MiB
+/// made 256 (of the PC's memory shared with the card, which a 16 GB PC holds
+/// to some 7.9 GB). Upstream one sweep made 640 MiB at once by doubles (512
+/// and 128). Off: not measured here, and a part made to the step is found by
+/// fewer of the next frame's requests.
+// From trustno1-coder/VIctory-NVIDIA 1ecaa98a9f.
+fn steps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_STEPS"))
+}
+
+/// The step of [`steps`].
+const STEP: u64 = 64 << 20;
+
+/// The bytes a part made for a request of `size` takes: by doubles from
+/// 8 MiB, or with `steps` past [`STEP`] the next multiple of it.
+fn made_size(size: u64, steps: bool) -> u64 {
+    let size = size.max(8 << 20);
+    if steps && size > STEP { size.div_ceil(STEP) * STEP } else { size.next_power_of_two() }
+}
+
+/// Whether the parts let go past [`kept`] and by [`trim`] are released on a
+/// thread of their own (`victory-send-free`; `VICTORY_SEND_FREE_ASIDE=1`;
+/// off: on the thread that gives them back, as before), so that it does not
+/// wait while the driver unmaps and frees each buffer. In place if that
+/// thread cannot be made.
+// From trustno1-coder/VIctory-NVIDIA 697590ad26.
+fn free_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_FREE_ASIDE"))
+}
+
+/// Lets `going` go: with [`free_aside`] on its own thread, else here.
+// From trustno1-coder/VIctory-NVIDIA 697590ad26.
+fn let_go(going: Vec<Part>) {
+    if going.is_empty() {
+        return;
+    }
+    if !free_aside() {
+        drop(going);
+        return;
+    }
+    static FREE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Vec<Part>>>>> = OnceLock::new();
+    let free = FREE.get_or_init(|| {
+        let (send, gone) = std::sync::mpsc::channel::<Vec<Part>>();
+        std::thread::Builder::new()
+            .name("victory-send-free".into())
+            .spawn(move || {
+                for going in gone {
+                    drop(going);
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    match free {
+        Some(send) => {
+            let send = send.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(back) = send.send(going) {
+                drop(back.0);
+            }
+        }
+        None => drop(going),
+    }
+}
+
 fn part(host: &Host, size: u64) -> Option<Part> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -228,7 +296,7 @@ fn part(host: &Host, size: u64) -> Option<Part> {
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame. (Not past a part's
     // most, unless what is asked is.)
-    let size = size.max(8 << 20).next_power_of_two().min(size.max(most()));
+    let size = made_size(size, steps()).min(size.max(most()));
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -252,9 +320,14 @@ pub(super) fn give_back(memory: Memory) {
         p
     }));
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+    // (Released outside the lock, on a thread of its own with
+    // `VICTORY_SEND_FREE_ASIDE=1`. From trustno1-coder/VIctory-NVIDIA 697590ad26.)
+    let mut going = Vec::new();
     while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+        going.push(spare.remove(0));
     }
+    drop(spare);
+    let_go(going);
 }
 
 /// Lets go of memory no submission used for a while, past 64 MB of it
@@ -267,11 +340,16 @@ pub(super) fn trim() {
     let things: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, now.saturating_sub(m.used))).collect();
     let mut go = crate::trim::idle_beyond(&things, 64 << 20);
     go.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
+    let mut going = Vec::new();
     for i in go {
         // (Not in use: its submission ran.)
         let gone = spare.remove(i);
         crate::trim::TRIMMED[usize::from(!on_card())].fetch_add(gone.size, std::sync::atomic::Ordering::Relaxed);
+        going.push(gone);
     }
+    drop(spare);
+    // (From trustno1-coder/VIctory-NVIDIA 697590ad26.)
+    let_go(going);
 }
 
 /// A copy's ranges that could not go up: its CPU side is plain memory
@@ -778,6 +856,23 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::lay_out;
+
+    /// By doubles from 8 MiB; with steps, past 64 MiB at most 64 MiB more
+    /// than asked. From trustno1-coder/VIctory-NVIDIA 1ecaa98a9f.
+    #[test]
+    fn parts_past_64_mib_are_made_in_steps_of_it() {
+        use super::made_size;
+        const M: u64 = 1 << 20;
+        for steps in [false, true] {
+            assert_eq!(made_size(1, steps), 8 * M);
+            assert_eq!(made_size(9 * M, steps), 16 * M);
+            assert_eq!(made_size(64 * M, steps), 64 * M);
+        }
+        assert_eq!(made_size(129 * M, false), 256 * M);
+        assert_eq!(made_size(129 * M, true), 192 * M);
+        assert_eq!(made_size(65 * M, true), 128 * M);
+        assert_eq!(made_size(320 * M, true), 320 * M);
+    }
 
     /// One walk lays out the runs and counts each piece of work's words as
     /// the three walks did, across pieces of work with only runs, only
