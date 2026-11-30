@@ -96,6 +96,9 @@ pub mod query;
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
+// Why refreshes send bytes that did not change (`VICTORY_RESEND_CENSUS`).
+#[cfg(windows)]
+mod resend;
 #[cfg(windows)]
 mod residency;
 pub mod resource;

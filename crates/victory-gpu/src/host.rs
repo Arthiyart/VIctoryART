@@ -6520,6 +6520,7 @@ fn late_line(frames: f64) {
     cross::log(frames);
     crate::port::log(frames);
     crate::census::line(frames);
+    crate::resend::line(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
@@ -14196,6 +14197,7 @@ impl Meter {
         self.frames += 1;
         // From edsuuu/VI-BR-PORT 813b1dc5e
         crate::rtcalls::frame();
+        crate::resend::presented();
         crate::dxr::frame();
         #[cfg(feature = "diagnostics")]
         {
@@ -14491,6 +14493,17 @@ impl Meter {
                         tracing::info!(
                             "ranges of copies known as taken whole by the memo alone, per frame (VICTORY_RANGE_MEMO=1; unset: the last and the longest only): {looks:.0} refreshes found to copy nothing ({:.1} MB not read again), {:.1} MB more left out of refreshes that copied",
                             look_bytes / 1e6,
+                            kept / 1e6
+                        );
+                    }
+                }
+                {
+                    // What notes of pages held in part kept from being read
+                    // and moved again (`crate::shadow::page_cover`).
+                    let kept = crate::shadow::COVER_KEPT.swap(0, Ordering::Relaxed) as f64 / frames;
+                    if kept != 0.0 {
+                        tracing::info!(
+                            "parts of 64 KiB pages held in part by refreshes, known as taken by their notes, per frame (VICTORY_PAGE_COVER=1): {:.1} MB not read and moved again",
                             kept / 1e6
                         );
                     }

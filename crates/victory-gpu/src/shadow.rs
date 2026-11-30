@@ -40,9 +40,115 @@ struct Copied {
     /// or for a copy of one 4 KiB page or less. From
     /// trustno1-coder/VIctory-NVIDIA 8ab3c0342c.
     memo: Vec<(usize, usize, u64)>,
+    /// With [`page_cover`]: per 64 KiB page of title memory (its number)
+    /// that refreshes took only in part, the stretches of it they took
+    /// (title addresses, apart and in order), each with the asking after
+    /// which it was ([`Copied::covered`], [`Copied::cover`]).
+    cover: std::collections::HashMap<usize, Vec<(usize, usize, u64)>>,
 }
 
+/// Whether a copy notes the parts of 64 KiB pages its refreshes took when
+/// they held them only in part (`VICTORY_PAGE_COVER=1`; off by default).
+///
+/// A page a refresh holds only in part cannot be noted in `pages` (the rest
+/// of it was not taken), so every later refresh read that part again from
+/// title memory and wrote it into the copy, written or not, unless one of
+/// the ranges taken whole (`ranges`, the memo) held the new range: draws ask
+/// for ranges of buffers and windows whose ends rarely fall on 64 KiB, and a
+/// submission's span of a copy differs from the last one's. In the census
+/// (run m1) refreshes moved ~145 KB a refresh of copies in the card's memory
+/// and ~69 KB of windows in card memory the CPU maps, where at most 2% held
+/// another value. With the switch, the stretches taken of such a page are
+/// kept by address, each with the asking after which it was taken; a later
+/// refresh whose part of the page they cover takes the oldest of their
+/// askings for the page's, as if the page were noted then: nothing is moved
+/// if the page was not written since, only the 4 KiB parts written since
+/// otherwise (`by_parts`), exactly as for a page noted whole. Same proof as
+/// `pages` and the ranges (the copy held title memory's bytes there as of
+/// that asking, and only a refresh writes them where no shader writes).
+/// At most [`COVER_MOST`] stretches a page; one forgotten is copied again,
+/// as before.
+fn page_cover() -> bool {
+    #[cfg(test)]
+    if let Some(on) = COVER_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PAGE_COVER"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`page_cover`] on or off on this thread, whatever the variable says.
+    static COVER_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most stretches [`page_cover`] keeps of a page.
+const COVER_MOST: usize = 16;
+
 impl Copied {
+    /// [`page_cover`]: the oldest asking after which the stretches noted of
+    /// page `page` that hold `[lo, hi)` (inside the page) were taken, 0 if
+    /// they do not hold all of it.
+    fn covered(&self, page: usize, lo: usize, hi: usize) -> u64 {
+        let Some(list) = self.cover.get(&page) else {
+            return 0;
+        };
+        let (mut at, mut least) = (lo, u64::MAX);
+        for &(a, b, t) in list {
+            if b <= at {
+                continue;
+            }
+            if a > at {
+                return 0;
+            }
+            least = least.min(t);
+            at = b;
+            if at >= hi {
+                return least;
+            }
+        }
+        0
+    }
+
+    /// [`page_cover`]: `[lo, hi)` of page `page` is in the copy as of asking
+    /// `now`.
+    fn cover(&mut self, page: usize, lo: usize, hi: usize, now: u64) {
+        if lo >= hi {
+            return;
+        }
+        let list = self.cover.entry(page).or_default();
+        let mut out: Vec<(usize, usize, u64)> = Vec::with_capacity(list.len() + 2);
+        for &(a, b, t) in list.iter() {
+            if b <= lo || a >= hi {
+                out.push((a, b, t));
+                continue;
+            }
+            if a < lo {
+                out.push((a, lo, t));
+            }
+            if b > hi {
+                out.push((hi, b, t));
+            }
+        }
+        out.push((lo, hi, now));
+        out.sort_unstable_by_key(|r| r.0);
+        // Stretches that meet with the same asking are one.
+        let mut joined: Vec<(usize, usize, u64)> = Vec::with_capacity(out.len());
+        for r in out {
+            match joined.last_mut() {
+                Some(last) if last.1 == r.0 && last.2 == r.2 => last.1 = r.1,
+                _ => joined.push(r),
+            }
+        }
+        while joined.len() > COVER_MOST {
+            // The oldest is forgotten: copied again when asked, as before.
+            let oldest = joined.iter().enumerate().min_by_key(|(_, r)| r.2).map_or(0, |(i, _)| i);
+            joined.remove(oldest);
+        }
+        *list = joined;
+    }
+
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known).
     fn ranged(&self, from: usize, to: usize) -> u64 {
@@ -102,6 +208,100 @@ fn memo_slot(from: usize, to: usize, slots: usize) -> usize {
 }
 
 #[cfg(test)]
+mod page_cover_tests {
+    use super::{COVER_MOST, COVER_TEST, Copied, PAGE, Shadow};
+
+    fn empty() -> Copied {
+        Copied { pages: vec![0; 4], ranges: Default::default(), memo: Vec::new(), cover: Default::default() }
+    }
+
+    /// Stretches noted of a page answer for what they hold, with the oldest
+    /// asking among those that hold it; a gap answers nothing.
+    #[test]
+    fn stretches_answer_with_their_oldest_asking() {
+        let mut c = empty();
+        assert_eq!(c.covered(1, 0x10100, 0x10200), 0);
+        c.cover(1, 0x10100, 0x10900, 5);
+        assert_eq!(c.covered(1, 0x10100, 0x10900), 5);
+        assert_eq!(c.covered(1, 0x10200, 0x10300), 5);
+        // Past its end, or on another page: not held.
+        assert_eq!(c.covered(1, 0x10800, 0x10a00), 0);
+        assert_eq!(c.covered(2, 0x20100, 0x20200), 0);
+        // A later stretch beside it: both together, the older asking.
+        c.cover(1, 0x10900, 0x11000, 7);
+        assert_eq!(c.covered(1, 0x10800, 0x10a00), 5);
+        assert_eq!(c.covered(1, 0x10900, 0x10a00), 7);
+        // Taken again over the first: its asking is the newer one.
+        c.cover(1, 0x10000, 0x10a00, 9);
+        assert_eq!(c.covered(1, 0x10100, 0x10900), 9);
+        assert_eq!(c.covered(1, 0x10100, 0x10b00), 7);
+        assert_eq!(c.cover[&1], vec![(0x10000, 0x10a00, 9), (0x10a00, 0x11000, 7)]);
+        // A gap between two stretches holds nothing that spans it.
+        c.cover(3, 0x30000, 0x30100, 1);
+        c.cover(3, 0x30200, 0x30300, 1);
+        assert_eq!(c.covered(3, 0x30000, 0x30300), 0);
+        assert_eq!(c.covered(3, 0x30200, 0x30280), 1);
+    }
+
+    /// A page keeps at most `COVER_MOST` stretches; the oldest go first.
+    #[test]
+    fn the_oldest_stretches_are_forgotten() {
+        let mut c = empty();
+        for k in 0..COVER_MOST + 4 {
+            c.cover(0, k * 0x100, k * 0x100 + 0x80, k as u64 + 1);
+        }
+        assert_eq!(c.cover[&0].len(), COVER_MOST);
+        assert_eq!(c.covered(0, 0, 0x80), 0);
+        let last = COVER_MOST + 3;
+        assert_eq!(c.covered(0, last * 0x100, last * 0x100 + 0x80), last as u64 + 1);
+    }
+
+    /// A refresh of a range that holds a 64 KiB page only in part reads it
+    /// again every time without the notes (unless one of the two ranges
+    /// still holds it); with them, only when the page was written since.
+    #[test]
+    fn parts_of_pages_held_in_part_are_read_again_only_when_written() {
+        for on in [false, true] {
+            COVER_TEST.set(Some(on));
+            const PAGES: usize = 3;
+            let mut room = vec![0x11u8; (PAGES + 1) * PAGE];
+            let title = (room.as_ptr() as usize).next_multiple_of(PAGE);
+            let off = title - room.as_ptr() as usize;
+            let mut side = vec![0u8; PAGES * PAGE];
+            let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, false);
+            let page0 = title / PAGE;
+            let r1 = (title + 0x100, title + 0x900);
+            assert_eq!(copy.copy_stale(r1.0, r1.1, 1, &[]), 0x800);
+            assert!(side[0x100..0x900].iter().all(|&b| b == 0x11));
+            // Other ranges take the two slots (the last, the longest).
+            assert_eq!(copy.copy_stale(title + 2 * PAGE + 0x10, title + 2 * PAGE + 0x8010, 2, &[]), 0x8000);
+            assert_eq!(copy.copy_stale(title + PAGE + 0x10, title + PAGE + 0x20, 3, &[]), 0x10);
+            // Not written since: read again only without the notes.
+            let again = copy.copy_stale(r1.0, r1.1, 4, &[]);
+            assert_eq!(again, if on { 0 } else { 0x800 }, "on={on}");
+            // A part of it: held by the last range either way.
+            assert_eq!(copy.copy_stale(title + 0x200, title + 0x400, 5, &[]), 0);
+            // Past what was taken: read.
+            assert_eq!(copy.copy_stale(title + 0x800, title + 0x1000, 6, &[]), 0x800);
+            // Written since (asking 7): read again, the new bytes in.
+            room[off + 0x300] = 0x22;
+            assert_eq!(copy.copy_stale(r1.0, r1.1, 8, &[(page0, 7)]), 0x800);
+            assert_eq!(side[0x300], 0x22);
+            // And known again after that.
+            assert_eq!(copy.copy_stale(title + PAGE + 0x10, title + PAGE + 0x8010, 9, &[]), 0x8000);
+            assert_eq!(copy.copy_stale(title + 2 * PAGE + 0x10, title + 2 * PAGE + 0x20, 10, &[]), if on { 0 } else { 0x10 });
+            assert_eq!(copy.copy_stale(r1.0, r1.1, 11, &[(page0, 7)]), if on { 0 } else { 0x800 });
+            // A whole page noted in `pages` lets its stretches go.
+            assert_eq!(copy.copy_stale(title, title + PAGE, 12, &[(page0, 7)]), PAGE);
+            assert!(copy.copied.lock().unwrap().cover.get(&page0).is_none());
+            assert_eq!(copy.copy_stale(r1.0, r1.1, 13, &[(page0, 7)]), 0);
+            drop(room);
+        }
+        COVER_TEST.set(None);
+    }
+}
+
+#[cfg(test)]
 mod range_memo_tests {
     use super::{Copied, MEMO_SLOTS, memo_slot};
 
@@ -109,7 +309,7 @@ mod range_memo_tests {
     /// again after the two slots moved on to others.
     #[test]
     fn the_memo_keeps_ranges_the_two_slots_forgot() {
-        let mut c = Copied { pages: vec![0; 4], ranges: Default::default(), memo: vec![(0, 0, 0); MEMO_SLOTS] };
+        let mut c = Copied { pages: vec![0; 4], ranges: Default::default(), memo: vec![(0, 0, 0); MEMO_SLOTS], cover: Default::default() };
         c.remember(0x1000, 0x1800, 7);
         c.ranges = [(0x9000, 0x9100, 9), (0x8000, 0x8800, 8)];
         // The same range asked for again (its slot is by its own ends).
@@ -128,6 +328,10 @@ mod range_memo_tests {
 /// been read whole), and bytes of refreshes that did copy something that it
 /// kept from being read again.
 pub(crate) static MEMO_SAVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Since the last frame-rate line, bytes of pages held in part that
+/// [`page_cover`] kept refreshes from reading and moving again.
+pub(crate) static COVER_KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -5284,6 +5488,7 @@ impl Shadow {
                 pages: vec![0; pages as usize],
                 ranges: Default::default(),
                 memo: vec![(0, 0, 0); if range_memo() && len > 4096 { MEMO_SLOTS } else { 0 }],
+                cover: Default::default(),
             }),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -6227,6 +6432,19 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        if crate::resend::on() {
+            // Why refreshes send bytes that did not change: their time by
+            // where the copy is (`VICTORY_RESEND_CENSUS=1`).
+            let t = std::time::Instant::now();
+            let bytes = self.update_census(address, len);
+            crate::resend::timed(self.census_kind(), t.elapsed().as_nanos() as u64);
+            return bytes;
+        }
+        self.update_census(address, len)
+    }
+
+    /// [`Shadow::update`] with the copies' census.
+    fn update_census(&self, address: usize, len: usize) -> usize {
         if !crate::census::on() || self.place.is_some() {
             return self.update_counted(address, len);
         }
@@ -6264,6 +6482,61 @@ impl Shadow {
             (_, _, true, false) => CARD_BUFFER,
             (_, _, false, true) => PC_WINDOW,
             _ => PC_BUFFER,
+        }
+    }
+
+    /// Why refreshes send bytes that did not change
+    /// (`VICTORY_RESEND_CENSUS=1`, [`crate::resend`]): title memory
+    /// `[from, to)` (inside the buffer) is about to be moved into the copy;
+    /// `known`: pages the copy held before and the write watch says were
+    /// written since; `unwatched`: memory nobody watches, copied whole.
+    /// Otherwise each 64 KiB page of the run is one the refresh held whole
+    /// (never taken) or only in part (which a copy can never note taken).
+    fn resend_look(&self, from: usize, to: usize, known: bool, unwatched: bool) {
+        use crate::resend::{FIRST, PARTIAL, UNWATCHED, WRITTEN};
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if self.place.is_some() || from >= to {
+            return;
+        }
+        let kind = self.census_kind();
+        let Some(cap) = crate::resend::compare_cap(kind) else {
+            return;
+        };
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let mut left = cap;
+        let mut at = from;
+        while at < to {
+            let next = ((at / PAGE + 1) * PAGE).min(to);
+            let reason = if unwatched {
+                UNWATCHED
+            } else if known {
+                WRITTEN
+            } else if at > (at / PAGE * PAGE).max(start) || next < ((at / PAGE + 1) * PAGE).min(end) {
+                PARTIAL
+            } else {
+                FIRST
+            };
+            let n = (next - at).min(left);
+            let looked = n != 0
+                && TITLE.with_borrow_mut(|title| {
+                    title.resize(n, 0);
+                    if !crate::host::read_into(at as *const u8, title) {
+                        return false;
+                    }
+                    // SAFETY: inside the copy's mapping (`[from, to)` is
+                    // inside the buffer); only read, before the refresh
+                    // writes it.
+                    let held = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
+                    crate::resend::moving(kind, reason, self.id, at, next - at, title, held);
+                    true
+                });
+            if !looked {
+                crate::resend::moving(kind, reason, self.id, at, next - at, &[], &[]);
+            }
+            left -= n;
+            at = next;
         }
     }
 
@@ -6408,6 +6681,10 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        if crate::resend::on() {
+            crate::resend::decided(self.census_kind(), crate::resend::UNWATCHED, (to - from) as u64);
+            self.resend_look(from, to, false, true);
+        }
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
@@ -6496,6 +6773,12 @@ impl Shadow {
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
         let last = (to - 1) / PAGE;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        // With `page_cover`: stretches of pages held in part, noted once the
+        // pages are gone through, and the bytes that kept from being moved.
+        let cover_on = page_cover() && crate::watch::light();
+        let mut to_cover: Vec<(usize, usize, usize)> = Vec::new();
+        let mut cover_kept = 0usize;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
@@ -6504,8 +6787,19 @@ impl Shadow {
                 }
                 _ => 0,
             };
+            let whole = (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to;
+            let (lo, hi) = ((page * PAGE).max(from).max(start), ((page + 1) * PAGE).min(to).min(end));
+            let covered = if cover_on && !whole && lo < hi { copied.covered(page, lo, hi) } else { 0 };
+            if cover_on && whole && !copied.cover.is_empty() {
+                // Noted whole from here on (or held as it was): `pages` says it.
+                copied.cover.remove(&page);
+            }
             let at = &mut copied.pages[page - base];
-            let taken = (*at).max(ranged);
+            let plain = (*at).max(ranged);
+            let taken = plain.max(covered);
+            if covered > plain && (plain == 0 || write > plain) && !(taken == 0 || write > taken) {
+                cover_kept += hi - lo;
+            }
             if ranged > ranged_slots && !(taken == 0 || write > taken) {
                 let without = (*at).max(ranged_slots);
                 if without == 0 || write > without {
@@ -6514,10 +6808,18 @@ impl Shadow {
             }
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                // stays stale for the rest (with `page_cover`, the part
+                // is noted by address).
+                if whole {
                     *at = now;
+                } else if cover_on {
+                    to_cover.push((page, lo, hi));
+                }
+                if crate::resend::on() {
+                    use crate::resend::{FIRST, PARTIAL, WRITTEN, decided};
+                    let reason = if taken != 0 { WRITTEN } else if whole { FIRST } else { PARTIAL };
+                    let bytes = hi - lo;
+                    decided(self.census_kind(), reason, bytes as u64);
                 }
                 // Cut where pages taken before meet pages never taken.
                 let again = taken != 0;
@@ -6562,6 +6864,16 @@ impl Shadow {
         }
         if memo_kept != 0 {
             MEMO_SAVED[2].fetch_add(memo_kept as u64, Ordering::Relaxed);
+        }
+        // (Under the lock still, as the pages' notes; the bytes are in.)
+        for (page, lo, hi) in to_cover {
+            copied.cover(page, lo, hi, now);
+        }
+        if cover_kept != 0 {
+            COVER_KEPT.fetch_add(cover_kept as u64, Ordering::Relaxed);
+            if crate::resend::on() {
+                crate::resend::COVER_KEPT.fetch_add(cover_kept as u64, Ordering::Relaxed);
+            }
         }
         bytes
     }
@@ -6699,6 +7011,9 @@ impl Shadow {
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         crate::wc::sent_over(from, to);
+        if crate::resend::on() {
+            self.resend_look(from, to, known, false);
+        }
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
