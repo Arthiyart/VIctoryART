@@ -773,6 +773,9 @@ pub struct UserData {
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // (whether its rays are shadow rays: occluded under VICTORY_BVH_MISS;
+    // From trustno1-coder/VIctory-NVIDIA 8e53c2c512)
+    lower::intersect::note_program(container);
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))

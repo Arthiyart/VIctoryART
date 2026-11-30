@@ -151,6 +151,12 @@ fn build() -> [u8; 32] {
             "VICTORY_NULL_VIEW_SIZE",
             // 64-bit integer compares on their dwords (ITzNomadic/VIctory cc7ec2a53).
             "VICTORY_I64_CMP_DWORDS",
+            // Dword accesses drop the two low address bits (trustno1-coder/VIctory-NVIDIA 844200e93b).
+            "VICTORY_VMEM_ALIGN4",
+            // Constant-trip loops past the stage cap (trustno1-coder/VIctory-NVIDIA 1d5362804a).
+            "VICTORY_LOOP_TRIPS",
+            // Shadow rays occluded under VICTORY_BVH_MISS (trustno1-coder/VIctory-NVIDIA 8e53c2c512).
+            "VICTORY_SHADOW_RAYS_LIT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

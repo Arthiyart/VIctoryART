@@ -76,6 +76,13 @@ pub mod structure;
 /// one texel, `VICTORY_NULL_VIEW_SIZE`; off unless set, the HDR clamp writes
 /// a NaN colour as it is, `VICTORY_HDR_NAN_AS_IS=1`; 64-bit integer compares on their dwords,
 /// ITzNomadic/VIctory cc7ec2a53, `VICTORY_I64_CMP_DWORDS`.)
+/// (13: trustno1-coder/VIctory-NVIDIA 844200e93b: dword scalar and buffer
+/// accesses drop the two low address bits, `VICTORY_VMEM_ALIGN4`; 1d5362804a,
+/// 04ad99757d: a loop of constant trip count runs it past the stage cap,
+/// `VICTORY_LOOP_TRIPS`; 8e53c2c512: shadow rays occluded under
+/// `VICTORY_BVH_MISS`, `VICTORY_SHADOW_RAYS_LIT=1` as before; crossducking/
+/// RAZDA4A-XEN 60c32be13e: a dot4 with a constant operand byte by byte,
+/// signed, `VICTORY_SIGNED_DOT4_IMM`.)
 pub const TRANSLATOR_VERSION: u32 = 13;
 
 pub use dxbc::{Container, FourCC, Part};

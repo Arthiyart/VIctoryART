@@ -35,6 +35,8 @@ mod packed_mask;
 /// state.
 #[path = "walk/query.rs"]
 mod query;
+/// Loops whose trip count the program fixes (From trustno1-coder/VIctory-NVIDIA 1d5362804a).
+mod trips;
 
 type Why = &'static str;
 
@@ -79,6 +81,9 @@ pub(crate) struct Lowered {
     /// Whether the program declares D3D12's early depth-stencil test.
     #[cfg(test)]
     pub early_depth: bool,
+    /// Each loop's iteration limit, by header in block order.
+    #[cfg(test)]
+    pub loop_caps: Vec<u32>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -102,6 +107,16 @@ enum Stop {
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
+}
+
+/// Whether dword-or-wider scalar loads and `buffer_load_*`/`buffer_store_*`
+/// clear the two low bits of their byte address, as the console does in DWORD
+/// alignment mode (RDNA2 ISA 7 and 8.1.7). On unless `VICTORY_VMEM_ALIGN4=0`.
+/// Part of the translation: the shader cache keys on it.
+/// From trustno1-coder/VIctory-NVIDIA 844200e93b.
+pub(crate) fn vmem_align4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_none_or(|v| v != "0"))
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -595,6 +610,12 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers whose trip count the program fixes, with that count
+    /// ([`trips::constant_trip`]): above the stage's cap, it is theirs.
+    /// From trustno1-coder/VIctory-NVIDIA 1d5362804a.
+    trips: HashMap<usize, u32>,
+    #[cfg(test)]
+    loop_caps: Vec<u32>,
     /// Loop headers whose loops walk ray-tracing structures (a node test
     /// between the header and its last back edge, in reverse postorder).
     /// From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip).
@@ -2731,6 +2752,9 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
+            #[cfg(test)]
+            loop_caps: Vec::new(),
             walks: HashMap::new(),
             rays: None,
             abort: None,
@@ -3409,6 +3433,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        self.find_trips();
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -3506,6 +3531,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            loop_caps: self.loop_caps,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -4282,6 +4309,22 @@ impl<'a> Lower<'a> {
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
+    /// `byte` with its two low bits cleared, as the console's dword
+    /// accesses ignore them (RDNA2 ISA 7: the two LSBs of the final address
+    /// are ignored to force dword alignment; 8.1.7 for buffer loads and
+    /// stores in DWORD alignment mode). A constant is folded; unchanged with
+    /// `VICTORY_VMEM_ALIGN4=0`. From trustno1-coder/VIctory-NVIDIA 844200e93b.
+    fn align4(&mut self, byte: V) -> V {
+        if !vmem_align4() {
+            return byte;
+        }
+        if let Some(k) = self.s.m.int_value(byte) {
+            return if k & 3 == 0 { byte } else { self.s.m.i32(k as u32 & !3) };
+        }
+        let mask = self.s.m.i32(!3);
+        self.s.m.bin(self.cur, Bin::And, byte, mask)
+    }
+
     fn address_plus(&mut self, lo: V, hi: V, off: i32) -> (V, V) {
         if off == 0 {
             return (lo, hi);
@@ -5040,6 +5083,9 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            // The console drops the two low bits of the final address
+            // (From trustno1-coder/VIctory-NVIDIA 844200e93b).
+            let lo = self.align4(lo);
             if super::memory_smem_uniform() {
                 // From ReTerryDavis/ReVIctory 925ac0a32: the address is in
                 // SGPRs, so the copy is the wave's: a uniform view.
@@ -8244,6 +8290,9 @@ impl<'a> Lower<'a> {
             let so = self.operand(inst, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
+        // The console drops the two low bits of the final address
+        // (From trustno1-coder/VIctory-NVIDIA 844200e93b).
+        addr = self.align4(addr);
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
             // A descriptor built around a table in the code.
             for k in 0..count {
@@ -14379,6 +14428,20 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if !typed && format.is_none() && vmem_align4() {
+            // From trustno1-coder/VIctory-NVIDIA 844200e93b: a dword or wider
+            // access in DWORD alignment mode drops the two low bits of the
+            // final byte address (ISA 8.1.7): the sum of a raw buffer's index
+            // and offset, or the offset of a structured one (its stride is a
+            // multiple of 4).
+            if let Some(i) = index
+                && used.is_some_and(|u| u.stride == 1)
+            {
+                off = self.s.m.bin(self.cur, Bin::Add, i, off);
+                index = None;
+            }
+            off = self.align4(off);
+        }
         if store {
             let regs = if d16 { count.div_ceil(2) } else { count };
             let mut vals =
@@ -15118,6 +15181,60 @@ impl<'a> Lower<'a> {
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(phi, Tag::Counter);
         self.s.m.tag(next, Tag::Counter);
+        let limit = self.loop_cap(to);
+        let limit = self.s.m.i32(limit);
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, c));
+        let over = self.s.m.cmp(c, p, next, limit);
+        self.s.m.tag(over, Tag::Counter);
+        over
+    }
+
+    /// Whether a loop whose trip count the program fixes runs that count
+    /// past the stage's cap (on; `VICTORY_LOOP_TRIPS=0`: the cap, as
+    /// before). Part of the shader cache key.
+    /// From trustno1-coder/VIctory-NVIDIA 1d5362804a.
+    fn loop_trips() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_TRIPS").is_none_or(|v| v != "0"))
+    }
+
+    /// Loop headers' constant trip counts ([`Self::trips`]): loops of one
+    /// back edge only. From trustno1-coder/VIctory-NVIDIA 1d5362804a,
+    /// 04ad99757d.
+    fn find_trips(&mut self) {
+        if self.counters.is_empty() {
+            return;
+        }
+        let p = self.x.p;
+        let defs = trips::defs(p);
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable();
+        for h in headers {
+            let (back, entries): (Vec<usize>, Vec<usize>) = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some())
+                .partition(|&q| self.rpo[h] <= self.rpo[q]);
+            if Self::loop_trips()
+                && let [latch] = back[..]
+                && let Some(n) = trips::constant_trip(p, &defs, h, latch, &entries)
+            {
+                self.trips.insert(h, n);
+            }
+            #[cfg(test)]
+            self.loop_caps.push(self.loop_cap(h));
+        }
+    }
+
+    /// Loop `h`'s iteration limit: the stage's, or the loop's own trip
+    /// count where the program fixes it ([`Self::trips`]) and no switch
+    /// names a limit.
+    fn loop_cap(&self, to: usize) -> u32 {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -15128,8 +15245,13 @@ impl<'a> Lower<'a> {
         // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
+        // stop reading data that is not there yet.) A loop whose count the
+        // program fixes cannot run away on missing data, so it runs that
+        // count (at most `trips::TRIP_CEILING`): PS_IntegrateEnvBRDF's 256
+        // and 512 samples a texel were cut to 128 (From
+        // trustno1-coder/VIctory-NVIDIA 1d5362804a).
+        let own = self.trips.get(&to).copied().unwrap_or(0);
+        match super::loop_limit() {
             // From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip): a walk
             // through a ray-tracing structure that is not over after so many
             // steps is one through a structure that is not right (pointers
@@ -15137,20 +15259,11 @@ impl<'a> Lower<'a> {
             // given misses and so ends of itself ([`Self::walk_over`]); this
             // is for one that does not.)
             LOOP_LIMIT if self.walks.contains_key(&to) && super::walk_limit() > 0 => super::walk_limit().saturating_mul(4),
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+            LOOP_LIMIT if self.s.pixel => own.max(1 << 7),
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => own.max(1 << 8),
+            LOOP_LIMIT => own.max(1 << 12),
             named => named,
-        };
-        let limit = self.s.m.i32(limit);
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, c));
-        let over = self.s.m.cmp(c, p, next, limit);
-        self.s.m.tag(over, Tag::Counter);
-        over
+        }
     }
 
     /// For a node test in native block `b`: whether the innermost walk
@@ -15737,6 +15850,37 @@ mod tests {
                 user_data: 0,
                 slot: 0,
             }],
+        )
+        .unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none());
+    }
+
+    /// A scalar load at an offset of 4k+2 reads the dword the console reads:
+    /// the final address loses its two low bits (RDNA2 ISA 7).
+    /// From trustno1-coder/VIctory-NVIDIA 844200e93b.
+    #[test]
+    fn scalar_load_clears_the_two_low_address_bits() {
+        let words = [
+            0xF400_0180,
+            0xFA00_0012, // s_load_dword s6, s[0:1], 0x12
+            0xBF8C_007F, // s_waitcnt lgkmcnt(0)
+            0x7E02_0206, // v_mov_b32 v1, s6
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        INSPECT_OFFSETS.set(Some(|m| {
+            let loads: Vec<_> = m.call_args("dx.op.rawBufferLoad.f32").collect();
+            // The first read is the page directory's; the last one is the title's data.
+            assert!(m.clears_low_bits(loads.last().unwrap()[2]));
+        }));
+        lower_with(
+            &words,
+            vec![RootParam {
+                sgprs: 2,
+                ..root(RootType::Constants, 0, 0)
+            }],
+            vec![],
         )
         .unwrap();
         assert!(INSPECT_OFFSETS.get().is_none());
@@ -16580,5 +16724,160 @@ mod tests {
             vec![None; 7],
         );
         assert_eq!(all_lane_blocks(&nested), Some(vec![true, true, false, false, true, true, true]));
+    }
+
+    /// Lowers a pixel program of `words` (wave32, no inputs or outputs).
+    /// From trustno1-coder/VIctory-NVIDIA 1d5362804a.
+    fn lower_pixel(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+    }
+
+    /// `s_mov_b32 s2, 0`, then a loop adding 1 to s2 `adds` times an iteration
+    /// and leaving once `s_cmpk_eq_i32 s2, bound` (PS_IntegrateEnvBRDF
+    /// a467d848ace5810d's shape: four adds, 0x400).
+    fn counted_loop(adds: usize, bound: u16) -> Vec<u32> {
+        let mut w = vec![0xBE82_0380]; // s_mov_b32 s2, 0
+        w.extend(std::iter::repeat_n(0x8102_8102, adds)); // s_add_i32 s2, s2, 1
+        w.push(0xB182_0000 | u32::from(bound)); // s_cmpk_eq_i32 s2, bound
+        let back = -(adds as i16 + 2); // s_cbranch_scc0 to the first add
+        w.extend([0xBF84_0000 | u32::from(back as u16), S_ENDPGM]);
+        w
+    }
+
+    /// A pixel loop whose count the program fixes runs it in full, above the
+    /// pixel cap of 128: the 256 and 512 of PS_IntegrateEnvBRDF.
+    /// From trustno1-coder/VIctory-NVIDIA 1d5362804a.
+    #[test]
+    fn a_loop_of_constant_trip_count_runs_every_iteration() {
+        for (adds, bound, trips) in [(4, 0x400, 256), (2, 0x400, 512), (1, 0x100, 256), (1, 0x40, 128)] {
+            let l = lower_pixel(&counted_loop(adds, bound)).unwrap();
+            assert_eq!(l.loop_caps, [trips], "{adds} adds to {bound:#x}");
+        }
+        // Below the cap the cap stays.
+        assert_eq!(lower_pixel(&counted_loop(1, 10)).unwrap().loop_caps, [128]);
+        // Up to the ceiling (2^16) the loop's own count.
+        assert_eq!(lower_pixel(&counted_loop(1, 0x7FFF)).unwrap().loop_caps, [0x7FFF]);
+        // Never meeting the bound (2 at a time to an odd 0x401), or past the ceiling: the cap.
+        assert_eq!(lower_pixel(&counted_loop(2, 0x401)).unwrap().loop_caps, [128]);
+        let past = [
+            0xBE82_0380, // s_mov_b32 s2, 0
+            0x8102_8102, // s_add_i32 s2, s2, 1
+            0xBF06_FF02, // s_cmp_eq_u32 s2, 0x10001
+            0x0001_0001,
+            0xBF84_FFFC, // s_cbranch_scc0 to the add
+            S_ENDPGM,
+        ];
+        assert_eq!(lower_pixel(&past).unwrap().loop_caps, [128]);
+        let mut at = past;
+        at[3] = 0x0001_0000; // 2^16 exactly
+        assert_eq!(lower_pixel(&at).unwrap().loop_caps, [1 << 16]);
+    }
+
+    /// A loop whose bound is data keeps the cap: read from a buffer, or from user data.
+    /// From trustno1-coder/VIctory-NVIDIA 1d5362804a.
+    #[test]
+    fn a_loop_bounded_by_data_keeps_the_cap() {
+        let from = |head: &[u32], cmp: u32| {
+            let mut w = head.to_vec();
+            w.extend([
+                0xBE82_0380, // s_mov_b32 s2, 0
+                0x8102_8102, // s_add_i32 s2, s2, 1
+                cmp,
+                0xBF84_FFFD, // s_cbranch_scc0 to the add
+                S_ENDPGM,
+            ]);
+            w
+        };
+        // s_load_dword s3, s[0:1], 0; s_cmp_eq_u32 s2, s3
+        let loaded = from(&[0xF400_00C0, 0xFA00_0000, 0xBF8C_C07F], 0xBF06_0302);
+        let p = ir::build(&loaded.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(), false, 8)
+            .unwrap();
+        let defs = super::trips::defs(&p);
+        let header = p.blocks.iter().position(|b| b.preds.len() == 2).expect("a loop");
+        let latch = p.blocks[header].preds.iter().copied().find(|&q| q >= header).unwrap();
+        let entries: Vec<usize> = p.blocks[header].preds.iter().copied().filter(|&q| q != latch).collect();
+        assert_eq!(super::trips::constant_trip(&p, &defs, header, latch, &entries), None);
+        // A root constant (s0) as the bound, in compute: the compute cap.
+        let constants = || vec![root(RootType::Constants, 0, 0)];
+        let rooted = lower_with(&from(&[], 0xBF06_0002), constants(), vec![]).unwrap(); // s_cmp_eq_u32 s2, s0
+        assert_eq!(rooted.loop_caps, [4096]);
+        // The same loop to a constant in an SGPR (s_movk_i32 s3, 0x2000) runs it.
+        let moved = lower_with(&from(&[0xB003_2000], 0xBF06_0302), constants(), vec![]).unwrap();
+        assert_eq!(moved.loop_caps, [0x2000]);
+        let moved = lower_pixel(&from(&[0xB003_0100], 0xBF06_0302)).unwrap();
+        assert_eq!(moved.loop_caps, [256]);
+    }
+
+    /// Other counter shapes: counting down, a constant first operand, a signed compare; a counter
+    /// set again in the body keeps the cap. From trustno1-coder/VIctory-NVIDIA 04ad99757d.
+    #[test]
+    fn constant_trips_count_down_swap_and_compare_signed() {
+        let caps = |w: &[u32]| lower_pixel(w).unwrap().loop_caps;
+        let down = [
+            0xBE82_03FF, // s_mov_b32 s2, 0x400
+            0x0000_0400,
+            0x8182_8402, // s_sub_i32 s2, s2, 4
+            0xB202_0000, // s_cmpk_lg_i32 s2, 0
+            0xBF85_FFFD, // s_cbranch_scc1 to the subtract
+            S_ENDPGM,
+        ];
+        assert_eq!(caps(&down), [256]);
+        let swapped = [
+            0xBE82_0380, // s_mov_b32 s2, 0
+            0x8102_8102, // s_add_i32 s2, s2, 1
+            0xBF08_02FF, // s_cmp_gt_u32 0x100, s2
+            0x0000_0100,
+            0xBF85_FFFC, // s_cbranch_scc1 to the add
+            S_ENDPGM,
+        ];
+        assert_eq!(caps(&swapped), [256]);
+        let signed = |cmp: u32| {
+            [
+                0xB002_FE00, // s_movk_i32 s2, -512
+                0x8102_8202, // s_add_i32 s2, s2, 2
+                cmp,
+                0xBF85_FFFD, // s_cbranch_scc1 to the add
+                S_ENDPGM,
+            ]
+        };
+        assert_eq!(caps(&signed(0xBF04_8002)), [256]); // s_cmp_lt_i32 s2, 0: 256 iterations
+        assert_eq!(caps(&signed(0xBF0A_8002)), [128]); // s_cmp_lt_u32 s2, 0: one iteration
+        let reset = [
+            0xBE82_0380, // s_mov_b32 s2, 0
+            0xBE82_0380, // s_mov_b32 s2, 0 (in the body)
+            0x8102_8102, // s_add_i32 s2, s2, 1
+            0xB182_0100, // s_cmpk_eq_i32 s2, 0x100
+            0xBF84_FFFC, // s_cbranch_scc0 to the body's s_mov
+            S_ENDPGM,
+        ];
+        assert_eq!(caps(&reset), [128]);
     }
 }
