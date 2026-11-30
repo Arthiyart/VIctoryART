@@ -100,9 +100,24 @@ fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL
     Ok(sm.HighestShaderModel)
 }
 
+/// Whether `device` has mesh shaders (any tier).
+fn mesh_shaders(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    // SAFETY: a feature structure of the requested type and size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    asked.is_ok() && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+}
+
 /// Create the device used by the runtime and offline pipeline checks.
 /// An explicit DXGI index or name in `VICTORY_D3D12_ADAPTER` takes priority.
-/// Otherwise prefer a high-performance SM 6.6 adapter, then try DXGI's
+/// Otherwise prefer a high-performance SM 6.6 adapter with mesh shaders,
+/// then one without, then try DXGI's
 /// default if there is no suitable enumerated adapter.
 pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
     let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
@@ -135,6 +150,13 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
                 format!("VICTORY_D3D12_ADAPTER={requested} matched no hardware adapter"),
             ));
         }
+        // From vix0e0e/VIctory-LITE 9f9de3100: an SM 6.6 adapter without mesh
+        // shaders (an integrated GPU beside the card) draws only eyes, mouth
+        // and UI, so one with them is preferred; the first SM 6.6 one stays
+        // the fallback (`VICTORY_ADAPTER_MESH=0`: the first SM 6.6 one, as
+        // before).
+        let want_mesh = std::env::var_os("VICTORY_ADAPTER_MESH").is_none_or(|v| v != "0");
+        let mut fallback = None;
         if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
             for index in 0.. {
                 let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
@@ -147,11 +169,17 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
                     && let Ok(device) = create(Some(&adapter))
                     && shader_model(&device).is_ok_and(|sm| sm.0 >= D3D_SHADER_MODEL_6_6.0)
                 {
-                    return Ok(device);
+                    if !want_mesh || mesh_shaders(&device) {
+                        return Ok(device);
+                    }
+                    fallback.get_or_insert(device);
                 }
             }
         }
-        create(None)
+        match fallback {
+            Some(device) => Ok(device),
+            None => create(None),
+        }
     }
 }
 
