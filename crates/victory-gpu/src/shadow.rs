@@ -3733,6 +3733,11 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    // From trustno1-coder/VIctory-NVIDIA 801070ae1: a size answered at the
+    // builder's call stays; the builder's own store lands frames later
+    // (`crate::dxr`, `VICTORY_BVH_SIZE_ANSWER`).
+    let kept = crate::dxr::keep_answers(at, title, merged);
+    let merged = kept.as_deref().unwrap_or(merged);
     crate::host::upcheck::wrote("a put-back of shaders' bytes", 0, 0, at, merged, Some(title));
     crate::watch::landing(at, title.len());
     if !exact_back() {

@@ -29,6 +29,11 @@ pub use victory_gpu::replay;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
+/// The title's acceleration-structure builder, watched for sizes answered
+/// at its call (`VICTORY_BVH_SIZE_ANSWER`; trustno1-coder/VIctory-NVIDIA
+/// 801070ae1).
+#[cfg(windows)]
+pub use victory_gpu::dxr;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
