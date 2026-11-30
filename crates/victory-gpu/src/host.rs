@@ -3916,6 +3916,9 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// The last of `refreshed`, asked again by draw after draw: no hash.
+    /// From ReTerryDavis/ReVIctory 925ac0a32.
+    last_refresh: (usize, usize, usize),
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3975,6 +3978,7 @@ impl Deferred {
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
+        self.last_refresh = (0, 0, 0);
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
@@ -3993,6 +3997,7 @@ impl Deferred {
             kept_once,
             bound,
             refreshed,
+            last_refresh,
             gpu_written,
             filled,
             textures,
@@ -4012,6 +4017,7 @@ impl Deferred {
         kept_once.clear();
         bound.clear();
         refreshed.clear();
+        *last_refresh = (0, 0, 0);
         gpu_written.clear();
         filled.clear();
         textures.clear();
@@ -10397,6 +10403,10 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.last_refresh == key {
+            return;
+        }
+        deferred.last_refresh = key;
         if deferred.refreshed.insert(key) {
             deferred
                 .copies

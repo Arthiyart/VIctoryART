@@ -1487,7 +1487,10 @@ pub(crate) fn fresh_log(frames: f64) {
 /// which order (no host heap needed, so it is tested without one).
 #[derive(Default)]
 pub(crate) struct TextureQueue {
-    slots: std::collections::BTreeMap<u32, Waiting>,
+    /// (Hashed, not in order: some ten thousand slots go in and out a frame,
+    /// and every order taken of them is by write. From
+    /// ReTerryDavis/ReVIctory 925ac0a32.)
+    slots: std::collections::HashMap<u32, Waiting, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
@@ -1615,11 +1618,37 @@ impl TextureQueue {
     /// What [`TextureQueue::due`] says of `due` at `frame` (with nothing
     /// held: some ten thousand slots are sorted).
     fn in_order(due: Due, frame: u64, max: usize) -> Vec<(u32, u64)> {
+        if max == 0 {
+            return Vec::new();
+        }
+        let due = Self::trimmed(due, max);
         if texture_interleave() {
             Self::interleaved(due, frame, max)
         } else {
             Self::retries_first(due, max)
         }
+    }
+
+    /// Of `due`, only what an order of `max` slots can take: the `max`
+    /// newest retries, and of the first looks the `max` newest and the `max`
+    /// oldest (taken from both ends, never more than `max` from either). The
+    /// order is the same; only what is sorted is less (some ten thousand
+    /// slots for passes of a few hundred). After ReTerryDavis/ReVIctory
+    /// 925ac0a32 (partial selection in `in_order`).
+    fn trimmed([mut again, mut fresh]: Due, max: usize) -> Due {
+        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        if again.len() > max {
+            again.select_nth_unstable_by(max, newest_first);
+            again.truncate(max);
+        }
+        if fresh.len() > 2 * max {
+            fresh.select_nth_unstable_by(max, newest_first);
+            let older = fresh.len() - max;
+            let k = older - max;
+            fresh[max..].select_nth_unstable_by(k, newest_first);
+            fresh.drain(max..max + k);
+        }
+        [again, fresh]
     }
 
     /// Retries and first looks in turns ([`TextureQueue::due`]; after
@@ -3973,7 +4002,7 @@ impl HostHeap {
     }
 
     /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
-    fn tabled_in(&self, index: u32, read: bool, frame: u64) {
+    pub(crate) fn tabled_in(&self, index: u32, read: bool, frame: u64) {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(stamp) = self.tabled.get(index as usize) else {
             return;
@@ -4088,6 +4117,13 @@ impl HostHeap {
     /// caller's to make null when it has let go of its own slot's lock
     /// ([`HostHeap::unmake_stale`]).
     fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<(u32, u64)> {
+        self.note_buffer_with(index, view, seen, true)
+    }
+
+    /// [`HostHeap::note_buffer`]; with `note_change` false a slot whose
+    /// buffer view changed is not put among those written since the last
+    /// heap pass ([`HostHeap::mirror_for_pass`]).
+    fn note_buffer_with(&self, index: u32, view: Option<&View>, seen: bool, note_change: bool) -> Vec<(u32, u64)> {
         if self.sampler {
             return Vec::new();
         }
@@ -4186,7 +4222,7 @@ impl HostHeap {
         } else {
             self.buffers.remove(index)
         };
-        if was {
+        if was && note_change {
             self.changed.put(index);
         }
         stale
@@ -4398,7 +4434,11 @@ impl HostHeap {
 
     /// The raw twin of slot `index` is a null view again.
     fn clear_twin(&self, index: u32) {
+        // (Looked at before it is swapped: most slots never had a twin, and a
+        // swap would take their line from the other threads each time. From
+        // ReTerryDavis/ReVIctory 925ac0a32.)
         if let Some(made) = self.twins.get(index as usize)
+            && made.load(std::sync::atomic::Ordering::Relaxed)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             null_buffer_view(self.at(self.raw + index));
@@ -4851,6 +4891,19 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_inner(index, handle, for_draw, true)
+    }
+
+    /// [`HostHeap::mirror`] for a draw, from the heap's buffer pass itself
+    /// (`crate::draw` `heap_buffer_pass`): with [`pass_no_remark`] a slot
+    /// it finds changed is not put among those the next pass looks at
+    /// again, since this pass takes the slot's range now. From
+    /// ReTerryDavis/ReVIctory 925ac0a32.
+    pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
+        self.mirror_inner(index, handle, true, !pass_no_remark())
+    }
+
+    fn mirror_inner(&self, index: u32, handle: u64, for_draw: bool, note_change: bool) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -4896,10 +4949,10 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
-                let _ = self.note_buffer(index, None, false);
+                let _ = self.note_buffer_with(index, None, false, note_change);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                let _ = self.note_buffer(index, None, false);
+                let _ = self.note_buffer_with(index, None, false, note_change);
             }
             return None;
         };
@@ -4908,7 +4961,7 @@ impl HostHeap {
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
-            let stale = self.note_buffer(index, Some(&view), for_draw);
+            let stale = self.note_buffer_with(index, Some(&view), for_draw, note_change);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -5098,6 +5151,16 @@ impl HostHeap {
         }
         Some(text)
     }
+}
+
+/// Whether the heap's buffer pass leaves out of the next pass's slots those
+/// it found changed and took itself ([`HostHeap::mirror_for_pass`]):
+/// `VICTORY_PASS_NO_REMARK=1` (off by default: a slot whose buffer had no
+/// host copy yet is then looked at again only by the pass over all slots).
+/// From ReTerryDavis/ReVIctory 925ac0a32.
+fn pass_no_remark() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PASS_NO_REMARK"))
 }
 
 /// Slots of this thread's own in heaps the card does not see, two of views
@@ -8250,6 +8313,33 @@ void main() { target.Store4(0, source.Load4(0)); }
         assert!(slots(5, 0).is_empty());
         let before = |frame, max| TextureQueue::retries_first(q.all_due(frame), max).into_iter().map(|d| d.0).collect::<Vec<_>>();
         assert_eq!(before(1, 4), [9, 8, 7, 6]);
+    }
+
+    /// What [`TextureQueue::trimmed`] leaves orders the same as all of it,
+    /// in both orders, at every count and frame.
+    #[test]
+    fn trimmed_due_orders_as_all_of_it() {
+        // Writes in a scrambled order; about a third are retries.
+        let due = |n: u64| -> Due {
+            let mut d = Due::default();
+            for i in 0..n {
+                let write = (i * 7919) % n + 1;
+                d[usize::from(i % 3 != 0)].push((i / 5, i as u32, write));
+            }
+            d
+        };
+        for n in [0u64, 1, 2, 5, 17, 64, 301] {
+            for max in [1usize, 2, 3, 4, 7, 10, 50, 400] {
+                for frame in 0..4 {
+                    let all = TextureQueue::interleaved(due(n), frame, max);
+                    let some = TextureQueue::interleaved(TextureQueue::trimmed(due(n), max), frame, max);
+                    assert_eq!(all, some, "interleaved n={n} max={max} frame={frame}");
+                }
+                let all = TextureQueue::retries_first(due(n), max);
+                let some = TextureQueue::retries_first(TextureQueue::trimmed(due(n), max), max);
+                assert_eq!(all, some, "retries first n={n} max={max}");
+            }
+        }
     }
 
     /// Slots held back for lack of room on the card are not handed out
