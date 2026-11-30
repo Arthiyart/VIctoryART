@@ -5936,7 +5936,31 @@ impl State {
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
+    ///
+    /// An indirect dispatch of the structure builder that is dropped while
+    /// the builder runs is a dropped stage: the builder rests, as for a
+    /// direct dispatch that cannot be bound (its later stages would compute
+    /// store offsets from what this one never wrote). From
+    /// cxchhh/victory-gta6 2c66af21a (there the builder is turned off).
     pub(crate) fn execute_indirect(
+        &mut self,
+        list: &HostList,
+        shape: (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        let builder = crate::pipeline::is_builder(self.pipeline as This);
+        if builder && !crate::pipeline::builder_runs() {
+            return false;
+        }
+        let ran = self.execute_indirect_inner(list, shape, arguments, count);
+        if !ran && builder && crate::toggled!("VICTORY_BVH_INDIRECT_REST") {
+            crate::pipeline::builder_rests("one of its indirect dispatches was dropped");
+        }
+        ran
+    }
+
+    fn execute_indirect_inner(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
