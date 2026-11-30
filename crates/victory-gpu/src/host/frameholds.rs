@@ -46,6 +46,22 @@
 //!   has run the present before the last one sent; `2`: the last one sent
 //!   (no frame overlaps the title's next one: slow).
 //!
+//! - `VICTORY_SAFE_LAND_READ=1|2` (diagnostic, off): what the next frame
+//!   does while the landing of the frame before is under way. A landing
+//!   reads what the card wrote (fetches of copies in the card's memory on the
+//!   copy queue, and copies in the PC's memory read by the CPU) while, with
+//!   two frames unfinished, the next frame's flights may already run on the
+//!   card and write the same buffers (skinned vertices, cloth, the BVH's
+//!   inputs are written every frame): the landing then takes some of the
+//!   next frame's bytes for this frame's, and title memory holds a mix of the
+//!   two until the next landing. With one frame unfinished the next frame's
+//!   lists never reach the card before the landing is done. `1`: the card
+//!   starts a frame's lists only once the landing has read every earlier
+//!   frame (a wait on the queue, behind them: the CPU goes on preparing);
+//!   `2`: the submitting thread also waits, before preparing a submission of
+//!   a frame, until every earlier frame has landed whole (as one frame
+//!   unfinished, but with the title free to run ahead).
+//!
 //! Each path counts its waits and their time on the relay's frame line.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,10 +71,12 @@ pub(crate) const IN_PLACE: usize = 0;
 pub(crate) const STAGING: usize = 1;
 pub(crate) const DESCRIPTORS: usize = 2;
 pub(crate) const FRAME_CLOCK: usize = 3;
+pub(crate) const LAND_READ: usize = 4;
+pub(crate) const LANDED: usize = 5;
 
 /// Since the last frame-rate line, per path: waits, microseconds, waits given
 /// up.
-static STATS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+static STATS: [[AtomicU64; 3]; 6] = [const { [const { AtomicU64::new(0) }; 3] }; 6];
 
 /// Longest a store waits for the card before it goes on all the same.
 const MOST_MS: u32 = 500;
@@ -77,9 +95,14 @@ pub(crate) fn sent(fence: u64) {
     LAST_SENT.fetch_max(fence, Ordering::AcqRel);
 }
 
-/// The present of a frame was sent ahead with fence value `fence`.
-pub(crate) fn present_sent(fence: u64) {
+/// The present of a frame was sent ahead with fence value `fence`, as
+/// submission `number`.
+pub(crate) fn present_sent(fence: u64, number: u64) {
     sent(fence);
+    // (Always: [`READ_FRAMES`] must count the same frames as [`frame`],
+    // whenever the switch's queue waits begin.)
+    PRESENTS.lock().unwrap_or_else(|e| e.into_inner()).push_back(number);
+    LAST_PRESENT.store(number, Ordering::Release);
     let k = FRAMES.load(Ordering::Acquire);
     FRAME_FENCES[(k as usize) % RING].store(fence, Ordering::Release);
     FRAMES.store(k + 1, Ordering::Release);
@@ -245,17 +268,114 @@ pub(crate) fn frame_begins() {
     }
 }
 
+/// Submission numbers of the presents sent whose frames the landing has not
+/// read yet, oldest first; the submission number of the last present sent.
+static PRESENTS: std::sync::Mutex<std::collections::VecDeque<u64>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+static LAST_PRESENT: AtomicU64 = AtomicU64::new(0);
+
+/// Frames whose card writes the landing has read: the value of [`land_fence`].
+static READ_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_SAFE_LAND_READ`: 0 (unset), 1 or 2; 0 without the relay's
+/// fetches on their own queue (a fetch behind the queue's wait would never
+/// run).
+pub(crate) fn safe_land_read() -> u8 {
+    static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let l = *L.get_or_init(|| level_of("VICTORY_SAFE_LAND_READ", 0));
+    let fetches_apart = super::relay_copy() && super::RELAY_FETCH_ON_COPY.load(Ordering::Acquire);
+    if l > 0 && super::relay() && fetches_apart { l } else { 0 }
+}
+
+/// A fence of ours that counts the frames the landing has read
+/// ([`READ_FRAMES`]); made at the first use.
+fn land_fence() -> Option<&'static windows::Win32::Graphics::Direct3D12::ID3D12Fence> {
+    struct Fence(windows::Win32::Graphics::Direct3D12::ID3D12Fence);
+    // SAFETY: D3D12 fences are free-threaded.
+    unsafe impl Send for Fence {}
+    // SAFETY: as above.
+    unsafe impl Sync for Fence {}
+    static FENCE: std::sync::OnceLock<Option<Fence>> = std::sync::OnceLock::new();
+    FENCE
+        .get_or_init(|| {
+            let host = super::host()?;
+            // SAFETY: a plain fence of ours, from the frames read so far
+            // (a later count signals it again).
+            let read = READ_FRAMES.load(Ordering::Acquire);
+            unsafe { host.device.CreateFence::<windows::Win32::Graphics::Direct3D12::ID3D12Fence>(read, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }
+                .ok()
+                .map(Fence)
+        })
+        .as_ref()
+        .map(|f| &f.0)
+}
+
+/// The landing has read what flights through submission `number` wrote
+/// (before it puts anything into title memory or tells the title).
+pub(crate) fn landed_read(number: u64) {
+    let mut presents = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut read = 0;
+    while presents.front().is_some_and(|&p| p <= number) {
+        presents.pop_front();
+        read += 1;
+    }
+    drop(presents);
+    if read > 0 {
+        let frames = READ_FRAMES.fetch_add(read, Ordering::AcqRel) + read;
+        if safe_land_read() > 0
+            && let Some(fence) = land_fence()
+        {
+            // SAFETY: our fence; a plain signal from the CPU.
+            let _ = unsafe { fence.Signal(frames) };
+        }
+    }
+}
+
+/// [`safe_land_read`] `1`: before a submission of frame `frame` (the frame
+/// prepared when the submission was) goes to `queue`, the queue waits until
+/// the landing has read every earlier frame. Counted when it has not yet.
+pub(crate) fn queue_waits_for_land_read(queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue, frame: u64) {
+    if safe_land_read() == 0 || READ_FRAMES.load(Ordering::Acquire) >= frame {
+        return;
+    }
+    let Some(fence) = land_fence() else {
+        return;
+    };
+    // SAFETY: our fence, signalled by the landing thread, which lands the
+    // flights ahead of this one on the queue without waiting for it.
+    if unsafe { queue.Wait(fence, frame) }.is_ok() {
+        STATS[LAND_READ][0].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// [`safe_land_read`] `2`: before a submission is prepared, waits until
+/// every frame before the one prepared now has landed (`landed`: whether
+/// submission `n` has). On the submitting thread, under the submission lock.
+pub(crate) fn wait_landed(landed: impl Fn(u64) -> bool, wait: impl FnOnce(u64)) {
+    if safe_land_read() < 2 {
+        return;
+    }
+    let last = LAST_PRESENT.load(Ordering::Acquire);
+    if last == 0 || landed(last) {
+        return;
+    }
+    let waiting = std::time::Instant::now();
+    wait(last);
+    STATS[LANDED][0].fetch_add(1, Ordering::Relaxed);
+    STATS[LANDED][1].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
 /// For the relay's frame line: per path, waits and ms per frame, and the
 /// waits given up since the last line.
 pub(crate) fn line_part(frames: f64) -> String {
-    let names = ["in place", "staging", "descriptors", "frame clock"];
+    let names = ["in place", "staging", "descriptors", "frame clock", "queue waits for landing reads", "waits for landings"];
     let mut out = format!(
         "stores held for a frame on the card (VICTORY_INPLACE_WRITES_HELD={}, VICTORY_STAGING_HELD={}, VICTORY_SAFE_DESCRIPTORS={}, \
-         VICTORY_SAFE_FRAME_CLOCK={}):",
+         VICTORY_SAFE_FRAME_CLOCK={}, VICTORY_SAFE_LAND_READ={}):",
         in_place_level(),
         u8::from(staging_held()),
         safe_descriptors(),
-        safe_frame_clock()
+        safe_frame_clock(),
+        safe_land_read()
     );
     for (i, name) in names.iter().enumerate() {
         let [n, us, gave] = STATS[i].each_ref().map(|s| s.swap(0, Ordering::Relaxed));
