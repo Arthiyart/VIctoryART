@@ -261,6 +261,36 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // From eikkapine/victory-amd eb7ca478ec: the mouse wheel, for the weapon
+    // wheel (`VICTORY_KBM_PC=1`) and the mouse device's wheel. Passed on.
+    if message == wm::WM_MOUSEWHEEL {
+        super::gameinput::wheel_turned((wparam >> 16) as u16 as i16);
+    }
+    // From eikkapine/victory-amd 803a301c47: no Windows cursor in the client
+    // area while mouse look holds it (`VICTORY_KBM_PC=1`), back at once when
+    // let go. Untouched without mouse look.
+    if message == wm::WM_SETCURSOR && (lparam as u32 & 0xFFFF) == wm::HTCLIENT {
+        static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+        if super::gameinput::cursor_locked() {
+            CURSOR_HIDDEN.store(true, Ordering::Relaxed);
+            // SAFETY: on the window's own thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return 1;
+        }
+        if CURSOR_HIDDEN.swap(false, Ordering::Relaxed) {
+            // SAFETY: the title's procedure sets its cursor first, as the
+            // system would call it; with none set, the standard arrow.
+            unsafe {
+                let title = wm::GetPropW(hwnd, TITLE_PROC);
+                let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
+                let res = wm::CallWindowProcW(title, hwnd, message, wparam, lparam);
+                if wm::GetCursor().is_null() {
+                    wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
+                }
+                return res;
+            }
+        }
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
