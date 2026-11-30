@@ -4864,6 +4864,45 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 /// these that could not be moved there (null).
 pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Whether the host card is AMD's ([`set_amd`]), for [`exact_raw_twins`].
+static AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says whether the host card is AMD's (PCI vendor 0x1002), when its device is made.
+pub(crate) fn set_amd(on: bool) {
+    AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a raw twin that does not begin on 16 bytes, made in one of this
+/// thread's list slots ([`ListViews`]), is moved to its own first byte
+/// ([`move_raw`]) as one made in its staged slot is, instead of left null.
+/// `VICTORY_EXACT_RAW_TWINS=1`: on any card; `=0`: off; unset: on AMD's
+/// alone, whose descriptors `move_raw` knows (on NVIDIA it refuses them and
+/// the twin stays null all the same).
+///
+/// Null, the twin reads zeros: the trees' culling (`CS_Tree_BatchCull`) read
+/// an empty batch list whenever its list began off 16 bytes, and trees,
+/// palms and fences dropped out for frames on AMD cards. Our runs made 540
+/// to 620 such null twins a frame (r6c, RX 9070 XT, "raw twins of buffer
+/// views" line), against some 30 moved in the staged slot.
+// From voidopcode/vilocity 9b29c08c9 (after crossducking/RAZDA4A-XEN 75333d7b).
+fn exact_raw_twins() -> bool {
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| std::env::var_os("VICTORY_EXACT_RAW_TWINS").map(|v| v != "0"))
+        .unwrap_or_else(|| AMD.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether `at` is a slot of this thread's own in a heap the card does not
+/// see, where [`move_raw`] may change a descriptor: its staged one
+/// ([`staged`]), or with `exact` ([`exact_raw_twins`]) one of its list slots.
+// From voidopcode/vilocity 9b29c08c9 (after crossducking/RAZDA4A-XEN 75333d7b).
+fn is_cpu_staged_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE, exact: bool) -> bool {
+    if staged(false, 1).is_some_and(|s| s.ptr == at.ptr) {
+        return true;
+    }
+    let (start, end) = LIST_VIEWS_RANGE.with(std::cell::Cell::get);
+    exact && start != 0 && (start..end).contains(&at.ptr)
+}
+
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
 /// twin whose view begins between two multiples of 16, where the host makes
@@ -5014,7 +5053,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(is_cpu_staged_slot(twin, exact_raw_twins()) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -5138,7 +5177,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(is_cpu_staged_slot(twin, exact_raw_twins()) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -6852,6 +6891,29 @@ mod tests {
         }
     }
 
+    /// With `VICTORY_EXACT_RAW_TWINS` on, a raw twin 8 bytes off 16 made in a
+    /// list slot is moved to the view's own first byte, not left null; off, or
+    /// in a slot of no heap of this thread's, it is not. A descriptor shaped as
+    /// AMD's (address, bytes, flags) stands for the card's.
+    /// From voidopcode/vilocity 9b29c08c9.
+    #[test]
+    fn twins_off_16_bytes_in_list_slots_get_their_own_first_byte() {
+        let start = 0x1_2345_6780u64;
+        let made = [start as u32, (start >> 32) as u32, 400, 0x1234_5678];
+        let mut slots = [made; 2];
+        let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: slots.as_mut_ptr() as usize };
+        let other = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + 16 };
+        let was = LIST_VIEWS_RANGE.with(std::cell::Cell::get);
+        LIST_VIEWS_RANGE.with(|r| r.set((at.ptr, at.ptr + 16)));
+        assert!(!is_cpu_staged_slot(at, false), "switch off: null, as before");
+        assert!(!is_cpu_staged_slot(other, true), "not a list slot");
+        assert!(is_cpu_staged_slot(at, true) && move_raw(at, start, 400, 8));
+        LIST_VIEWS_RANGE.with(|r| r.set(was));
+        let moved = start + 8;
+        assert_eq!(slots[0], [moved as u32, (moved >> 32) as u32, 392, 0x1234_5678]);
+        assert_eq!(slots[1], made);
+    }
+
     /// Views that begin where no host view can: raw ones off 16 bytes,
     /// structured ones off their elements (and off 16 bytes, where they are
     /// made raw), typed ones off theirs.
@@ -7679,6 +7741,8 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            // From voidopcode/vilocity 9b29c08c9.
+            LIST_VIEWS_RANGE.with(|r| r.set((start, start + step * Self::SLOTS as usize)));
             Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
         }
     }
@@ -7691,6 +7755,10 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// The handles of this thread's [`ListViews`] heap, read without
+    /// `LIST_VIEWS` (held while its views are made): [`is_cpu_staged_slot`].
+    // From voidopcode/vilocity 9b29c08c9.
+    static LIST_VIEWS_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
