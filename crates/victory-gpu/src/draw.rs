@@ -770,9 +770,8 @@ fn target_sync_cache() -> bool {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        // From ReTerryDavis/ReVIctory 925ac0a32: the heaps' lock once.
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
     }
 }
 
@@ -792,9 +791,9 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        // From ReTerryDavis/ReVIctory 925ac0a32: the heaps' lock once.
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic.clear();
         self.block = None;
         self.fresh_tables.clear();
         self.recording = 0;
@@ -1578,7 +1577,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let view = host.mirror_for_pass(index, heap.handle(index)?)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
@@ -1705,9 +1704,9 @@ impl State {
         // As `*self = State::default()`, keeping the allocations of the
         // collections a list fills again (after trustno1-coder/VIctory-NVIDIA
         // d30ce3609). Every other field is the default's.
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        // From ReTerryDavis/ReVIctory 925ac0a32: the heaps' lock once.
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic.clear();
         let mut fresh = State::default();
         macro_rules! reuse {
             ($($field:ident),*) => {$(
@@ -5169,31 +5168,25 @@ impl State {
         }
     }
 
-    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
-        };
-        let handle = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(handle) else {
-            return;
-        };
-        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
-        };
+    fn table_entry(
+        &mut self,
+        list: &HostList,
+        kind: ResourceType,
+        host: &crate::descriptor::host::HostHeap,
+        index: u32,
+        handle: u64,
+        frame: u64,
+    ) {
         if let Some(view) = host.mirror(index, handle, true) {
-            if u.kind == ResourceType::Srv && crate::host::srv_cache() {
+            if kind == ResourceType::Srv && crate::host::srv_cache() {
                 // SAFETY: a descriptor slot in title memory.
                 let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
                 self.readable_srv(list, words, &view);
             } else {
-                readable(list, u.kind, &view);
+                readable(list, kind, &view);
             }
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
-            }
+            host.tabled_in(index, crate::descriptor::host::is_texture_view(&view), frame);
         }
     }
 
@@ -5254,11 +5247,36 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        // From ReTerryDavis/ReVIctory 925ac0a32: the table's heap found once
+        // per table rather than once per entry, and the frame read once.
+        let frame = crate::frame::current();
+        let mut last: (usize, Option<(u64, &'static crate::descriptor::Heap)>) = (usize::MAX, None);
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+            if selected_slot(&fresh, group.slot) {
+                continue;
             }
+            if last.0 != g {
+                let resolved = match self.roots_ref(compute).get(usize::from(group.slot)) {
+                    Some(&Root::Table(table)) => self.heap_of(table).map(|heap| (table, heap)),
+                    _ => None,
+                };
+                last = (g, resolved);
+            }
+            let Some((table, heap)) = last.1 else {
+                continue;
+            };
+            let u = &group.entries[e];
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            // (An entry past the table's heap: as before, whichever heap holds it.)
+            let heap = if heap.index(handle).is_some() { Some(heap) } else { self.heap_of(handle) };
+            let Some(heap) = heap else {
+                continue;
+            };
+            let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
+                continue;
+            };
+            self.table_entry(list, u.kind, host, index, handle, frame);
         }
         let mut made = Few::default();
         for group in &plan.groups {

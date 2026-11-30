@@ -877,6 +877,34 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     }
 }
 
+/// [`release_dynamic`] of each of `ranges` (title heap, host heap id, first,
+/// count), with the heaps' lock taken once for them all and the heap looked
+/// up once for a run of ranges of the same one (a list gives back thousands
+/// of tables at a time). From ReTerryDavis/ReVIctory 925ac0a32.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut last: (usize, Option<&host::HostHeap>) = (usize::MAX, None);
+    for &(heap, id, first, n) in ranges {
+        if heap != last.0 {
+            let found = heaps
+                .iter()
+                .any(|&(_, _, h)| h == heap)
+                // SAFETY: registered heaps are live (removed when dropped),
+                // and stay so while the lock is held.
+                .then(|| unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref))
+                .flatten();
+            last = (heap, found);
+        }
+        if let Some(host) = last.1 {
+            host.release_from(id, first, n);
+        }
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]
@@ -1281,6 +1309,62 @@ fn inline() -> bool {
 /// views, views of placed memory (for the memory line).
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+// From ReTerryDavis/ReVIctory 925ac0a32: [`NAMED_WHOLE`] counted per thread
+// and added 64 at a time (every placed view of every draw bumped one shared
+// line), and a cache per thread of the numbers of placed views' shapes, which
+// are only ever added to ([`ViewShapes`]): a hit never goes stale, and spares
+// the shapes' lock and the hash of the whole shape.
+thread_local! {
+    static NAMED_WHOLE_LOCAL: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+    static KEPT_SHAPE_INDEX: std::cell::RefCell<Option<Box<[Option<(Shape, u32)>]>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Entries of [`KEPT_SHAPE_INDEX`] (a power of two).
+const KEPT_SHAPE_INDEX_LEN: usize = 512;
+
+fn bump_named_whole(which: usize) {
+    NAMED_WHOLE_LOCAL.with(|cell| {
+        let mut counts = cell.get();
+        counts[which] += 1;
+        if counts[which] >= 64 {
+            NAMED_WHOLE[which].fetch_add(u64::from(counts[which]), std::sync::atomic::Ordering::Relaxed);
+            counts[which] = 0;
+        }
+        cell.set(counts);
+    });
+}
+
+fn kept_shape_slot(shape: &Shape) -> usize {
+    let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(shape.0);
+    for &w in shape.1.iter().chain(&shape.2) {
+        h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    ((h ^ (h >> 32)) as usize) & (KEPT_SHAPE_INDEX_LEN - 1)
+}
+
+/// The number of `shape` if this thread saw it given one.
+fn kept_shape_index(shape: &Shape) -> Option<u32> {
+    let slot = kept_shape_slot(shape);
+    KEPT_SHAPE_INDEX
+        .try_with(|cell| {
+            let cache = cell.try_borrow().ok()?;
+            cache.as_ref()?[slot].as_ref().filter(|(s, _)| s == shape).map(|&(_, at)| at)
+        })
+        .ok()
+        .flatten()
+}
+
+fn keep_shape_index(shape: Shape, at: u32) {
+    let slot = kept_shape_slot(&shape);
+    let _ = KEPT_SHAPE_INDEX.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            let slots = cache.get_or_insert_with(|| vec![None; KEPT_SHAPE_INDEX_LEN].into_boxed_slice());
+            slots[slot] = Some((shape, at));
+        }
+    });
+}
+
 /// The two record words of the 62 bits `payload` of kind `kind`.
 fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
     [payload as u32, kind << KIND_SHIFT | (payload >> 32) as u32]
@@ -1448,24 +1532,28 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if inline() {
         match &view {
             View::Constant(address, size) => {
                 if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                    bump_named_whole(0);
                     return words;
                 }
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = shapes_read().known_shape(&shape);
-                    let shape = known.or_else(|| shapes_write().shape(shape));
-                    if let Some(shape) = shape {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
+                    // Nearly every placed view has a shape seen before: this
+                    // thread's cache first (shapes are only added to).
+                    let number = kept_shape_index(&shape).or_else(|| {
+                        let known = shapes_read().known_shape(&shape);
+                        let number = known.or_else(|| shapes_write().shape(shape))?;
+                        keep_shape_index(shape, number);
+                        Some(number)
+                    });
+                    if let Some(number) = number {
+                        bump_named_whole(1);
+                        return placed_words(number, address);
                     }
                 }
             }
