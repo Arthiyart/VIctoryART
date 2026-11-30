@@ -185,8 +185,8 @@ fn hot_largest() -> u64 {
 /// `VICTORY_PORT_HOT_ONLY`: memory classes and ranges, written as
 /// `VICTORY_INPLACE_ONLY` is (`crate::inplace::Only`); a buffer or window is
 /// taken if its class is named or it touches a named range (the census
-/// names MiB, which buffers straddle). Unset: write-combined memory alone
-/// (`wc`).
+/// names MiB, which buffers straddle). Unset: nothing is taken
+/// ([`hot_wanted`]).
 fn hot_only() -> Option<&'static crate::inplace::Only> {
     static ONLY: std::sync::OnceLock<Option<crate::inplace::Only>> = std::sync::OnceLock::new();
     ONLY.get_or_init(|| std::env::var("VICTORY_PORT_HOT_ONLY").ok().and_then(|v| crate::inplace::Only::parse(&v))).as_ref()
@@ -200,7 +200,9 @@ static HOT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// committed, the host, no buffer), views unmapped, views left mapped (the
 /// unmapping failed), regions forgotten. [`H_ASKED`]: since the last line,
 /// asks taken by [`hot_wanted`].
-static HOT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static HOT: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// Turned down: pages shown at other addresses too.
+const H_ALIASED: usize = 9;
 const H_OPENED: usize = 0;
 const H_PLACED: usize = 1;
 const H_OVER: usize = 2;
@@ -214,15 +216,23 @@ const H_FORGOTTEN: usize = 8;
 /// Whether `[at, at + len)` is hot memory to put in place ([`hot_on`]):
 /// above 4 GiB, no bigger than [`hot_largest`], and taken by
 /// [`hot_only`].
-fn hot_wanted(at: u64, len: u64) -> bool {
-    if !hot_on() || len == 0 || at < LOW || len > hot_largest() {
+///
+/// Run g16 (no list: every write-combined buffer, first come) put 112
+/// buffers, 145 MB, in place, most of them small ones made while the world
+/// loaded, not the rings the census names; the load took longer and the
+/// title drew 11,000 draws a frame where it draws 1,500. Without a list
+/// nothing is taken now, and windows never are (loose memory other copies
+/// may overlap; buffers are what the census names).
+fn hot_wanted(at: u64, len: u64, window: bool) -> bool {
+    if !hot_on() || window || len == 0 || at < LOW || len > hot_largest() {
         return false;
     }
-    let class = crate::shadow::class_at(at);
-    match hot_only() {
-        Some(only) => only.touches(at, len, class),
-        None => class == crate::shadow::mem_class::WRITE_COMBINED,
-    }
+    let Some(only) = hot_only() else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("VICTORY_PORT_HOT=1 without VICTORY_PORT_HOT_ONLY: nothing is put in place (name the census's MiB)"));
+        return false;
+    };
+    only.touches(at, len, crate::shadow::class_at(at))
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
@@ -231,7 +241,7 @@ fn hot_wanted(at: u64, len: u64) -> bool {
 /// `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len) {
-        return if hot_wanted(start, len) { hot_place_for(start, len, window) } else { None };
+        return if hot_wanted(start, len, window) { hot_place_for(start, len, window) } else { None };
     }
     let host = crate::host::host()?;
     match place_in(&host.device, start, len) {
@@ -296,6 +306,14 @@ fn hot_place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     // then could not free or protect.
     if stretch(at as usize, (end - at) as usize).is_none() {
         HOT[H_NOT_VIEW].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    // Pages the title shows at other addresses too: what shaders write in
+    // place reaches them with nothing noted (no landing, no journal note),
+    // so a copy, window or texture made at another address would keep the
+    // old bytes. Left as copies.
+    if crate::inplace::any_shown_elsewhere(at as usize, end as usize) {
+        HOT[H_ALIASED].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let host = crate::host::host()?;
@@ -511,7 +529,7 @@ pub(crate) fn log(frames: f64) {
         tracing::info!(
             "renderer port 1, hot memory (VICTORY_PORT_HOT=1): {} MB in hot regions now (VICTORY_PORT_HOT_MB {}); since the start {} regions opened, \
              {} buffers and windows placed, {} regions forgotten (other pages mapped there), views {} unmapped and {} left mapped; turned down: \
-             {} over the budget, {} not one stretch of a section, {} refused; {:.1} asks per frame",
+             {} over the budget, {} not one stretch of a section, {} shown at other addresses too, {} refused; {:.1} asks per frame",
             HOT_BYTES.load(Ordering::Relaxed) >> 20,
             hot_most() >> 20,
             h[H_OPENED],
@@ -521,6 +539,7 @@ pub(crate) fn log(frames: f64) {
             h[H_KEPT],
             h[H_OVER],
             h[H_NOT_VIEW],
+            h[H_ALIASED],
             h[H_REFUSED],
             HOT[H_ASKED].swap(0, Ordering::Relaxed) as f64 / frames,
         );
