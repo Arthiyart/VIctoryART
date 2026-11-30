@@ -7031,7 +7031,7 @@ impl Host {
                             // (A plain CPU side the card cannot copy from:
                             // sent again below.)
                             if let Some((Some(staging), _, _)) = side {
-                                ranges.extend(rs.iter().map(|&(a, b)| (&shadow.buffer, a as u64, *staging, (b - a) as u64)));
+                                ranges.extend(rs.iter().map(|&(a, b)| (&shadow.buffer, shadow.card_offset() + a as u64, *staging, (b - a) as u64)));
                             }
                         }
                         up = upq::send(self, &self.queue, &ranges, |i, bounce, at| {
@@ -7048,7 +7048,7 @@ impl Host {
                                 // (With `upq` recorded above.)
                                 Some(staging) if up.is_none() => {
                                     for &(a, b) in ranges {
-                                        list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                        list.CopyBufferRegion(&shadow.buffer, shadow.card_offset() + a as u64, staging, a as u64, (b - a) as u64);
                                     }
                                 }
                                 Some(_) => {}
@@ -7121,7 +7121,7 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        let (buffer_gpu, before_gpu) = (shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress());
+                        let (buffer_gpu, before_gpu) = (shadow.buffer.GetGPUVirtualAddress() + shadow.card_offset(), before.GetGPUVirtualAddress());
                         let joins = rehash_runs() || own.is_some();
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
@@ -7334,7 +7334,7 @@ impl Host {
                             // changed there is the next declared range's to land.)
                             let mode = if flown && !r.picked { 2 } else { 1 };
                             let key = BatchKey {
-                                buffer: r.shadow.buffer.GetGPUVirtualAddress(),
+                                buffer: r.shadow.buffer.GetGPUVirtualAddress() + r.shadow.card_offset(),
                                 before: before.GetGPUVirtualAddress(),
                                 skew: r.span.skew,
                                 size: size as u32,
@@ -7414,7 +7414,7 @@ impl Host {
                             let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                                 continue;
                             };
-                            let (buffer, before_at) = (r.shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress());
+                            let (buffer, before_at) = (r.shadow.buffer.GetGPUVirtualAddress() + r.shadow.card_offset(), before.GetGPUVirtualAddress());
                             // (What is only looked at keeps its hashes: what
                             // changed there is the next declared range's to land.)
                             let mode = if flown && !r.picked { 2 } else { 1 };
@@ -7732,7 +7732,7 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, shadow.card_offset() + *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -14946,6 +14946,149 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// A reserved (tiled) buffer of `size` bytes (a multiple of 64 KiB)
+    /// shaders may write, with no memory behind it until
+    /// [`Host::map_buffer_tiles`] maps some: unmapped tiles read zeros and
+    /// drop writes. None where the card has no tiled resources.
+    /// From ReTerryDavis/ReVIctory 925ac0a32.
+    pub(crate) fn reserved_uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: a plain feature query on a live device.
+        let ok = unsafe {
+            self.device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut opts).cast(), std::mem::size_of_val(&opts) as u32)
+                .is_ok()
+        };
+        if !ok || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0 {
+            return None;
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 65536,
+            Width: size.max(65536),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain reserved buffer on a live device.
+        match unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) } {
+            Ok(()) => {
+                #[cfg(feature = "diagnostics")]
+                if let Some(b) = &buffer {
+                    crate::book::made(b, || "a reserved unordered access buffer".into());
+                }
+                buffer
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, size, "no reserved unordered-access buffer");
+                None
+            }
+        }
+    }
+
+    /// Memory of the card for `[offset, offset + size)` of the reserved
+    /// buffer `buffer` (multiples of 64 KiB): a heap of its own, resident,
+    /// mapped there on a copy queue of its own, and waited for, so every
+    /// queue's later work sees it. The heap, to be kept as long as the
+    /// buffer is used.
+    /// From ReTerryDavis/ReVIctory 925ac0a32.
+    pub(crate) fn map_buffer_tiles(&self, buffer: &ID3D12Resource, offset: u64, size: u64) -> Option<ID3D12Heap> {
+        const TILE: u64 = 65536;
+        debug_assert!(offset.is_multiple_of(TILE) && size.is_multiple_of(TILE) && size > 0);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: TILE,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: a plain heap on a live device.
+        if let Err(e) = unsafe { self.device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, size, "no heap for tiles of a reserved buffer");
+            return None;
+        }
+        let heap = heap?;
+        if let Err(e) = resident(&self.device, &heap, NewMemory::UnorderedAccessBuffer) {
+            tracing::warn!(error = %e, size, "the heap for tiles of a reserved buffer is not resident");
+            return None;
+        }
+        // A copy queue of its own for the mappings: none of the others waits
+        // on it, and it waits on none of them.
+        static TILE_QUEUE: Mutex<Option<(ID3D12CommandQueue, ID3D12Fence, u64)>> = Mutex::new(None);
+        let tiles = (size / TILE) as u32;
+        let coord = D3D12_TILED_RESOURCE_COORDINATE { X: (offset / TILE) as u32, Y: 0, Z: 0, Subresource: 0 };
+        let region = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), Width: 0, Height: 0, Depth: 0 };
+        let (flags, heap_offset) = (D3D12_TILE_RANGE_FLAG_NONE, 0u32);
+        let (fence, value) = {
+            let mut slot = TILE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                // SAFETY: a plain copy queue and fence on a live device.
+                let made = unsafe {
+                    (|| -> windows::core::Result<(ID3D12CommandQueue, ID3D12Fence, u64)> {
+                        let q: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                            ..Default::default()
+                        })?;
+                        let f: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                        Ok((q, f, 0))
+                    })()
+                };
+                match made {
+                    Ok(q) => *slot = Some(q),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "no queue for the tile mappings of reserved buffers");
+                        return None;
+                    }
+                }
+            }
+            let (queue, fence, value) = slot.as_mut()?;
+            // SAFETY: a live reserved buffer, a resident heap, a tile range
+            // inside both.
+            unsafe {
+                queue.UpdateTileMappings(
+                    buffer,
+                    1,
+                    Some(&coord),
+                    Some(&region),
+                    Some(&heap),
+                    1,
+                    Some(&flags),
+                    Some(&heap_offset),
+                    Some(&tiles),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            *value += 1;
+            // SAFETY: a live queue and fence.
+            if let Err(e) = unsafe { queue.Signal(&*fence, *value) } {
+                tracing::warn!(error = %e, "the tile mappings' fence was not signalled");
+                return None;
+            }
+            (fence.clone(), *value)
+        };
+        // SAFETY: a live fence; no event: waits until the mapping is done.
+        let waited = unsafe {
+            if fence.GetCompletedValue() < value {
+                fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(e) = waited {
+            tracing::warn!(error = %e, "the tile mappings' fence was not waited for");
+            return None;
+        }
+        Some(heap)
     }
 }
 
