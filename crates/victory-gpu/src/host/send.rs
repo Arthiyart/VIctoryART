@@ -61,8 +61,8 @@ pub(crate) fn goes_as_words(at: usize, len: usize) -> bool {
 /// byte, that byte is as it was before the flight. The landing rests on the
 /// same ([`crate::shadow::exact_back`]).
 pub(crate) fn words_under() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| own() && std::env::var_os("VICTORY_UNDER_WORDS").is_none_or(|v| v != "0"))
+    // From voidopcode/vilocity e5b372fc9: A/B'able with `VICTORY_AB`.
+    own() && crate::toggled!("VICTORY_UNDER_WORDS")
 }
 
 const SCATTER: &str = r#"

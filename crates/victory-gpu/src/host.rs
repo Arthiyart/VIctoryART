@@ -5133,11 +5133,19 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 
 /// Of `spans` (a copy shaders may be writing, and the span of what a
 /// submission refreshes of it), those [`stale_under_flights`] answers.
+///
+/// `VICTORY_MERGE_UNDER_WRITES=0` (on by default; from voidopcode/vilocity
+/// e5b372fc9): the flights are settled where the title's bytes would be
+/// merged beside their writes, as before card steps. Upstream's A/B (night
+/// walk, settings that tear ~4 per 100 frames): 0 torn in 686 frames against
+/// 34 in 891 with the merge, but 71.1 against 54.9 ms a frame. A/B'able in
+/// one run with `VICTORY_AB` in diagnostics builds.
 fn stale_of(
     mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     scanning: std::time::Instant,
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    if late_exact() {
+    // From voidopcode/vilocity e5b372fc9
+    if late_exact() && crate::toggled!("VICTORY_MERGE_UNDER_WRITES") {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
         // many changed runs go up to copies in the card's memory, each a

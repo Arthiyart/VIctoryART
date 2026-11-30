@@ -2011,8 +2011,8 @@ fn twinned(view: &View) -> bool {
 /// Whether views off their copy's elements get a copy of their own bytes. On by
 /// default; `VICTORY_VIEW_BYTES=0` leaves them null, as before.
 fn view_bytes() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_BYTES").is_none_or(|v| v != "0"))
+    // From voidopcode/vilocity e5b372fc9: A/B'able with `VICTORY_AB`.
+    crate::toggled!("VICTORY_VIEW_BYTES")
 }
 
 /// Whether constant buffer views off 256 bytes get a copy of their own bytes
