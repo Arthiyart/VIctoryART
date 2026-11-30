@@ -104,6 +104,16 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
 
+/// Whether dword-or-wider scalar loads and `buffer_load_*`/`buffer_store_*`
+/// clear the two low bits of their byte address, as the console does in DWORD
+/// alignment mode (RDNA2 ISA 7 and 8.1.7). On unless `VICTORY_VMEM_ALIGN4=0`.
+/// Part of the translation: the shader cache keys on it.
+/// From trustno1-coder/VIctory-NVIDIA 844200e93b.
+pub(crate) fn vmem_align4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_none_or(|v| v != "0"))
+}
+
 /// Whether the title dispatches the program by a count of threads whose last
 /// group may be partial: the structure builder's programs of one dimension.
 /// Their lanes past the count must not run (they count the lanes of a wave
@@ -4275,6 +4285,22 @@ impl<'a> Lower<'a> {
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
+    /// `byte` with its two low bits cleared, as the console's dword
+    /// accesses ignore them (RDNA2 ISA 7: the two LSBs of the final address
+    /// are ignored to force dword alignment; 8.1.7 for buffer loads and
+    /// stores in DWORD alignment mode). A constant is folded; unchanged with
+    /// `VICTORY_VMEM_ALIGN4=0`. From trustno1-coder/VIctory-NVIDIA 844200e93b.
+    fn align4(&mut self, byte: V) -> V {
+        if !vmem_align4() {
+            return byte;
+        }
+        if let Some(k) = self.s.m.int_value(byte) {
+            return if k & 3 == 0 { byte } else { self.s.m.i32(k as u32 & !3) };
+        }
+        let mask = self.s.m.i32(!3);
+        self.s.m.bin(self.cur, Bin::And, byte, mask)
+    }
+
     fn address_plus(&mut self, lo: V, hi: V, off: i32) -> (V, V) {
         if off == 0 {
             return (lo, hi);
@@ -5033,6 +5059,9 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            // The console drops the two low bits of the final address
+            // (From trustno1-coder/VIctory-NVIDIA 844200e93b).
+            let lo = self.align4(lo);
             if super::memory_smem_uniform() {
                 // From ReTerryDavis/ReVIctory 925ac0a32: the address is in
                 // SGPRs, so the copy is the wave's: a uniform view.
@@ -8237,6 +8266,9 @@ impl<'a> Lower<'a> {
             let so = self.operand(inst, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
+        // The console drops the two low bits of the final address
+        // (From trustno1-coder/VIctory-NVIDIA 844200e93b).
+        addr = self.align4(addr);
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
             // A descriptor built around a table in the code.
             for k in 0..count {
@@ -14348,6 +14380,20 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if !typed && format.is_none() && vmem_align4() {
+            // From trustno1-coder/VIctory-NVIDIA 844200e93b: a dword or wider
+            // access in DWORD alignment mode drops the two low bits of the
+            // final byte address (ISA 8.1.7): the sum of a raw buffer's index
+            // and offset, or the offset of a structured one (its stride is a
+            // multiple of 4).
+            if let Some(i) = index
+                && used.is_some_and(|u| u.stride == 1)
+            {
+                off = self.s.m.bin(self.cur, Bin::Add, i, off);
+                index = None;
+            }
+            off = self.align4(off);
+        }
         if store {
             let regs = if d16 { count.div_ceil(2) } else { count };
             let mut vals =
@@ -15706,6 +15752,37 @@ mod tests {
                 user_data: 0,
                 slot: 0,
             }],
+        )
+        .unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none());
+    }
+
+    /// A scalar load at an offset of 4k+2 reads the dword the console reads:
+    /// the final address loses its two low bits (RDNA2 ISA 7).
+    /// From trustno1-coder/VIctory-NVIDIA 844200e93b.
+    #[test]
+    fn scalar_load_clears_the_two_low_address_bits() {
+        let words = [
+            0xF400_0180,
+            0xFA00_0012, // s_load_dword s6, s[0:1], 0x12
+            0xBF8C_007F, // s_waitcnt lgkmcnt(0)
+            0x7E02_0206, // v_mov_b32 v1, s6
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        INSPECT_OFFSETS.set(Some(|m| {
+            let loads: Vec<_> = m.call_args("dx.op.rawBufferLoad.f32").collect();
+            // The first read is the page directory's; the last one is the title's data.
+            assert!(m.clears_low_bits(loads.last().unwrap()[2]));
+        }));
+        lower_with(
+            &words,
+            vec![RootParam {
+                sgprs: 2,
+                ..root(RootType::Constants, 0, 0)
+            }],
+            vec![],
         )
         .unwrap();
         assert!(INSPECT_OFFSETS.get().is_none());
