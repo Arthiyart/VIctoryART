@@ -539,7 +539,8 @@ fn in_place_alone() -> bool {
 
 /// Whether in-place executions clamped alone ([`in_place_alone`]) that
 /// follow each other with nothing between them that may write buffers or
-/// wait share one clamp pass (`VICTORY_CLAMP_RUN=1`; off by default).
+/// wait share one clamp pass (`VICTORY_CLAMP_RUN`; on by default, 0 turns
+/// it off: run g3 took base mode from 13.8 to 19.2 fps, palms and trees kept).
 ///
 /// The GPU profile of the open world (run g1, Series X, base mode) gave our
 /// argument clamps 5.85 ms a frame: 1,909 in-place executions a frame
@@ -570,9 +571,9 @@ fn in_place_alone() -> bool {
 fn clamp_run() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("VICTORY_CLAMP_RUN");
-        if on {
-            tracing::info!("in-place indirect executions with nothing between them that may write share one clamp pass (VICTORY_CLAMP_RUN=1)");
+        let on = crate::toggled!("VICTORY_CLAMP_RUN");
+        if !on {
+            tracing::info!("in-place indirect executions are clamped one by one (VICTORY_CLAMP_RUN=0)");
         }
         on
     })
