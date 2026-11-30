@@ -2084,6 +2084,10 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// How often the list was reset: what it keeps
+    /// ([`HostList::keep_once`]) is kept until the next. From
+    /// ProjectLeonida/mandy 9899a9801.
+    resets: std::sync::atomic::AtomicU64,
     /// Moves on each time a texture state the list tracks (`states`)
     /// changes ([`HostList::state_moves`]).
     state_moves: std::sync::atomic::AtomicU64,
@@ -3810,6 +3814,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// The resources [`HostList::keep_once`] kept, by address (the standard
+    /// hash: COM objects' addresses are spread badly by [`AddressHash`]).
+    /// From ProjectLeonida/mandy 9899a9801.
+    kept_once: std::collections::HashSet<usize>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3889,6 +3897,7 @@ impl Deferred {
             uploads,
             upload_bytes,
             kept,
+            kept_once,
             bound,
             refreshed,
             gpu_written,
@@ -3907,6 +3916,7 @@ impl Deferred {
         uploads.clear();
         *upload_bytes = 0;
         kept.clear();
+        kept_once.clear();
         bound.clear();
         refreshed.clear();
         gpu_written.clear();
@@ -6439,6 +6449,7 @@ impl Host {
                 coming: Mutex::default(),
                 picks: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                resets: std::sync::atomic::AtomicU64::new(0),
                 state_moves: std::sync::atomic::AtomicU64::new(0),
                 write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 plane_recorded: std::sync::atomic::AtomicBool::new(false),
@@ -9449,6 +9460,8 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
+        // (What `keep_once` kept goes with this reset.)
+        self.resets.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -10641,6 +10654,25 @@ impl HostList {
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
+    }
+
+    /// How often the list was reset (what [`HostList::keep_once`] kept stays
+    /// kept until this moves). From ProjectLeonida/mandy 9899a9801.
+    pub(crate) fn resets(&self) -> u64 {
+        self.resets.load(Ordering::Relaxed)
+    }
+
+    /// [`HostList::keep`] of a resource the list may be asked to keep many
+    /// times (what its dynamic descriptor slots show,
+    /// `crate::descriptor::host::keep_by_list`): kept the first time. Whether
+    /// this was the first. From ProjectLeonida/mandy 9899a9801.
+    pub(crate) fn keep_once(&self, resource: &ID3D12Resource) -> bool {
+        let mut deferred = self.deferred();
+        if !deferred.kept_once.insert(resource.as_raw() as usize) {
+            return false;
+        }
+        deferred.kept.push(windows::core::IUnknown::from(resource.clone()));
+        true
     }
 
     /// Keeps `object` alive until the list is reset.

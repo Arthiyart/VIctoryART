@@ -2248,6 +2248,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // What the dynamic slots made from here on show is this list's to keep
+        // (`crate::descriptor::host::keep_by_list`, ProjectLeonida/mandy 9899a9801).
+        let _keeping = crate::descriptor::host::keeping(list);
         if crate::host::upcheck::on() {
             crate::host::upcheck::user(&p.name);
         }
