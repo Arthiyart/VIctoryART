@@ -269,12 +269,57 @@ fn full_cells() -> bool {
 
 fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+    *SET.get_or_init(|| match parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()) {
+        // With the band asked for and no share, the band's level. (From
+        // avatarmanz/VIctory 77137b983.)
+        Set::Off => rt_band().map_or(Set::Off, |b| Set::Estimate(b.level, 0.0)),
+        set => set,
+    })
 }
 
-/// Whether the stand-in is on: set, and the title's rays find nothing.
+/// With ray tracing (`VICTORY_AMBIENT_RT=<least>,<most>[,<level>]`; unset:
+/// off, the title's own light whenever the builder runs): the diffuse light
+/// the title's resolve leaves is kept between `least` and `most` times the
+/// estimate (`level`: the share of the estimate when `VICTORY_AMBIENT` is
+/// not set, 0.8). The title's traced light flickers and goes black indoors
+/// while the structures its rays walk are partly wrong (avatarmanz's diner
+/// of the opening: walls and ceiling black under lit lamps): its detail
+/// stays inside the band, its swings and black rooms do not. Only the
+/// resolve and the kept radiance take part while the builder runs, not the
+/// reflections' and the air's stand-ins. From avatarmanz/VIctory 77137b983.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Band {
+    least: f32,
+    most: f32,
+    level: f32,
+}
+
+pub(crate) fn rt_band() -> Option<Band> {
+    static SET: OnceLock<Option<Band>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let band = parse_band(&std::env::var("VICTORY_AMBIENT_RT").ok()?)?;
+        tracing::info!(least = band.least, most = band.most, level = band.level, "the stand-in keeps the traced indirect light in a band (VICTORY_AMBIENT_RT)");
+        Some(band)
+    })
+}
+
+fn parse_band(set: &str) -> Option<Band> {
+    let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
+    let least = parts.next().flatten()?;
+    let most = parts.next().flatten().unwrap_or(4.0).max(least).max(1e-3);
+    let level = parts.next().flatten().filter(|v| *v > 0.0).unwrap_or(0.8);
+    Some(Band { least, most, level })
+}
+
+/// Whether the stand-in is on: set, and the title's rays find nothing (or
+/// the band is asked for with them, [`rt_band`]).
 pub(crate) fn on() -> bool {
-    set() != Set::Off && !crate::pipeline::builder_runs()
+    set() != Set::Off && (rt_band().is_some() || !crate::pipeline::builder_runs())
+}
+
+/// The band while the builder runs ([`rt_band`]).
+fn band_now() -> Option<Band> {
+    rt_band().filter(|_| crate::pipeline::builder_runs())
 }
 
 /// `VICTORY_AMBIENT_TILED` (on unless `0`): the points' gather shares the
@@ -495,6 +540,9 @@ const SKY_ADD: u32 = 2048;
 const STENCIL_BOUND: u32 = 4096;
 /// [`hue`] acts inside rooms too (`VICTORY_AMBIENT_HUE_INDOORS=1`).
 const HUE_INDOORS: u32 = 8192;
+/// The band with rays ([`rt_band`]): what the title left is kept between
+/// `least` and `most` times the estimate, and nothing else raises it.
+const BAND: u32 = 16384;
 
 /// How far the hue of the title's own diffuse light may be from the
 /// estimate's before it is dropped (`VICTORY_AMBIENT_HUE`, 0.15 unless set;
@@ -796,7 +844,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=22, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1)), DescriptorTable(SRV(t2))"
+#define RS "RootConstants(num32BitConstants=23, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1)), DescriptorTable(SRV(t2))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -843,6 +891,8 @@ cbuffer Set : register(b0) {
     // VICTORY_AMBIENT_HUE: how far the title's diffuse light's hue may be
     // from the estimate's (0: not looked at).
     float hue;
+    // VICTORY_AMBIENT_RT: the band's least (with the BAND flag).
+    float band_least;
 };
 // `flags` bits.
 #define NEAR_AIR 1u
@@ -859,6 +909,7 @@ cbuffer Set : register(b0) {
 #define SKY_ADD 2048u
 #define STENCIL_BOUND 4096u
 #define HUE_INDOORS 8192u
+#define BAND 16384u
 Texture2D<float> depth : register(t0);
 // The scene's stencil plane (the resolve's view of plane 1): bit 3 "inside
 // a room" in its second channel. Bound only with KEY_INSIDE (and the rooms'
@@ -1562,6 +1613,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // the key's gain; what the title left stays bounded by the estimate
     // before it.)
     float3 written = max(was, (least > 0.0 ? found : found * gain) * max(lack, hole));
+    // (VICTORY_AMBIENT_RT, with rays) Kept between the band's least and
+    // most times the estimate, and nothing else raises it. (From
+    // avatarmanz/VIctory 77137b983.)
+    if ((flags & BAND) != 0) written = max(was, found * band_least);
     light[p] = pack(written);
     if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
@@ -1579,7 +1634,7 @@ const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 5) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// The passes' root constants, in words (the `Set` buffer).
-const WORDS: usize = 22;
+const WORDS: usize = 23;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
@@ -1857,6 +1912,11 @@ pub(crate) fn note_miss(note: MissNote) {
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
+    // With rays (only with the band, [`rt_band`]): the resolve and the kept
+    // radiance alone; the title's reflections and air are its own.
+    if !matches!(role, Role::Resolve { .. } | Role::Radiance) && crate::pipeline::builder_runs() {
+        return false;
+    }
     let Some(pass) = pass() else {
         return false;
     };
@@ -1925,7 +1985,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = follow(role).to_bits();
-    words[9] = if role == Role::Miss { views.sky_kept.max(0.0).to_bits() } else { most().to_bits() };
+    let band = band_now();
+    words[9] = match (role, band) {
+        (Role::Miss, _) => views.sky_kept.max(0.0).to_bits(),
+        (_, Some(b)) => b.most.to_bits(),
+        _ => most().to_bits(),
+    };
     words[10] = air().to_bits();
     words[11] = u32::from(crate::lightprobe::on());
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
@@ -1947,6 +2012,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     words[20] = sky().to_bits();
     words[21] = hue().to_bits();
+    if let Some(b) = band {
+        words[15] |= BAND;
+        words[22] = b.least.to_bits();
+    }
     if views.stencil.is_some() {
         words[15] |= STENCIL_BOUND;
     }
@@ -2266,6 +2335,18 @@ mod tests {
         assert!(SOURCE.contains("1.0 - smoothstep(0.3, 0.55, in_room.a > 0.0 ? in_room.z : 0.0)"));
         assert!(SOURCE.contains("#define SKY_AT (2 * CELLS + 4)"));
         assert_eq!(CELL_BYTES, (2 * CELLS + 5) * 16);
+    }
+
+    /// From avatarmanz/VIctory 77137b983.
+    #[test]
+    fn the_band_with_rays() {
+        assert_eq!(parse_band("0.5,1.5"), Some(Band { least: 0.5, most: 1.5, level: 0.8 }));
+        assert_eq!(parse_band("1,1,0.6"), Some(Band { least: 1.0, most: 1.0, level: 0.6 }));
+        // The top is never under the floor; a missing top is four times.
+        assert_eq!(parse_band("2,1"), Some(Band { least: 2.0, most: 2.0, level: 0.8 }));
+        assert_eq!(parse_band("0.7"), Some(Band { least: 0.7, most: 4.0, level: 0.8 }));
+        assert_eq!(parse_band(""), None);
+        assert_eq!(parse_band("x,1"), None);
     }
 
     #[test]
