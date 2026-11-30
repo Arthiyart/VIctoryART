@@ -537,6 +537,57 @@ fn in_place_alone() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_ORDER_ALONE").is_none_or(|v| v != "0"))
 }
 
+/// Whether in-place executions clamped alone ([`in_place_alone`]) that
+/// follow each other with nothing between them that may write buffers or
+/// wait share one clamp pass (`VICTORY_CLAMP_RUN=1`; off by default).
+///
+/// The GPU profile of the open world (run g1, Series X, base mode) gave our
+/// argument clamps 5.85 ms a frame: 1,909 in-place executions a frame
+/// (nearly all mesh draws of the title's culled geometry, from two 1 MiB
+/// ranges) each had a one-group dispatch of its own between two full waits,
+/// into the one scratch buffer, so every draw waited for the one before it
+/// and for its clamp, twice. Batches cannot take them: a batch clamps
+/// ahead, at its first execution, and lives on through copies, the title's
+/// waits for memory values and dispatches it has not waited for, after
+/// which in-place records may be others (`VICTORY_PORT_CONSTANTS_ORDER_ALONE=0`
+/// lost palms, run pop-15).
+///
+/// A run is what [`clamp_lean`] knows: from the clamp of an in-place
+/// execution on, while nothing is recorded that may write memory or wait
+/// for other work (only the executions, draws whose shaders store nothing,
+/// and state setting; anything else, a new host list included, ends it),
+/// the next in-place execution's record is what it was at that clamp, after
+/// its full wait. So the first execution of a run records the pass (the
+/// same wait first), and each one after it until the run ends adds its
+/// record to the pass's table ([`crate::indirect::open_run`]), at a place
+/// of its own in the batches' scratch buffer, and records nothing of ours:
+/// one pass and two barriers for a run where each execution had a pass and
+/// four. A record that cannot join (a count buffer, more than one record,
+/// a table full at 256, another buffer) opens a run or is clamped alone, as
+/// before. Every record comes out as its clamp alone made it, and the
+/// list's budget is charged in the same order (the pass is one group that
+/// charges its jobs in the order they came, one job each).
+fn clamp_run() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_CLAMP_RUN");
+        if on {
+            tracing::info!("in-place indirect executions with nothing between them that may write share one clamp pass (VICTORY_CLAMP_RUN=1)");
+        }
+        on
+    })
+}
+
+/// The run opened last ([`clamp_run`]).
+struct Run {
+    table: crate::indirect::batch::Table,
+    scratch: ID3D12Resource,
+    /// Its host list (the address).
+    list: usize,
+    /// Its host copy (the number).
+    copy: u64,
+}
+
 /// Since the last line: indirect executions with arguments in place, those
 /// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
 static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -571,11 +622,14 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
         .map(|(mb, n)| format!("{:#x}+1MiB: {:.0} draws {:.0} dispatches {:.0} mesh", mb << 20, n[0] as f64 / frames, n[1] as f64 / frames, n[2] as f64 / frames))
         .collect();
     let lean = crate::indirect::LEAN_CLAMPS.swap(0, Ordering::Relaxed);
+    let [runs, joined] = [0, 1].map(|i| crate::indirect::RUNS[i].swap(0, Ordering::Relaxed));
     tracing::info!(
-        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them (VICTORY_PORT_CONSTANTS_ORDER), {:.0} with no wait of their own before the clamp (VICTORY_CLAMP_LEAN); from {} ranges of 1 MiB, the busiest: {}",
+        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them (VICTORY_PORT_CONSTANTS_ORDER), {:.0} with no wait of their own before the clamp (VICTORY_CLAMP_LEAN), {:.1} run passes and {:.0} executions that read a run's record with no pass of their own (VICTORY_CLAMP_RUN); from {} ranges of 1 MiB, the busiest: {}",
         all as f64 / frames,
         alone as f64 / frames,
         lean as f64 / frames,
+        runs as f64 / frames,
+        joined as f64 / frames,
         by.len(),
         top.join("; ")
     );
@@ -708,6 +762,9 @@ pub(crate) struct State {
     /// clamped alone with nothing that may write buffers recorded since its
     /// clamp's full wait ([`clamp_lean`]); `None` once something may have.
     lean_after: Option<usize>,
+    /// The run opened last ([`clamp_run`]): later in-place executions read
+    /// their records from it while `lean_after` names its host list.
+    run: Option<Run>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -6029,6 +6086,51 @@ impl State {
         Some((scratch, at))
     }
 
+    /// Where the clamped record of `kind` at `arguments` of the in-place
+    /// copy `args` is, from the run open in `list` or a new one
+    /// ([`clamp_run`]). `None` if it cannot be clamped in one: then it is
+    /// clamped alone.
+    fn run_placed(
+        &mut self,
+        list: &HostList,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        arguments: u64,
+        kind: u32,
+    ) -> Option<(ID3D12Resource, u64)> {
+        // Another host list, or this one after its reset.
+        const RUN_USE: usize = usize::MAX - 0x7a;
+        let fresh = list.first_use(RUN_USE);
+        let list_key = std::ptr::from_ref(list) as usize;
+        let (id, offset) = (args.id(), args.offset(arguments));
+        // Nothing that may write or wait since the run's pass (or the last
+        // execution that joined it, which ends its own reach as the clamp
+        // alone did): `lean_after` is cleared by all of that, and set again
+        // only here or by a clamp alone, which ends the run.
+        if !fresh
+            && self.lean_after == Some(list_key)
+            && let Some(run) = &mut self.run
+            && run.list == list_key
+            && run.copy == id
+            && let Some(at) = run.table.place(id, offset, kind)
+        {
+            crate::indirect::RUNS[1].fetch_add(1, Ordering::Relaxed);
+            return Some((run.scratch.clone(), at));
+        }
+        self.run = None;
+        // What the pass cannot read is clamped alone, with no pass for nothing.
+        crate::indirect::batch::words(kind)?;
+        u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?.checked_add(32)?;
+        let (mut table, scratch) = crate::indirect::open_run(list, (id, &args.buffer))?;
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let at = table.place(id, offset, kind);
+        // The pass waited for every shader write before it: what it reads
+        // stays the title's until something may write again.
+        self.lean_after = Some(list_key);
+        self.run = Some(Run { table, scratch: scratch.clone(), list: list_key, copy: id });
+        at.map(|at| (scratch, at))
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
@@ -6176,6 +6278,15 @@ impl State {
         } else {
             None
         };
+        // In place and alone: in a run with the executions before it
+        // (`clamp_run`).
+        let batch = match batch {
+            None if alone && clamp_run() && max == 1 && count.is_none() => {
+                args.refresh(list, arguments, len);
+                self.run_placed(list, &args, arguments, kind)
+            }
+            batch => batch,
+        };
         if batch.is_some() {
             self.window = None;
         }
@@ -6243,7 +6354,13 @@ impl State {
                 const LEAN_USE: usize = usize::MAX - 0x79;
                 let fresh_list = list.first_use(LEAN_USE);
                 let list_key = std::ptr::from_ref(list) as usize;
-                let lean = clamp_lean() && alone && counter.is_none() && !fresh_list && self.lean_after == Some(list_key);
+                // (Not after a run's pass, which leaves out the full wait
+                // after it that this one leaning would need: with runs on, a
+                // clamp alone keeps its wait before it.)
+                let lean = clamp_lean() && !clamp_run() && alone && counter.is_none() && !fresh_list && self.lean_after == Some(list_key);
+                // A clamp alone ends the run: what comes after it reads
+                // records clamped no earlier than this.
+                self.run = None;
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
