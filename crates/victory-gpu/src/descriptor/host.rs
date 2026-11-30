@@ -5430,6 +5430,11 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
         View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
             Some(u64::from(desc[4]) | u64::from(desc[5]) << 32)
         }
+        // A placed view of a structure, the same. From fxceless/victory-fork
+        // 9a9091d18.
+        View::Placed(false, _, desc) if desc[1] == STRUCTURE => {
+            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32)
+        }
         _ => buffer_range(view).map(|range| range.0),
     }
 }

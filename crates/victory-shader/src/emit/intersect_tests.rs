@@ -1396,9 +1396,10 @@ fn real_directory_memory_path_handles_cross_page_unmapped_and_no_spurious_faults
         bvh::intersect(&tri_node, 0, &ray_z, true),
         bvh::intersect(&box32_node, 5, &ray_x, true),
         BEFORE,
-        bvh::MISS.map(f32::to_bits),
-        bvh::MISS.map(f32::to_bits),
-        bvh::MISS.map(f32::to_bits),
+        // Kinds 6 and 7: all ones, as the hardware (fxceless 9a9091d18).
+        [bvh::NONE; 4],
+        [bvh::NONE; 4],
+        [bvh::NONE; 4],
         bvh::intersect(&box32_2child, 5, &ray_x, true),
         bvh::MISS.map(f32::to_bits),
     ];

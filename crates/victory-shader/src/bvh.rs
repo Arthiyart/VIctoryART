@@ -65,8 +65,10 @@
 //! builder writes and its trace programs read. Not known from either: how
 //! the console rounds, which of two boxes entered at the same distance it
 //! returns first, and what it returns for a ray exactly through an edge
-//! (here: a hit in both triangles of the edge) or for kinds 6 and 7 (here:
-//! a triangle miss; the title's programs do not read it).
+//! (here: a hit in both triangles of the edge). For kinds 6 and 7 the
+//! hardware answers all ones in the four dwords (AMD GPURT
+//! `IntersectCommon.hlsl`: "User defined node. HW returns -1"; from
+//! fxceless/victory-fork 9a9091d18, a triangle miss before).
 
 /// The result dword for a box the ray misses, or a child that is not there.
 pub const NONE: u32 = 0xffff_ffff;
@@ -141,14 +143,18 @@ pub fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> [u32; 4
 /// returns no child and a triangle the triangle miss ([`inactive`]).
 pub fn intersect_grown(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool, grow: u32) -> [u32; 4] {
     let kind = kind & 7;
-    if inactive(ray) && kind < 6 {
-        return if kind >= 4 { [NONE; 4] } else { MISS.map(f32::to_bits) };
+    if inactive(ray) {
+        return if kind < 4 { MISS.map(f32::to_bits) } else { [NONE; 4] };
     }
     match kind {
         4 => boxes(&children(words), &grown(&boxes16(words), grow), ray, sort),
         5 => boxes(&children(words), &grown(&boxes32(words), grow), ray, sort),
         k @ 0..=3 => triangle(&triangle_vertices(words, k), ray).map(f32::to_bits),
-        _ => MISS.map(f32::to_bits),
+        // An instance or a procedural node: the hardware answers -1 in all
+        // four dwords (AMD GPURT IntersectCommon.hlsl: "User defined node.
+        // HW returns -1"); the traversal handles the node itself. From
+        // fxceless/victory-fork 9a9091d18.
+        _ => [NONE; 4],
     }
 }
 
@@ -759,11 +765,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn instances_and_procedural_nodes_return_a_triangle_miss() {
+    fn instances_and_procedural_nodes_return_all_ones() {
+        // As the hardware (AMD GPURT IntersectCommon.hlsl: "User defined
+        // node. HW returns -1"): the traversal handles such a node itself.
+        // From fxceless/victory-fork 9a9091d18.
         let node = triangles(&TRIANGLE, 9);
         let ray = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
         for k in [6, 7] {
-            assert_eq!(intersect(&node, k, &ray, true), MISS.map(f32::to_bits));
+            assert_eq!(intersect(&node, k, &ray, true), [NONE; 4]);
         }
     }
 

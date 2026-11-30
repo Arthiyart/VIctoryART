@@ -91,6 +91,18 @@ fn box_grow_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_GROW").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_BVH_USER_NODES` (on unless `0`): kinds 6 and 7 (an instance, a
+/// procedural primitive) return all ones in the four dwords, as the hardware
+/// does (AMD GPURT `IntersectCommon.hlsl`: "User defined node. HW returns
+/// -1"); a traversal tells such a node by that answer and handles it itself.
+/// `0`: the triangle miss, as before (its first dword, +infinity, is no
+/// "none"). From fxceless/victory-fork 9a9091d18. Part of the shader cache
+/// key.
+fn user_nodes_all_ones() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_USER_NODES").is_none_or(|v| v != "0"))
+}
+
 impl<'a> Lower<'a> {
     /// `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`.
     pub(super) fn bvh(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -268,18 +280,26 @@ impl<'a> Lower<'a> {
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
-        // Kinds 6 and 7 (an instance, a procedural primitive): not known
-        // what the console returns; the title's programs do not read it.
-        // An inactive ray: no child for a box node, the triangle miss else.
-        let mut other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        // Kinds 6 and 7 (an instance, a procedural primitive): all ones, as
+        // the hardware (From fxceless/victory-fork 9a9091d18;
+        // `VICTORY_BVH_USER_NODES=0`: the triangle miss). An inactive ray: no
+        // child for a box node, the triangle miss for a triangle.
+        let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        let ones = self.s.m.i32(bvh::NONE);
+        let user = if user_nodes_all_ones() { [ones; 4] } else { miss };
+        let mut other = user;
         if let Some(bad) = inactive {
             let is_box = {
                 let pair = self.s.m.bin(head, Bin::And, pointer, k6);
                 self.s.m.cmp(head, pred::EQ, pair, k4)
             };
+            let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
             let none_box = self.s.m.bin(head, Bin::And, bad, is_box);
-            let none = self.s.m.i32(bvh::NONE);
-            other = other.map(|m| self.s.m.select(head, none_box, none, m));
+            let missed = self.s.m.bin(head, Bin::And, bad, is_triangle);
+            for k in 0..4 {
+                let v = self.s.m.select(head, none_box, ones, user[k]);
+                other[k] = self.s.m.select(head, missed, miss[k], v);
+            }
         }
         let i32t = self.s.t.i32;
         let mut results = Vec::with_capacity(4);

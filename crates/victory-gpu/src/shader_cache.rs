@@ -144,6 +144,7 @@ fn build() -> [u8; 32] {
             // The ray node test's inactive rays and grown boxes (XCL f9fd4bfbc).
             "VICTORY_BVH_INACTIVE",
             "VICTORY_BVH_GROW",
+            "VICTORY_BVH_USER_NODES",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
