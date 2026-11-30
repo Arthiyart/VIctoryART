@@ -113,6 +113,29 @@ pub(crate) fn nan_scrub() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
 
+/// Whether the float colours a pixel program writes are held to what every HDR format of the
+/// console can hold, [-65024, 65024] (on; `VICTORY_HDR_CLAMP=0`: written as they are, as
+/// before). See `Lower::clamp_hdr`. Part of the shader cache key, as every switch read here.
+/// From ProjectLeonida/mandy 1411b6ca3 (after aki-gta6/aki-runtime 01f6f31).
+fn hdr_clamp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HDR_CLAMP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hdr_clamp`], for its thread only.
+    pub(super) static TEST_HDR_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The largest value [`hdr_clamp`] lets a colour be: R11G11B10_FLOAT's largest, the smallest
+/// maximum of the console's HDR formats (R9G9B9E5 ends at 65408, a 16-bit float at 65504).
+pub(super) const HDR_MAX: f32 = 65024.0;
+
 /// `VICTORY_SIGNED_SCC=0` leaves SCC unset after `s_add_i32`, `s_addk_i32`
 /// and `s_sub_i32` (a program reading it is then refused), as before the port
 /// of ZigZagBoi1/ScarlettPort 12c892fd7. On by default.
@@ -13626,6 +13649,29 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, bad, zero, f)
     }
 
+    /// A colour a pixel program writes, held to [-65024, 65024] ([`hdr_clamp`]). The title
+    /// renders light into R9G9B9E5 targets, which clamp at 65408 on the console; the host has
+    /// no such target and gives it a 16-bit float one, where a value past 65504 is stored as
+    /// infinity. The title's tonemap makes black of an infinity: the black sun, and black
+    /// glitter on water and bright sky. A NaN becomes the maximum here (an HDR value that
+    /// overflowed is the brightest thing, not the darkest); with `VICTORY_NAN_SCRUB` it is 0
+    /// before it gets here, as that switch says. The view's format is not known to the
+    /// translation, so every float colour output is held, a 32-bit float target's too.
+    ///
+    /// From ProjectLeonida/mandy 1411b6ca3 (after aki-gta6/aki-runtime 01f6f31, GPL-3.0).
+    fn clamp_hdr(&mut self, f: V) -> V {
+        if !hdr_clamp() {
+            return f;
+        }
+        let c = self.cur;
+        let min = self.s.m.f32((-HDR_MAX).to_bits());
+        let max = self.s.m.f32(HDR_MAX.to_bits());
+        let lo = self.binary(35, f, min); // FMax
+        let hi = self.binary(36, lo, max); // FMin
+        let nan = self.is_nan_f32(f);
+        self.s.m.select(c, nan, max, hi)
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -13851,7 +13897,9 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
-                    (".f32", if colour { self.scrub_nan(f) } else { f })
+                    let f = if colour { self.scrub_nan(f) } else { f };
+                    // From ProjectLeonida/mandy 1411b6ca3 (`VICTORY_HDR_CLAMP`).
+                    (".f32", if colour { self.clamp_hdr(f) } else { f })
                 }
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -13862,6 +13910,9 @@ impl<'a> Lower<'a> {
                     // is 0 where it is NaN, so one bad value does not spread
                     // through the title's blur and temporal passes.
                     let f = if colour { self.scrub_nan(f) } else { f };
+                    // And held to the console's HDR range (`VICTORY_HDR_CLAMP`).
+                    // From ProjectLeonida/mandy 1411b6ca3.
+                    let f = if colour { self.clamp_hdr(f) } else { f };
                     (".f32", f)
                 }
                 _ => (".i32", x),

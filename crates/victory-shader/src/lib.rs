@@ -40,7 +40,11 @@ pub mod structure;
 /// DPP and ds_swizzle, ae74ee5f4, `VICTORY_DPP_EXEC`.)
 /// (7: divergent pixel quad reads guarded, VIctory-NVIDIA c4cc5453d / 42aa872ab,
 /// `VICTORY_QUAD_GUARD`; see the shader11 port commits for the rest.)
-pub const TRANSLATOR_VERSION: u32 = 7;
+/// (8: pixel colours held to the console's HDR range, NaN scrub infinity
+/// handling, LDS past the allocation dropped: ProjectLeonida/mandy 1411b6ca3,
+/// 9c31718bc, b8bd37111, 21633b328; `VICTORY_HDR_CLAMP`,
+/// `VICTORY_NAN_SCRUB_INF`, `VICTORY_NAN_SCRUB_STORE_INF`, `VICTORY_LDS_BOUNDS`.)
+pub const TRANSLATOR_VERSION: u32 = 8;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
