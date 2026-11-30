@@ -21,10 +21,22 @@
 //!   them). From edsuuu/VI-BR-PORT ab4571df and 1556de82 (same lineage,
 //!   GPL-3.0-or-later), where they were the largest share of the card's
 //!   time in a cutscene;
+//! - the programs that copy animated vertices into the structures' arenas
+//!   for their update (`CopyForBVHUpdate`, told by `CopyForBVH`), which
+//!   only the builder reads (`VICTORY_BVH_COPY=1` keeps them). From
+//!   vix0e0e/VIctory-LITE 99099e9bd (`left_out` of its `pipeline/make.rs`;
+//!   reverted once there in 1d3507cb6 with two other changes while chasing
+//!   a missing scene, then put back);
 //! - only with `VICTORY_RT_TRAVERSAL=0` (off by default, as in the source):
 //!   the compute programs that walk the structures (they have a ray and box
 //!   test, `image_bvh_intersect_ray` or `image_bvh64_intersect_ray`) and the
 //!   ones that sort rays into bins for them ([`RAY_BIN_ENTRIES`]).
+//!
+//! - by shader hash, VIctory-LITE's non-RT cut list ([`CUTS`];
+//!   `VICTORY_RT_OFF_CUTS=0` keeps all of them, `VICTORY_RT_OFF_KEEP=<group>[,..]`
+//!   keeps the groups named: `bvh`, `probes`, `defrag`, `haze`). From
+//!   vix0e0e/VIctory-LITE be4eeeb88 (its `VICTORY_SKIP_PIPELINES` default,
+//!   ~40 ms of a GTX 1650's frame, "zero visual loss" there).
 //!
 //! A pipeline left out has no host pipeline and none is asked for: its
 //! dispatch is dropped at once (`make::ready`), as a stage of the builder
@@ -55,6 +67,8 @@ pub(super) enum Work {
     ActivateRays,
     /// Poses animated meshes for the structures.
     Skinning,
+    /// Copies animated vertices for the structures' update.
+    BvhCopy,
     /// Walks the structures.
     Traversal,
     /// Sorts rays into bins for the walk.
@@ -78,6 +92,8 @@ struct Kept {
     activate: bool,
     /// `VICTORY_RT_SKIN=1`.
     skin: bool,
+    /// `VICTORY_BVH_COPY=1`.
+    copy: bool,
     /// Not `VICTORY_RT_TRAVERSAL=0`: the walk and the ray bins.
     walk: bool,
 }
@@ -90,6 +106,7 @@ fn kept() -> Kept {
             resolve: is("VICTORY_RT_RESOLVE", "1"),
             activate: is("VICTORY_ACTIVATE_RAYS", "1"),
             skin: is("VICTORY_RT_SKIN", "1"),
+            copy: is("VICTORY_BVH_COPY", "1"),
             walk: !is("VICTORY_RT_TRAVERSAL", "0"),
         };
         if !asked_on() {
@@ -97,8 +114,9 @@ fn kept() -> Kept {
                 resolve = !kept.resolve,
                 activate_rays = !kept.activate,
                 skinning = !kept.skin,
+                bvh_copy = !kept.copy,
                 traversal_and_ray_bins = !kept.walk,
-                "ray tracing is off: these of its compute passes are left out (VICTORY_RT_RESOLVE=1, VICTORY_ACTIVATE_RAYS=1, VICTORY_RT_SKIN=1 keep the first three; VICTORY_RT_TRAVERSAL=0 leaves the last out)"
+                "ray tracing is off: these of its compute passes are left out (VICTORY_RT_RESOLVE=1, VICTORY_ACTIVATE_RAYS=1, VICTORY_RT_SKIN=1, VICTORY_BVH_COPY=1 keep the first four; VICTORY_RT_TRAVERSAL=0 leaves the last out)"
             );
         }
         kept
@@ -112,10 +130,115 @@ pub(super) fn omission(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return None;
     }
     let kept = kept();
-    shaders
-        .iter()
-        .filter(|s| s.stage == "compute")
-        .find_map(|s| reason(classify(&s.container, !kept.walk), false, kept))
+    let cuts = cuts();
+    shaders.iter().filter(|s| s.stage == "compute").find_map(|s| {
+        reason(classify(&s.container, !kept.walk), false, kept).or_else(|| cut_reason(cut_of(&s.hash)?, false, cuts))
+    })
+}
+
+/// A group of [`CUTS`]: compute passes VIctory-LITE leaves out with ray
+/// tracing off, by container hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cut {
+    /// The title's programs that skin, deform or unpack geometry for the
+    /// ray-tracing structures only (41, one library): only the structure
+    /// builder's stages read what they write (ZigZagBoi1/ScarlettPort
+    /// 6795fe4cc measured every reader of their output buffer; same picture,
+    /// 118-129 -> 82-83 ms median frame on an RTX 3060). Not the
+    /// `CSComputeSkinning*` programs above: these are told by hash. Our runs
+    /// x1-x6 bind 8 of them. Visual risk: none known.
+    BvhInputs,
+    /// Four light-probe passes LITE names `CS_Primary_GatherCopy`,
+    /// `GatherVBuffer_WithFar`, `ShadeCopy` and `RegisterAllocationRequests`
+    /// (five hashes; credited there to Dathinel/victory-4gb), RT-only there.
+    /// Our runs bind four of the five. Visual risk: the name to hash mapping
+    /// is LITE's alone (no container of ours names them); they run before the
+    /// screen probes' resolve the ambient stand-in (`crate::ambient`) writes
+    /// over, so if the stand-in is off (`VICTORY_AMBIENT=0`) what the title
+    /// leaves there may change.
+    Probes,
+    /// `CS_DefragHeap_ComputeRelocations`, the decal heap's relocation step
+    /// (02384a60fda6f2d0; foxhound's launcher leaves it out too). Visual risk:
+    /// the decal heap is never compacted, so in a long session new decals
+    /// (bullet holes, blood, tyre marks) could stop appearing once it is full.
+    DecalDefrag,
+    /// `CS_IndirectApplyDiffusionInScattering_HeatHaze` (731a39171b568298;
+    /// foxhound and vilocity leave it out: blurred blocks over lamps and lit
+    /// signs, smearing in motion vectors inside silhouettes). Visual risk:
+    /// no heat shimmer, and the in-scattering it applies is gone.
+    HeatHaze,
+}
+
+/// VIctory-LITE's `VICTORY_SKIP_PIPELINES` default, by group. Not taken:
+/// `CS_GenBlurArgs` (vilocity: left out, a shirt went black).
+/// From vix0e0e/VIctory-LITE be4eeeb88 (Play-4GB-VRAM.cmd); the 41 geometry
+/// inputs are ZigZagBoi1/ScarlettPort 6795fe4cc's `BVH_INPUTS` (engine/,
+/// GPL-3.0-or-later).
+pub(super) const CUTS: [(Cut, &str, &[&str]); 4] = [
+    (
+        Cut::BvhInputs,
+        "bvh",
+        &[
+            "023439f44041b689", "1a77e876755eff12", "207bf7d2f14a87e6", "2cb480030989538a", "3cf39f4495b908d0",
+            "409e2cddc90b6d0d", "4518151afe8c6c09", "60b09004fef7f2f1", "64fe9fa3cb71d57f", "6b39336022e5e663",
+            "71ab19b0a4669299", "75bd00da58a1615c", "77edaab306206e9a", "81dc252c4d183e30", "822e62ded676ef45",
+            "827b309e779552d7", "82a2ad6d07417d36", "878933b499cfa14d", "8f9eb68d0c6dd5cf", "904e7a51e3fab26c",
+            "90a0692af4320129", "952fd529dd779b27", "96d1ef386a0ddcfb", "9db486cee396e315", "9ffcaff533995118",
+            "a567b9ef845fb680", "aff8936db59182b7", "b5a672a450b321e2", "b8e420aac4197681", "c7213dc64c67638b",
+            "c7aef9c89f12051f", "c968414adaaeb93d", "ca2c77616107b128", "cb90a66c7fe122aa", "cd34b8dd52ee5c0c",
+            "ced45910ad577dcb", "d28b4922384831fe", "d3022ba8427bc72c", "dd24ff46af3ae6ee", "e06a21f3cea46973",
+            "f16876929fa64f9f",
+        ],
+    ),
+    (
+        Cut::Probes,
+        "probes",
+        &["ce33eeaaf36bce05", "cfd83392ec9ae408", "3592426e3e9142d8", "4a1a6cda9de2974b", "14264103296aa43a"],
+    ),
+    (Cut::DecalDefrag, "defrag", &["02384a60fda6f2d0"]),
+    (Cut::HeatHaze, "haze", &["731a39171b568298"]),
+];
+
+/// The group of [`CUTS`] a shader hash is in.
+fn cut_of(hash: &str) -> Option<Cut> {
+    CUTS.iter().find(|(_, _, hashes)| hashes.contains(&hash)).map(|(cut, _, _)| *cut)
+}
+
+/// Which groups of [`CUTS`] are left out (indexed as [`CUTS`]), from
+/// `VICTORY_RT_OFF_CUTS` (on unless `0`) and `VICTORY_RT_OFF_KEEP`.
+fn cuts_from(on: bool, keep: &str) -> [bool; CUTS.len()] {
+    let keep: Vec<String> = keep.split(',').map(|k| k.trim().to_ascii_lowercase()).collect();
+    CUTS.map(|(_, name, _)| on && !keep.iter().any(|k| k == name || k == "all"))
+}
+
+fn cuts() -> [bool; CUTS.len()] {
+    static CUTS_ON: OnceLock<[bool; CUTS.len()]> = OnceLock::new();
+    *CUTS_ON.get_or_init(|| {
+        let on = crate::toggled!("VICTORY_RT_OFF_CUTS");
+        let cuts = cuts_from(on, &std::env::var("VICTORY_RT_OFF_KEEP").unwrap_or_default());
+        if !asked_on() {
+            let left: Vec<&str> = CUTS.iter().zip(cuts).filter(|(_, c)| *c).map(|((_, n, _), _)| *n).collect();
+            tracing::info!(
+                groups = ?left,
+                "ray tracing is off: VIctory-LITE's cut passes left out (VICTORY_RT_OFF_CUTS=0 keeps them all; VICTORY_RT_OFF_KEEP=bvh,probes,defrag,haze keeps those named)"
+            );
+        }
+        cuts
+    })
+}
+
+/// Why a pass of `cut` is left out, with ray tracing on or off.
+fn cut_reason(cut: Cut, on: bool, cuts: [bool; CUTS.len()]) -> Option<&'static str> {
+    let at = CUTS.iter().position(|(c, _, _)| *c == cut)?;
+    if on || !cuts[at] {
+        return None;
+    }
+    Some(match cut {
+        Cut::BvhInputs => "geometry input of the ray-tracing structures, left out with ray tracing off",
+        Cut::Probes => "an RT-only light-probe pass (VIctory-LITE), left out with ray tracing off",
+        Cut::DecalDefrag => "the decal heap's relocation step (VIctory-LITE), left out with ray tracing off",
+        Cut::HeatHaze => "the heat haze (VIctory-LITE), left out with ray tracing off",
+    })
 }
 
 /// Why a program doing `work` is left out, with ray tracing on or off.
@@ -127,6 +250,7 @@ fn reason(work: Work, on: bool, kept: Kept) -> Option<&'static str> {
         Work::Resolve if !kept.resolve => Some("a pass that shades ray-tracing hits, left out with ray tracing off"),
         Work::ActivateRays if !kept.activate => Some("the screen probes' ray activation, left out with ray tracing off"),
         Work::Skinning if !kept.skin => Some("a skinning pass for the ray-tracing structures, left out with ray tracing off"),
+        Work::BvhCopy if !kept.copy => Some("copies vertices for the ray-tracing structures' update, left out with ray tracing off"),
         Work::Traversal if !kept.walk => Some("a walk of the ray-tracing structures, left out with ray tracing off"),
         Work::RayBins if !kept.walk => Some("a sorting of rays into bins, left out with ray tracing off"),
         _ => None,
@@ -160,6 +284,10 @@ fn classify(container: &[u8], walks: bool) -> Work {
     }
     if named(container, b"CSComputeSkinning") {
         return Work::Skinning;
+    }
+    // From vix0e0e/VIctory-LITE 99099e9bd
+    if named(container, b"CopyForBVH") {
+        return Work::BvhCopy;
     }
     if !walks {
         return Work::Other;
@@ -221,6 +349,7 @@ mod tests {
         assert_eq!(classify(b"\0CS_ScreenProbes_TemporalResolve_3\0", false), Work::Other);
         assert_eq!(classify(b"\0CSComputeSkinning_4Bones_2\0", false), Work::Skinning);
         assert_eq!(classify(b"\0CS_PedStandardSkinning_1\0", false), Work::Other);
+        assert_eq!(classify(b"\0CopyForBVHUpdate_2\0", false), Work::BvhCopy);
         // Not asked, the ray bins are not looked for.
         assert_eq!(classify(b"\0CS_GenerateRayBins_1\0", false), Work::Other);
     }
@@ -230,10 +359,10 @@ mod tests {
     /// asked.
     #[test]
     fn nothing_is_left_out_with_ray_tracing_on() {
-        let all = [Work::Resolve, Work::ActivateRays, Work::Skinning, Work::Traversal, Work::RayBins, Work::Other];
-        let default = Kept { resolve: false, activate: false, skin: false, walk: true };
-        let none = Kept { resolve: false, activate: false, skin: false, walk: false };
-        let every = Kept { resolve: true, activate: true, skin: true, walk: true };
+        let all = [Work::Resolve, Work::ActivateRays, Work::Skinning, Work::BvhCopy, Work::Traversal, Work::RayBins, Work::Other];
+        let default = Kept { resolve: false, activate: false, skin: false, copy: false, walk: true };
+        let none = Kept { resolve: false, activate: false, skin: false, copy: false, walk: false };
+        let every = Kept { resolve: true, activate: true, skin: true, copy: true, walk: true };
         for work in all {
             for kept in [default, none, every] {
                 assert_eq!(reason(work, true, kept), None);
@@ -242,8 +371,38 @@ mod tests {
             assert_eq!(reason(work, false, none).is_some(), work != Work::Other);
             assert_eq!(
                 reason(work, false, default).is_some(),
-                matches!(work, Work::Resolve | Work::ActivateRays | Work::Skinning)
+                matches!(work, Work::Resolve | Work::ActivateRays | Work::Skinning | Work::BvhCopy)
             );
+        }
+    }
+
+    /// LITE's 48 hashes, each in one group; the master switch and the keep
+    /// list; nothing with ray tracing on. `CS_GenBlurArgs` is not there.
+    #[test]
+    fn the_lite_cuts_are_grouped_and_switched() {
+        let all: Vec<&str> = CUTS.iter().flat_map(|(_, _, h)| h.iter().copied()).collect();
+        assert_eq!(all.len(), 48);
+        let mut unique = all.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 48);
+        assert!(all.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())));
+        assert_eq!(CUTS[0].2.len(), 41);
+        assert_eq!(cut_of("731a39171b568298"), Some(Cut::HeatHaze));
+        assert_eq!(cut_of("02384a60fda6f2d0"), Some(Cut::DecalDefrag));
+        assert_eq!(cut_of("e06a21f3cea46973"), Some(Cut::BvhInputs));
+        assert_eq!(cut_of("3592426e3e9142d8"), Some(Cut::Probes));
+        // The motion blur's (vilocity: CS_GenBlurArgs a black shirt) are not.
+        assert_eq!(cut_of("9f3ecb8d133084bf"), None);
+
+        assert_eq!(cuts_from(true, ""), [true; 4]);
+        assert_eq!(cuts_from(false, ""), [false; 4]);
+        assert_eq!(cuts_from(true, "Haze, defrag"), [true, true, false, false]);
+        assert_eq!(cuts_from(true, "all"), [false; 4]);
+        for (cut, _, _) in CUTS {
+            assert!(cut_reason(cut, false, [true; 4]).is_some());
+            assert_eq!(cut_reason(cut, true, [true; 4]), None);
+            assert_eq!(cut_reason(cut, false, [false; 4]), None);
         }
     }
 

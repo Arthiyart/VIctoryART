@@ -277,6 +277,16 @@ pub(crate) fn on() -> bool {
     set() != Set::Off && !crate::pipeline::builder_runs()
 }
 
+/// `VICTORY_AMBIENT_TILED` (on unless `0`): the points' gather shares the
+/// cells through group memory, 8x8 points a group, instead of each thread
+/// reading all 2,304 from the buffer; the same sums in the same order (only
+/// `rcp`/`rsqrt` rounding differs). `0` gives the 8x2 form as before.
+/// From vix0e0e/VIctory-LITE 9f9de3100 (its per-list skip of a second
+/// gather is not taken: the reflections' gather is from that pass's depth).
+fn tiled_gather() -> bool {
+    crate::toggled!("VICTORY_AMBIENT_TILED")
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
@@ -1144,7 +1154,55 @@ void typical() {
 }
 #endif
 
-#ifdef GATHER
+#if defined(GATHER) && defined(GATHER_TILED)
+// The same sums, 8x8 points a group sharing each 64 cells through group
+// memory, with rcp/rsqrt (VICTORY_AMBIENT_TILED, on unless 0). CELLS is a
+// multiple of 64; 20x12 groups cover 160x96 points, the last 6 rows idle.
+// From vix0e0e/VIctory-LITE 9f9de3100
+groupshared float4 gs_pos[64];
+groupshared float3 gs_lum[64];
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+    bool active = at.x < PX && at.y < PY;
+    float2 size = float2(width, height);
+    float3 p = active ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0.0, 0.0, 1.0);
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float r2_quarter = 0.25 * r2;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    for (uint base = 0; base < CELLS; base += 64) {
+        gs_pos[tid] = cells[CELLS + 1 + base + tid];
+        gs_lum[tid] = cells[base + tid].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        if (active) {
+            for (uint j = 0; j < 64; j++) {
+                float4 c = gs_pos[j];
+                float3 L = gs_lum[j];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w * rcp(dd + r2);
+                float3 wdir = d * (w * rsqrt(dd + r2_quarter));
+                whole += w;
+                toward += wdir;
+                light += w * L;
+                red += L.r * wdir;
+                green += L.g * wdir;
+                blue += L.b * wdir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (!active) return;
+    float inv_whole = rcp(max(whole, 1e-6));
+    light *= inv_whole;
+    toward *= inv_whole;
+    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0] = float4(red * inv_whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
+}
+#elif defined(GATHER)
 [RootSignature(RS)]
 [numthreads(8, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
@@ -1531,6 +1589,9 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    /// Groups down the points of a `gather` dispatch: 45 of 8x2, or 12 of
+    /// 8x8 tiled ([`tiled_gather`]).
+    gather_rows: u32,
     tally: ID3D12PipelineState,
     /// (VICTORY_RAW_LIGHT) // From ReTerryDavis/ReVIctory 81a5b56a3
     tally_raw: ID3D12PipelineState,
@@ -1574,7 +1635,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
-    let gather = pipeline("GATHER", s!("gather"))?;
+    let tiled = tiled_gather();
+    let gather = pipeline(if tiled { "GATHER\n#define GATHER_TILED" } else { "GATHER" }, s!("gather"))?;
     let tally = pipeline("TITLE", s!("tally"))?;
     let tally_raw = pipeline("TITLE", s!("tally_raw"))?;
     let typical = pipeline("TITLE", s!("typical"))?;
@@ -1618,6 +1680,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        gather_rows: if tiled { 12 } else { 45 },
         tally,
         tally_raw,
         typical,
@@ -1932,7 +1995,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // edsuuu/VIctory 557d2f038)
                 if constant == 0.0 || air() > 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.gather, 20, pass.gather_rows, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 // (VICTORY_AMBIENT_TYPICAL: the title's own light, before the
@@ -1959,7 +2022,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                run(&pass.gather, 20, pass.gather_rows, 1);
                 GATHERED.store(true, Ordering::Relaxed);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -2258,6 +2321,7 @@ mod tests {
             ("PLACE", s!("inside_share")),
             ("PLACE", s!("sky_light")),
             ("GATHER", s!("gather")),
+            ("GATHER\n#define GATHER_TILED", s!("gather")),
             ("TITLE", s!("tally")),
             ("TITLE", s!("tally_raw")),
             ("TITLE", s!("typical")),
@@ -2272,6 +2336,10 @@ mod tests {
         // The title's own light is tallied and kept past the light probe's
         // sums (bytes 0 to 15), within the 256 bytes of `stats`.
         assert!(SOURCE.contains("#define TALLY 64\n#define BINS 32\n#define TITLE_AT 192\n"));
+        // The tiled gather walks the cells 64 at a time and its 20x12 groups
+        // of 8x8 cover the 160x90 points.
+        assert!(SOURCE.contains("#define CX 64\n#define CY 36\n") && SOURCE.contains("#define PX 160\n#define PY 90\n"));
+        const { assert!((64 * 36) % 64 == 0 && 20 * 8 >= 160 && 12 * 8 >= 90) };
         const { assert!(64 >= 16 && 64 + 4 * 32 <= 192 && 192 + 8 <= 256) };
     }
 
