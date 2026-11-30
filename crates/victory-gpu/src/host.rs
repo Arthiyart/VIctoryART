@@ -697,6 +697,21 @@ fn sweep() {
     crate::texture::trim_through();
     crate::resource::let_go_idle();
     trim_unneeded();
+    // With `VICTORY_ALLOCATOR_TRIM`, every ten seconds: the preludes no list
+    // holds (each an allocator) and the spare batch buffers past 64 go. Not
+    // under pressure alone, as upstream: on a 16 GB PC that is every second,
+    // and the prelude pool would be made anew each time.
+    // From RAZDA4A-XEN 6e21898cd
+    if allocator_trim().is_some() {
+        static LAST_POOL_TRIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let last = LAST_POOL_TRIM.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 10_000
+            && LAST_POOL_TRIM.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            trim_preludes();
+            trim_batch_buffers_to(64);
+        }
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -1767,7 +1782,17 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
 /// PC's commit as well. Made again when a list next batches.
 // From ReTerryDavis/ReVIctory 3a4aeb18e
 fn trim_batch_buffers() {
-    let spare = std::mem::take(&mut *SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()));
+    trim_batch_buffers_to(0);
+}
+
+/// [`trim_batch_buffers`] down to `keep` spares, the ones given last kept.
+// From RAZDA4A-XEN 6e21898cd (`trim_batch_buffers_to`)
+fn trim_batch_buffers_to(keep: usize) {
+    let spare: Vec<BatchBuf> = {
+        let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let n = spare.len().saturating_sub(keep);
+        spare.drain(..n).collect()
+    };
     for BatchBuf(buffer) in spare {
         retire_resource(buffer);
     }
@@ -1814,7 +1839,11 @@ fn trim_unneeded() {
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Its command allocator and when it was made ([`now_ms`]): with
+    /// [`allocator_trim`] a reset now and then takes a new one, and the old
+    /// one, which keeps the most memory its list ever recorded into it, goes.
+    // From trustno1-coder/VIctory-NVIDIA 64d4931b3
+    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
@@ -1902,8 +1931,9 @@ pub(crate) struct HostList {
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
 /// A host list's prelude, if it holds one ([`HostList::prelude`]); counted
-/// in [`PRELUDES_ALIVE`] while it lives.
-struct PreludeSlot(Mutex<Option<Prelude>>);
+/// in [`PRELUDES_ALIVE`] while it lives. With it, when its allocator was
+/// made ([`allocator_trim`]).
+struct PreludeSlot(Mutex<Option<(Prelude, u64)>>);
 
 impl Drop for PreludeSlot {
     fn drop(&mut self) {
@@ -1913,8 +1943,9 @@ impl Drop for PreludeSlot {
     }
 }
 
-/// Preludes no host list holds ([`prelude_pool`]).
-static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+/// Preludes no host list holds ([`prelude_pool`]), each with when its
+/// allocator was made ([`allocator_trim`]).
+static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
 
 /// The most preludes [`PRELUDES`] keeps.
 const PRELUDES_KEPT: usize = 256;
@@ -1939,6 +1970,78 @@ pub(crate) static PRELUDES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atom
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0"))
+}
+
+// Allocator trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
+// patches 13 and 17, by way of trustno1-coder/VIctory-NVIDIA 64d4931b3 and
+// RAZDA4A-XEN 6e21898cd (its default for small hosts and its pool trim).
+
+/// Whether host command allocators are taken anew now and then, and after
+/// how many seconds (`VICTORY_ALLOCATOR_TRIM`: `0` off, anything else on;
+/// unset: on with 20 GiB of RAM or less, [`crate::residency::small_host_ram`],
+/// off above). A D3D12 command allocator never gives back the memory of the
+/// most its list ever recorded into it: a list that once took a loading
+/// frame's commands keeps that for the run, and upstream 1,600 of them (host
+/// lists and their preludes) held about 2.3 GB of private memory beside the
+/// card's own. With the switch a list's reset (and a prelude's, before it
+/// records again: the only moments its allocator holds nothing that runs)
+/// takes a new allocator when the one it has is `VICTORY_ALLOCATOR_TRIM_S`
+/// seconds old (30, 5 to 3600), and the old one goes behind the submissions
+/// still running ([`retire`]). Idle pooled lists not taken for that long go
+/// too (`crate::list`), every ten seconds the spare scratch chunks nobody
+/// took all that while ([`Spare::trim`]), and the preludes no list holds and
+/// the spare batch buffers past 64 ([`sweep`]). A title list executed again
+/// without a reset keeps its allocator: only resets swap.
+// From trustno1-coder/VIctory-NVIDIA 64d4931b3, RAZDA4A-XEN 6e21898cd
+pub(crate) fn allocator_trim() -> Option<u64> {
+    static S: OnceLock<Option<u64>> = OnceLock::new();
+    *S.get_or_init(|| {
+        crate::residency::on_small_host("VICTORY_ALLOCATOR_TRIM").then(|| {
+            std::env::var("VICTORY_ALLOCATOR_TRIM_S")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(30u64)
+                .clamp(5, 3600)
+        })
+    })
+}
+
+/// Since the start: host list allocators and prelude allocators taken anew
+/// ([`allocator_trim`]).
+pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a
+/// new one if it is old enough, and the old one is retired. Whether it was
+/// (the new one needs no reset). To be called only where the allocator's
+/// last commands have run. Without the switch: nothing, false.
+// From trustno1-coder/VIctory-NVIDIA 64d4931b3
+fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, count: &std::sync::atomic::AtomicU64) -> bool {
+    let Some(secs) = allocator_trim() else {
+        return false;
+    };
+    let now = now_ms();
+    if now.saturating_sub(*made) < secs * 1000 {
+        return false;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    // SAFETY: plain object creation.
+    let fresh: windows::core::Result<ID3D12CommandAllocator> =
+        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    match fresh {
+        Ok(fresh) => {
+            retire(std::mem::replace(allocator, fresh));
+            *made = now;
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(_) => {
+            // No new one now: the old one serves on, and is asked again later.
+            *made = now;
+            false
+        }
+    }
 }
 
 /// Whether the new host list each of the title's lists gets when it is
@@ -2854,18 +2957,42 @@ fn scratch_at_landing() -> bool {
 struct Spare<T> {
     kept: Vec<(T, u64)>,
     bytes: u64,
+    /// The fewest bytes kept since the last [`Spare::trim`]: kept all that
+    /// while and never asked for (memory stack by skornuta,
+    /// skornuta/victory-memory-stack 57fb136, GPL-3.0).
+    // From trustno1-coder/VIctory-NVIDIA 64d4931b3
+    low: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare { kept: Vec::new(), bytes: 0, low: 0 }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
+        self.low = self.low.min(self.bytes);
         Some(self.kept.remove(at).0)
+    }
+
+    /// With [`allocator_trim`]: takes out the oldest things kept, up to the
+    /// fewest bytes kept since the last trim (none of those was asked for in
+    /// all that time), to be freed. The first trim knows no window yet and
+    /// takes nothing.
+    // From trustno1-coder/VIctory-NVIDIA 64d4931b3
+    fn trim(&mut self) -> Vec<(T, u64)> {
+        let mut out = Vec::new();
+        let mut left = self.low;
+        while let Some(at) = self.kept.iter().position(|(_, s)| *s <= left) {
+            let (thing, size) = self.kept.remove(at);
+            left -= size;
+            self.bytes -= size;
+            out.push((thing, size));
+        }
+        self.low = self.bytes;
+        out
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
@@ -2938,9 +3065,33 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             }
         }
     }
+    // With `VICTORY_ALLOCATOR_TRIM`, every ten seconds: the chunks kept all
+    // that while and never taken go too (memory stack by skornuta,
+    // skornuta/victory-memory-stack 57fb136, GPL-3.0). No list holds them.
+    // From trustno1-coder/VIctory-NVIDIA 64d4931b3
+    if allocator_trim().is_some() {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = now_ms();
+        let last = LAST.load(Ordering::Relaxed);
+        if now >= last + 10_000 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            let trimmed = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim();
+            for (chunk, size) in trimmed {
+                ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                SPARE_TRIMMED.fetch_add(size, Ordering::Relaxed);
+                freed.push(chunk);
+            }
+        }
+    }
     // Freed outside the lock.
     drop(freed);
 }
+
+/// Bytes of spare scratch chunks freed by the trim ([`allocator_trim`])
+/// since the start.
+pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// [`give_chunks`] for a list whose submission has landed but which is reset
 /// (or has what it holds taken, [`HostList::take_held`]) only later
@@ -3005,6 +3156,7 @@ fn trim_spare_chunks_to(most: u64) -> u64 {
             spare.bytes -= size;
             freed.push((chunk, size));
         }
+        spare.low = spare.low.min(spare.bytes);
         freed
     };
     let count = freed.len() as u64;
@@ -5863,7 +6015,7 @@ impl Host {
             )?;
             let prelude = PreludeSlot(Mutex::new(None));
             if !lazy_prelude() {
-                *prelude.0.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude();
+                *prelude.0.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -5889,7 +6041,7 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new((allocator, now_ms())),
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -8815,11 +8967,16 @@ impl HostList {
         if left_open {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
         } else {
-            // SAFETY: the list is not executing.
+            // (`VICTORY_ALLOCATOR_TRIM`: an old allocator is taken anew here,
+            // where it holds nothing that runs.)
+            // From trustno1-coder/VIctory-NVIDIA 64d4931b3
+            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            let (allocator, made) = &mut *allocator;
+            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+            // SAFETY: the list is not executing; a fresh allocator is new and
+            // empty.
             let reset = unsafe {
-                self.allocator
-                    .Reset()
-                    .and_then(|()| self.list.Reset(&self.allocator, None))
+                (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| self.list.Reset(&*allocator, None))
             };
             if let Err(e) = reset {
                 fail(format_args!("a host command list did not reset ({e})"));
@@ -9369,16 +9526,20 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let (allocator, list) = {
+        let (allocator, list, fresh) = {
             let mut held = self.prelude.0.lock().unwrap_or_else(|e| e.into_inner());
             if held.is_none() {
                 let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
-                *held = kept.or_else(|| host().and_then(|h| h.make_prelude()));
+                *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
             }
-            let Some((allocator, list)) = held.as_ref() else {
+            let Some(((allocator, list), made)) = held.as_mut() else {
                 fail(format_args!("no host list for a state prelude"));
             };
-            (allocator.clone(), list.clone())
+            // (`VICTORY_ALLOCATOR_TRIM`: an old allocator is taken anew here,
+            // before the prelude records again; its last run has finished.)
+            // From trustno1-coder/VIctory-NVIDIA 64d4931b3
+            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
+            (allocator.clone(), list.clone(), fresh)
         };
         let uploads: Vec<crate::texture::PreludeUpload> = uploads.iter().map(|(upload, _)| upload.clone()).collect();
         let this = std::ptr::from_ref(self) as usize;
@@ -9387,9 +9548,9 @@ impl HostList {
             let this = unsafe { &*(this as *const HostList) };
             let mut _recording = crate::timeline::span("prelude: resets");
             // SAFETY: the prelude is not executing (every submission is waited
-            // for); the textures are live.
+            // for); the textures are live. A fresh allocator is new and empty.
             let recorded = unsafe {
-                allocator.Reset().and_then(|()| {
+                (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                     list.Reset(&allocator, None)?;
                     _recording.next("prelude: recorded and closed");
                     if !aliasing.is_empty() {
@@ -13613,6 +13774,29 @@ mod spare {
         assert_eq!(spare.take(1), Some(2));
         assert_eq!(spare.bytes, 0);
         assert!(spare.kept.is_empty());
+    }
+
+    /// A trim frees only what stayed kept through the whole window since the
+    /// last one (memory stack by skornuta, skornuta/victory-memory-stack
+    /// 57fb136, GPL-3.0).
+    // From trustno1-coder/VIctory-NVIDIA 64d4931b3
+    #[test]
+    fn a_trim_frees_only_what_was_never_asked_for_since_the_last() {
+        let mut spare: Spare<u32> = Spare::new();
+        for (thing, size) in [(1, 4), (2, 4), (3, 4)] {
+            assert_eq!(spare.give(thing, size, 100), None);
+        }
+        // The first trim knows no window yet: nothing goes.
+        assert!(spare.trim().is_empty());
+        assert_eq!(spare.bytes, 12);
+        // One taken and given back: 8 bytes stayed kept all the while.
+        assert_eq!(spare.take(4), Some(3));
+        assert_eq!(spare.give(3, 4, 100), None);
+        let gone = spare.trim();
+        assert_eq!(gone.iter().map(|g| g.1).sum::<u64>(), 8);
+        assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2], "the oldest go");
+        assert_eq!(spare.bytes, 4);
+        assert_eq!(spare.take(4), Some(3));
     }
 }
 

@@ -292,6 +292,49 @@ pub(crate) fn trim_idle(now: u64) {
     }
 }
 
+/// After how many seconds an idle list nobody took goes, with its command
+/// allocators: `VICTORY_LIST_POOL_IDLE_S=<seconds>`, or with
+/// `VICTORY_ALLOCATOR_TRIM` its time (`crate::host::allocator_trim`);
+/// neither: never, as before (but for [`trim_idle`] under pressure). The pool
+/// is last in, first out, so the oldest entries are the surplus of a spike.
+// From trustno1-coder/VIctory-NVIDIA 64d4931b3
+#[cfg(windows)]
+fn idle_trim() -> Option<u64> {
+    static S: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_LIST_POOL_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&s| s > 0)
+            .or_else(crate::host::allocator_trim)
+    })
+}
+
+/// With [`idle_trim`], after a list was put in the pool at `now`: the lists
+/// the frames did not need for that long go, through `crate::host::retire`,
+/// outside the pool's lock. Their submissions have run, as every idle list's.
+// From trustno1-coder/VIctory-NVIDIA 64d4931b3
+#[cfg(windows)]
+fn trim_aged(now: u64) {
+    let Some(secs) = idle_trim() else {
+        return;
+    };
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = stale(idle.0.iter().map(|entry| entry.2), now, secs * 1000);
+        let gone: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= gone.iter().map(|entry| entry.1).sum::<u64>();
+        gone
+    };
+    if gone.is_empty() {
+        return;
+    }
+    TRIMMED_LISTS.fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    for Idle(list, _, _) in gone {
+        crate::host::retire(list);
+    }
+}
+
 /// Host lists kept idle now, for the memory census.
 #[cfg(windows)]
 pub(crate) fn idle_lists() -> usize {
@@ -352,8 +395,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes, crate::host::now_ms()));
+            let now = crate::host::now_ms();
+            idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
+            drop(idle);
+            trim_aged(now);
         }
     }
 }
@@ -391,8 +437,11 @@ pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes, crate::host::now_ms()));
+            let now = crate::host::now_ms();
+            idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
+            drop(idle);
+            trim_aged(now);
         } else {
             drop(idle);
             crate::host::retire(host);
