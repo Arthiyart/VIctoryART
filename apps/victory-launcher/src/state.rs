@@ -22,7 +22,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            console: "series-s".into(),
+            console: "series-x".into(),
             ray_tracing: false,
             frame_gen: false,
             game_dir: String::new(),
@@ -52,10 +52,10 @@ impl State {
                 }
             }
         }
-        state.console = if state.console.eq_ignore_ascii_case("series-x") {
-            "series-x"
-        } else {
+        state.console = if state.console.eq_ignore_ascii_case("series-s") {
             "series-s"
+        } else {
+            "series-x"
         }
         .into();
         state

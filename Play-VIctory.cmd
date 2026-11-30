@@ -124,9 +124,9 @@ rem   (smearing on rain and edges). Real inputs only with VICTORY_FSR_4K.
 rem     set "VICTORY_FSR_FRAMEGEN=1"
 rem   ReVIctory's raw light slot for the typical-light tally (needs both):
 rem     set "VICTORY_AMBIENT_TYPICAL=1" and set "VICTORY_RAW_LIGHT=1"
-rem The console profile: series-s (the default) or series-x (VIctory.cmd's
+rem The console profile: series-x (the default) or series-s (VIctory.cmd's
 rem launcher sets it).
-if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-s"
+if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-x"
 if /i not "%VICTORY_CONSOLE%"=="series-s" if /i not "%VICTORY_CONSOLE%"=="series-x" (
   echo VICTORY_CONSOLE must be series-s or series-x. 1>&2
   exit /b 2
