@@ -123,6 +123,8 @@ mod upstat;
 mod watch;
 #[cfg(windows)]
 mod texback;
+// From edsuuu/VI-BR-PORT 8cb9a0d74.
+mod water;
 #[cfg(windows)]
 mod wc;
 #[cfg(windows)]

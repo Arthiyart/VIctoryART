@@ -400,6 +400,33 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Whether a compute program is one of the water's tiled light programs:
+/// `water_shading:CS_TransmissionVolumetrics_Tiled` (5dc3b25986622949) and
+/// `_Tiled_LocalLights` (6f225b641c5b0708); not `_Temporal_Tiled` nor
+/// `_GenerateTiles`. From edsuuu/VI-BR-PORT 8cb9a0d74 (its
+/// `RayOnly::WaterLight`).
+fn is_water_light(container: &[u8]) -> bool {
+    let name = b"CS_TransmissionVolumetrics_Tiled_";
+    container.windows(name.len()).any(|w| w == name)
+}
+
+#[cfg(test)]
+#[test]
+fn water_light_programs_are_known_by_name() {
+    assert!(is_water_light(b"..\0CS_TransmissionVolumetrics_Tiled_5dc3b259_Wrapped\0.."));
+    assert!(is_water_light(b"..\0CS_TransmissionVolumetrics_Tiled_LocalLights_6f225b64_Wrapped\0.."));
+    assert!(!is_water_light(b"..\0CS_TransmissionVolumetrics_Temporal_Tiled_c7fd991b_Wrapped\0.."));
+    assert!(!is_water_light(b"..\0CS_TransmissionVolumetrics_GenerateTiles_1aa247ed_Wrapped\0.."));
+}
+
+/// Whether a dispatch of `this`, one of the water's tiled light programs, is
+/// left out this frame (`VICTORY_WATER_LIGHT`, [`crate::water`]).
+/// From edsuuu/VI-BR-PORT 8cb9a0d74.
+#[cfg(windows)]
+pub(crate) fn skips_water_light(this: This) -> bool {
+    !this.is_null() && pipeline(this).water_light && crate::water::leaves_out()
+}
+
 /// A stage of the builder was dropped after all: none runs for the rest of
 /// this frame and the next (what it fed is not there).
 #[cfg(windows)]
@@ -514,6 +541,14 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// One of the water's tiled light programs ([`is_water_light`]).
+    /// From edsuuu/VI-BR-PORT 8cb9a0d74.
+    #[cfg(windows)]
+    water_light: bool,
+    /// Its programs count as water drawn for `VICTORY_WATER_LIGHT=auto`
+    /// ([`crate::water::is_sign`]). From edsuuu/VI-BR-PORT 8cb9a0d74.
+    #[cfg(windows)]
+    water_sign: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -532,6 +567,12 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
+    // At every bind, not only the first: the water's light runs in frames
+    // that draw water. From edsuuu/VI-BR-PORT 8cb9a0d74.
+    #[cfg(windows)]
+    if p.water_sign {
+        crate::water::seen();
+    }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -743,6 +784,10 @@ fn hand_out(
         masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        water_light: shaders.iter().any(|s| s.stage == "compute" && is_water_light(&s.container)),
+        #[cfg(windows)]
+        water_sign: crate::water::is_sign(shaders.iter().map(|s| &s.container[..])),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -780,6 +825,9 @@ fn hand_out_shared(shaders: Vec<Arc<Shader>>, graphics: host::GraphicsState, iid
         host,
         masked: OnceLock::new(),
         builder: false,
+        // Graphics pipelines: the water's resolve can be one of these.
+        water_light: false,
+        water_sign: crate::water::is_sign(shaders.iter().map(|s| &s.container[..])),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

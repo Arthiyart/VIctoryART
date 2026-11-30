@@ -50,8 +50,9 @@ pub(crate) struct Pending {
     /// ([`for_formats`]): a chain from the title's pipeline, one link per
     /// set of formats met, never shortened.
     variant: OnceLock<Arc<Pending>>,
-    /// Why it is never made: a ray-tracing pass while ray tracing is off
-    /// ([`super::ray_tracing::omission`]).
+    /// Why it is never made: one of its shaders is named in
+    /// `VICTORY_LEAVE_OUT` ([`named_left_out`]), or a ray-tracing pass while
+    /// ray tracing is off ([`super::ray_tracing::omission`]).
     left_out: Option<&'static str>,
     /// How long draws and dispatches have waited for it so far while it was
     /// not made, in microseconds ([`wait_once`]).
@@ -59,6 +60,40 @@ pub(crate) struct Pending {
     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
     /// memory is not tried again (`crate::compilemem`).
     retry_at: AtomicU64,
+}
+
+/// The shader hashes in a `VICTORY_LEAVE_OUT` value: 16 hex digits each,
+/// comma-separated, any case; anything else is passed over.
+fn parse_leave_out(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+/// Shader hashes whose pipelines are left out in every build, release
+/// included (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`, default none;
+/// `VICTORY_SKIP_PIPELINES` drops draws in diagnostics builds only). A
+/// pipeline with one of them is never made, and its draws and dispatches are
+/// dropped at once, as a ray-tracing pass's with ray tracing off. Meant for
+/// A/B of costly passes, e.g. the water's two tiled light programs
+/// (`CS_TransmissionVolumetrics_Tiled` 5dc3b25986622949 and
+/// `_Tiled_LocalLights` 6f225b641c5b0708), which the other forks turn off.
+/// From foxhound b364baa70 (crates/victory-gpu/src/pipeline/make.rs).
+fn named_left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        let hashes = parse_leave_out(&std::env::var("VICTORY_LEAVE_OUT").unwrap_or_default());
+        if !hashes.is_empty() {
+            tracing::info!(?hashes, "VICTORY_LEAVE_OUT: pipelines with these shaders are left out");
+        }
+        hashes
+    });
+    if !hashes.is_empty() && shaders.iter().any(|s| hashes.contains(&s.hash)) {
+        return Some("named in VICTORY_LEAVE_OUT, left out");
+    }
+    None
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -82,7 +117,7 @@ impl Pending {
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         Pending {
-            left_out: super::ray_tracing::omission(&shaders),
+            left_out: named_left_out(&shaders).or_else(|| super::ray_tracing::omission(&shaders)),
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
             variant: OnceLock::new(),
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
@@ -1381,6 +1416,16 @@ mod low_memory_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From foxhound b364baa70: hashes as the pipeline lines print them.
+    #[test]
+    fn leave_out_takes_sixteen_hex_digits_each() {
+        assert_eq!(
+            parse_leave_out(" 5DC3B25986622949 ,6f225b641c5b0708,,xyz,123"),
+            vec!["5dc3b25986622949".to_owned(), "6f225b641c5b0708".to_owned()]
+        );
+        assert!(parse_leave_out("").is_empty());
+    }
 
     /// A draw into other formats than its pipeline declares finds the
     /// pipeline for them, which exists once per set of formats and is
