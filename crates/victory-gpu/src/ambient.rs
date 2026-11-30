@@ -479,6 +479,8 @@ const KEY_ROOM: u32 = 256;
 const TYPICAL: u32 = 512;
 /// (`VICTORY_AMBIENT_SKY`, with the stencil plane bound.)
 const SKY: u32 = 1024;
+/// (`VICTORY_AMBIENT_SKY=<share>:add`: added, as edsuuu/VIctory ba6fd93b8.)
+const SKY_ADD: u32 = 2048;
 
 /// `VICTORY_AMBIENT_TYPICAL=1` (off unless set and not `0`): the title's own
 /// typical light (the median of what its diffuse resolve left) bounds and
@@ -694,18 +696,38 @@ fn key_bits(stencil: bool) -> u32 {
 /// it) fades it out from 0.3 to 0.55 (the prison's rooms are 0.6 to 1.0 in
 /// runs dz6/dz7, so they get nothing of it). It is a floor of the estimate,
 /// not of the bound on the title's leftover: what the title left counts as
-/// before. Ours (no fork has it: ReTerryDavis/ReVIctory relies on the
-/// title's typical light, `VICTORY_AMBIENT_TYPICAL`, off here for the dark
-/// patches it left with the true depth; its sky share, 81a5b56a3, serves
-/// the reflections).
+/// before.
+///
+/// `VICTORY_AMBIENT_SKY=<share>:add`: edsuuu's form instead (edsuuu/VIctory
+/// ba6fd93b8, same name, found after ours was written): that share of the
+/// sky's colour as measured, untinted, is added to the estimate outside
+/// rooms (times the opening and `saturate(0.5 + 0.5 n.y)`: 1 up, 0.5 a
+/// wall, 0 down), not a floor: brighter where the estimate was already
+/// fair. There it rides on `VICTORY_AMBIENT_OUTSIDE` (constant indoors,
+/// estimate outdoors), whose part here is the stencil and the rooms' share.
+/// (ReTerryDavis/ReVIctory relies on the title's typical light instead,
+/// `VICTORY_AMBIENT_TYPICAL`, off here for the dark patches it left with the
+/// true depth.)
 fn sky() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
+    sky_setting().0
+}
+
+/// Whether the sky's light is added (`:add`) rather than a floor.
+fn sky_adds() -> bool {
+    sky_setting().1
+}
+
+fn sky_setting() -> (f32, bool) {
+    static SET: OnceLock<(f32, bool)> = OnceLock::new();
     *SET.get_or_init(|| sky_of(&std::env::var("VICTORY_AMBIENT_SKY").unwrap_or_default()))
 }
 
-/// [`sky`] as `set` says it: a positive number, else 0 (off).
-fn sky_of(set: &str) -> f32 {
-    set.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+/// [`sky`] as `set` says it: a positive number (else 0, off), at most 4 (as
+/// edsuuu/VIctory ba6fd93b8), and whether `:add` follows.
+fn sky_of(set: &str) -> (f32, bool) {
+    let (share, word) = set.split_once(':').unwrap_or((set, ""));
+    let share = share.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).map_or(0.0, |v| v.min(4.0));
+    (share, share > 0.0 && word.trim() == "add")
 }
 
 /// Whether the sky's floor ([`sky`]) can act: set, in the estimate mode.
@@ -794,6 +816,7 @@ cbuffer Set : register(b0) {
 #define KEY_ROOM 256u
 #define TYPICAL 512u
 #define SKY 1024u
+#define SKY_ADD 2048u
 Texture2D<float> depth : register(t0);
 // The scene's stencil plane (the resolve's view of plane 1): bit 3 "inside
 // a room" in its second channel. Bound only with KEY_INSIDE (and the rooms'
@@ -1388,7 +1411,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
             float3 sky_rgb = max(s.rgb, 0.0);
             float3 tint = lerp(sky_rgb, dot(sky_rgb, LUMA) * float3(1.0, 0.98, 0.94), 0.5);
             float up = 0.25 + 0.75 * saturate(0.5 + 0.5 * n.y);
-            found = max(found, tint * (sky * up * open * outside));
+            // (`:add`: edsuuu's form, added and untinted. // From
+            // edsuuu/VIctory ba6fd93b8)
+            if ((flags & SKY_ADD) != 0) found += sky * sky_rgb * open * saturate(0.5 + 0.5 * n.y) * outside;
+            else found = max(found, tint * (sky * up * open * outside));
         }
     }
     // (VICTORY_AMBIENT_LEFTOVER=0) What the resolve left is not read: the
@@ -1802,6 +1828,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let sky_floor = sky_on() && views.stencil.is_some();
     if sky_floor {
         words[15] |= SKY;
+        if sky_adds() {
+            words[15] |= SKY_ADD;
+        }
     }
     words[20] = sky().to_bits();
     let l = &list.list;
@@ -1936,6 +1965,7 @@ fn report_mean(list: &HostList, pass: &Pass) {
                     sky = ?[m[16], m[17], m[18]],
                     sky_seen = m[19] > 0.0,
                     sky_share = sky(),
+                    sky_adds = sky_adds(),
                     "the indirect light's stand-in: slow mean of the light around and the key's gain (VICTORY_AMBIENT_KEY)"
                 );
             }
@@ -2097,11 +2127,14 @@ mod tests {
     /// prison's rooms (runs dz6/dz7: 0.6 to 1.0).
     #[test]
     fn the_sky_floor_is_for_out_of_doors() {
-        assert_eq!(sky_of(""), 0.0);
-        assert_eq!(sky_of("0"), 0.0);
-        assert_eq!(sky_of("x"), 0.0);
-        assert_eq!(sky_of("-1"), 0.0);
-        assert_eq!(sky_of(" 0.3 "), 0.3);
+        assert_eq!(sky_of(""), (0.0, false));
+        assert_eq!(sky_of("0"), (0.0, false));
+        assert_eq!(sky_of("x"), (0.0, false));
+        assert_eq!(sky_of("-1"), (0.0, false));
+        assert_eq!(sky_of("0:add"), (0.0, false));
+        assert_eq!(sky_of(" 0.3 "), (0.3, false));
+        assert_eq!(sky_of("0.5:add"), (0.5, true));
+        assert_eq!(sky_of("9"), (4.0, false));
         assert_eq!(outside_share(0.0), 1.0);
         assert_eq!(outside_share(0.14), 1.0);
         assert!(outside_share(0.42) > 0.0 && outside_share(0.42) < 1.0);
