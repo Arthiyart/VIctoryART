@@ -672,6 +672,23 @@ fn batches() -> u8 {
     })
 }
 
+/// Whether a full wait of the title's (a barrier on buffers, a pipeline
+/// sync or barrier group) is left out when nothing that writes was recorded
+/// in the host list since the last one (`VICTORY_QUIET_WAITS=1`; off by
+/// default). From trustno1-coder/VIctory-NVIDIA ccf92026aa (101Leafy), for
+/// the title's own waits only: the waits that open our clamp passes stay.
+///
+/// The title waits after each of its compute passes, often two or three
+/// times in a row with nothing between, each a drain of the card. What
+/// writes: dispatches, draws whose shaders store to buffers or textures,
+/// copies, clears, resolves and memory writes. Draws that only write render
+/// targets and depth are not waited for by these. The first wait in each
+/// host list is always kept.
+fn quiet_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1"))
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -759,6 +776,9 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Nothing that writes through shaders, copies or clears was recorded
+    /// in this host list since the title's last full wait ([`quiet_waits`]).
+    quiet: bool,
     /// The host list (its address) in which an in-place execution was last
     /// clamped alone with nothing that may write buffers recorded since its
     /// clamp's full wait ([`clamp_lean`]); `None` once something may have.
@@ -6009,6 +6029,7 @@ impl State {
     /// from here on.
     fn buffers_written(&mut self) {
         self.lean_after = None;
+        self.quiet = false;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -6022,10 +6043,14 @@ impl State {
             self.batch = None;
             self.lean_after = None;
         }
+        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().writes)) {
+            self.quiet = false;
+        }
         if let Some(p) = p
             && p.stages.iter().any(|s| s.shader.probe.is_some())
         {
             self.lean_after = None;
+            self.quiet = false;
             self.light_probe(list, p, false);
         }
     }
@@ -6035,14 +6060,55 @@ impl State {
         self.window = None;
         self.batch = None;
         self.lean_after = None;
+        self.quiet = false;
     }
 
     /// Something was recorded that may write memory the card reads
     /// arguments from, or that waits for other work: the next in-place
-    /// clamp waits before it ([`clamp_lean`]).
+    /// clamp waits before it ([`clamp_lean`]). (Counted as a write for
+    /// [`quiet_waits`] too.)
     pub(crate) fn lean_broken(&mut self) {
         self.lean_after = None;
+        self.quiet = false;
     }
+
+    /// A copy, clear, resolve or memory write was recorded ([`quiet_waits`]).
+    pub(crate) fn wrote(&mut self) {
+        self.quiet = false;
+    }
+
+    /// Whether a full wait of the title's recorded now in `list` has
+    /// anything to wait for, or is kept anyway ([`quiet_waits`]). The first
+    /// in each host list is always kept.
+    pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
+        if list.first_use(Self::QUIET_USE) {
+            self.quiet = false;
+        }
+        let needed = !self.quiet;
+        self.quiet = true;
+        #[cfg(feature = "diagnostics")]
+        if !needed {
+            crate::copystat::add(crate::copystat::C::WaitsQuiet, 1);
+        }
+        needed || !quiet_waits()
+    }
+
+    /// Whether anything that writes was recorded in `list` since the
+    /// title's last full wait, without counting one ([`crate::list::uav_fold`]).
+    pub(crate) fn wrote_since_wait(&mut self, list: &HostList) -> bool {
+        if list.first_use(Self::QUIET_USE) {
+            self.quiet = false;
+        }
+        !self.quiet
+    }
+
+    /// A full wait of the title's was recorded ([`crate::list::uav_fold`]).
+    pub(crate) fn waited(&mut self) {
+        self.quiet = true;
+    }
+
+    /// [`HostList::first_use`] key of [`quiet_waits`].
+    const QUIET_USE: usize = usize::MAX - 0x7b;
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {

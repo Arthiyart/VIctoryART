@@ -217,6 +217,11 @@ pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
 /// Title images hear of thread starts and ends from us, not from the
 /// Windows loader (`victory_loader::disable_thread_calls`).
 pub extern "system" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
+    // Pseudo modules never receive thread notifications (from
+    // trustno1-coder/VIctory-NVIDIA 0d3aef184f, fuzeofficial).
+    if registry().iter().any(|m| handle(m) == module) {
+        return 1;
+    }
     host::disable_thread_library_calls(module)
 }
 
