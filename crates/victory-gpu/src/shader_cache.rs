@@ -133,6 +133,8 @@ fn build() -> [u8; 32] {
             "VICTORY_QUAD_GUARD",
             // Where a program's constant table starts (brunofgmag 179497950).
             "VICTORY_CODE_TABLE_AFTER",
+            // Lane provenance in whole-wave sections (73N1X 6bb83a7f9).
+            "VICTORY_LANE_PROVENANCE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
