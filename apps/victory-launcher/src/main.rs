@@ -56,7 +56,7 @@ mod gui {
     const TITLE: &str = "VIctory";
     const MUTEX: &str = "Local\\VIctory-Launcher-SingleInstance";
     const CLIENT_W: i32 = 420;
-    const CLIENT_H: i32 = 320;
+    const CLIENT_H: i32 = 362;
 
     // IDOK / IDCANCEL come from IsDialogMessage (Enter, Esc).
     const ID_PLAY: i32 = IDOK;
@@ -76,6 +76,9 @@ mod gui {
     const ID_GAME_PATH: i32 = 113;
     const ID_GAME_STATUS: i32 = 114;
     const ID_CHOOSE: i32 = 115;
+    const ID_LBL_FSR: i32 = 116;
+    const ID_FSR: i32 = 117;
+    const ID_FSR_NOTE: i32 = 118;
 
     #[derive(Clone, Copy)]
     enum Font {
@@ -97,6 +100,7 @@ mod gui {
 
     const SS_NOPREFIX_: u32 = 0x80;
     const SS_PATHELLIPSIS_: u32 = 0x8000;
+    const CBS_DROPDOWNLIST_: u32 = 0x0003;
     const RADIO: u32 = BS_AUTORADIOBUTTON as u32;
     const GROUP_FIRST: u32 = WS_GROUP | WS_TABSTOP;
 
@@ -114,17 +118,21 @@ mod gui {
         Spec { id: ID_FG_NO, class: "BUTTON", text: "Non", style: RADIO | GROUP_FIRST, rect: (170, 152, 118, 26), font: Font::Normal },
         Spec { id: ID_FG_YES, class: "BUTTON", text: "Oui", style: RADIO, rect: (292, 152, 118, 26), font: Font::Normal },
         Spec { id: ID_FG_NOTE, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_, rect: (170, 178, 240, 18), font: Font::Small },
-        Spec { id: ID_LBL_GAME, class: "STATIC", text: "Dossier du jeu", style: WS_GROUP, rect: (20, 210, 145, 22), font: Font::Bold },
-        Spec { id: ID_CHOOSE, class: "BUTTON", text: "Choisir…", style: BS_PUSHBUTTON as u32 | GROUP_FIRST, rect: (310, 205, 90, 28), font: Font::Normal },
-        Spec { id: ID_GAME_PATH, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_ | SS_PATHELLIPSIS_, rect: (20, 236, 380, 18), font: Font::Small },
-        Spec { id: ID_GAME_STATUS, class: "STATIC", text: "", style: SS_NOPREFIX_, rect: (20, 253, 380, 18), font: Font::Small },
-        Spec { id: ID_PLAY, class: "BUTTON", text: "Jouer", style: BS_DEFPUSHBUTTON as u32 | GROUP_FIRST, rect: (20, 276, 380, 36), font: Font::Big },
+        Spec { id: ID_LBL_FSR, class: "STATIC", text: "FSR 4", style: WS_GROUP, rect: (20, 205, 145, 22), font: Font::Bold },
+        Spec { id: ID_FSR, class: "COMBOBOX", text: "", style: CBS_DROPDOWNLIST_ | WS_VSCROLL | GROUP_FIRST, rect: (170, 202, 240, 200), font: Font::Normal },
+        Spec { id: ID_FSR_NOTE, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_, rect: (170, 228, 240, 18), font: Font::Small },
+        Spec { id: ID_LBL_GAME, class: "STATIC", text: "Dossier du jeu", style: WS_GROUP, rect: (20, 252, 145, 22), font: Font::Bold },
+        Spec { id: ID_CHOOSE, class: "BUTTON", text: "Choisir…", style: BS_PUSHBUTTON as u32 | GROUP_FIRST, rect: (310, 247, 90, 28), font: Font::Normal },
+        Spec { id: ID_GAME_PATH, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_ | SS_PATHELLIPSIS_, rect: (20, 278, 380, 18), font: Font::Small },
+        Spec { id: ID_GAME_STATUS, class: "STATIC", text: "", style: SS_NOPREFIX_, rect: (20, 295, 380, 18), font: Font::Small },
+        Spec { id: ID_PLAY, class: "BUTTON", text: "Jouer", style: BS_DEFPUSHBUTTON as u32 | GROUP_FIRST, rect: (20, 318, 380, 36), font: Font::Big },
     ];
 
     struct App {
         repo: PathBuf,
         state: State,
         ffx_ok: bool,
+        fsr_ok: bool,
         game_found: bool,
         fonts: Vec<HFONT>,
         saved_focus: HWND,
@@ -244,6 +252,10 @@ mod gui {
         if !ffx_ok {
             st.frame_gen = false;
         }
+        let fsr_ok = repo
+            .join("fidelityfx")
+            .join(state::FFX_UPSCALER_DLL)
+            .is_file();
 
         let hwnd = match create_window() {
             Ok(h) => h,
@@ -261,6 +273,7 @@ mod gui {
                 repo,
                 state: st.clone(),
                 ffx_ok,
+                fsr_ok,
                 game_found: false,
                 fonts: Vec::new(),
                 saved_focus: null_mut(),
@@ -306,6 +319,14 @@ mod gui {
             );
             unsafe { EnableWindow(ctrl(hwnd, ID_FG_YES), 0) };
         }
+        let combo = ctrl(hwnd, ID_FSR);
+        for (_, label) in state::FSR_CHOICES {
+            let w = wide(label);
+            unsafe { SendMessageW(combo, CB_ADDSTRING, 0, w.as_ptr() as LPARAM) };
+        }
+        let index = if fsr_ok { st.fsr_index() } else { 0 };
+        unsafe { SendMessageW(combo, CB_SETCURSEL, index, 0) };
+        update_fsr_line(hwnd);
         update_game_line(hwnd);
 
         place_window(hwnd);
@@ -514,6 +535,25 @@ mod gui {
         }
     }
 
+    /// FSR 4 needs the Series X profile and AMD's upscaler DLL.
+    fn update_fsr_line(hwnd: HWND) {
+        let fsr_ok = with_app(|a| a.fsr_ok).unwrap_or(false);
+        let series_x = checked(hwnd, ID_CON_X);
+        unsafe { EnableWindow(ctrl(hwnd, ID_FSR), (fsr_ok && series_x) as i32) };
+        set_text(
+            hwnd,
+            ID_FSR_NOTE,
+            if !fsr_ok {
+                "Indisponible : DLL absente de fidelityfx\\"
+            } else if !series_x {
+                "Xbox Series X seulement (sortie 4K)"
+            } else {
+                "Sortie 4K, rendu plus bas selon le niveau"
+            },
+        );
+        unsafe { InvalidateRect(hwnd, null(), 1) };
+    }
+
     fn update_game_line(hwnd: HWND) {
         let Some((dir, found)) = with_app(|a| {
             let dir = current_game_dir(a);
@@ -641,10 +681,15 @@ mod gui {
         let series_x = checked(hwnd, ID_CON_X);
         let rt = checked(hwnd, ID_RT_YES);
         let fg = checked(hwnd, ID_FG_YES) && ffx_ok;
+        let fsr_index = unsafe { SendMessageW(ctrl(hwnd, ID_FSR), CB_GETCURSEL, 0, 0) };
+        let fsr = state::FSR_CHOICES
+            .get(usize::try_from(fsr_index).unwrap_or(0))
+            .map_or("off", |(v, _)| *v);
         let Some(st) = with_app(|a| {
             a.state.console = if series_x { "series-x" } else { "series-s" }.into();
             a.state.ray_tracing = rt;
             a.state.frame_gen = fg;
+            a.state.fsr = fsr.into();
             save_state(&a.state);
             a.state.clone()
         }) else {
@@ -664,6 +709,17 @@ mod gui {
                 "VICTORY_BVH_BUILDER",
                 if st.ray_tracing { "1" } else { "0" },
             );
+            // FSR 4 (VICTORY_FSR_4K): Series X and AMD's upscaler DLL; the
+            // title's own upscaler otherwise.
+            let fsr_on = st.fsr != "off" && st.series_x() && with_app(|a| a.fsr_ok).unwrap_or(false);
+            if fsr_on {
+                std::env::set_var("VICTORY_FSR_4K", &st.fsr);
+            } else {
+                std::env::remove_var("VICTORY_FSR_4K");
+            }
+            if fsr_on || st.frame_gen {
+                std::env::set_var("VICTORY_FIDELITYFX_DIR", repo.join("fidelityfx"));
+            }
             if st.frame_gen {
                 std::env::set_var("VICTORY_FSR_FRAMEGEN", "1");
                 std::env::set_var("VICTORY_FIDELITYFX_DIR", repo.join("fidelityfx"));
@@ -726,6 +782,7 @@ mod gui {
                     IDCANCEL => unsafe {
                         DestroyWindow(hwnd);
                     },
+                    ID_CON_S | ID_CON_X if code == BN_CLICKED => update_fsr_line(hwnd),
                     ID_CHOOSE if code == BN_CLICKED => {
                         choose_game_dir(hwnd);
                     }
@@ -742,6 +799,7 @@ mod gui {
                 let color = match id {
                     ID_RT_NOTE => Some(warn),
                     ID_FG_NOTE if !ffx_ok => Some(warn),
+                    ID_FSR_NOTE => Some(rgb(100, 104, 112)),
                     ID_FG_NOTE | ID_GAME_PATH => Some(rgb(100, 104, 112)),
                     ID_GAME_STATUS if found => Some(rgb(16, 124, 16)),
                     ID_GAME_STATUS => Some(rgb(196, 43, 28)),

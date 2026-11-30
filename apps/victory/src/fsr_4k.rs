@@ -8,9 +8,11 @@ const STOCK_SDR_MODE: [u8; 16] = [0, 15, 0, 0, 112, 8, 0, 0, 60, 0, 0, 0, 1, 0, 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FsrPreset {
+    Native,
     Quality,
     Balanced,
     Performance,
+    UltraPerformance,
 }
 
 impl FsrPreset {
@@ -21,7 +23,7 @@ impl FsrPreset {
             Ok(name) => Self::from_name(&name.trim().to_ascii_lowercase())
                 .map(Some)
                 .with_context(|| {
-                    format!("VICTORY_FSR_4K={name}: expected quality, balanced, performance or 0")
+                    format!("VICTORY_FSR_4K={name}: expected native, quality, balanced, performance, ultra-performance or 0")
                 }),
             Err(error) => Err(error.into()),
         }
@@ -29,35 +31,44 @@ impl FsrPreset {
 
     pub(super) fn from_name(name: &str) -> Option<Self> {
         match name {
+            "native" | "nativeaa" | "native-aa" => Some(Self::Native),
             "quality" => Some(Self::Quality),
             "balanced" => Some(Self::Balanced),
             "performance" => Some(Self::Performance),
+            "ultra-performance" | "ultraperformance" | "ultra" => Some(Self::UltraPerformance),
             _ => None,
         }
     }
 
     pub(super) fn name(self) -> &'static str {
         match self {
+            Self::Native => "native",
             Self::Quality => "quality",
             Self::Balanced => "balanced",
             Self::Performance => "performance",
+            Self::UltraPerformance => "ultra-performance",
         }
     }
 
-    // AMD SDK FFX_UPSCALE_QUALITY_MODE values and ratios.
+    // AMD SDK FFX_UPSCALE_QUALITY_MODE values and ratios (native AA 0 and
+    // ultra performance 4 added for the launcher's FSR 4 choice).
     pub(super) fn mode(self) -> u8 {
         match self {
+            Self::Native => 0,
             Self::Quality => 1,
             Self::Balanced => 2,
             Self::Performance => 3,
+            Self::UltraPerformance => 4,
         }
     }
 
     pub(super) fn render_scale(self) -> f32 {
         match self {
+            Self::Native => 1.0,
             Self::Quality => 2.0 / 3.0,
             Self::Balanced => 1.0 / 1.7,
             Self::Performance => 0.5,
+            Self::UltraPerformance => 1.0 / 3.0,
         }
     }
 
@@ -168,6 +179,8 @@ mod tests {
             (FsrPreset::Quality, [2560, 1440]),
             (FsrPreset::Balanced, [2258, 1270]),
             (FsrPreset::Performance, [1920, 1080]),
+            (FsrPreset::UltraPerformance, [1280, 720]),
+            (FsrPreset::Native, [3840, 2160]),
         ] {
             let mut image = victory_loader::prepare(&bytes).unwrap();
             let scanout = *field::<5>(&mut image, 0x0247_ad4a).unwrap();

@@ -7,6 +7,18 @@ use std::path::{Path, PathBuf};
 pub const PLAY_SCRIPT: &str = "Play-VIctory.cmd";
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 pub const FFX_FRAMEGEN_DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
+pub const FFX_UPSCALER_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
+
+/// FSR 4 choices: (value of `VICTORY_FSR_4K`, label). `off` is the title's
+/// own upscaler (no `VICTORY_FSR_4K`).
+pub const FSR_CHOICES: [(&str, &str); 6] = [
+    ("off", "Non (upscaler du jeu)"),
+    ("ultra-performance", "Ultra performance"),
+    ("performance", "Performance"),
+    ("balanced", "Moyen (équilibré)"),
+    ("quality", "Élevé (qualité)"),
+    ("native", "Natif (anti-aliasing)"),
+];
 pub const DEFAULT_GAME_FOLDER: &str = "game";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +27,8 @@ pub struct State {
     pub console: String,
     pub ray_tracing: bool,
     pub frame_gen: bool,
+    /// One of [`FSR_CHOICES`]' values; `off` without FSR 4.
+    pub fsr: String,
     /// Empty when never chosen here.
     pub game_dir: String,
 }
@@ -25,6 +39,7 @@ impl Default for State {
             console: "series-x".into(),
             ray_tracing: false,
             frame_gen: false,
+            fsr: "off".into(),
             game_dir: String::new(),
         }
     }
@@ -47,6 +62,7 @@ impl State {
                     ("console", v) => state.console = v.as_string(),
                     ("rayTracing", v) => state.ray_tracing = v.as_bool(),
                     ("frameGen", v) => state.frame_gen = v.as_bool(),
+                    ("fsr", v) => state.fsr = v.as_string(),
                     ("gameDir", v) => state.game_dir = v.as_string(),
                     _ => {}
                 }
@@ -58,16 +74,25 @@ impl State {
             "series-x"
         }
         .into();
+        if !FSR_CHOICES.iter().any(|(v, _)| *v == state.fsr) {
+            state.fsr = "off".into();
+        }
         state
+    }
+
+    /// The index of [`State::fsr`] in [`FSR_CHOICES`].
+    pub fn fsr_index(&self) -> usize {
+        FSR_CHOICES.iter().position(|(v, _)| *v == self.fsr).unwrap_or(0)
     }
 
     /// The same layout `ConvertTo-Json` wrote.
     pub fn to_json(&self) -> String {
         format!(
-            "{{\r\n    \"console\":  {},\r\n    \"rayTracing\":  {},\r\n    \"frameGen\":  {},\r\n    \"gameDir\":  {}\r\n}}\r\n",
+            "{{\r\n    \"console\":  {},\r\n    \"rayTracing\":  {},\r\n    \"frameGen\":  {},\r\n    \"fsr\":  {},\r\n    \"gameDir\":  {}\r\n}}\r\n",
             json_string(&self.console),
             self.ray_tracing,
             self.frame_gen,
+            json_string(&self.fsr),
             json_string(&self.game_dir)
         )
     }
@@ -314,6 +339,7 @@ mod tests {
                 console: "series-x".into(),
                 ray_tracing: true,
                 frame_gen: false,
+                fsr: "off".into(),
                 game_dir: "D:\\Games\\my 'copy'".into()
             }
         );
@@ -325,6 +351,7 @@ mod tests {
             console: "series-x".into(),
             ray_tracing: true,
             frame_gen: true,
+            fsr: "balanced".into(),
             game_dir: "C:\\Jeux\\\"é\"".into(),
         };
         assert_eq!(State::parse(&s.to_json()), s);
@@ -355,6 +382,8 @@ mod tests {
             State::parse(r#"{"rayTracing":"false"}"#).ray_tracing,
             "PowerShell [bool] of a non-empty string"
         );
+        assert_eq!(State::parse(r#"{"fsr":"turbo"}"#).fsr, "off");
+        assert_eq!(State::parse(r#"{"fsr":"native"}"#).fsr_index(), 5);
     }
 
     #[test]
