@@ -3245,12 +3245,23 @@ fn update_gpu_ro_bounds(all: &[(u64, u64)]) {
 }
 
 /// Whether shader UAV write declarations leave out GPU-read-only title
-/// memory ([`GPU_READONLY`]; `VICTORY_GPU_RO_SKIP=1`). Off by default here
-/// until runs here have shown it (on by default in kyokyotosh's tree); off
-/// under [`gpu_ro_check`].
+/// memory ([`GPU_READONLY`]; `VICTORY_GPU_RO_SKIP=0`: whole ranges, as
+/// before). On by default, as in kyokyotosh's tree and in
+/// ProjectLeonida/mandy 01d7f7f70 (`LEONIDA_GPU_READ_ONLY_NO_BACK`), which
+/// measured it standing at the waterside (RTX 4060 Ti): 1,340 MB a frame
+/// declared written over the 32-bit heap's GPU-read-only parts, the frame
+/// 0.76 +-0.72 ms shorter without them. Safe as far as the protections are
+/// seen: a shader store there faults on the console, a fresh reservation,
+/// a GPU-writable commit and a free forget what was noted, and only
+/// declarations of unordered-access writes are cut (copies on the card keep
+/// their whole range; mandy cuts those too). What it cannot see: the title
+/// changing a part's GPU bits with the host's `VirtualProtect`. Off under
+/// [`gpu_ro_check`], which says when the card's compare finds GPU-written
+/// bytes there.
+// From ProjectLeonida/mandy 01d7f7f70 (default)
 pub(crate) fn gpu_ro_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !gpu_ro_check() && std::env::var_os("VICTORY_GPU_RO_SKIP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !gpu_ro_check() && std::env::var_os("VICTORY_GPU_RO_SKIP").is_none_or(|v| v != "0"))
 }
 
 /// `VICTORY_GPU_RO_CHECK=1` (off by default): whole ranges stay declared,
@@ -4592,7 +4603,7 @@ impl Shadow {
                     declared = format_args!("{address:#x}..{:#x}", address + len),
                     left_out_mb = format_args!("{:.1}", left_out as f64 / 1e6),
                     kept = kept.join(", "),
-                    "shader writes declared over GPU-read-only title memory: that part left out (VICTORY_GPU_RO_SKIP=1)"
+                    "shader writes declared over GPU-read-only title memory: that part left out (VICTORY_GPU_RO_SKIP; 0: whole ranges)"
                 );
             }
             if !ranges.is_empty() {
