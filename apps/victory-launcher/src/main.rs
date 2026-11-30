@@ -56,7 +56,7 @@ mod gui {
     const TITLE: &str = "VIctory";
     const MUTEX: &str = "Local\\VIctory-Launcher-SingleInstance";
     const CLIENT_W: i32 = 420;
-    const CLIENT_H: i32 = 362;
+    const CLIENT_H: i32 = 444;
 
     // IDOK / IDCANCEL come from IsDialogMessage (Enter, Esc).
     const ID_PLAY: i32 = IDOK;
@@ -79,6 +79,11 @@ mod gui {
     const ID_LBL_FSR: i32 = 116;
     const ID_FSR: i32 = 117;
     const ID_FSR_NOTE: i32 = 118;
+    const ID_LBL_SHARP: i32 = 119;
+    const ID_SHARP: i32 = 120;
+    const ID_LBL_RES: i32 = 121;
+    const ID_RES: i32 = 122;
+    const ID_RES_NOTE: i32 = 123;
 
     #[derive(Clone, Copy)]
     enum Font {
@@ -121,11 +126,16 @@ mod gui {
         Spec { id: ID_LBL_FSR, class: "STATIC", text: "FSR 4", style: WS_GROUP, rect: (20, 205, 145, 22), font: Font::Bold },
         Spec { id: ID_FSR, class: "COMBOBOX", text: "", style: CBS_DROPDOWNLIST_ | WS_VSCROLL | GROUP_FIRST, rect: (170, 202, 240, 200), font: Font::Normal },
         Spec { id: ID_FSR_NOTE, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_, rect: (170, 228, 240, 18), font: Font::Small },
-        Spec { id: ID_LBL_GAME, class: "STATIC", text: "Dossier du jeu", style: WS_GROUP, rect: (20, 252, 145, 22), font: Font::Bold },
-        Spec { id: ID_CHOOSE, class: "BUTTON", text: "Choisir…", style: BS_PUSHBUTTON as u32 | GROUP_FIRST, rect: (310, 247, 90, 28), font: Font::Normal },
-        Spec { id: ID_GAME_PATH, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_ | SS_PATHELLIPSIS_, rect: (20, 278, 380, 18), font: Font::Small },
-        Spec { id: ID_GAME_STATUS, class: "STATIC", text: "", style: SS_NOPREFIX_, rect: (20, 295, 380, 18), font: Font::Small },
-        Spec { id: ID_PLAY, class: "BUTTON", text: "Jouer", style: BS_DEFPUSHBUTTON as u32 | GROUP_FIRST, rect: (20, 318, 380, 36), font: Font::Big },
+        Spec { id: ID_LBL_SHARP, class: "STATIC", text: "Netteté FSR", style: WS_GROUP, rect: (20, 253, 145, 22), font: Font::Bold },
+        Spec { id: ID_SHARP, class: "COMBOBOX", text: "", style: CBS_DROPDOWNLIST_ | WS_VSCROLL | GROUP_FIRST, rect: (170, 250, 240, 200), font: Font::Normal },
+        Spec { id: ID_LBL_RES, class: "STATIC", text: "Résolution", style: WS_GROUP, rect: (20, 289, 145, 22), font: Font::Bold },
+        Spec { id: ID_RES, class: "COMBOBOX", text: "", style: CBS_DROPDOWNLIST_ | WS_VSCROLL | GROUP_FIRST, rect: (170, 286, 240, 200), font: Font::Normal },
+        Spec { id: ID_RES_NOTE, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_, rect: (170, 312, 240, 18), font: Font::Small },
+        Spec { id: ID_LBL_GAME, class: "STATIC", text: "Dossier du jeu", style: WS_GROUP, rect: (20, 334, 145, 22), font: Font::Bold },
+        Spec { id: ID_CHOOSE, class: "BUTTON", text: "Choisir…", style: BS_PUSHBUTTON as u32 | GROUP_FIRST, rect: (310, 329, 90, 28), font: Font::Normal },
+        Spec { id: ID_GAME_PATH, class: "STATIC", text: "", style: WS_GROUP | SS_NOPREFIX_ | SS_PATHELLIPSIS_, rect: (20, 360, 380, 18), font: Font::Small },
+        Spec { id: ID_GAME_STATUS, class: "STATIC", text: "", style: SS_NOPREFIX_, rect: (20, 377, 380, 18), font: Font::Small },
+        Spec { id: ID_PLAY, class: "BUTTON", text: "Jouer", style: BS_DEFPUSHBUTTON as u32 | GROUP_FIRST, rect: (20, 400, 380, 36), font: Font::Big },
     ];
 
     struct App {
@@ -326,6 +336,22 @@ mod gui {
         }
         let index = if fsr_ok { st.fsr_index() } else { 0 };
         unsafe { SendMessageW(combo, CB_SETCURSEL, index, 0) };
+        let fill = |id: i32, labels: &[&str], index: usize| {
+            let combo = ctrl(hwnd, id);
+            for label in labels {
+                let w = wide(label);
+                unsafe { SendMessageW(combo, CB_ADDSTRING, 0, w.as_ptr() as LPARAM) };
+            }
+            unsafe { SendMessageW(combo, CB_SETCURSEL, index, 0) };
+        };
+        let sharp_labels: Vec<&str> = state::SHARPNESS_CHOICES.iter().map(|(_, l)| *l).collect();
+        fill(ID_SHARP, &sharp_labels, st.sharpness_index());
+        let (sw, sh) = screen_size();
+        let (aw, ah) = state::output_for_screen(sw, sh);
+        let auto_label = format!("Auto (écran : {aw} x {ah})");
+        let mut res_labels: Vec<&str> = state::RESOLUTION_CHOICES.iter().map(|(_, l)| *l).collect();
+        res_labels[0] = &auto_label;
+        fill(ID_RES, &res_labels, st.resolution_index());
         update_fsr_line(hwnd);
         update_game_line(hwnd);
 
@@ -552,22 +578,47 @@ mod gui {
 
     /// The output size the game gets: `VICTORY_OUTPUT` if set, else the
     /// title's mode that fits the screen.
-    fn output_size() -> (u32, u32) {
-        if let Ok(v) = std::env::var("VICTORY_OUTPUT") {
-            if let Some((w, h)) = v.trim().split_once(['x', 'X']) {
-                if let (Ok(w), Ok(h)) = (w.trim().parse(), h.trim().parse()) {
-                    return (w, h);
-                }
-            }
+    fn output_size(hwnd: HWND) -> (u32, u32) {
+        if let Some(size) = std::env::var("VICTORY_OUTPUT").ok().and_then(|v| state::parse_size(&v)) {
+            return size;
+        }
+        if let Some(size) = state::RESOLUTION_CHOICES
+            .get(selected(hwnd, ID_RES))
+            .and_then(|(v, _)| state::parse_size(v))
+        {
+            return size;
         }
         let (w, h) = screen_size();
         state::output_for_screen(w, h)
+    }
+
+    /// The index chosen in a list (0 if none).
+    fn selected(hwnd: HWND, id: i32) -> usize {
+        let i = unsafe { SendMessageW(ctrl(hwnd, id), CB_GETCURSEL, 0, 0) };
+        usize::try_from(i).unwrap_or(0)
     }
 
     fn update_fsr_line(hwnd: HWND) {
         let fsr_ok = with_app(|a| a.fsr_ok).unwrap_or(false);
         let series_x = checked(hwnd, ID_CON_X);
         unsafe { EnableWindow(ctrl(hwnd, ID_FSR), (fsr_ok && series_x) as i32) };
+        let fsr_chosen = fsr_ok && series_x && selected(hwnd, ID_FSR) != 0;
+        unsafe { EnableWindow(ctrl(hwnd, ID_SHARP), fsr_chosen as i32) };
+        let (w, h) = output_size(hwnd);
+        let (sw, sh) = screen_size();
+        set_text(
+            hwnd,
+            ID_RES_NOTE,
+            &if w > sw || h > sh {
+                format!("Plus grande que l'écran ({sw}x{sh}) : plus net, plus lent")
+            } else if !fsr_chosen {
+                let scale = state::own_render_scale(h);
+                let (rw, rh) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+                format!("Rendu {rw}x{rh}")
+            } else {
+                "Rendu selon le niveau FSR".to_string()
+            },
+        );
         set_text(
             hwnd,
             ID_FSR_NOTE,
@@ -576,8 +627,8 @@ mod gui {
             } else if !series_x {
                 "Xbox Series X seulement".to_string()
             } else {
-                let (w, h) = output_size();
-                format!("Sortie {w}x{h} (écran), rendu plus bas")
+                let (w, h) = output_size(hwnd);
+                format!("Sortie {w}x{h}, rendu plus bas")
             },
         );
         unsafe { InvalidateRect(hwnd, null(), 1) };
@@ -714,11 +765,16 @@ mod gui {
         let fsr = state::FSR_CHOICES
             .get(usize::try_from(fsr_index).unwrap_or(0))
             .map_or("off", |(v, _)| *v);
+        let sharpness = state::SHARPNESS_CHOICES[selected(hwnd, ID_SHARP).min(state::SHARPNESS_CHOICES.len() - 1)].0;
+        let resolution = state::RESOLUTION_CHOICES[selected(hwnd, ID_RES).min(state::RESOLUTION_CHOICES.len() - 1)].0;
+        let output = output_size(hwnd);
         let Some(st) = with_app(|a| {
             a.state.console = if series_x { "series-x" } else { "series-s" }.into();
             a.state.ray_tracing = rt;
             a.state.frame_gen = fg;
             a.state.fsr = fsr.into();
+            a.state.sharpness = sharpness.into();
+            a.state.resolution = resolution.into();
             save_state(&a.state);
             a.state.clone()
         }) else {
@@ -749,8 +805,13 @@ mod gui {
             // The output follows the screen (VICTORY_OUTPUT, unless set
             // already); without FSR the title's own upscaler renders native
             // up to 1440 lines (VICTORY_RENDER_SCALE, unless set already).
+            if fsr_on && st.sharpness != "game" {
+                std::env::set_var("VICTORY_FSR_SHARPNESS", &st.sharpness);
+            } else {
+                std::env::remove_var("VICTORY_FSR_SHARPNESS");
+            }
             if std::env::var_os("VICTORY_OUTPUT").is_none() {
-                let (w, h) = output_size();
+                let (w, h) = output;
                 std::env::set_var("VICTORY_OUTPUT", format!("{w}x{h}"));
                 if !fsr_on && std::env::var_os("VICTORY_RENDER_SCALE").is_none() {
                     std::env::set_var("VICTORY_RENDER_SCALE", format!("{}", state::own_render_scale(h)));
@@ -822,6 +883,7 @@ mod gui {
                         DestroyWindow(hwnd);
                     },
                     ID_CON_S | ID_CON_X if code == BN_CLICKED => update_fsr_line(hwnd),
+                    ID_FSR | ID_RES if code == CBN_SELCHANGE => update_fsr_line(hwnd),
                     ID_CHOOSE if code == BN_CLICKED => {
                         choose_game_dir(hwnd);
                     }
@@ -838,7 +900,7 @@ mod gui {
                 let color = match id {
                     ID_RT_NOTE => Some(warn),
                     ID_FG_NOTE if !ffx_ok => Some(warn),
-                    ID_FSR_NOTE => Some(rgb(100, 104, 112)),
+                    ID_FSR_NOTE | ID_RES_NOTE => Some(rgb(100, 104, 112)),
                     ID_FG_NOTE | ID_GAME_PATH => Some(rgb(100, 104, 112)),
                     ID_GAME_STATUS if found => Some(rgb(16, 124, 16)),
                     ID_GAME_STATUS => Some(rgb(196, 43, 28)),

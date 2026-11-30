@@ -572,6 +572,9 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     }
     // SAFETY: an upscaling, by its type.
     let mut dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
+    if let Some(sharpness) = asked_sharpness() {
+        set_sharpness(&mut dispatch.settings, sharpness);
+    }
     if context.is_null() {
         once!(warn, "FidelityFX dispatch arrived without a context");
         return PARAMETER;
@@ -724,6 +727,25 @@ fn record_dispatch(
     code
 }
 
+/// `VICTORY_FSR_SHARPNESS=<0..1>`: FSR's sharpening (0: none) in place of
+/// the title's; unset (or not a number) keeps the title's. Read once.
+fn asked_sharpness() -> Option<f32> {
+    static ASKED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let value = std::env::var("VICTORY_FSR_SHARPNESS").ok()?;
+        let sharpness = value.trim().parse::<f32>().ok().filter(|s| s.is_finite())?.clamp(0.0, 1.0);
+        tracing::info!(sharpness, "FidelityFX: sharpening set by VICTORY_FSR_SHARPNESS");
+        Some(sharpness)
+    })
+}
+
+/// An upscaling's settings with sharpening at `sharpness`: the first word
+/// is `enableSharpening` (a C bool), the second `sharpness`.
+fn set_sharpness(settings: &mut [u32; 10], sharpness: f32) {
+    settings[0] = u32::from(sharpness > 0.0);
+    settings[1] = sharpness.to_bits();
+}
+
 /// What an upscaling tells FSR 3 frame generation: jitter, motion-vector
 /// scale, sizes, and from its settings (sharpening, sharpness, frame time,
 /// pre-exposure, reset, near, far, vertical field of view, metres, flags)
@@ -775,6 +797,17 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharpness_goes_in_the_first_two_settings() {
+        let mut settings = [7u32; 10];
+        set_sharpness(&mut settings, 0.5);
+        assert_eq!(settings[0], 1);
+        assert_eq!(f32::from_bits(settings[1]), 0.5);
+        assert_eq!(settings[2..], [7; 8]);
+        set_sharpness(&mut settings, 0.0);
+        assert_eq!(settings[0], 0);
+    }
 
     #[test]
     fn validates_logical_rectangles_against_the_current_context() {

@@ -26,6 +26,35 @@ pub const OUTPUT_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080
 
 /// The largest of the title's output sizes that fits a screen of
 /// `width` x `height` pixels (1280x720 on a smaller one).
+/// FSR sharpening choices: (value of `VICTORY_FSR_SHARPNESS`, label);
+/// `game` keeps the title's own.
+pub const SHARPNESS_CHOICES: [(&str, &str); 6] = [
+    ("game", "Celle du jeu"),
+    ("0", "Aucune (0 %)"),
+    ("0.25", "Légère (25 %)"),
+    ("0.5", "Moyenne (50 %)"),
+    ("0.75", "Forte (75 %)"),
+    ("1", "Maximale (100 %)"),
+];
+
+/// Output size choices: `auto` (the screen's) or one of [`OUTPUT_MODES`]
+/// as `WxH`; above the screen the picture is made larger and shrunk to
+/// it (sharper, slower).
+pub const RESOLUTION_CHOICES: [(&str, &str); 6] = [
+    ("auto", "Auto (écran)"),
+    ("1280x720", "1280 x 720 (720p)"),
+    ("1664x936", "1664 x 936"),
+    ("1920x1080", "1920 x 1080 (1080p)"),
+    ("2560x1440", "2560 x 1440 (2K)"),
+    ("3840x2160", "3840 x 2160 (4K)"),
+];
+
+/// `WxH` as numbers.
+pub fn parse_size(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().split_once(['x', 'X'])?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
 pub fn output_for_screen(width: u32, height: u32) -> (u32, u32) {
     OUTPUT_MODES
         .iter()
@@ -49,6 +78,10 @@ pub struct State {
     pub frame_gen: bool,
     /// One of [`FSR_CHOICES`]' values; `off` without FSR 4.
     pub fsr: String,
+    /// One of [`SHARPNESS_CHOICES`]' values.
+    pub sharpness: String,
+    /// One of [`RESOLUTION_CHOICES`]' values.
+    pub resolution: String,
     /// Empty when never chosen here.
     pub game_dir: String,
 }
@@ -60,6 +93,8 @@ impl Default for State {
             ray_tracing: false,
             frame_gen: false,
             fsr: "off".into(),
+            sharpness: "game".into(),
+            resolution: "auto".into(),
             game_dir: String::new(),
         }
     }
@@ -83,6 +118,8 @@ impl State {
                     ("rayTracing", v) => state.ray_tracing = v.as_bool(),
                     ("frameGen", v) => state.frame_gen = v.as_bool(),
                     ("fsr", v) => state.fsr = v.as_string(),
+                    ("sharpness", v) => state.sharpness = v.as_string(),
+                    ("resolution", v) => state.resolution = v.as_string(),
                     ("gameDir", v) => state.game_dir = v.as_string(),
                     _ => {}
                 }
@@ -97,7 +134,23 @@ impl State {
         if !FSR_CHOICES.iter().any(|(v, _)| *v == state.fsr) {
             state.fsr = "off".into();
         }
+        if !SHARPNESS_CHOICES.iter().any(|(v, _)| *v == state.sharpness) {
+            state.sharpness = "game".into();
+        }
+        if !RESOLUTION_CHOICES.iter().any(|(v, _)| *v == state.resolution) {
+            state.resolution = "auto".into();
+        }
         state
+    }
+
+    /// The index of [`State::sharpness`] in [`SHARPNESS_CHOICES`].
+    pub fn sharpness_index(&self) -> usize {
+        SHARPNESS_CHOICES.iter().position(|(v, _)| *v == self.sharpness).unwrap_or(0)
+    }
+
+    /// The index of [`State::resolution`] in [`RESOLUTION_CHOICES`].
+    pub fn resolution_index(&self) -> usize {
+        RESOLUTION_CHOICES.iter().position(|(v, _)| *v == self.resolution).unwrap_or(0)
     }
 
     /// The index of [`State::fsr`] in [`FSR_CHOICES`].
@@ -108,11 +161,13 @@ impl State {
     /// The same layout `ConvertTo-Json` wrote.
     pub fn to_json(&self) -> String {
         format!(
-            "{{\r\n    \"console\":  {},\r\n    \"rayTracing\":  {},\r\n    \"frameGen\":  {},\r\n    \"fsr\":  {},\r\n    \"gameDir\":  {}\r\n}}\r\n",
+            "{{\r\n    \"console\":  {},\r\n    \"rayTracing\":  {},\r\n    \"frameGen\":  {},\r\n    \"fsr\":  {},\r\n    \"sharpness\":  {},\r\n    \"resolution\":  {},\r\n    \"gameDir\":  {}\r\n}}\r\n",
             json_string(&self.console),
             self.ray_tracing,
             self.frame_gen,
             json_string(&self.fsr),
+            json_string(&self.sharpness),
+            json_string(&self.resolution),
             json_string(&self.game_dir)
         )
     }
@@ -360,6 +415,8 @@ mod tests {
                 ray_tracing: true,
                 frame_gen: false,
                 fsr: "off".into(),
+                sharpness: "game".into(),
+                resolution: "auto".into(),
                 game_dir: "D:\\Games\\my 'copy'".into()
             }
         );
@@ -372,6 +429,8 @@ mod tests {
             ray_tracing: true,
             frame_gen: true,
             fsr: "balanced".into(),
+            sharpness: "0.5".into(),
+            resolution: "3840x2160".into(),
             game_dir: "C:\\Jeux\\\"é\"".into(),
         };
         assert_eq!(State::parse(&s.to_json()), s);
@@ -404,6 +463,10 @@ mod tests {
         );
         assert_eq!(State::parse(r#"{"fsr":"turbo"}"#).fsr, "off");
         assert_eq!(State::parse(r#"{"fsr":"native"}"#).fsr_index(), 5);
+        assert_eq!(State::parse(r#"{"resolution":"800x600"}"#).resolution, "auto");
+        assert_eq!(State::parse(r#"{"sharpness":"2"}"#).sharpness, "game");
+        assert_eq!(State::parse(r#"{"resolution":"2560x1440"}"#).resolution_index(), 4);
+        assert_eq!(parse_size("2560x1440"), Some((2560, 1440)));
     }
 
     #[test]
