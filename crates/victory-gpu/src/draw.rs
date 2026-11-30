@@ -3127,7 +3127,10 @@ impl State {
             // a part each pass (their copies are made at the next pass; the
             // queue asks for room every 32 MiB).
             crate::resource::grow_small(GROW_PER_PASS);
-        } else if let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
+        } else if crate::resource::grow_room(memory)
+            && let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0)
+        {
+            // (Under `VICTORY_GROW_PERCENT` of the budget: cxchhh 861a63eac.)
             // No room on the card, but blocks of the texture pool that are
             // already the card's stand partly free: copies grown there take
             // no more of it, and the small ones they replace go back there.

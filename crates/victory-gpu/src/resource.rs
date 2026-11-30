@@ -1877,6 +1877,25 @@ pub(crate) fn small_status() {
     );
 }
 
+/// Whether copies made small may grow into the free part of the texture
+/// blocks with the card short of room: only while what the system counts in
+/// use is under `VICTORY_GROW_PERCENT` (92) hundredths of the budget. Grown
+/// there whatever the card's use, they held the memory given back to the
+/// blocks and the card stood 4 to 12 % past its budget (their runs lt8 and
+/// pa1).
+// From cxchhh/victory-gta6 861a63eac (without its frame generation reserve)
+#[cfg(windows)]
+pub(crate) fn grow_room(memory: Option<[u64; 4]>) -> bool {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let percent = *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_GROW_PERCENT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(92).clamp(50, 100)
+    });
+    match memory {
+        Some([budget, used, ..]) => used < budget / 100 * percent,
+        None => false,
+    }
+}
+
 /// Whether the card may still take small copies ([`make_small`]) while it has
 /// no room for whole ones: what is in use, less the free part of the texture
 /// blocks (a small copy is cut from those first: `crate::pool`), under 97

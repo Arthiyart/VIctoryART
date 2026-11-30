@@ -448,6 +448,19 @@ pub(crate) struct Piece {
     len: u64,
 }
 
+/// Whether a piece is cut from the fullest block that has room for it
+/// (`VICTORY_POOL_FULLEST=0`: from the first one, as before). Cut from the
+/// first one, new textures filled the holes old ones left in every block,
+/// so that a block was seldom empty and let go back to the card (their run
+/// pa1: 1.1 GB of 4.7 GB of blocks free with the card 10 % past its
+/// budget). Cut from the fullest, the sparse ones empty as their textures
+/// go and are let go.
+// From cxchhh/victory-gta6 861a63eac (after upstream 5b6d24c76's pool part)
+fn fullest_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::toggled!("VICTORY_POOL_FULLEST"))
+}
+
 struct Block<B> {
     memory: B,
     free: Ranges,
@@ -459,6 +472,8 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Bytes of its pieces taken and not free again (resting ones count).
+    held: u64,
 }
 
 struct Pool<B> {
@@ -530,8 +545,14 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
+        // The fullest block with room first ([`fullest_first`]), else the
+        // first one with room.
+        let mut order: Vec<usize> = (0..self.blocks.len()).collect();
+        if fullest_first() {
+            order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
+        }
+        for i in order {
+            if let Some(block) = self.blocks[i].as_mut()
                 && ripe.is(block)
                 && let Some(start) = block.free.take(len, align)
             {
@@ -579,6 +600,7 @@ impl<B: Clone> Pool<B> {
         let block = self.blocks[i].as_mut()?;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
+        block.held += len;
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
@@ -610,7 +632,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms(), held: 0 });
         i
     }
 
@@ -647,6 +669,7 @@ impl<B: Clone> Pool<B> {
             self.resting_bytes -= piece.len;
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
+                block.held = block.held.saturating_sub(piece.len);
                 any |= block.free.whole(BLOCK);
             }
         }
@@ -1309,6 +1332,43 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A piece is cut from the fullest block with room, so that a sparse
+    /// block empties as its pieces go and is let go. (From cxchhh/victory-gta6
+    /// 861a63eac.)
+    #[test]
+    fn pieces_are_cut_from_the_fullest_block_with_room() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let mut pieces = Vec::new();
+        for _ in 0..16 {
+            pieces.push(pool.take(BLOCK / 32, 65536, 0, make).unwrap().0);
+        }
+        let first = pieces[0].block;
+        let mut more = Vec::new();
+        while more.len() < 32 {
+            let (p, _, _) = pool.take(BLOCK / 32, 65536, 0, make).unwrap();
+            more.push(p);
+        }
+        assert!(pool.blocks() >= 2);
+        let (sparse, dense): (Vec<Piece>, Vec<Piece>) = pieces.into_iter().chain(more).partition(|p| p.block == first);
+        let kept = sparse[0];
+        for p in sparse.into_iter().skip(1) {
+            pool.give(p, 0);
+        }
+        pool.rested(REST);
+        let (p, _, _) = pool.take(BLOCK / 32, 65536, REST, make).unwrap();
+        assert_ne!(p.block, kept.block, "a new piece goes to a fuller block");
+        assert!(dense.iter().any(|d| d.block == p.block));
+        let blocks = pool.blocks();
+        pool.give(kept, REST);
+        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.blocks(), blocks - 1);
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {
