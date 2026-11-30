@@ -4429,8 +4429,35 @@ fn relay_exact() -> bool {
 /// the title's, newer than what the flights wrote. A later flight's bytes
 /// may be in what is fetched, as before.
 fn relay_copy() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+    relay_copy_queue() != RelayCopyQueue::Direct
+}
+
+/// Which queue the relay's fetches go to ([`relay_copy`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RelayCopyQueue {
+    /// The drawing queue (unset, `0`, anything else): as before.
+    Direct,
+    /// A copy queue of its own (`VICTORY_RELAY_COPY=1`).
+    Copy,
+    /// A compute queue of its own (`VICTORY_RELAY_COPY=2` or `compute`), at
+    /// normal priority: the fetches run on the card's asynchronous compute
+    /// engines. ITzNomadic measured 15-18.9 fps moving with it on an RX
+    /// 5700 XT, whose copy engine hung (DMA) under the relay. Off by default.
+    /// From ITzNomadic/VIctory ce8f46eb6.
+    Compute,
+}
+
+fn relay_copy_queue() -> RelayCopyQueue {
+    static MODE: OnceLock<RelayCopyQueue> = OnceLock::new();
+    *MODE.get_or_init(|| parse_relay_copy(std::env::var("VICTORY_RELAY_COPY").ok().as_deref()))
+}
+
+fn parse_relay_copy(spec: Option<&str>) -> RelayCopyQueue {
+    match spec.map(str::trim) {
+        Some("1") => RelayCopyQueue::Copy,
+        Some("2") | Some("compute") => RelayCopyQueue::Compute,
+        _ => RelayCopyQueue::Direct,
+    }
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -4552,6 +4579,19 @@ fn flagged_in_range(fetched: &[(usize, u32)], copy: usize, first: u32, pieces: u
 #[cfg(test)]
 mod relay_tests {
     use super::{flagged_pieces, landable};
+
+    /// `VICTORY_RELAY_COPY`: 1 a copy queue, 2 (or `compute`) a compute
+    /// queue, anything else the drawing queue. From ITzNomadic/VIctory ce8f46eb6.
+    #[test]
+    fn relay_copy_names_the_fetch_queue() {
+        use super::{RelayCopyQueue as Q, parse_relay_copy};
+        assert_eq!(parse_relay_copy(None), Q::Direct);
+        assert_eq!(parse_relay_copy(Some("0")), Q::Direct);
+        assert_eq!(parse_relay_copy(Some("1")), Q::Copy);
+        assert_eq!(parse_relay_copy(Some("2")), Q::Compute);
+        assert_eq!(parse_relay_copy(Some(" compute ")), Q::Compute);
+        assert_eq!(parse_relay_copy(Some("yes")), Q::Direct);
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -7493,17 +7533,24 @@ impl Host {
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
         // SAFETY: plain object creation.
+        // From ITzNomadic/VIctory ce8f46eb6: a compute queue instead of a
+        // copy queue with `VICTORY_RELAY_COPY=2`.
+        let mode = relay_copy_queue();
         let copying = relay_copy().then(|| unsafe {
             (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
-                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                let (kind, priority) = match mode {
+                    RelayCopyQueue::Compute => (D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0),
+                    _ => (D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0),
+                };
+                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    Type: kind,
+                    Priority: priority,
                     ..Default::default()
                 })?;
+                tracing::info!(queue = ?mode, "the relay fetches what shaders wrote over a queue of its own (VICTORY_RELAY_COPY)");
                 Ok(((allocator, list), queue))
             })()
         });
