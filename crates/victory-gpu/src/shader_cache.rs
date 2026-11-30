@@ -139,6 +139,8 @@ fn build() -> [u8; 32] {
             "VICTORY_LOOP_LANES",
             // Interpolation pairs' rewritten first halves (voidopcode/vilocity cc50d058c).
             "VICTORY_PAIR_REWRITE_UNREAD",
+            // First-lane reads within a DispatchX count (fxceless 1320dfd74).
+            "VICTORY_FIRSTLANE_COUNTED",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

@@ -53,7 +53,10 @@ pub mod structure;
 /// `VICTORY_PAIR_REWRITE_UNREAD`; the GPU particle emitters from models
 /// widened by default on hosts of 32-lane waves, readmet3xt-lab/foxhound
 /// 4ec928a61, `VICTORY_WAVE_WIDE`.)
-pub const TRANSLATOR_VERSION: u32 = 10;
+/// (11: ray tracing: the first-lane read within a DispatchX count on 32-lane
+/// hosts, fxceless/victory-fork 1320dfd74, `VICTORY_FIRSTLANE_COUNTED`; see
+/// the rtD port commits for the node test.)
+pub const TRANSLATOR_VERSION: u32 = 11;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

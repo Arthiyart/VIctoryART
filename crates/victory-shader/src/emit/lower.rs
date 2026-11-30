@@ -10601,7 +10601,6 @@ impl<'a> Lower<'a> {
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
-                let (mine, any) = self.first_lane(a, guard);
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value
                 let alike = match v.src.first() {
@@ -10611,6 +10610,22 @@ impl<'a> Lower<'a> {
                     _ => true,
                 };
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+                // Alike in every lane the console runs: threads past a DispatchX count
+                // (`partial_active`) skipped the LDS and memory reads it is made of and hold
+                // another value, so the first lane is the first of the others (the structure
+                // builder's prefix sums: `s17 + lds[s18 * 4]`). From fxceless/victory-fork
+                // 1320dfd74. `VICTORY_FIRSTLANE_COUNTED=0`: every thread, as before. (Only
+                // hosts of 32-lane waves run a console wave as two halves.)
+                static COUNTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let counted = *COUNTED
+                    .get_or_init(|| std::env::var_os("VICTORY_FIRSTLANE_COUNTED").is_none_or(|v| v != "0"));
+                let guard = match (guard, self.partial_active) {
+                    (g, Some(on)) if halves && alike && counted => {
+                        Some(g.map_or(on, |g| self.s.m.bin(self.cur, Bin::And, g, on)))
+                    }
+                    (g, _) => g,
+                };
+                let (mine, any) = self.first_lane(a, guard);
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
                         // shortcut: `VICTORY_FIRSTLANE_OWN=1` takes the host wave's own
