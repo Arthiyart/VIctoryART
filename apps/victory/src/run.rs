@@ -249,6 +249,16 @@ pub fn run(
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
+    // The title's streaming limits sized for the console
+    // (VICTORY_TITLE_STREAM_RING, VICTORY_TITLE_TEX_JOB_CAPS; each off
+    // without it): more batches in its ring, bigger texture job lists.
+    // From zeex64/ReVIctory 287fecd99.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::stream_limits::apply_asked(image.base(), size) };
+    }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
