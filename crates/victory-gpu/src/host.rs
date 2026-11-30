@@ -6705,6 +6705,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod clock;
 mod cross;
 mod flight_limit;
 pub(crate) mod flightreads;
@@ -9184,6 +9185,7 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
+        let mut timed = clock::Clock::begin();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         if gpuprof::on() {
             gpuprof::next_signal(*submitted + 1);
@@ -9298,6 +9300,7 @@ impl Host {
         // landed is title memory written: the asking is made again).
         let mut waited_for_flights = false;
         stage.next("submit: steps given to the card");
+        timed.next(clock::CARD_STEPS);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -9310,6 +9313,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
+        timed.next(clock::FLIGHTS);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
@@ -9348,6 +9352,7 @@ impl Host {
         };
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
         stage.next("submit: the sweep");
+        timed.next(clock::SWEEP);
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -9373,6 +9378,7 @@ impl Host {
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
+        timed.next(clock::GATHER);
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -9473,6 +9479,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            timed.next(clock::ASK);
             match asked_first {
                 // Begun beside the first steps: waited for here. Made again,
                 // whole, if flights were waited for or settled since; else
@@ -9498,6 +9505,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
+            timed.next(clock::UNDER);
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
@@ -9528,12 +9536,14 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
+        timed.next(clock::AHEAD);
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        timed.next(clock::STEPS);
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         // (The preludes: their states settled list by list here, recorded
         // together after, `record_preludes`.)
@@ -9542,8 +9552,11 @@ impl Host {
             let mut _steps = crate::timeline::span("steps: a list's steps");
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             _steps.next("steps: a list's prelude");
+            timed.next(clock::PRELUDE_PLAN);
             preludes.push(list.prelude_plan(&uploads));
+            timed.next(clock::STEPS);
         }
+        timed.next(clock::PRELUDE_RECORD);
         let preludes = {
             let _recorded = crate::timeline::span("steps: the preludes recorded");
             record_preludes(preludes)
@@ -9565,16 +9578,19 @@ impl Host {
             ));
             lists.push(list.list.cast().ok());
         }
+        timed.next(clock::FILLS);
         {
             let _fills = crate::timeline::span("steps: the fills");
             batch.fill();
         }
         stage.next("submit: the last refreshes");
+        timed.next(clock::LAST);
         batch.flush();
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
+        timed.next(clock::SNAPSHOTS);
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -9588,6 +9604,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(3);
         stage.next("submit: copies in the card's memory");
+        timed.next(clock::CARD);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -9716,6 +9733,7 @@ impl Host {
             return Some((submitted, sent));
         }
         stage.next("submit: waiting for the heaps' records");
+        timed.next(clock::HEAPS);
         let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
         crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
@@ -9726,6 +9744,7 @@ impl Host {
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
+        timed.next(clock::SENDING);
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
@@ -9769,6 +9788,7 @@ impl Host {
             crate::timeline::sent(sending, *submitted, stamp);
             self.card_sent();
             stage.next("submit: noting what is in the air");
+            timed.next(clock::AFTER);
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
@@ -9933,6 +9953,7 @@ impl Host {
         }
         submitting(3, runs.len());
         stage.next("submit: copying back");
+        timed.next(clock::BACK);
         // What shaders wrote goes back before the bottom-of-pipe writes,
         // which tell the title the GPU is done; each range once per
         // submission, however many dispatches declared it (the world's
@@ -14528,6 +14549,7 @@ impl Meter {
             late_line(frames);
             overlap_line(frames);
             crate::queue::behind_line(frames);
+            clock::line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);
             rec::line(frames);

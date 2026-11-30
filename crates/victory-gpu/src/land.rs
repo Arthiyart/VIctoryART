@@ -407,13 +407,21 @@ impl Pool {
         }));
         // (After a panic here: nothing more is begun.)
         self.next.store(count, Ordering::Relaxed);
-        let mut state = self.state();
-        state.work = None;
-        while self.running.load(Ordering::Acquire) > 0 {
-            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        // No helper enters the batch from here on (under the lock they enter
+        // with); those inside are waited for, awake a little first
+        // (`crate::join`), then asleep under that lock, as before.
+        self.state().work = None;
+        crate::join::wait(
+            crate::join::LAND,
+            || self.running.load(Ordering::Acquire) == 0,
+            || {
+                let mut state = self.state();
+                while self.running.load(Ordering::Acquire) > 0 {
+                    state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            },
+        );
         let panicked = self.panicked.load(Ordering::Acquire);
-        drop(state);
         if let Err(panic) = ran {
             std::panic::resume_unwind(panic);
         }
