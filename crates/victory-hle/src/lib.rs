@@ -19,6 +19,9 @@ pub use victory_gpu::frames_begun;
 
 pub mod bvh_probe;
 pub mod modules;
+// From eikkapine/victory-amd a5e58c74a1.
+#[cfg(windows)]
+pub mod rehydrate_prep;
 mod registry;
 pub mod runtime;
 

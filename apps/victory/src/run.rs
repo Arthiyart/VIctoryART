@@ -468,7 +468,8 @@ fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
 
 /// Binds imports of the title's acceleration-structure builder to the
 /// wrappers that answer its compacted-size queries, when they are on
-/// (`VICTORY_BVH_SIZE_ANSWER`, with `VICTORY_BVH_BUILDER=1`).
+/// (`VICTORY_BVH_SIZE_ANSWER`, with `VICTORY_BVH_BUILDER=1`), and its batched
+/// rehydrate to the one that readies its geometry (`VICTORY_REHYDRATE_PREP`).
 #[cfg(windows)]
 struct BuilderWatch<'a>(&'a dyn victory_loader::ImportResolver);
 
@@ -483,12 +484,21 @@ impl victory_loader::ImportResolver for BuilderWatch<'_> {
         } = found
             && dll.eq_ignore_ascii_case("XboxBvhBuilder.dll")
             && let victory_pe::ImportSymbol::Name { name, .. } = symbol
-            && let Some(wrapper) = victory_hle::dxr_sizes::hook(name, address)
         {
-            return Resolution::Found {
-                address: wrapper,
-                provenance: Provenance::Title,
-            };
+            // From eikkapine/victory-amd a5e58c74a1: the batched rehydrate
+            // makes its geometry ready before the builder records
+            // (`VICTORY_REHYDRATE_PREP`, on with `VICTORY_BVH_BUILDER=1`).
+            // Upstream rewrote the bound slots after binding; here it binds
+            // in this chain, keeping `Provenance::Title`, so the interposer
+            // (`Hle`) still wraps it and it calls the probe's wrapper.
+            let wrapper = victory_hle::dxr_sizes::hook(name, address)
+                .or_else(|| victory_hle::rehydrate_prep::wrap(name, address));
+            if let Some(wrapper) = wrapper {
+                return Resolution::Found {
+                    address: wrapper,
+                    provenance: Provenance::Title,
+                };
+            }
         }
         found
     }

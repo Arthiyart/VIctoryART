@@ -239,9 +239,49 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 /// place, as a declared one is. Off, such a source counts as the title's
 /// CPU's, and the copy takes the bytes title memory has at submission: the
 /// sizes from before the builder stored them.
+///
+/// eikkapine/victory-amd 484955d76b turns this on with the builder. Here
+/// compacted sizes are answered at the builder's call instead
+/// (`VICTORY_BVH_SIZE_ANSWER`, on with the builder, `crate::dxr_sizes`): the
+/// slot holds the builder's maximum at submission and the builder's later
+/// store is kept out of title memory, so a copy at submission is already
+/// right. Taking the source from the card at the copy's place would bring
+/// back the builder's own store, which that design keeps out (it lands
+/// frames late, maybe another structure's). So this is the fallback for
+/// `VICTORY_BVH_SIZE_ANSWER=0` only: with answers on it stays off.
 pub(crate) fn by_address_sources() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZE_COPY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_BVH_SIZE_COPY").is_some_and(|v| v == "1");
+        let on = size_copy_on(asked, crate::dxr_sizes::answers());
+        if asked && !on {
+            tracing::warn!(
+                "VICTORY_BVH_SIZE_COPY=1 is left off: compacted sizes are answered at the builder's call (VICTORY_BVH_SIZE_ANSWER=0 to use it)"
+            );
+        }
+        on
+    })
+}
+
+/// [`by_address_sources`] of the switch and whether sizes are answered.
+/// From eikkapine/victory-amd 484955d76b (one owner of the size slots).
+fn size_copy_on(asked: bool, answers: bool) -> bool {
+    asked && !answers
+}
+
+/// With [`by_address_sources`]: small copies that could not be placed, put
+/// behind their list (`late`) or left at submission; a "bvh size copy" line
+/// now and then. From eikkapine/victory-amd 484955d76b.
+fn size_copy_counted(late: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let n = COUNTS[usize::from(late)].fetch_add(1, Relaxed) + 1;
+    if late && (n.is_power_of_two() || n.is_multiple_of(5000)) {
+        tracing::info!(
+            "bvh size copy: {n} small copies out of the builder's sizes done behind their list, {} other small copies left at submission",
+            COUNTS[0].load(Relaxed)
+        );
+    }
 }
 
 /// Whether a source's host copy is the shaders' ([`shaders_own`]): written by
@@ -268,12 +308,14 @@ pub(crate) fn late_size_copy(dst: usize, src: usize, len: usize) -> bool {
     {
         return false;
     }
-    match crate::shadow::peek(src as u64, len as u64) {
+    let late = match crate::shadow::peek(src as u64, len as u64) {
         // (A size the builder stored there comes back with the landing of its
         // list: `crate::memory::small` declares it.)
         None => crate::memory::in_size_pages(src as u64, len as u64),
         Some(s) => owned(s.written(), s.in_place(), s.stores_kept(), true),
-    }
+    };
+    size_copy_counted(late);
+    late
 }
 
 impl HostList {
@@ -387,6 +429,14 @@ mod tests {
         assert!(super::owned(false, false, true, true));
         assert!(!super::owned(false, true, true, true));
         assert!(!super::owned(false, false, false, true));
+    }
+
+    #[test]
+    fn size_copies_yield_to_answered_sizes() {
+        // (asked, sizes answered)
+        assert!(super::size_copy_on(true, false));
+        assert!(!super::size_copy_on(true, true));
+        assert!(!super::size_copy_on(false, false));
     }
 
     /// What copies with two sides cost to make (ignored: a measurement for

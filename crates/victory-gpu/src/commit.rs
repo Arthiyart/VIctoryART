@@ -25,6 +25,10 @@
 //!   after 2 s, idle host textures after 3 s, every empty block, spare
 //!   scratch chunks, batch buffers and preludes, and the heap's free pages.
 //!
+//! After a release that gave back less than 128 MB the valve rests for 10 s
+//! while more than 1 GiB is left (`VICTORY_COMMIT_BACKOFF`, on unless `0`;
+//! from eikkapine/victory-amd ecd57c1d38).
+//!
 //! `VICTORY_COMMIT_VALVE=1` turns it on (off unless set: it overlaps
 //! `crate::residency`, which the launcher turns on, and while engaged it
 //! makes things again every second).
@@ -112,9 +116,45 @@ pub(crate) fn low() -> bool {
     on() && (LOW_NOW.load(Relaxed) || PRESSED.load(Relaxed))
 }
 
-/// Under the floor: everything that can be made again goes ([`valve`]).
+/// Under the floor: everything that can be made again goes ([`valve`]),
+/// but for a while after a release that gave next to nothing back
+/// ([`backing_off`]).
 pub(crate) fn pressed() -> bool {
-    on() && PRESSED.load(Relaxed)
+    on() && PRESSED.load(Relaxed) && !backing_off()
+}
+
+// From eikkapine/victory-amd ecd57c1d38 (its futile-reclaim back-off, on our
+// valve). A PC whose commit settles under the floor for good (a small page
+// file) had every cache let go and made again each second, for next to
+// nothing back: upstream, with free commit held at 2.3 GB, 10.5 -> 24.4 fps
+// with the back-off.
+
+/// A release that gave back less than this was for nothing.
+const FUTILE: u64 = 128 * MIB;
+/// For this long after one, being under the floor alone is only "low".
+const BACKOFF_MS: u64 = 10_000;
+/// Under this much left the valve acts whatever came of the last release.
+const BACKOFF_FLOOR: u64 = 1 << 30;
+static FUTILE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_COMMIT_BACKOFF` (on unless `0`; only with the valve on).
+fn backoff_on() -> bool {
+    crate::toggled!("VICTORY_COMMIT_BACKOFF")
+}
+
+/// Whether the valve rests after a futile release ([`soften`]).
+fn backing_off() -> bool {
+    backoff_on()
+        && soften(
+            crate::host::now_ms() < FUTILE_UNTIL_MS.load(Relaxed),
+            headroom().unwrap_or(u64::MAX),
+        )
+}
+
+/// Whether the valve rests: a release just proved futile and more than
+/// [`BACKOFF_FLOOR`] is still left to commit.
+fn soften(futile: bool, left: u64) -> bool {
+    futile && left >= BACKOFF_FLOOR
 }
 
 /// The longest a cache of the card's memory keeps something idle, in
@@ -160,8 +200,11 @@ fn compact_heap() {
 /// Each sweep while [`pressed`]: `release` lets go of the caches the caller
 /// owns; then the heap's free pages. Said once when the valve first engages.
 pub(crate) fn valve(release: impl FnOnce()) {
-    if !pressed() {
+    if !(on() && PRESSED.load(Relaxed)) {
         WAS_ENGAGED.store(false, Relaxed);
+        return;
+    }
+    if backing_off() {
         return;
     }
     let before = private_bytes();
@@ -169,6 +212,16 @@ pub(crate) fn valve(release: impl FnOnce()) {
     compact_heap();
     let after = private_bytes();
     let given = before.saturating_sub(after);
+    // From eikkapine/victory-amd ecd57c1d38: next to nothing came back.
+    if backoff_on() && given < FUTILE {
+        let now = crate::host::now_ms();
+        if FUTILE_UNTIL_MS.swap(now + BACKOFF_MS, Relaxed) <= now {
+            tracing::info!(
+                given_mib = given / MIB,
+                "commit valve gave next to nothing back: under the floor alone it rests for 10 s (VICTORY_COMMIT_BACKOFF=0: never)"
+            );
+        }
+    }
     ENGAGED[1].fetch_add(1, Relaxed);
     ENGAGED[2].fetch_add(given, Relaxed);
     if !WAS_ENGAGED.swap(true, Relaxed) {
@@ -202,5 +255,13 @@ mod tests {
         assert!(next_pressed(true, 5 * GIB, floor));
         assert!(next_pressed(true, 6 * GIB - 1, floor));
         assert!(!next_pressed(true, 6 * GIB, floor));
+    }
+
+    #[test]
+    fn the_valve_rests_after_a_futile_release_above_a_floor() {
+        assert!(soften(true, 2 * GIB));
+        assert!(!soften(false, 2 * GIB));
+        assert!(!soften(true, GIB / 2));
+        assert!(soften(true, GIB));
     }
 }
