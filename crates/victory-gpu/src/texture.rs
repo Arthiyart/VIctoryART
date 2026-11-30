@@ -543,6 +543,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
+    list.prof_own(crate::host::gpuprof::Own::TextureCopy);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     // SAFETY: an open list and live resources; the buffer is as big as
@@ -958,6 +959,7 @@ fn inherit(list: &HostList, resource: This) -> bool {
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
     };
+    list.prof_own(crate::host::gpuprof::Own::TextureCopy);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {old:#x}'s host copy into {resource:?}, made over it"));
     for layer in 0..layers {
@@ -1388,6 +1390,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     // The staging buffer lives as long as `staging`, which the deferred
     // refresh below holds until the list is reset.
+    list.prof_own(crate::host::gpuprof::Own::TextureUpload);
     for (i, footprint) in staging.footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
         {

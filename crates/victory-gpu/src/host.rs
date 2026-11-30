@@ -1382,6 +1382,25 @@ fn calls_with_compare(mut cuts: Vec<usize>, compare: Option<usize>) -> Vec<usize
     cuts
 }
 
+/// The GPU profile's stamps (`VICTORY_GPU_PROFILE`) around a submission's
+/// lists: one in front (the runs' firsts and the compare move by one), one
+/// in front of the compare (it begins the compare's call: `compare` stays
+/// on it), one behind.
+fn prof_around(
+    around: gpuprof::Around,
+    lists: &mut Vec<Option<ID3D12CommandList>>,
+    firsts: &mut [usize],
+    compare: &mut Option<usize>,
+) {
+    lists.insert(0, Some(around.front));
+    firsts.iter_mut().for_each(|first| *first += 1);
+    *compare = compare.map(|at| at + 1);
+    if let (Some(at), Some(stamp)) = (*compare, around.compare) {
+        lists.insert(at, Some(stamp));
+    }
+    lists.push(Some(around.behind));
+}
+
 #[cfg(test)]
 mod compare_call_tests {
     use super::calls_with_compare;
@@ -2213,6 +2232,8 @@ pub(crate) struct HostList {
     left_open: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// Its GPU timestamps per group (`VICTORY_GPU_PROFILE`; empty when off).
+    prof: Mutex<gpuprof::ListProf>,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -6577,6 +6598,7 @@ mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+pub(crate) mod gpuprof;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -7008,7 +7030,7 @@ impl Host {
                     ),
                 );
             }
-            Ok(HostList {
+            let made = HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
@@ -7035,11 +7057,16 @@ impl Host {
                 plane_recorded: std::sync::atomic::AtomicBool::new(false),
                 left_open: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
+                prof: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
-            })
+            };
+            if gpuprof::on() {
+                made.prof.lock().unwrap_or_else(|e| e.into_inner()).open(&made.list);
+            }
+            Ok(made)
         }
     }
 
@@ -7529,7 +7556,12 @@ impl Host {
                         own.settle();
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    match self.prof_bracket(gpuprof::Seg::CardSync) {
+                        Some([front, behind]) => {
+                            self.queue.ExecuteCommandLists(&[Some(front), Some(list.cast()?), Some(behind)])
+                        }
+                        None => self.queue.ExecuteCommandLists(&[Some(list.cast()?)]),
+                    }
                     Ok(())
                 })()
             };
@@ -8088,10 +8120,15 @@ impl Host {
                     WaitForSingleObject(event, INFINITE);
                     return Ok(behind);
                 }
+                // (GPU profile: timed on the direct queue only.)
+                let prof = self.prof_sync(gpuprof::Seg::Fetch);
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                self.queue.ExecuteCommandLists(&lists);
+                match &prof {
+                    Some(p) => self.queue.ExecuteCommandLists(&[Some(p.lists[0].clone()), lists[0].clone(), Some(p.lists[1].clone())]),
+                    None => self.queue.ExecuteCommandLists(&lists),
+                }
                 let after = *order;
                 drop(order);
                 self.card_sent();
@@ -8101,6 +8138,9 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
                 WaitForSingleObject(event, INFINITE);
+                if let Some(p) = prof {
+                    p.done();
+                }
                 Ok(after)
             })()
         };
@@ -8398,7 +8438,15 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    let prof = self.prof_sync(gpuprof::Seg::Fetch);
+                    match &prof {
+                        Some(p) => self.queue.ExecuteCommandLists(&[
+                            Some(p.lists[0].clone()),
+                            Some(list.cast()?),
+                            Some(p.lists[1].clone()),
+                        ]),
+                        None => self.queue.ExecuteCommandLists(&[Some(list.cast()?)]),
+                    }
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
@@ -8407,6 +8455,9 @@ impl Host {
                     WaitForSingleObject(self.event, INFINITE);
                     stood(waiting);
                     working(was_working);
+                    if let Some(p) = prof {
+                        p.done();
+                    }
                     Ok(())
                 })()
             };
@@ -8751,6 +8802,9 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
             compare_at = compare_at.map(|at| at + 1);
         }
+        if let Some(around) = self.prof_submission(h.fence, compare_at.is_some()) {
+            prof_around(around, &mut h.lists, &mut h.firsts, &mut compare_at);
+        }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
         let cuts = calls_with_compare(cuts, compare_at);
         // SAFETY: closed lists; the fence is ours, and its value was given
@@ -9001,6 +9055,9 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if gpuprof::on() {
+            gpuprof::next_signal(*submitted + 1);
+        }
         // From trustno1/VIctory-NVIDIA ebcb7ce69: what goes to the queue from
         // here goes behind what was published (with `VICTORY_SUBMIT_SPLIT`
         // unset nothing ever is, and this returns at once).
@@ -9563,6 +9620,9 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
                 compare_at = compare_at.map(|at| at + 1);
             }
+            if let Some(around) = self.prof_submission(*submitted, compare_at.is_some()) {
+                prof_around(around, &mut lists, &mut firsts, &mut compare_at);
+            }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             let cuts = calls_with_compare(cuts, compare_at);
             // SAFETY: closed lists; the fence is ours.
@@ -9615,6 +9675,15 @@ impl Host {
             };
             working(was_working);
             return Some((submitted, sent));
+        }
+        // GPU profile: stamps around the lists, signalled next (a timing
+        // run's groups are signalled one by one: not bracketed).
+        #[cfg(feature = "diagnostics")]
+        let bracketed = !timing();
+        #[cfg(not(feature = "diagnostics"))]
+        let bracketed = true;
+        if bracketed && let Some(around) = self.prof_submission(*submitted + 1, compare_at.is_some()) {
+            prof_around(around, &mut lists, &mut firsts, &mut compare_at);
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -10152,6 +10221,7 @@ impl HostList {
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open.store(0, Ordering::Release);
+        self.prof_own(gpuprof::Own::Close);
         // From trustno1-coder/VIctory-NVIDIA 471d05c492: open measured
         // occlusion queries are ended before the list closes.
         if crate::query::enabled() {
@@ -10188,6 +10258,9 @@ impl HostList {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
+        }
+        if gpuprof::on() {
+            self.prof.lock().unwrap_or_else(|e| e.into_inner()).close(&self.list);
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -10382,8 +10455,14 @@ impl HostList {
         // Open and empty since it was made or last reset: the allocator holds
         // nothing, the list nothing recorded (`HostList::leave_open`).
         if left_open {
+            // (Its first stamp, recorded at that opening, stays: never sent.)
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
         } else {
+            // Every submission of the list has run: its stamps are read and
+            // their chunks go back (`VICTORY_GPU_PROFILE`).
+            if gpuprof::on() {
+                self.prof.lock().unwrap_or_else(|e| e.into_inner()).reset();
+            }
             // (`VICTORY_ALLOCATOR_TRIM`: an old allocator is taken anew here,
             // where it holds nothing that runs.)
             // From trustno1-coder/VIctory-NVIDIA 64d4931b3
@@ -10397,6 +10476,9 @@ impl HostList {
             };
             if let Err(e) = reset {
                 fail(format_args!("a host command list did not reset ({e})"));
+            }
+            if gpuprof::on() {
+                self.prof.lock().unwrap_or_else(|e| e.into_inner()).open(&self.list);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -11081,6 +11163,38 @@ impl HostList {
     pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32]) {
         if dred_on() || dred_light() {
             self.indirects.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, name, kind, count, user);
+        }
+    }
+
+    /// GPU profile (`VICTORY_GPU_PROFILE`): what is recorded next is work
+    /// of ours, or the title's non-draw work, timed as a group of its own.
+    #[inline]
+    pub(crate) fn prof_own(&self, own: gpuprof::Own) {
+        if gpuprof::on() {
+            self.prof.lock().unwrap_or_else(|e| e.into_inner()).own(&self.list, own);
+        }
+    }
+
+    /// GPU profile: a draw or dispatch of host pipeline `p` (of the title's
+    /// pipeline `this`) is recorded next; `op` counts it.
+    #[inline]
+    pub(crate) fn prof_title(&self, this: crate::object::This, p: &crate::pipeline::host::HostPipeline, op: Option<gpuprof::Op>) {
+        if gpuprof::on() {
+            self.prof.lock().unwrap_or_else(|e| e.into_inner()).title(
+                &self.list,
+                p.pso.as_raw() as usize,
+                &p.name,
+                || gpuprof::identity(this, p),
+                op,
+            );
+        }
+    }
+
+    /// GPU profile: the last call counted was an indirect execution.
+    #[inline]
+    pub(crate) fn prof_indirect(&self) {
+        if gpuprof::on() {
+            self.prof.lock().unwrap_or_else(|e| e.into_inner()).indirect();
         }
     }
 
@@ -14262,6 +14376,7 @@ impl Meter {
             rec::line(frames);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
+            gpuprof::line(frames);
             crate::shadow::back_line(frames);
             crate::wc::line(frames);
             fresh_open_line(frames);

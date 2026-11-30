@@ -232,6 +232,7 @@ pub(crate) fn after_exposure(list: &HostList, average: D3D12_GPU_DESCRIPTOR_HAND
     let Some(pass) = pass() else {
         return false;
     };
+    list.prof_own(crate::host::gpuprof::Own::Ambient);
     let n = ASKED.fetch_add(1, Relaxed);
     WHEN[(n % RING) as usize].store(crate::host::now_ms(), Relaxed);
     write_old(pass, n);
@@ -269,6 +270,7 @@ pub(crate) fn after_lux(list: &HostList, input: D3D12_GPU_DESCRIPTOR_HANDLE, out
     let Some(pass) = pass() else {
         return false;
     };
+    list.prof_own(crate::host::gpuprof::Own::Ambient);
     let n = ASKED.load(Relaxed).saturating_sub(1);
     let words = [(n % RING) as u32, 0, 0, 0];
     list.keep(&pass.ring);

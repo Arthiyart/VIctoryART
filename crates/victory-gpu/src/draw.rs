@@ -2467,6 +2467,8 @@ impl State {
         if crate::host::upcheck::on() {
             crate::host::upcheck::user(&p.name);
         }
+        // GPU profile: what binding records is this pipeline's group.
+        list.prof_title(self.pipeline as This, p, None);
         // A depth plane's pass recorded since the last draw (a copy out of
         // a depth texture, `crate::host::plane_early`) replaced the list's
         // state: the title's again, first.
@@ -2478,9 +2480,17 @@ impl State {
         // signature and pipeline just set are gone, and so are the title's
         // targets. All of it again; the plane is up to date now, so the
         // second time records no pass.
-        if list.plane_recorded() {
+        let bound = if list.plane_recorded() {
             self.replay(list);
-            return self.bind_once(list, p, compute);
+            self.bind_once(list, p, compute)
+        } else {
+            bound
+        };
+        // GPU profile: the call itself (a pass of ours recorded while binding
+        // had a group of its own).
+        if bound {
+            let op = if compute { crate::host::gpuprof::Op::Dispatch } else { crate::host::gpuprof::Op::Draw };
+            list.prof_title(self.pipeline as This, p, Some(op));
         }
         bound
     }
@@ -6056,6 +6066,8 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        // GPU profile: the clamp of the arguments is ours.
+        list.prof_own(crate::host::gpuprof::Own::Clamp);
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -6269,6 +6281,7 @@ impl State {
             why("prepare failed");
             return false;
         }
+        list.prof_indirect();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
