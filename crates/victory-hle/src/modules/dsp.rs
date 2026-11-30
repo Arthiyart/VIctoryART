@@ -159,6 +159,10 @@ pub struct Stream {
     status: Box<Status>,
     work: Work,
     flow: Flow,
+    /// Reusable per-block scratch buffers (avoids heap allocations in `XDspSubmitCommand`).
+    /// From ReTerryDavis/ReVIctory 3e5cb1d44.
+    in_scratch: Vec<f32>,
+    out_scratch: Vec<f32>,
 }
 
 /// What a stream's commands do with their blocks.
@@ -397,6 +401,7 @@ pub extern "system" fn XDspActivate(
     } else {
         Work::Silence
     };
+    let samples = desc.frames as usize * desc.channels as usize;
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
@@ -413,6 +418,8 @@ pub extern "system" fn XDspActivate(
             id,
             ..Flow::default()
         },
+        in_scratch: vec![0.0f32; samples],
+        out_scratch: vec![0.0f32; samples],
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -464,40 +471,56 @@ pub extern "system" fn XDspSubmitCommand(
         // one channel after the other when deinterleaved (the title's
         // `FUN_1443b2a40` reads it back that way), else interleaved.
         let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
-        let input = (!command.input.is_null())
-            // SAFETY: as the output; the input block may be the output.
-            .then(|| unsafe { std::slice::from_raw_parts(command.input, samples) }.to_vec());
+        let interleaved = stream.interleaved;
+        let has_input = !command.input.is_null();
+        if has_input {
+            // SAFETY: as the output; copied into `in_scratch` first since `input` may alias `output`.
+            let raw_in = unsafe { std::slice::from_raw_parts(command.input, samples) };
+            stream.in_scratch.resize(samples, 0.0);
+            if interleaved {
+                let (left, right) = stream.in_scratch.split_at_mut(frames);
+                for (i, pair) in raw_in.chunks_exact(2).enumerate() {
+                    left[i] = pair[0];
+                    right[i] = pair[1];
+                }
+            } else {
+                stream.in_scratch.copy_from_slice(raw_in);
+            }
+        }
+        stream.out_scratch.resize(samples, 0.0);
         let ramp = Ramp {
             begin: command.begin,
             end: command.end,
         };
-        let interleaved = stream.interleaved;
-        // Work on channels one after the other.
-        let planar = |s: &[f32]| -> Vec<f32> {
-            (0..samples)
-                .map(|i| s[(i % frames) * 2 + i / frames])
-                .collect()
-        };
-        let input = input.map(|i| if interleaved { planar(&i) } else { i });
-        let mut block = vec![0.0f32; samples];
-        match (&mut stream.work, &input) {
-            (Work::Convolve(conv), Some(input)) => conv.process(input, &mut block, ramp),
-            (Work::Dry, Some(input)) => {
-                for (i, (o, v)) in block.iter_mut().zip(input).enumerate() {
-                    *o = v * ramp.at(i % frames, frames);
+        match (&mut stream.work, has_input) {
+            (Work::Convolve(conv), true) => {
+                conv.process(&stream.in_scratch, &mut stream.out_scratch, ramp);
+            }
+            (Work::Dry, true) => {
+                for ch in 0..stream.channels as usize {
+                    let base = ch * frames;
+                    let inp = &stream.in_scratch[base..base + frames];
+                    let out = &mut stream.out_scratch[base..base + frames];
+                    for (i, (o, &v)) in out.iter_mut().zip(inp).enumerate() {
+                        *o = v * ramp.at(i, frames);
+                    }
                 }
             }
-            _ => {}
+            _ => {
+                stream.out_scratch.fill(0.0);
+            }
         }
         if interleaved {
-            for (i, v) in block.iter().enumerate() {
-                output[(i % frames) * 2 + i / frames] = *v;
+            let (left, right) = stream.out_scratch.split_at(frames);
+            for (i, pair) in output.chunks_exact_mut(2).enumerate() {
+                pair[0] = left[i];
+                pair[1] = right[i];
             }
         } else {
-            output.copy_from_slice(&block);
+            output.copy_from_slice(&stream.out_scratch);
         }
-        if let (false, Some(input)) = (matches!(stream.work, Work::Silence), &input) {
-            stream.flow.note(input, &block);
+        if !matches!(stream.work, Work::Silence) && has_input {
+            stream.flow.note(&stream.in_scratch, &stream.out_scratch);
         }
     }
     let status = &mut *stream.status;
