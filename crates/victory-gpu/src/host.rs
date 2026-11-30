@@ -14178,6 +14178,20 @@ impl Meter {
                     placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                     objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
                 );
+                {
+                    // What the copies' memo of ranges taken whole saved
+                    // (`crate::shadow::range_memo`). From
+                    // trustno1-coder/VIctory-NVIDIA 8ab3c0342c.
+                    let [looks, look_bytes, kept] =
+                        [0, 1, 2].map(|i| crate::shadow::MEMO_SAVED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    if looks != 0.0 || kept != 0.0 {
+                        tracing::info!(
+                            "ranges of copies known as taken whole by the memo alone, per frame (VICTORY_RANGE_MEMO=1; unset: the last and the longest only): {looks:.0} refreshes found to copy nothing ({:.1} MB not read again), {:.1} MB more left out of refreshes that copied",
+                            look_bytes / 1e6,
+                            kept / 1e6
+                        );
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);

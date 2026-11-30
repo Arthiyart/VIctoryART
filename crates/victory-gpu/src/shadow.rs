@@ -35,15 +35,99 @@ struct Copied {
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `pages`.
     ranges: [(usize, usize, u64); 2],
+    /// More ranges taken whole, one slot for each by its ends' hash
+    /// ([`range_memo`], [`memo_slot`]); empty with `VICTORY_RANGE_MEMO=0`
+    /// or for a copy of one 4 KiB page or less. From
+    /// trustno1-coder/VIctory-NVIDIA 8ab3c0342c.
+    memo: Vec<(usize, usize, u64)>,
 }
 
 impl Copied {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known).
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        self.ranges.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        let (slots, memo) = self.ranged_parts(from, to);
+        slots.max(memo)
+    }
+
+    /// [`Copied::ranged`]: what the two slots say, and what the memo's slot
+    /// of `[from, to)` says (0 where it holds another range, or none).
+    fn ranged_parts(&self, from: usize, to: usize) -> (u64, u64) {
+        let held = |r: &(usize, usize, u64)| if r.0 <= from && to <= r.1 { r.2 } else { 0 };
+        let slots = self.ranges.iter().map(held).max().unwrap_or(0);
+        let memo = self.memo.get(memo_slot(from, to, self.memo.len())).map_or(0, held);
+        (slots, memo)
+    }
+
+    /// Notes `[from, to)` as taken whole as of asking `now` in its memo slot.
+    fn remember(&mut self, from: usize, to: usize, now: u64) {
+        let at = memo_slot(from, to, self.memo.len());
+        if let Some(slot) = self.memo.get_mut(at) {
+            *slot = (from, to, now);
+        }
     }
 }
+
+/// Whether a copy remembers more of the ranges it took whole than the last
+/// one and the longest (`ranges`): a slot each in a small table of its own,
+/// picked by the hash of the range's ends ([`memo_slot`]), so that a range
+/// asked for again in the next submission, or the next frame, is known as
+/// taken whole although other ranges of the copy were taken in between
+/// (`VICTORY_RANGE_MEMO=1`; unset: the two slots alone, as before; on by
+/// default upstream, off here until measured on our runs).
+///
+/// From trustno1-coder/VIctory-NVIDIA 8ab3c0342c. In their drive of
+/// 2026-11-30 the copies read ~60 MB a frame of title memory that was found
+/// as it was: a 64 KiB page no refresh holds whole is never noted in
+/// `pages`, so the few KB of it each draw asks for were copied again at
+/// every refresh, written or not, unless the range was one of the two
+/// slots, which hundreds of other ranges a submission had taken by then.
+/// The memo says what the slots say, with the same proof (taken whole
+/// after that asking; a page written since is copied again); a slot taken
+/// by another range only forgets, which copies as before.
+fn range_memo() -> bool {
+    crate::switch::on("VICTORY_RANGE_MEMO")
+}
+
+/// Slots of a copy's memo ([`range_memo`]): 64 of 24 bytes.
+const MEMO_SLOTS: usize = 64;
+
+/// The memo's slot of `[from, to)` among `slots` (a power of two, or 0).
+fn memo_slot(from: usize, to: usize, slots: usize) -> usize {
+    if slots == 0 {
+        return 0;
+    }
+    let h = (from as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (to as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    ((h ^ (h >> 29)) as usize) & (slots - 1)
+}
+
+#[cfg(test)]
+mod range_memo_tests {
+    use super::{Copied, MEMO_SLOTS, memo_slot};
+
+    /// A range remembered in the memo is known as taken whole when asked for
+    /// again after the two slots moved on to others.
+    #[test]
+    fn the_memo_keeps_ranges_the_two_slots_forgot() {
+        let mut c = Copied { pages: vec![0; 4], ranges: Default::default(), memo: vec![(0, 0, 0); MEMO_SLOTS] };
+        c.remember(0x1000, 0x1800, 7);
+        c.ranges = [(0x9000, 0x9100, 9), (0x8000, 0x8800, 8)];
+        // The same range asked for again (its slot is by its own ends).
+        assert_eq!(c.ranged_parts(0x1000, 0x1800), (0, 7));
+        assert_eq!(c.ranged(0x1000, 0x1800), 7);
+        // Without a memo: as before.
+        c.memo.clear();
+        assert_eq!(c.ranged(0x1000, 0x1800), 0);
+        assert_eq!(memo_slot(1, 2, 0), 0);
+        assert!(memo_slot(0x1000, 0x1800, MEMO_SLOTS) < MEMO_SLOTS);
+    }
+}
+
+/// Since the last frame-rate line, what the memo saved ([`range_memo`]):
+/// refreshes found to copy nothing only by it, their bytes (each would have
+/// been read whole), and bytes of refreshes that did copy something that it
+/// kept from being read again.
+pub(crate) static MEMO_SAVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -4862,7 +4946,11 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranges: Default::default() }),
+            copied: Mutex::new(Copied {
+                pages: vec![0; pages as usize],
+                ranges: Default::default(),
+                memo: vec![(0, 0, 0); if range_memo() && len > 4096 { MEMO_SLOTS } else { 0 }],
+            }),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -5816,7 +5904,13 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged(from, to));
+        let (slots, memo) = copied.ranged_parts(from, to);
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots.max(memo));
+        // What the memo alone answered (8ab3c0342c's count).
+        if same && memo > slots && !crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots) {
+            MEMO_SAVED[0].fetch_add(1, Ordering::Relaxed);
+            MEMO_SAVED[1].fetch_add((to - from) as u64, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -5968,7 +6062,15 @@ impl Shadow {
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
-        let ranged = if crate::watch::light() { copied.ranged(from, to) } else { 0 };
+        let (ranged, ranged_slots) = if crate::watch::light() {
+            let (slots, memo) = copied.ranged_parts(from, to);
+            (slots.max(memo), slots)
+        } else {
+            (0, 0)
+        };
+        // Bytes the memo keeps from being copied in this refresh: of pages
+        // the two slots alone would have had copied ([`MEMO_SAVED`]).
+        let mut memo_kept = 0usize;
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -5983,6 +6085,12 @@ impl Shadow {
             };
             let at = &mut copied.pages[page - base];
             let taken = (*at).max(ranged);
+            if ranged > ranged_slots && !(taken == 0 || write > taken) {
+                let without = (*at).max(ranged_slots);
+                if without == 0 || write > without {
+                    memo_kept += ((page + 1) * PAGE).min(to) - (page * PAGE).max(from);
+                }
+            }
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
@@ -6027,6 +6135,12 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            // And in the memo, in the range's own slot: found there whatever
+            // other ranges of the copy were taken since.
+            copied.remember(from, to, now);
+        }
+        if memo_kept != 0 {
+            MEMO_SAVED[2].fetch_add(memo_kept as u64, Ordering::Relaxed);
         }
         bytes
     }
