@@ -113,7 +113,7 @@ mod gui {
         Spec { id: ID_LBL_RT, class: "STATIC", text: "Ray tracing", style: WS_GROUP, rect: (20, 101, 145, 22), font: Font::Bold },
         Spec { id: ID_RT_NO, class: "BUTTON", text: "Non", style: RADIO | GROUP_FIRST, rect: (170, 98, 118, 26), font: Font::Normal },
         Spec { id: ID_RT_YES, class: "BUTTON", text: "Oui", style: RADIO, rect: (292, 98, 118, 26), font: Font::Normal },
-        Spec { id: ID_RT_NOTE, class: "STATIC", text: "Oui : expérimental, très lent", style: WS_GROUP, rect: (170, 124, 240, 18), font: Font::Small },
+        Spec { id: ID_RT_NOTE, class: "STATIC", text: "Oui : meilleure lumière, ~10 fps", style: WS_GROUP, rect: (170, 124, 240, 18), font: Font::Small },
         Spec { id: ID_LBL_FG, class: "STATIC", text: "Génération d'images", style: WS_GROUP, rect: (20, 155, 145, 22), font: Font::Bold },
         Spec { id: ID_FG_NO, class: "BUTTON", text: "Non", style: RADIO | GROUP_FIRST, rect: (170, 152, 118, 26), font: Font::Normal },
         Spec { id: ID_FG_YES, class: "BUTTON", text: "Oui", style: RADIO, rect: (292, 152, 118, 26), font: Font::Normal },

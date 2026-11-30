@@ -129,6 +129,21 @@ rem   ReVIctory's raw light slot for the typical-light tally (needs both):
 rem     set "VICTORY_AMBIENT_TYPICAL=1" and set "VICTORY_RAW_LIGHT=1"
 rem The console profile: series-x (the default) or series-s (VIctory.cmd's
 rem launcher sets it).
+rem Ray tracing (VICTORY_BVH_BUILDER=1, the launcher's "Oui"): Whiplash-AMD's
+rem settings, runs r12rt5/r12rt6 on the RX 9070 XT once its pipelines were made
+rem (victory warm --used): 9.7 fps against 9.0, picture alike. One memory
+rem view per wave, walks cut at 1024 steps, no NaN stored by trace programs,
+rem the builder's geometry, late slot copies, barriers and bounded clones.
+rem Set any to 0 to turn it off.
+if "%VICTORY_BVH_BUILDER%"=="1" (
+  if not defined VICTORY_MEMORY_WATERFALL set "VICTORY_MEMORY_WATERFALL=1"
+  if not defined VICTORY_WALK_LIMIT set "VICTORY_WALK_LIMIT=1024"
+  if not defined VICTORY_RT_NAN_KEEP set "VICTORY_RT_NAN_KEEP=1"
+  if not defined VICTORY_BVH_GEOMETRY set "VICTORY_BVH_GEOMETRY=1"
+  if not defined VICTORY_SLOT_COPY_LATE set "VICTORY_SLOT_COPY_LATE=1"
+  if not defined VICTORY_BVH_BARRIER set "VICTORY_BVH_BARRIER=1"
+  if not defined VICTORY_BVH_CLONE_BOUND set "VICTORY_BVH_CLONE_BOUND=1"
+)
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-x"
 if /i not "%VICTORY_CONSOLE%"=="series-s" if /i not "%VICTORY_CONSOLE%"=="series-x" (
   echo VICTORY_CONSOLE must be series-s or series-x. 1>&2
