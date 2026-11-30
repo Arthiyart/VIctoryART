@@ -4,7 +4,9 @@
 //! which comes from the service, cannot be fetched.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use super::xasync::{self, AsyncBlock};
 use super::xgameruntime::{
@@ -143,17 +145,139 @@ extern "system" fn connectivity_hint(_: This, out: *mut ConnectivityHint) -> HRE
     put(out, OFFLINE)
 }
 
-/// The hint and preferred port never change offline, so callbacks never run.
-extern "system" fn register(
+type PortChanged = extern "system" fn(*mut c_void, u16);
+type HintChanged = extern "system" fn(*mut c_void, *const ConnectivityHint);
+
+#[derive(Clone, Copy)]
+enum Notify {
+    Port(PortChanged),
+    Hint(HintChanged),
+}
+
+#[derive(Default)]
+struct Registration {
+    running: bool,
+    unregistered: bool,
+}
+
+static REGISTRATIONS: Mutex<BTreeMap<u64, Registration>> = Mutex::new(BTreeMap::new());
+static SETTLED: Condvar = Condvar::new();
+
+fn registrations() -> MutexGuard<'static, BTreeMap<u64, Registration>> {
+    REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Initial {
+    token: u64,
+    context: *mut c_void,
+    notify: Notify,
+}
+
+extern "system" fn send_initial(initial: *mut c_void, canceled: bool) {
+    // SAFETY: the box `register` leaked for this one callback.
+    let initial = unsafe { Box::from_raw(initial.cast::<Initial>()) };
+    {
+        let mut all = registrations();
+        match all.get_mut(&initial.token) {
+            Some(registration) if !canceled => registration.running = true,
+            _ => return,
+        }
+    }
+    match initial.notify {
+        Notify::Port(callback) => callback(initial.context, UDP_PORT),
+        Notify::Hint(callback) => callback(initial.context, &OFFLINE),
+    }
+    let mut all = registrations();
+    if let Some(registration) = all.get_mut(&initial.token) {
+        if registration.unregistered {
+            all.remove(&initial.token);
+        } else {
+            registration.running = false;
+        }
+    }
+    drop(all);
+    SETTLED.notify_all();
+}
+
+/// The initial notification is sent only with `VICTORY_XNET_INITIAL=1`
+/// (off by default: the title has run without it so far).
+fn initial_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("VICTORY_XNET_INITIAL").is_ok_and(|v| v.trim() == "1")
+    });
+    cfg!(test) || *ON
+}
+
+/// Microsoft documents one initial notification per registration; nothing
+/// changes offline, so none follows it.
+fn register(queue: *const c_void, context: *mut c_void, notify: Notify, out: *mut u64) -> HRESULT {
+    if out.is_null() {
+        return xasync::E_INVALIDARG;
+    }
+    if !initial_on() {
+        return put(out, token());
+    }
+    let id = token();
+    registrations().insert(id, Registration::default());
+    let initial = Box::into_raw(Box::new(Initial { token: id, context, notify }));
+    let hr = xasync::XTaskQueueSubmitDelayedCallback(
+        queue.cast(),
+        xasync::COMPLETION,
+        0,
+        initial.cast(),
+        Some(send_initial),
+    );
+    if hr < 0 {
+        // SAFETY: the queue refused it, so the callback will never take it back.
+        drop(unsafe { Box::from_raw(initial) });
+        registrations().remove(&id);
+        return hr;
+    }
+    put(out, id)
+}
+
+extern "system" fn register_port(
     _: This,
-    _queue: *const c_void,
-    _context: *mut c_void,
-    _callback: *const c_void,
+    queue: *const c_void,
+    context: *mut c_void,
+    callback: Option<PortChanged>,
     out: *mut u64,
 ) -> HRESULT {
-    put(out, token())
+    match callback {
+        Some(callback) => register(queue, context, Notify::Port(callback), out),
+        None => xasync::E_INVALIDARG,
+    }
 }
-extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
+
+extern "system" fn register_hint(
+    _: This,
+    queue: *const c_void,
+    context: *mut c_void,
+    callback: Option<HintChanged>,
+    out: *mut u64,
+) -> HRESULT {
+    match callback {
+        Some(callback) => register(queue, context, Notify::Hint(callback), out),
+        None => xasync::E_INVALIDARG,
+    }
+}
+
+extern "system" fn unregister(_: This, token: u64, wait: bool) -> bool {
+    let mut all = registrations();
+    match all.get_mut(&token) {
+        Some(registration) if registration.running => registration.unregistered = true,
+        Some(_) => {
+            all.remove(&token);
+            return true;
+        }
+        None => return true,
+    }
+    if !wait {
+        return false;
+    }
+    let _settled = SETTLED
+        .wait_while(all, |all| all.contains_key(&token))
+        .unwrap_or_else(|e| e.into_inner());
     true
 }
 
@@ -164,7 +288,7 @@ static VTABLE: Methods<18> = Methods([
     udp_port as *const (),                  // 0x18
     udp_port_async as *const (),            // 0x20
     udp_port_result as *const (),           // 0x28
-    register as *const (),                  // 0x30 port changed (never)
+    register_port as *const (),             // 0x30 port changed
     unregister as *const (),                // 0x38
     security_info_async as *const (),       // 0x40
     security_info_size as *const (),        // 0x48
@@ -174,7 +298,7 @@ static VTABLE: Methods<18> = Methods([
     security_info_result as *const (),      // 0x68
     verify_certificate as *const (),        // 0x70
     connectivity_hint as *const (),         // 0x78
-    register as *const (),                  // 0x80 hint changed (never)
+    register_hint as *const (),             // 0x80 hint changed
     unregister as *const (),                // 0x88
 ]);
 
@@ -182,6 +306,7 @@ static VTABLE: Methods<18> = Methods([
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::{S_OK, method};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn block() -> AsyncBlock {
         AsyncBlock {
@@ -211,14 +336,6 @@ mod tests {
         assert_eq!(method::<Port>(&OBJECT, 0x28)(this, &mut b, &mut port), S_OK);
         assert_eq!(port, 3074);
 
-        type Register = extern "system" fn(
-            This,
-            *const c_void,
-            *mut c_void,
-            *const c_void,
-            *mut u64,
-        ) -> HRESULT;
-        type Unregister = extern "system" fn(This, u64, bool) -> bool;
         let mut token = 0;
         assert_eq!(
             method::<Register>(&OBJECT, 0x30)(
@@ -228,10 +345,9 @@ mod tests {
                 std::ptr::null(),
                 &mut token,
             ),
-            S_OK
+            xasync::E_INVALIDARG
         );
-        assert_ne!(token, 0);
-        assert!(method::<Unregister>(&OBJECT, 0x38)(this, token, false));
+        assert_eq!(token, 0);
 
         type Url = extern "system" fn(This, *const c_char, *mut AsyncBlock) -> HRESULT;
         type Size = extern "system" fn(This, *mut AsyncBlock, *mut usize) -> HRESULT;
@@ -262,7 +378,6 @@ mod tests {
             UNREACHABLE
         );
 
-        token = 0;
         assert_eq!(
             method::<Register>(&OBJECT, 0x80)(
                 this,
@@ -271,9 +386,88 @@ mod tests {
                 std::ptr::null(),
                 &mut token,
             ),
-            S_OK
+            xasync::E_INVALIDARG
         );
+        assert_eq!(token, 0);
+    }
+
+    type Register = extern "system" fn(This, *const c_void, *mut c_void, *const c_void, *mut u64) -> HRESULT;
+    type Unregister = extern "system" fn(This, u64, bool) -> bool;
+
+    #[derive(Default)]
+    struct Seen {
+        calls: AtomicU32,
+        port: AtomicU32,
+        level: AtomicU32,
+    }
+
+    extern "system" fn port_changed(context: *mut c_void, port: u16) {
+        // SAFETY: the test's `Seen`, alive until its queue is closed.
+        let seen = unsafe { &*context.cast::<Seen>() };
+        seen.port.store(port.into(), Ordering::SeqCst);
+        seen.calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "system" fn hint_changed(context: *mut c_void, hint: *const ConnectivityHint) {
+        // SAFETY: as above; the hint lives for the call.
+        let (seen, hint) = unsafe { (&*context.cast::<Seen>(), *hint) };
+        seen.level.store(hint.level, Ordering::SeqCst);
+        seen.calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn manual_queue() -> *const xasync::Queue {
+        let mut queue = std::ptr::null();
+        assert_eq!(xasync::XTaskQueueCreate(0, 0, &mut queue), S_OK);
+        queue
+    }
+
+    fn register_on(
+        queue: *const xasync::Queue,
+        slot: usize,
+        seen: &Seen,
+        callback: *const (),
+    ) -> u64 {
+        let mut token = 0;
+        let hr = method::<Register>(&OBJECT, slot)(
+            &OBJECT,
+            queue.cast(),
+            std::ptr::from_ref(seen).cast_mut().cast(),
+            callback.cast(),
+            &mut token,
+        );
+        assert_eq!(hr, S_OK);
         assert_ne!(token, 0);
-        assert!(method::<Unregister>(&OBJECT, 0x88)(this, token, false));
+        token
+    }
+
+    #[test]
+    fn each_registration_sends_one_initial_notification_on_the_completion_port() {
+        let queue = manual_queue();
+        let (port, hint) = (Seen::default(), Seen::default());
+        let port_token = register_on(queue, 0x30, &port, port_changed as *const ());
+        let hint_token = register_on(queue, 0x80, &hint, hint_changed as *const ());
+        assert_eq!(port.calls.load(Ordering::SeqCst) + hint.calls.load(Ordering::SeqCst), 0);
+        assert!(!xasync::XTaskQueueDispatch(queue, 0, 0));
+        assert!(xasync::XTaskQueueDispatch(queue, xasync::COMPLETION, 0));
+        assert!(xasync::XTaskQueueDispatch(queue, xasync::COMPLETION, 0));
+        assert!(!xasync::XTaskQueueDispatch(queue, xasync::COMPLETION, 0));
+        assert_eq!(port.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(port.port.load(Ordering::SeqCst), u32::from(UDP_PORT));
+        assert_eq!(hint.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hint.level.load(Ordering::SeqCst), OFFLINE.level);
+        assert!(method::<Unregister>(&OBJECT, 0x38)(&OBJECT, port_token, true));
+        assert!(method::<Unregister>(&OBJECT, 0x88)(&OBJECT, hint_token, false));
+        xasync::XTaskQueueCloseHandle(queue);
+    }
+
+    #[test]
+    fn unregistering_first_drops_the_pending_notification() {
+        let queue = manual_queue();
+        let seen = Seen::default();
+        let token = register_on(queue, 0x80, &seen, hint_changed as *const ());
+        assert!(method::<Unregister>(&OBJECT, 0x88)(&OBJECT, token, false));
+        assert!(xasync::XTaskQueueDispatch(queue, xasync::COMPLETION, 0));
+        assert_eq!(seen.calls.load(Ordering::SeqCst), 0);
+        xasync::XTaskQueueCloseHandle(queue);
     }
 }
