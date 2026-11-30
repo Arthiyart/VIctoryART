@@ -2382,7 +2382,12 @@ fn wake_few() -> bool {
 
 /// How many threads are kept for [`wide`].
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    // Worked out once: `available_parallelism` asks Windows each time (the process's affinity), and
+    // this is asked several times a batch of refreshes, thousands a frame: 0.6 % of the submitting
+    // thread's time (RTX 4070, Ryzen 5 5600X, 2026-11-30).
+    // From readmet3xt-lab/foxhound e659ba8c4
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
 }
 
 fn workers() -> &'static Workers {
