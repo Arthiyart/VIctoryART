@@ -168,7 +168,15 @@ rem against 19.3 GB as Series S. In the open world that is 7-14 fps against
 rem 18 fps as Series S, whatever the output size (runs x1 4K, x2 1080p, x3
 rem 1440p against r8g, 30 Nov). Said here; the choice stays the user's.
 if /i "%VICTORY_CONSOLE%"=="series-x" if defined VICTORY_HOST_RAM_GB if %VICTORY_HOST_RAM_GB% LEQ 20 (
-  echo Series X on %VICTORY_HOST_RAM_GB% GB of RAM: the title's Series X memory pools do not fit; Series S runs faster here ^(about 18 fps against 12 in the open world^).
+  echo Series X on %VICTORY_HOST_RAM_GB% GB of RAM: the title's Series X memory pools do not fit; Series S uses less memory ^(at a 1080p output Series X ran 16-18 fps here, 30 Nov^).
+)
+rem Ray tracing: its ~3,700 pipelines are made before the game starts
+rem (victory warm --used: a few seconds when made already, about 2 min after an
+rem update of the shader translator or the driver); without it the first
+rem minutes of a session ran at 1-4 fps. VICTORY_WARM=0 skips it.
+if "%VICTORY_BVH_BUILDER%"=="1" if not "%VICTORY_WARM%"=="0" (
+  echo Ray tracing : preparation des pipelines...
+  "%runner%" warm --used
 )
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console %VICTORY_CONSOLE% --execute
 exit /b %errorlevel%
