@@ -97,6 +97,17 @@ rem blurs by one frame's movement, so at 13 fps its smears are twice as long
 rem as at the console's 30 (ProjectLeonida/mandy's launcher leaves it out
 rem unless -MotionBlur; c0e16af85). VICTORY_MOTION_BLUR=1 keeps it.
 if not defined VICTORY_MOTION_BLUR set "VICTORY_MOTION_BLUR=0"
+rem Round 15 (30 Nov), runs g6c, g10 and g12 at the base mode, same picture:
+rem shader translation that does less work on the card (the title's card time
+rem 26.6 -> 23.1 ms a frame) and a submitting thread that hands more to others.
+if not defined VICTORY_MOVREL_WINDOW set "VICTORY_MOVREL_WINDOW=32"
+if not defined VICTORY_QUAD_GUARD_UNIFORM set "VICTORY_QUAD_GUARD_UNIFORM=1"
+if not defined VICTORY_RCP_ARCP set "VICTORY_RCP_ARCP=1"
+if not defined VICTORY_SUBMIT_SPLIT set "VICTORY_SUBMIT_SPLIT=1"
+if not defined VICTORY_OFF_LINE set "VICTORY_OFF_LINE=1"
+if not defined VICTORY_WIDE_WAKE set "VICTORY_WIDE_WAKE=1"
+if not defined VICTORY_ASK_FIRST set "VICTORY_ASK_FIRST=1"
+if not defined VICTORY_LAND_THREADS set "VICTORY_LAND_THREADS=6"
 rem Stage 3: the title records the next frame while the card finishes this one.
 rem It used to stretch skinned meshes and cloth for a frame; three fixes close the
 rem paths that sent older bytes over what the card had just written:
