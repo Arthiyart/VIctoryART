@@ -48,7 +48,9 @@ pub mod structure;
 /// ProjectLeonida/mandy 1bb188cf5, `VICTORY_TWIN_BIAS`.)
 /// (10: a loop a per-lane branch splits is not run by every lane,
 /// voidopcode/vilocity c8c9e804e after ProjectLeonida/mandy #2662,
-/// `VICTORY_LOOP_LANES`.)
+/// `VICTORY_LOOP_LANES`; a later write of an interpolation pair's first half
+/// is no read under the same EXEC, voidopcode/vilocity cc50d058c,
+/// `VICTORY_PAIR_REWRITE_UNREAD`.)
 pub const TRANSLATOR_VERSION: u32 = 10;
 
 pub use dxbc::{Container, FourCC, Part};

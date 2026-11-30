@@ -137,6 +137,8 @@ fn build() -> [u8; 32] {
             "VICTORY_LANE_PROVENANCE",
             // Whole loops a per-lane branch splits (voidopcode/vilocity c8c9e804e).
             "VICTORY_LOOP_LANES",
+            // Interpolation pairs' rewritten first halves (voidopcode/vilocity cc50d058c).
+            "VICTORY_PAIR_REWRITE_UNREAD",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
