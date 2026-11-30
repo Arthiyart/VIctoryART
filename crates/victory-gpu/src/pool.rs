@@ -1205,11 +1205,23 @@ fn made_now(texture: &ID3D12Resource) {
     let begun = crate::host::submissions().0;
     NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
     let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let finished = crate::host::submissions().1;
+    note_unseen(&mut unseen, raw, begun, crate::host::submissions().1);
+}
+
+/// Texture `raw` was made with `begun` submissions begun, of which all up to
+/// `finished` have run. From ProjectLeonida/mandy d93db6651 (the bookkeeping
+/// as two small functions, for its test).
+fn note_unseen(unseen: &mut std::collections::HashMap<usize, u64>, raw: usize, begun: u64, finished: u64) {
     // Those every submission begun before them has left behind are no
     // one's concern any more (and a raw pointer may come again).
     unseen.retain(|_, b| *b > finished);
     unseen.insert(raw, begun);
+}
+
+/// The submissions begun when texture `raw` was made, if one of them may
+/// still run now that all up to `finished` have.
+fn unseen_begun(unseen: &std::collections::HashMap<usize, u64>, raw: usize, finished: u64) -> Option<u64> {
+    unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
 /// Pooled textures made while submissions begun before them may still run:
@@ -1238,7 +1250,7 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     let finished = crate::host::submissions().1;
     let raw = texture.as_raw() as usize;
     let unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
-    unseen.get(&raw).copied().filter(|&begun| begun > finished)
+    unseen_begun(&unseen, raw, finished)
 }
 
 /// The private data of a texture cut from a block ([`give_back_with`]).
@@ -1399,6 +1411,30 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A texture made while submissions begun before it may still run is
+    /// told with how many were begun then, until they have all run; one made
+    /// with none in flight is not, and a pointer that comes again is the new
+    /// texture's. From ProjectLeonida/mandy d93db6651
+    #[test]
+    fn a_texture_made_under_running_submissions_is_told_until_they_ran() {
+        let mut unseen = std::collections::HashMap::new();
+        // Made with 7 begun and 4 finished: 5, 6 and 7 may still run.
+        note_unseen(&mut unseen, 0x1000, 7, 4);
+        assert_eq!(unseen_begun(&unseen, 0x1000, 4), Some(7));
+        assert_eq!(unseen_begun(&unseen, 0x1000, 6), Some(7));
+        assert_eq!(unseen_begun(&unseen, 0x1000, 7), None);
+        assert_eq!(unseen_begun(&unseen, 0x2000, 4), None);
+        // Made with nothing in flight: at once.
+        note_unseen(&mut unseen, 0x2000, 7, 7);
+        assert_eq!(unseen_begun(&unseen, 0x2000, 7), None);
+        // The first is forgotten once its submissions ran (the next texture
+        // made says so), and its pointer may be another texture's.
+        assert!(!unseen.contains_key(&0x1000));
+        note_unseen(&mut unseen, 0x1000, 9, 8);
+        assert_eq!(unseen_begun(&unseen, 0x1000, 8), Some(9));
+        assert_eq!(unseen.len(), 1);
+    }
 
     /// A piece is cut from the fullest block with room, so that a sparse
     /// block empties as its pieces go and is let go. (From cxchhh/victory-gta6

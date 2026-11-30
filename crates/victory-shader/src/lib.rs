@@ -44,7 +44,9 @@ pub mod structure;
 /// handling, LDS past the allocation dropped: ProjectLeonida/mandy 1411b6ca3,
 /// 9c31718bc, b8bd37111, 21633b328; `VICTORY_HDR_CLAMP`,
 /// `VICTORY_NAN_SCRUB_INF`, `VICTORY_NAN_SCRUB_STORE_INF`, `VICTORY_LDS_BOUNDS`.)
-pub const TRANSLATOR_VERSION: u32 = 8;
+/// (9: stride bits narrowed to 24 for raw twins' bias in bits 24..27,
+/// ProjectLeonida/mandy 1bb188cf5, `VICTORY_TWIN_BIAS`.)
+pub const TRANSLATOR_VERSION: u32 = 9;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

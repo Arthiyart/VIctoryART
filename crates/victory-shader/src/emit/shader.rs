@@ -25,8 +25,30 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// root SRV also tells the host that the buffer views of the whole heap
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
-/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// The root SRV `t<SLOT_TABLE_STRIDES>` in [`ROOT_CBV_SPACE`]: the same
+/// table as [`SLOT_STRIDES`], for a shader that reads only the words of
+/// slots its tables (or picked raw twins) name already, kept distinct so the
+/// host binds it without making every buffer view of the heap ready first.
+/// Read for a raw twin's bias ([`VIEW_BIAS_MASK`]).
+// From ProjectLeonida/mandy 1bb188cf5
+pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride. (24 bits: a
+/// console buffer's stride field has 14; bits 24..27 hold [`VIEW_BIAS_MASK`].)
+// From ProjectLeonida/mandy 1bb188cf5
+pub const VIEW_STRIDE_BITS: u32 = (1 << 24) - 1;
+/// Where [`VIEW_BIAS_MASK`] begins in a [`SLOT_STRIDES`] dword.
+pub const VIEW_BIAS_SHIFT: u32 = 24;
+/// In a [`SLOT_STRIDES`] (and [`SLOT_TABLE_STRIDES`]) dword, bits 24..27: the
+/// bytes the slot's raw twin ([`raw_views`]) begins before the view (0..15).
+/// A raw view begins on 16 bytes; the twin of a view that does not is made
+/// from the multiple of 16 before it where the host cannot move it in place
+/// (`move_raw` in victory-gpu: a card whose CPU descriptors hold host
+/// pointers, not hardware descriptors, or whose descriptors it does not
+/// know), and translated programs add this to every byte offset they read or
+/// write through a twin while [`twin_bias`] is on. Only a buffer view's twin
+/// has one: a constant buffer's begins on 256 bytes.
+// From ProjectLeonida/mandy 1bb188cf5
+pub const VIEW_BIAS_MASK: u32 = 15 << VIEW_BIAS_SHIFT;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
@@ -231,6 +253,34 @@ pub fn constants_raw() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Whether shaders translated now add the bias of the raw twins they read
+/// ([`VIEW_BIAS_MASK`]), set by the host (`VICTORY_TWIN_BIAS`): only where
+/// it makes twins with one, so a host that moves them in place translates
+/// as before (no read of the table per twin). Part of the translation: the
+/// shader cache keys on it (`host_settings`).
+// From ProjectLeonida/mandy 1bb188cf5 (there always on).
+static TWIN_BIAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`twin_bias`].
+    pub(crate) static TWIN_BIAS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`TWIN_BIAS`].
+pub fn set_twin_bias(on: bool) {
+    TWIN_BIAS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TWIN_BIAS`].
+pub fn twin_bias() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TWIN_BIAS_HERE.get() {
+        return on;
+    }
+    TWIN_BIAS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]
@@ -280,6 +330,12 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Handles of raw twins with a bias ([`VIEW_BIAS_MASK`], `Lower::raw_twin`)
+    /// and that bias: [`Shader::op`] adds it to the byte offset of every raw
+    /// load and store and buffer atomic through them (a twin read without
+    /// it reads bytes from before the view).
+    // From ProjectLeonida/mandy 1bb188cf5 (there `Lower::buffer_op`).
+    pub twin_bias: std::collections::HashMap<V, V>,
 }
 
 impl Shader {
@@ -334,6 +390,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            twin_bias: std::collections::HashMap::new(),
         }
     }
 
@@ -359,6 +416,26 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        // Through a raw twin with a bias: the byte offset moved by it first.
+        // rawBufferLoad (139) [h, offset, ..], rawBufferStore (140)
+        // [h, offset, ..], atomicCompareExchange (79) [h, c0, ..],
+        // atomicBinOp (78) [h, op, c0, ..].
+        // From ProjectLeonida/mandy 1bb188cf5
+        let at = match opcode {
+            139 | 140 | 79 => Some(1),
+            78 => Some(2),
+            _ => None,
+        };
+        let moved;
+        let args = match (at, args.first().and_then(|h| self.twin_bias.get(h)).copied()) {
+            (Some(at), Some(bias)) if at < args.len() => {
+                let mut v = args.to_vec();
+                v[at] = self.m.bin(block, super::bitcode::Bin::Add, args[at], bias);
+                moved = v;
+                &moved[..]
+            }
+            _ => args,
+        };
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);

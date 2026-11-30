@@ -4157,12 +4157,54 @@ impl HostHeap {
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
+        let bias = take_twin_bias();
         if kept.is_none() {
             null_for(view, self.at(index));
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
+        // From ProjectLeonida/mandy 1bb188cf5: the slot's word with its
+        // twin's bias, which a shader reads at the slot a table names.
+        if victory_shader::emit::twin_bias() {
+            self.write_stride(index, if kept.is_some() { with_twin_bias(view_stride_word(view), bias) } else { 0 });
+        }
         self.keep(index, kept.flatten());
+    }
+
+    /// Writes `word` for slot `index` in the table of strides.
+    // From ProjectLeonida/mandy 1bb188cf5
+    fn write_stride(&self, index: u32, word: u32) {
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapping; shaders read it while we write (a
+            // single aligned dword: either value is one the slot had, and
+            // dynamic slots are this list's until its submission finishes).
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+        }
+    }
+
+    /// Sets the bias bits of slot `index`'s word in the table of strides
+    /// ([`with_twin_bias`]), its other bits as they are; nothing while
+    /// shaders add no bias.
+    // From ProjectLeonida/mandy 1bb188cf5
+    fn set_twin_bias_bits(&self, index: u32, bias: u32) {
+        if !victory_shader::emit::twin_bias() {
+            return;
+        }
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: as `write_stride`.
+            unsafe {
+                let at = (*data as *mut u32).add(index as usize);
+                let word = at.read_volatile();
+                let biased = with_twin_bias(word, bias);
+                if biased != word {
+                    at.write_volatile(biased);
+                }
+            }
+        }
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -4190,8 +4232,15 @@ impl HostHeap {
                 if made.twin && twins {
                     self.copy_from(self.raw + index, views.slot(made.at + 1));
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                    // (The twin's bias goes with the record's copies.)
+                    if victory_shader::emit::twin_bias() {
+                        self.write_stride(index, made.stride_word);
+                    }
                 } else {
                     self.clear_twin(index);
+                    if victory_shader::emit::twin_bias() {
+                        self.write_stride(index, with_twin_bias(made.stride_word, 0));
+                    }
                 }
                 self.keep_ref(index, made.kept.as_ref());
                 made.listed
@@ -4207,14 +4256,17 @@ impl HostHeap {
                 return None;
             }
             let twin = twinned(&view);
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)));
+            // From ProjectLeonida/mandy 1bb188cf5
+            let stride_word = with_twin_bias(view_stride_word(&view), take_twin_bias());
+            let kept = kept?;
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),
                 texture: is_texture_view(&view),
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let made = ListView { view, at, twin, kept, listed };
+            let made = ListView { view, at, twin, kept, listed, stride_word };
             let listed = put(&made, views);
             views.made.insert(words, made);
             Some(listed)
@@ -4269,6 +4321,8 @@ impl HostHeap {
         {
             null_buffer_view(self.at(self.raw + index));
             self.put(self.raw + index);
+            // From ProjectLeonida/mandy 1bb188cf5: a null twin has no bias.
+            self.set_twin_bias_bits(index, 0);
         }
     }
 
@@ -4838,6 +4892,7 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            let bias = take_twin_bias();
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -4845,6 +4900,11 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
+            if kept.is_some() && bias != 0 {
+                // (`note_buffer` wrote the word without it.)
+                // From ProjectLeonida/mandy 1bb188cf5
+                self.set_twin_bias_bits(index, bias);
+            }
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
@@ -5262,8 +5322,145 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 
 /// Raw twins ([`raw_twins`]) made since the last frame line, and those of them that
 /// do not begin on 16 bytes, as a raw view must ([`move_raw`]), and those of
-/// these that could not be moved there (null).
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// these that could not be moved there (null), and those of these kept from
+/// the 16 bytes before them with a bias instead ([`settle_twin`]).
+pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+thread_local! {
+    /// The bias of the raw twin this thread made last
+    /// (`victory_shader::emit::VIEW_BIAS_MASK`; 0: none, or it begins with
+    /// its view): set by [`settle_twin`], taken by the maker of the slot with
+    /// [`take_twin_bias`]. (Plain data: no destructor.)
+    // From ProjectLeonida/mandy 1bb188cf5
+    static TWIN_BIAS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// [`TWIN_BIAS`], cleared.
+fn take_twin_bias() -> u32 {
+    TWIN_BIAS.with(|b| b.replace(0))
+}
+
+/// The stride word `word` of a slot whose twin begins `bias` bytes before
+/// its view (`victory_shader::emit::VIEW_BIAS_MASK`).
+// From ProjectLeonida/mandy 1bb188cf5
+fn with_twin_bias(word: u32, bias: u32) -> u32 {
+    use victory_shader::emit::{VIEW_BIAS_MASK, VIEW_BIAS_SHIFT};
+    (word & !VIEW_BIAS_MASK) | ((bias << VIEW_BIAS_SHIFT) & VIEW_BIAS_MASK)
+}
+
+/// For a raw twin at `twin` showing from `start` (GPU address) `bytes`,
+/// `by` bytes before its view ([`twin_window`]): moved to the view
+/// ([`move_raw`]) where it can be, else, while translated shaders add a
+/// twin's bias (`victory_shader::emit::twin_bias`, [`decide_twin_bias`]),
+/// kept with one, else made null (it read zeros: the vegetation's data on
+/// a card whose CPU descriptors hold no hardware descriptor).
+// From ProjectLeonida/mandy 1bb188cf5
+fn settle_twin(twin: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if by == 0 || (is_cpu_staged_slot(twin, exact_raw_twins()) && move_raw(twin, start, bytes, by)) {
+        return;
+    }
+    if victory_shader::emit::twin_bias() && by < 16 && by < bytes {
+        TWINS[3].fetch_add(1, Relaxed);
+        TWIN_BIAS.with(|b| b.set(by));
+    } else {
+        TWINS[2].fetch_add(1, Relaxed);
+        null_buffer_view(twin);
+    }
+}
+
+/// What `VICTORY_TWIN_BIAS` makes of a host whose raw twins in list slots
+/// are moved in place ([`exact_raw_twins`]) and whose CPU descriptors are
+/// ones [`move_raw`] can change (`movable`): `=0` off (twins off 16 bytes
+/// null where they cannot be moved, as before), `=1` (any other value) on,
+/// unset on where they could not all be moved.
+// From ProjectLeonida/mandy 1bb188cf5 (there always on, `LEONIDA_TWIN_BIAS`).
+fn twin_bias_wanted(set: Option<&std::ffi::OsStr>, exact: bool, movable: bool) -> bool {
+    match set {
+        Some(v) => v != "0",
+        None => !(exact && movable),
+    }
+}
+
+/// Says whether translated shaders add a raw twin's bias
+/// (`victory_shader::emit::set_twin_bias`, [`twin_bias_wanted`]): asks
+/// `device` whether a raw view's descriptor made in a heap the card does not
+/// see is the address and bytes [`move_raw`] looks for (on an RX 6800 with
+/// driver 32.0.21030.2001, mandy found host pointers there, and every twin
+/// off 16 bytes went null). Before any translation; after [`set_amd`].
+pub(crate) fn decide_twin_bias(device: &ID3D12Device) {
+    let movable = raw_views_movable(device);
+    let set = std::env::var_os("VICTORY_TWIN_BIAS");
+    let on = twin_bias_wanted(set.as_deref(), exact_raw_twins(), movable);
+    victory_shader::emit::set_twin_bias(on);
+    tracing::info!(
+        on,
+        movable,
+        exact = exact_raw_twins(),
+        "raw twins off 16 bytes: kept with a bias shaders add where they cannot be moved (VICTORY_TWIN_BIAS=0: null, =1: on; unset: on unless they all can be moved)"
+    );
+}
+
+/// Whether a raw buffer view made in a heap the card does not see holds its
+/// GPU address and bytes where [`move_raw`] looks for them.
+fn raw_views_movable(device: &ID3D12Device) -> bool {
+    const BYTES: u64 = 4096;
+    // SAFETY: plain creations; the descriptor read is of our own heap's
+    // first slot, which lives while `heap` does.
+    unsafe {
+        let Ok(heap) = device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        }) else {
+            return false;
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let made = device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: BYTES,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buffer,
+        );
+        let (Ok(()), Some(buffer)) = (made, buffer) else {
+            return false;
+        };
+        let at = heap.GetCPUDescriptorHandleForHeapStart();
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: 4, NumElements: 100, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+            },
+        };
+        device.CreateShaderResourceView(&buffer, Some(&desc), at);
+        raw_view_is_where(at, buffer.GetGPUVirtualAddress() + 16, 400)
+    }
+}
+
+/// Whether the descriptor at `at` is a raw view of `bytes` from `start` as
+/// [`move_raw`] reads one (address, then bytes).
+fn raw_view_is_where(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32) -> bool {
+    let mut words = [0u8; 16];
+    if !crate::host::read_into(at.ptr as *const u8, &mut words) {
+        return false;
+    }
+    let word = |i: usize| u32::from_le_bytes([words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3]]);
+    (u64::from(word(0)) | u64::from(word(1)) << 32) == start && word(2) == bytes && start >> 48 == 0
+}
 
 /// Whether the host card is AMD's ([`set_amd`]), for [`exact_raw_twins`].
 static AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5454,10 +5651,8 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(is_cpu_staged_slot(twin, exact_raw_twins()) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
+            // From ProjectLeonida/mandy 1bb188cf5
+            settle_twin(twin, start, count.saturating_mul(4), by);
         } else {
             null_buffer_view(twin);
         }
@@ -5578,10 +5773,8 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(is_cpu_staged_slot(twin, exact_raw_twins()) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
+            // From ProjectLeonida/mandy 1bb188cf5
+            settle_twin(twin, start, count.saturating_mul(4), by);
         } else {
             null_buffer_view(twin);
         }
@@ -5848,6 +6041,9 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    // (What a twin made here begins before its view by: [`take_twin_bias`].)
+    // From ProjectLeonida/mandy 1bb188cf5
+    let _ = take_twin_bias();
     let host = host()?;
     let device = &host.device;
     match view {
@@ -7609,6 +7805,121 @@ mod tests {
         }
     }
 
+    /// `VICTORY_TWIN_BIAS`: off with 0, on with any other value, and unset on
+    /// unless raw twins in list slots are moved and the card's descriptors
+    /// are ones `move_raw` changes. A bias goes in bits 24..27 of the word.
+    /// From ProjectLeonida/mandy 1bb188cf5.
+    #[test]
+    fn twin_bias_is_on_where_twins_cannot_be_moved() {
+        use std::ffi::OsStr;
+        assert!(!twin_bias_wanted(Some(OsStr::new("0")), false, false));
+        assert!(twin_bias_wanted(Some(OsStr::new("1")), true, true));
+        assert!(!twin_bias_wanted(None, true, true), "an RX 9070 XT: every twin moved");
+        assert!(twin_bias_wanted(None, true, false), "an RX 6800 (mandy): host pointers");
+        assert!(twin_bias_wanted(None, false, true), "list slots not moved (NVIDIA)");
+        use victory_shader::emit::{VIEW_INTEGER, VIEW_STRIDE_BITS};
+        assert_eq!(with_twin_bias(4 | VIEW_INTEGER, 8), 4 | VIEW_INTEGER | 8 << 24);
+        assert_eq!(with_twin_bias(4 | 12 << 24, 0), 4);
+        assert_eq!(with_twin_bias(4, 12) & VIEW_STRIDE_BITS, 4, "the stride stays");
+    }
+
+    /// The card's own answer: a raw view made in a heap it does not see and
+    /// moved on 8 bytes by `move_raw`, copied to a heap it sees, reads from
+    /// its new first byte (`Load4(0)` gives dwords 6..9 of the buffer: the
+    /// view began at 16). Where `move_raw` refuses (the startup probe says
+    /// so too), nothing is read. From ProjectLeonida/mandy 605379ac6 (its
+    /// off-alignment readback probe), cut down to the moved view.
+    #[test]
+    fn a_moved_raw_view_reads_from_its_new_first_byte_on_the_card() {
+        use windows::core::s;
+        const SOURCE: &str = r#"
+#define RS "DescriptorTable(SRV(t0), UAV(u0))"
+ByteAddressBuffer source : register(t0);
+RWByteAddressBuffer target : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { target.Store4(0, source.Load4(0)); }
+"#;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let movable = raw_views_movable(&host.device);
+        let (Some((source, values)), Some((target, result))) = (host.shared_buffer(4096), host.shared_buffer(4096)) else {
+            return;
+        };
+        let words: [u32; 16] = std::array::from_fn(|i| 0x5100_0000 + i as u32);
+        // SAFETY: mapped buffers of 4096 bytes.
+        unsafe {
+            values.cast::<[u32; 16]>().write(words);
+            result.cast::<[u32; 16]>().write([0xdead_beef; 16]);
+        }
+        // SAFETY: plain heap creations.
+        let (cpu, visible): (ID3D12DescriptorHeap, ID3D12DescriptorHeap) = unsafe {
+            let desc = |flags| D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, Flags: flags, NodeMask: 0 };
+            (
+                host.device.CreateDescriptorHeap(&desc(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)).unwrap(),
+                host.device.CreateDescriptorHeap(&desc(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)).unwrap(),
+            )
+        };
+        let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+        let at = unsafe { cpu.GetCPUDescriptorHandleForHeapStart() };
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: 4, NumElements: 8, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+            },
+        };
+        // SAFETY: our own CPU heap's slot, a live buffer.
+        let start = unsafe {
+            host.device.CreateShaderResourceView(&source, Some(&srv), at);
+            source.GetGPUVirtualAddress() + 16
+        };
+        let moved = move_raw(at, start, 32, 8);
+        assert_eq!(moved, movable, "the startup probe and move_raw agree");
+        eprintln!("move_raw on this card's CPU descriptors: {moved}");
+        if !moved {
+            return;
+        }
+        let code = crate::host::compile(SOURCE, s!("main"), s!("cs_5_1")).unwrap();
+        // SAFETY: as in the probe: every binding and buffer stays live until
+        // the list has run (`execute` waits).
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pipeline: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            let first = visible.GetCPUDescriptorHandleForHeapStart();
+            host.device.CopyDescriptorsSimple(1, first, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 16, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            let second = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.ptr + step };
+            host.device.CreateUnorderedAccessView(&target, None::<&ID3D12Resource>, Some(&uav), second);
+            let list = host.new_list().unwrap();
+            list.list.SetDescriptorHeaps(&[Some(visible.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootDescriptorTable(0, visible.GetGPUDescriptorHandleForHeapStart());
+            list.list.Dispatch(1, 1, 1);
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let got = result.cast::<[u32; 4]>().read_volatile();
+            assert_eq!(got, [words[6], words[7], words[8], words[9]], "the moved view reads from 24 bytes in");
+        }
+    }
+
     /// With `VICTORY_EXACT_RAW_TWINS` on, a raw twin 8 bytes off 16 made in a
     /// list slot is moved to the view's own first byte, not left null; off, or
     /// in a slot of no heap of this thread's, it is not. A descriptor shaped as
@@ -8422,6 +8733,9 @@ struct ListView {
     twin: bool,
     kept: Kept,
     listed: Listed,
+    /// Its word in the table of strides, with its twin's bias
+    /// ([`with_twin_bias`]). From ProjectLeonida/mandy 1bb188cf5
+    stride_word: u32,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record

@@ -1661,8 +1661,15 @@ pub fn with_pixel_mask<T>(f: impl FnOnce() -> T) -> T {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        // From ProjectLeonida/mandy 1bb188cf5: raw twins' bias read and added.
+        u32::from(super::shader::twin_bias()),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -8088,6 +8095,16 @@ impl<'a> Lower<'a> {
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
                 let n = field(self, 0);
+                // A raw twin with a bias counts the bytes it shows before the view too.
+                // From ProjectLeonida/mandy 1bb188cf5
+                let n = match self.s.twin_bias.get(&h).copied() {
+                    Some(bias) => {
+                        let i32t = self.s.t.i32;
+                        let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, bias]); // UMax
+                        self.s.m.bin(c, Bin::Sub, n, bias)
+                    }
+                    None => n,
+                };
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))
@@ -8760,13 +8777,10 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+                let h = self.twin_handle(src, index, sampler, per_lane, props);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -8813,8 +8827,7 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                Ok(self.twin_handle(src, phi, sampler, false, props))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -8832,16 +8845,14 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                Ok(self.twin_handle(src, index, sampler, false, props))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
+                Ok(self.twin_handle(src, index, sampler, true, props))
             }
         }
     }
@@ -8851,14 +8862,15 @@ impl<'a> Lower<'a> {
     /// heap itself (or picked and read as a constant buffer), the host's raw
     /// twin of that slot ([`super::shader::raw_views`]), whose reads end where
     /// the view does. Everything else (textures, typed buffers, tables'
-    /// constant buffers) stays in place. And whether it is a twin's (inside
-    /// the host's heap).
+    /// constant buffers) stays in place. And, for a twin's (inside the host's
+    /// heap), the bytes it begins before the view where the host gives twins
+    /// a bias ([`Lower::twin_bias`]; `Some(None)`: a twin without one).
     ///
     /// Tables too: a view that does not begin on 16 bytes cannot be raw, and
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
-    fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
+    fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, Option<Option<V>>) {
         // Raw and constant buffers (DXIL resource kinds 11 and 13).
         const RAW: u32 = 11;
         const CONSTANT: u32 = 13;
@@ -8875,7 +8887,7 @@ impl<'a> Lower<'a> {
                 })
         };
         if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
-            return (index, false);
+            return (index, None);
         }
         let c = self.cur;
         let (last, first) = (self.s.m.i32(first - 1), self.s.m.i32(first));
@@ -8883,7 +8895,54 @@ impl<'a> Lower<'a> {
         // (As `dx.op.binary` UMin, see `heap_handle`.)
         let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         self.s.m.tag(index, Tag::Clamp);
-        (self.s.m.bin(c, Bin::Or, index, first), true)
+        // Only raw reads: a constant buffer view's twin begins on 256 bytes.
+        let bias = (super::shader::twin_bias() && props.0 & 0xFF == RAW).then(|| self.twin_bias(index));
+        (self.s.m.bin(c, Bin::Or, index, first), Some(bias))
+    }
+
+    /// The bytes the raw twin of title slot `slot` (inside the heap already)
+    /// begins before the slot's view: bits 24..27 of the host's word for the
+    /// slot ([`super::shader::VIEW_BIAS_MASK`]), read in the current block at
+    /// the same index the twin is picked at, whatever chose that index (a
+    /// table, the heap, control flow, a lane of its own). Read from
+    /// [`super::shader::SLOT_TABLE_STRIDES`], the same table as
+    /// [`super::shader::SLOT_STRIDES`] without its sweep of the whole heap.
+    // From ProjectLeonida/mandy 1bb188cf5
+    fn twin_bias(&mut self, slot: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let slot = if super::shader::raw_views() > super::shader::SLOT_STRIDES_COUNT {
+            let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+            let v = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+            self.s.m.tag(v, Tag::Clamp);
+            v
+        } else {
+            slot
+        };
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLE_STRIDES);
+        let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, iu, mask, align]);
+        let f = self.s.m.extract(c, r, 0);
+        let word = self.as_int(f);
+        let shift = self.s.m.i32(super::shader::VIEW_BIAS_SHIFT);
+        let bits = self.s.m.bin(c, Bin::LShr, word, shift);
+        let fifteen = self.s.m.i32(super::shader::VIEW_BIAS_MASK >> super::shader::VIEW_BIAS_SHIFT);
+        self.s.m.bin(c, Bin::And, bits, fifteen)
+    }
+
+    /// The heap handle of descriptor `src` at title heap index `index`: its
+    /// raw twin's where [`Lower::raw_twin`] says, noted with the twin's bias
+    /// for [`super::shader::Shader::op`].
+    // From ProjectLeonida/mandy 1bb188cf5
+    fn twin_handle(&mut self, src: &Source, index: V, sampler: bool, nonuniform: bool, props: (u32, u32)) -> V {
+        let (index, twin) = self.raw_twin(src, index, sampler, props);
+        let h = self.s.heap_handle_at(self.cur, index, sampler, nonuniform, props, twin.is_some());
+        if let Some(Some(bias)) = twin {
+            self.s.twin_bias.insert(h, bias);
+        }
+        h
     }
 
     /// The heap index a descriptor phi picks. Each predecessor computes its

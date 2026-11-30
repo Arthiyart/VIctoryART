@@ -1645,6 +1645,9 @@ fn create() -> windows::core::Result<Host> {
         }
         // From voidopcode/vilocity 9b29c08c9: raw twins in list slots moved on AMD's cards.
         crate::descriptor::host::set_amd(crate::indirect::amd(&device));
+        // From ProjectLeonida/mandy 1bb188cf5: raw twins off 16 bytes kept
+        // with a bias the shaders add where they cannot be moved.
+        crate::descriptor::host::decide_twin_bias(&device);
         // From voidopcode/vilocity 4ea5b295a (`VILOCITY_ALLOCATOR_CAP`)
         {
             let amd = crate::indirect::amd(&device);
