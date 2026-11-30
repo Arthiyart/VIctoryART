@@ -186,6 +186,16 @@ thread_local! {
 /// maximum of the console's HDR formats (R9G9B9E5 ends at 65408, a 16-bit float at 65504).
 pub(super) const HDR_MAX: f32 = 65024.0;
 
+/// Whether a console program's LDS operations are bounded by its own allocation
+/// (`Shader::program_lds_dwords`): outside it a read gives 0 and a write or atomic is dropped, as
+/// on the console, so none reaches the translator's own words after it (the halves' counter, the
+/// wave64 exchange). `VICTORY_LDS_BOUNDS=0`: every address taken as in bounds, as before (a
+/// compare and a select fewer per access). From ProjectLeonida/mandy 21633b328.
+fn lds_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_BOUNDS").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_SIGNED_SCC=0` leaves SCC unset after `s_add_i32`, `s_addk_i32`
 /// and `s_sub_i32` (a program reading it is then refused), as before the port
 /// of ZigZagBoi1/ScarlettPort 12c892fd7. On by default.
@@ -2154,6 +2164,8 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            // From ProjectLeonida/mandy 21633b328 (`VICTORY_LDS_BOUNDS`).
+            s.program_lds_dwords = Some(s.lds_dwords);
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -2361,6 +2373,8 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            // From ProjectLeonida/mandy 21633b328 (`VICTORY_LDS_BOUNDS`).
+            s.program_lds_dwords = Some(s.lds_dwords);
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -6281,16 +6295,49 @@ impl<'a> Lower<'a> {
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
-        // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
-        let dword = |l: &mut Self, bytes: u32| -> V {
+        // shortcut: LDS addresses are taken as dword-aligned.
+        // From ProjectLeonida/mandy 21633b328 (after D33T0X/Native-Runtime 733b7cc and
+        // 745db9a): past the program's own LDS (a dword beyond its allocation), as on the
+        // console, a read gives 0 and a write or atomic is dropped, so that no access reaches
+        // the words the translator keeps after it (the halves' counter, the exchange) or runs
+        // off the host array. There a console wave64 program clearing 4,096 bytes of its 3,300
+        // wrote into the translator's exchange. `VICTORY_LDS_BOUNDS=0`: every address taken as
+        // in bounds, as before ([`lds_bounds`]).
+        let bound = lds_bounds().then(|| self.s.program_lds_dwords.unwrap_or(self.s.lds_dwords));
+        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let index = l.s.m.bin(c, Bin::LShr, at, two);
+            let (index, inside) = match bound {
+                Some(n) => {
+                    let (n, zero) = (l.s.m.i32(n), l.s.m.i32(0));
+                    let inside = l.s.m.cmp(c, pred::IULT, index, n);
+                    (l.s.m.select(c, inside, index, zero), Some(inside))
+                }
+                None => (index, None),
+            };
             let lds = l.s.lds();
-            l.s.m.element(c, lds, index)
+            (l.s.m.element(c, lds, index), inside)
+        };
+        // A lane's guard with its access's being inside.
+        let and = |l: &mut Self, guard: Option<V>, inside: Option<V>| -> Option<V> {
+            match (guard, inside) {
+                (Some(g), Some(i)) => Some(l.s.m.bin(l.cur, Bin::And, g, i)),
+                (g, None) => g,
+                (None, i) => i,
+            }
+        };
+        // A value read, 0 where the access was outside.
+        let zeroed = |l: &mut Self, x: V, inside: Option<V>| -> V {
+            match inside {
+                Some(i) => {
+                    let zero = l.s.m.i32(0);
+                    l.s.m.select(l.cur, i, x, zero)
+                }
+                None => x,
+            }
         };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
@@ -6324,7 +6371,7 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let p = dword(self, offset);
+            let (p, inside) = dword(self, offset);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -6334,6 +6381,7 @@ impl<'a> Lower<'a> {
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
                 let w = self.s.m.load(c, p);
+                let w = zeroed(self, w, inside);
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
@@ -6376,6 +6424,7 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
+                let guard = and(self, guard, inside);
                 let at = self.begin_guarded(guard);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
@@ -6395,8 +6444,9 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = dword(self, off + 4 * k);
+                    let (p, inside) = dword(self, off + 4 * k);
                     let x = self.s.m.load(self.cur, p);
+                    let x = zeroed(self, x, inside);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -6420,8 +6470,11 @@ impl<'a> Lower<'a> {
             }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
-                let p = dword(self, off);
+                let (p, inside) = dword(self, off);
+                // (each dword dropped on its own where it lies outside)
+                let one = self.begin_guarded(inside);
                 self.s.m.store(self.cur, p, x);
+                self.end_guarded(one, &[]);
             }
             self.end_guarded(at, &[]);
             return Ok(());
@@ -6456,7 +6509,9 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let p = dword(self, offset);
+        // (an atomic outside is dropped: its lane keeps the register as it was)
+        let (p, inside) = dword(self, offset);
+        let guard = and(self, guard, inside);
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),

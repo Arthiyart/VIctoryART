@@ -1941,6 +1941,31 @@ fn ds_min_max_f32_are_atomic_across_waves() {
     }
 }
 
+/// Past a program's own LDS, as on the console: a write is dropped (it lands nowhere, not on the
+/// dword its place was clamped to) and a read gives 0 (`lower`'s `lds_bounds`). 64 threads (two
+/// host waves) and 512 bytes of LDS: every thread writes v1 at byte 0, then v2 at byte 512 (one
+/// dword past), then reads byte 0 (the first case) or byte 512 (the second).
+/// From ProjectLeonida/mandy 21633b328.
+#[test]
+fn lds_accesses_past_the_allocation_are_dropped_and_read_zero() {
+    const PAST: u32 = 512;
+    for (read_past, what) in [(false, "the dword at 0 after a write past the end"), (true, "a read past the end")] {
+        let mut body = vec![vop1(0x001, 5, 0x80)]; // v_mov_b32 v5, 0
+        body.push(vop1(0x001, 6, 0xFF)); // v_mov_b32 v6, PAST (a literal)
+        body.push(PAST);
+        body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // ds_write_b32 v5, v1
+        body.push(S_BARRIER);
+        body.extend(ds(DS_WRITE_B32, 0, 6, 2)); // ds_write_b32 v6, v2: past the 512 bytes
+        body.push(S_BARRIER);
+        body.extend(ds(DS_READ_B32, 0, if read_past { 6 } else { 5 }, 0)); // ds_read_b32 v0, ...
+        let shader = build_cs(&body, 64, 512);
+        run_cases(&shader, &[[0x1111_1111, 0x2222_2222, 0, 0]], |backend, _, inp, got| {
+            let want = if read_past { 0 } else { inp[0] };
+            assert_eq!(got, want, "{backend}: {what}: {got:#010x}, want {want:#010x}");
+        });
+    }
+}
+
 #[test]
 fn v_cmp_class_f16_matches_rdna2() {
     // v_cmp_class_f16_e64 s6, v1, v2 (VOP3 opcode 0x08f); v_cndmask_b32_e64 v0, 0, 1, s6
