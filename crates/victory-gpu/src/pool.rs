@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -539,6 +539,20 @@ struct Pool<B> {
     /// Whether its blocks are [`texture_block_bytes`] (the texture pool)
     /// rather than [`BLOCK`].
     sized: bool,
+    /// Blocks being made with the lock not held ([`take_unlocked`]). From
+    /// ProjectLeonida/mandy c78140d11.
+    growing: usize,
+}
+
+/// What [`Pool::take_or_need`] found. From ProjectLeonida/mandy c78140d11.
+enum Taken<B> {
+    /// A piece, its block's memory, whether that part was used before, and
+    /// whether a block should be made ahead now.
+    Piece(Piece, B, bool, bool),
+    /// No block has room: one is to be made first.
+    NeedBlock,
+    /// Not pooled (no bytes, too many, or only a gap would do).
+    Refused,
 }
 
 impl<B: Clone> Pool<B> {
@@ -554,6 +568,7 @@ impl<B: Clone> Pool<B> {
             was_full: false,
             finished: 0,
             sized: false,
+            growing: 0,
         }
     }
 
@@ -591,11 +606,36 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
+        let mut grown = false;
+        loop {
+            match self.take_or_need(len, align, now, ripe) {
+                Taken::Piece(piece, memory, again, ahead) => {
+                    if ahead && let Some(memory) = self.grow(now, &mut make) {
+                        self.add(memory, ripe.started);
+                    }
+                    return Some((piece, memory, again));
+                }
+                // (A new block has room for any piece: once.)
+                Taken::NeedBlock if !grown => {
+                    let memory = self.grow(now, &mut make)?;
+                    self.add(memory, ripe.started);
+                    grown = true;
+                }
+                Taken::NeedBlock | Taken::Refused => return None,
+            }
+        }
+    }
+
+    /// [`Pool::take_ripe`] without making anything: a piece (and whether a
+    /// block should be made ahead now), or that a block is needed first, so
+    /// that the caller can make it with no lock held ([`take_unlocked`]).
+    /// From ProjectLeonida/mandy c78140d11.
+    fn take_or_need(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Taken<B> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
         let size = self.block_bytes();
         if len == 0 || len > if ripe.ahead > 0 && !ripe.gaps_only { size } else { size / 2 } {
-            return None;
+            return Taken::Refused;
         }
         self.rested(now);
         let mut found = None;
@@ -625,37 +665,27 @@ impl<B: Clone> Pool<B> {
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
-        let (i, start) = match found {
-            Some(found) => found,
-            None => {
-                // Only a gap of a block there is: none is made for it.
-                if ripe.gaps_only {
-                    return None;
-                }
-                let memory = self.grow(now, &mut make)?;
-                let i = self.add(memory, ripe.started);
-                (i, self.blocks[i].as_mut()?.free.take(len, align)?)
-            }
+        let Some((i, start)) = found else {
+            // Only a gap of a block there is: none is made for it.
+            return if ripe.gaps_only { Taken::Refused } else { Taken::NeedBlock };
         };
+        let mut ahead = false;
         if ripe.ahead > 0 && !ripe.gaps_only {
-            if !ripe.is(self.blocks[i].as_ref()?) {
+            if !self.blocks[i].as_ref().is_some_and(|b| ripe.is(b)) {
                 let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
+            // (Blocks being made count as made ahead.)
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(b.size)).count();
-            if empty < ripe.ahead
-                && let Some(memory) = self.grow(now, &mut make)
-            {
-                self.add(memory, ripe.started);
-            }
+            ahead = empty + self.growing < ripe.ahead;
         }
-        let block = self.blocks[i].as_mut()?;
+        let Some(block) = self.blocks[i].as_mut() else { return Taken::Refused };
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         block.held += len;
-        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+        Taken::Piece(Piece { block: i, start, len }, block.memory.clone(), again, ahead)
     }
 
     /// A new block from `make`, unless one was refused less than 500 ms ago
@@ -664,18 +694,32 @@ impl<B: Clone> Pool<B> {
     /// there are [`Pool::cap`] blocks. That is no refusal: a piece may come
     /// back the next moment, and the next ask is not put off.
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
-        if self.blocks() >= self.cap {
-            self.was_full = true;
-            return None;
-        }
-        if now < self.retry_growth_at {
+        if !self.may_grow(now) {
             return None;
         }
         let block = make();
         if block.is_none() {
-            self.retry_growth_at = now.saturating_add(500);
+            self.growth_failed(now);
         }
         block
+    }
+
+    /// Whether a block may be asked for now ([`Pool::grow`]): fewer than
+    /// [`Pool::cap`] made and being made (else said by [`Pool::full`]), and
+    /// none refused less than 500 ms ago.
+    fn may_grow(&mut self, now: u64) -> bool {
+        if self.blocks() + self.growing >= self.cap {
+            self.was_full = true;
+            return false;
+        }
+        now >= self.retry_growth_at
+    }
+
+    /// A block could not be made: none asked for again for half a second
+    /// from `now` (a later failure never shortens that). From
+    /// ProjectLeonida/mandy c78140d11.
+    fn growth_failed(&mut self, now: u64) {
+        self.retry_growth_at = self.retry_growth_at.max(now.saturating_add(500));
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
@@ -809,9 +853,125 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::textures(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+/// A block of each pool made ([`take_unlocked`]).
+static TEXTURES_GROWN: Condvar = Condvar::new();
+static STAGING_GROWN: Condvar = Condvar::new();
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a new block of textures or of staging buffers is made with its
+/// pool's lock released (`VICTORY_POOL_GROW_UNLOCKED=1`; off by default:
+/// under it, as before). Making one is `CreateHeap` or a 64 MiB upload
+/// buffer, `MakeResident` and the wait for its mapping: up to 270 ms in the
+/// world on an RTX 3080, 961 ms with the card over its budget (mandy's
+/// runs). With blocks made ahead ([`ahead`]) one is made each time one is
+/// begun; under the lock every texture let go, the sweep's [`room`] and
+/// [`texture_room`], and every other texture or staging piece, even one with
+/// room in a block, waited for it. From ProjectLeonida/mandy c78140d11 (its
+/// `LEONIDA_POOL_GROW_UNLOCKED`, on there).
+fn grow_unlocked() -> bool {
+    crate::switch::on("VICTORY_POOL_GROW_UNLOCKED")
+}
+
+/// [`Pool::take_ripe`] on `pool`, whose lock `guard` holds, its blocks made
+/// while the lock is not held ([`grow_unlocked`]). One block at a time is
+/// made for want of room: a thread that needs one while another makes it
+/// waits for that one (`grown`), and the maker takes the first piece of its
+/// block before the others are woken. Gives the lock back, held. From
+/// ProjectLeonida/mandy c78140d11.
+fn take_unlocked<B: Clone + 'static>(
+    pool: &'static Mutex<Pool<B>>,
+    mut guard: MutexGuard<'static, Pool<B>>,
+    grown: &'static Condvar,
+    (len, align, ripe): (u64, u64, Ripe),
+    mut make: impl FnMut() -> Option<B>,
+) -> (Option<(Piece, B, bool)>, MutexGuard<'static, Pool<B>>) {
+    let mut made_one = false;
+    loop {
+        match guard.take_or_need(len, align, now(), ripe) {
+            Taken::Piece(piece, memory, again, ahead) => {
+                if ahead && guard.may_grow(now()) {
+                    guard.growing += 1;
+                    drop(guard);
+                    guard = grow_outside(pool, grown, &mut make).0;
+                }
+                return (Some((piece, memory, again)), guard);
+            }
+            Taken::NeedBlock if guard.growing > 0 => {
+                guard = grown.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            Taken::NeedBlock => {
+                // (A new block has room for any piece: once.)
+                if made_one || !guard.may_grow(now()) {
+                    return (None, guard);
+                }
+                guard.growing += 1;
+                drop(guard);
+                let (back, made) = grow_outside(pool, grown, &mut make);
+                // Still held since the block went in: its maker takes the
+                // first piece of it.
+                guard = back;
+                if !made {
+                    return (None, guard);
+                }
+                made_one = true;
+            }
+            Taken::Refused => return (None, guard),
+        }
+    }
+}
+
+/// Makes a block of `pool` with its lock not held, the maker counted in
+/// [`Pool::growing`] by the caller, and adds it. Gives back the lock, held
+/// since then, and whether a block was made. From ProjectLeonida/mandy
+/// c78140d11.
+fn grow_outside<B: Clone + 'static>(
+    pool: &'static Mutex<Pool<B>>,
+    grown: &'static Condvar,
+    make: &mut impl FnMut() -> Option<B>,
+) -> (MutexGuard<'static, Pool<B>>, bool) {
+    /// If making panics: takes the maker off [`Pool::growing`] and wakes
+    /// those waiting for a block.
+    struct Unwound<B: 'static>(&'static Mutex<Pool<B>>, &'static Condvar);
+    impl<B: 'static> Drop for Unwound<B> {
+        fn drop(&mut self) {
+            lock(self.0).growing -= 1;
+            self.1.notify_all();
+        }
+    }
+    let unwound = Unwound(pool, grown);
+    let memory = make();
+    // Submissions begun while it was made count as begun before it ([`Ripe`]).
+    let begun = crate::host::submissions().0;
+    let mut guard = lock(pool);
+    std::mem::forget(unwound);
+    guard.growing -= 1;
+    let made = match memory {
+        Some(memory) => {
+            guard.add(memory, begun);
+            true
+        }
+        None => {
+            guard.growth_failed(now());
+            false
+        }
+    };
+    // (They take the lock once the caller lets it go.)
+    grown.notify_all();
+    (guard, made)
+}
+
+/// A piece of a block of textures ([`take_unlocked`] with
+/// `VICTORY_POOL_GROW_UNLOCKED=1`, else under the lock), `make` making a
+/// block.
+fn take_texture(len: u64, align: u64, ripe: Ripe, make: impl FnMut() -> Option<ID3D12Heap>) -> Option<(Piece, ID3D12Heap, bool)> {
+    let mut pool = lock(&TEXTURES);
+    if grow_unlocked() {
+        return take_unlocked(&TEXTURES, pool, &TEXTURES_GROWN, (len, align, ripe), make).0;
+    }
+    pool.take_ripe(len, align, now(), ripe, make)
 }
 
 /// Bytes of the pieces textures hold now.
@@ -994,7 +1154,7 @@ pub(crate) fn staging(
         pool.cap = staging_cap_blocks();
         pool.most = staging_kept();
         pool.finished = crate::host::submissions().1;
-        let taken = pool.take(bytes, 512, now(), || {
+        let make = || {
             // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
             // while commit is short; those a draw samples now still get one.)
             let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
@@ -1006,7 +1166,15 @@ pub(crate) fn staging(
                 if card { "staging of textures (a block, card memory)" } else { "staging of textures (a block)" }.into()
             });
             Some(Upload(buffer, data, card))
-        });
+        };
+        // From ProjectLeonida/mandy c78140d11: the block made with the lock
+        // released ([`grow_unlocked`]).
+        let (taken, mut pool) = if grow_unlocked() {
+            take_unlocked(&STAGING, pool, &STAGING_GROWN, (bytes, 512, Ripe::ALL), make)
+        } else {
+            let taken = pool.take(bytes, 512, now(), make);
+            (taken, pool)
+        };
         let full = pool.full();
         taken.ok_or(if full { Staging::Full } else { Staging::NotMade })
     };
@@ -1342,7 +1510,7 @@ pub(crate) unsafe fn texture(
     // a texture too large for a piece is turned down, not made with memory
     // of its own.
     let ripe = Ripe { gaps_only: GAPS_ONLY.get(), ..Ripe::now() };
-    let made = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
+    let made = take_texture(info.SizeInBytes, info.Alignment.max(1), ripe, || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: texture_block_bytes(),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1861,5 +2029,133 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// Without a block with room: one is needed (and none made); with one, a
+    /// piece, and whether to make one ahead counts those being made. From
+    /// ProjectLeonida/mandy c78140d11.
+    #[test]
+    fn a_piece_or_a_block_to_make_first() {
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let ripe = Ripe { started: 0, finished: 0, ahead: 2, gaps_only: false };
+        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 0, ripe), Taken::NeedBlock));
+        assert!(matches!(pool.take_or_need(0, 65536, 0, ripe), Taken::Refused));
+        assert!(matches!(pool.take_or_need(BLOCK + 1, 65536, 0, ripe), Taken::Refused));
+        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 0, Ripe { gaps_only: true, ..ripe }), Taken::Refused));
+        pool.add(1, 0);
+        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 0, ripe), Taken::Piece(_, 1, false, true)));
+        pool.growing = 1;
+        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 0, ripe), Taken::Piece(_, 1, false, true)));
+        pool.growing = 2;
+        assert!(matches!(pool.take_or_need(BLOCK / 4, 65536, 0, ripe), Taken::Piece(_, 1, false, false)));
+        // A failed block: none asked for in the half second, nor past the cap
+        // counting those being made.
+        pool.growing = 0;
+        pool.growth_failed(10);
+        assert!(!pool.may_grow(509));
+        assert!(pool.may_grow(510));
+        pool.growth_failed(5);
+        assert_eq!(pool.retry_growth_at, 510, "a later failure never shortens the half second");
+        pool.cap = 2;
+        pool.growing = 1;
+        assert!(!pool.may_grow(510));
+        assert!(pool.full());
+    }
+
+    /// While a block is made (`MakeResident`, up to 270 ms in the world),
+    /// the pool's lock is free for pieces given back and other textures.
+    /// From ProjectLeonida/mandy c78140d11.
+    #[test]
+    fn a_block_is_made_with_its_pools_lock_free() {
+        static POOL: Mutex<Pool<u64>> = Mutex::new(Pool::new(SPARE));
+        static GROWN: Condvar = Condvar::new();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (making, started) = std::sync::mpsc::channel::<()>();
+        let taker = std::thread::spawn(move || {
+            take_unlocked(&POOL, lock(&POOL), &GROWN, (65536, 65536, Ripe::ALL), || {
+                making.send(()).unwrap();
+                wait.recv().unwrap();
+                Some(7)
+            })
+            .0
+        });
+        started.recv().unwrap();
+        let (sent, got) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let pool = lock(&POOL);
+            sent.send((pool.blocks(), pool.growing)).unwrap();
+        });
+        let seen = got.recv_timeout(std::time::Duration::from_secs(2));
+        go.send(()).unwrap();
+        other.join().unwrap();
+        let (piece, memory, again) = taker.join().unwrap().unwrap();
+        assert_eq!(seen, Ok((0, 1)), "the lock was held while the block was made");
+        assert_eq!((piece, memory, again), (Piece { block: 0, start: 0, len: 65536 }, 7, false));
+        assert_eq!(lock(&POOL).growing, 0);
+    }
+
+    /// Threads that find no room while a block is made wait for that one
+    /// rather than each make one more. From ProjectLeonida/mandy c78140d11.
+    #[test]
+    fn threads_wanting_room_wait_for_the_block_being_made() {
+        static POOL: Mutex<Pool<u64>> = Mutex::new(Pool::new(SPARE));
+        static GROWN: Condvar = Condvar::new();
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let takers: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    take_unlocked(&POOL, lock(&POOL), &GROWN, (BLOCK / 8, 65536, Ripe::ALL), || {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        Some(MADE.fetch_add(1, Ordering::Relaxed) as u64)
+                    })
+                    .0
+                    .unwrap()
+                    .0
+                })
+            })
+            .collect();
+        let mut pieces: Vec<Piece> = takers.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(MADE.load(Ordering::Relaxed), 1, "one block for four eighths of one");
+        pieces.sort_by_key(|p| p.start);
+        assert!(pieces.iter().all(|p| p.block == 0));
+        assert!(pieces.windows(2).all(|w| w[0].start + w[0].len <= w[1].start));
+    }
+
+    /// A block that could not be made: none is asked for again for half a
+    /// second, and no maker is left counted. From ProjectLeonida/mandy
+    /// c78140d11.
+    #[test]
+    fn a_block_that_failed_is_not_made_again_at_once() {
+        static POOL: Mutex<Pool<u64>> = Mutex::new(Pool::new(SPARE));
+        static GROWN: Condvar = Condvar::new();
+        let calls = std::cell::Cell::new(0);
+        let refuse = || {
+            calls.set(calls.get() + 1);
+            None
+        };
+        let began = now();
+        assert!(take_unlocked(&POOL, lock(&POOL), &GROWN, (65536, 65536, Ripe::ALL), refuse).0.is_none());
+        assert!(take_unlocked(&POOL, lock(&POOL), &GROWN, (65536, 65536, Ripe::ALL), refuse).0.is_none());
+        if now() < began + 500 {
+            assert_eq!(calls.get(), 1);
+        }
+        assert!(lock(&POOL).retry_growth_at >= began + 500);
+        assert_eq!(lock(&POOL).growing, 0);
+    }
+
+    /// A maker that panics is not left counted: the next thread that needs
+    /// room makes a block rather than wait for it forever. From
+    /// ProjectLeonida/mandy c78140d11.
+    #[test]
+    fn a_maker_that_panics_leaves_no_one_waiting() {
+        static POOL: Mutex<Pool<u64>> = Mutex::new(Pool::new(SPARE));
+        static GROWN: Condvar = Condvar::new();
+        let panicked = std::panic::catch_unwind(|| {
+            take_unlocked(&POOL, lock(&POOL), &GROWN, (65536, 65536, Ripe::ALL), || -> Option<u64> { panic!("making a block") }).0
+        });
+        assert!(panicked.is_err());
+        assert_eq!(lock(&POOL).growing, 0);
+        let (piece, memory, _) = take_unlocked(&POOL, lock(&POOL), &GROWN, (65536, 65536, Ripe::ALL), || Some(3)).0.unwrap();
+        assert_eq!((piece.block, memory), (0, 3));
     }
 }
