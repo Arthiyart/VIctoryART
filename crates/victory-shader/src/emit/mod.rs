@@ -383,6 +383,79 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+// From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip): the ray-tracing
+// translation switches below. All are off by default and part of the
+// translation (`victory-gpu`'s shader cache keys on each only when it is on,
+// so caches made without them keep their key).
+
+/// The iteration count after which a loop that walks a ray-tracing
+/// structure is left (`lower.rs` `walks`): `VICTORY_WALK_LIMIT=<steps>`;
+/// unset or 0: no limit of its own (off by default), the walk has its
+/// stage's loop limit as any other loop does.
+///
+/// Rays sent through structures the builder did not get right (pointers
+/// into memory that holds no nodes) walked on to the limit of other compute
+/// loops, 4,096 steps, and held their whole wave there. Whiplash measured,
+/// RT on an RX 9070 XT: cinematic 10.6 -> 13.6 fps with 1,024 (15.0 with
+/// 512), the world after it 15.9 -> 19.4. Past its limit a walk's node tests
+/// find nothing, so it ends of itself.
+pub const DEFAULT_WALK_LIMIT: u32 = 0;
+
+pub fn walk_limit() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_WALK_LIMIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_WALK_LIMIT)
+    })
+}
+
+/// Whether a by-address access that found no page marks the fault word with
+/// what found it, in the two bits above the page's 24: a store (bit 31), a
+/// program that traces rays (bit 30). The runtime needs the first for
+/// `VICTORY_FAULT_STORES=1` (a store's page is taken past the cap), so that
+/// switch turns the marks on; unset, the fault word is the page alone, as
+/// before.
+pub fn fault_marks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAULT_STORES").is_some_and(|v| v == "1"))
+}
+
+/// Whether title memory read by address (`lower.rs` `memory_waterfall`, and
+/// the ray-tracing node test) takes one copy's view for the wave in a loop
+/// over the lanes' copies (`VICTORY_MEMORY_WATERFALL=1`), or a view per lane
+/// (unset: as before). Per lane the host's compiler puts each load in a loop
+/// of its own, serialized: most of a trace's time on the card (Whiplash, RT
+/// world on an RX 9070 XT ~10 -> ~17.5 fps with the waterfall). Not in pixel
+/// shaders either way (helper lanes).
+pub fn memory_waterfall() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_WATERFALL").is_some_and(|v| v == "1"))
+}
+
+/// Whether programs that trace rays leave a texel as it was where the value
+/// to store holds a NaN (`VICTORY_RT_NAN_KEEP=1`; unset: stored as it is, as
+/// before). A hit read from a page of title memory with no host copy (zeros,
+/// a normal of length 0) gave NaNs, which the title's filters after the
+/// trace spread into black blocks over reflections.
+pub fn rt_nan_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NAN_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// Whether the ray-tracing node test reads a node in 16-byte loads where its
+/// copy lies on 16 bytes, reads a triangle node whole and picks the
+/// vertices from it, and reads the second half of a 128-byte node through
+/// the first half's view unless it crosses into the next page
+/// (`VICTORY_BVH_NODE_LOADS=1`; unset: dword loads and a look-up of the
+/// second half, as before). Fewer, wider loads of the software
+/// intersection.
+pub fn bvh_node_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_NODE_LOADS").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

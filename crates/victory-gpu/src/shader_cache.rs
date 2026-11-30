@@ -166,6 +166,29 @@ fn build() -> [u8; 32] {
                 bytes.push(0);
             }
         }
+        // From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip): the
+        // ray-tracing translation switches, each only when on (unset adds
+        // nothing, so caches made before them keep their key).
+        let walks = victory_shader::emit::walk_limit();
+        if walks != victory_shader::emit::DEFAULT_WALK_LIMIT {
+            bytes.extend_from_slice(b"walks");
+            bytes.extend_from_slice(&walks.to_le_bytes());
+        }
+        if victory_shader::ir::clone_bound() {
+            bytes.extend_from_slice(b"clone-bound");
+        }
+        if victory_shader::emit::memory_waterfall() {
+            bytes.extend_from_slice(b"waterfall");
+        }
+        if victory_shader::emit::rt_nan_keep() {
+            bytes.extend_from_slice(b"nan keep");
+        }
+        if victory_shader::emit::fault_marks() {
+            bytes.extend_from_slice(b"fault marks");
+        }
+        if victory_shader::emit::bvh_node_loads() {
+            bytes.extend_from_slice(b"node loads");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

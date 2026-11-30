@@ -53,7 +53,11 @@ pub mod structure;
 /// `VICTORY_PAIR_REWRITE_UNREAD`; the GPU particle emitters from models
 /// widened by default on hosts of 32-lane waves, readmet3xt-lab/foxhound
 /// 4ec928a61, `VICTORY_WAVE_WIDE`.)
-pub const TRANSLATOR_VERSION: u32 = 10;
+/// 11: the ray-tracing switches from Whiplash-AMD 2026.11.30
+/// (`VICTORY_MEMORY_WATERFALL`, `VICTORY_WALK_LIMIT`, `VICTORY_RT_NAN_KEEP`,
+/// `VICTORY_BVH_NODE_LOADS`, `VICTORY_BVH_CLONE_BOUND`, fault marks); all off
+/// by default.
+pub const TRANSLATOR_VERSION: u32 = 11;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
