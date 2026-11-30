@@ -50,7 +50,9 @@ pub mod structure;
 /// voidopcode/vilocity c8c9e804e after ProjectLeonida/mandy #2662,
 /// `VICTORY_LOOP_LANES`; a later write of an interpolation pair's first half
 /// is no read under the same EXEC, voidopcode/vilocity cc50d058c,
-/// `VICTORY_PAIR_REWRITE_UNREAD`.)
+/// `VICTORY_PAIR_REWRITE_UNREAD`; the GPU particle emitters from models
+/// widened by default on hosts of 32-lane waves, readmet3xt-lab/foxhound
+/// 4ec928a61, `VICTORY_WAVE_WIDE`.)
 pub const TRANSLATOR_VERSION: u32 = 10;
 
 pub use dxbc::{Container, FourCC, Part};
