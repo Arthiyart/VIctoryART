@@ -3140,6 +3140,9 @@ struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
+    /// In the card's own memory, which the CPU maps ([`scratch_card`]); else
+    /// upload memory in the PC's. From ProjectLeonida/mandy 7b907de52.
+    card: bool,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -3254,18 +3257,72 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
+/// Scratch chunks in the card's memory no list holds ([`scratch_card`]), at
+/// most [`SPARE_CARD_MOST`] bytes of them. From ProjectLeonida/mandy 7b907de52.
+static SPARE_CARD: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// The most bytes of chunks in the card's memory kept while no list holds
+/// them.
+const SPARE_CARD_MOST: u64 = 256 << 20;
+
+/// Whether lists' scratch memory lies in the card's own memory, which the CPU
+/// maps and writes through the bus (`D3D12_HEAP_TYPE_GPU_UPLOAD`, a resizable
+/// BAR), instead of upload memory in the PC's: on where the card's budget is
+/// 9 GiB or more at the first ask (cards of 12 GB and up; it holds some
+/// hundreds of MB more of the card's memory, at most [`SPARE_CARD_MOST`] of
+/// them idle), `VICTORY_SCRATCH_CARD=1` or `0` either way, `VICTORY_AB` by
+/// turns.
+///
+/// What lists put there is read by the card at the head of a draw's work: the
+/// constant buffers of tables made afresh (`port_cbv.rs`), root constant
+/// buffers not on 256 bytes, the batch pass's job table, expanded vertices. In
+/// the PC's memory each first read of them crosses the bus. The same bytes go
+/// to the same offsets; the CPU only writes this memory. It also takes those
+/// chunks out of the PC's commit (16 GB machines).
+///
+/// From ProjectLeonida/mandy 7b907de52 (LEONIDA_SCRATCH_CARD; RTX 4060 Ti 16
+/// GB, Series X, turns of 4 s: the card's busy time a frame -1.70 +-0.41 ms
+/// moving, -0.92 +-0.44 standing, the frame's mean -1.47 +-0.65).
+fn scratch_card(host: &Host) -> bool {
+    const SWITCH: &str = "VICTORY_SCRATCH_CARD";
+    #[cfg(feature = "diagnostics")]
+    if let Some(bit) = crate::ab::bit(SWITCH) {
+        return crate::ab::on(bit);
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var(SWITCH).as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => host.video_memory().is_some_and(|[budget, ..]| budget >= 9 << 30),
+        };
+        tracing::info!(on, "lists' scratch memory in the card's own memory (VICTORY_SCRATCH_CARD)");
+        on
+    })
+}
+
+/// A scratch chunk of `size` bytes: one kept ([`SPARE`], or [`SPARE_CARD`]
+/// with [`scratch_card`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+    // From ProjectLeonida/mandy 7b907de52.
+    let card = scratch_card(host) && host.mapped_card_memory();
+    let spare = if card { &SPARE_CARD } else { &SPARE };
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+        && let Some(chunk) = spare.lock().unwrap_or_else(|e| e.into_inner()).take(size)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
-    name(&buffer, || "list scratch".into());
+    // (In the PC's memory after all if the card's could not be had.)
+    let made = if card { host.mapped_card_buffer(size, false) } else { None };
+    let card = made.is_some();
+    let (buffer, data) = match made {
+        Some(made) => made,
+        None => host.upload_buffer(size)?,
+    };
+    name(&buffer, || if card { "list scratch in the card's memory".into() } else { "list scratch".into() });
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     // SAFETY: a live buffer.
@@ -3274,6 +3331,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         buffer,
         data: data as usize,
         gpu,
+        card,
     })
 }
 
@@ -3287,8 +3345,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare_card = SPARE_CARD.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            let back = if scratch_pool() {
+            let back = if scratch_pool() && chunk.card {
+                // From ProjectLeonida/mandy 7b907de52.
+                spare_card.give(chunk, size, SPARE_CARD_MOST)
+            } else if scratch_pool() {
                 // (Under the commit's low line, `crate::commit`, the fewer.)
                 let keep = keep_freed() && !crate::residency::limited_host_ram() && !crate::commit::low();
                 let limit = if keep { SPARE_KEPT } else { SPARE_MOST };
@@ -3346,9 +3408,12 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomi
 fn spare_what_fits(chunks: Vec<(Chunk, u64)>) -> Vec<(Chunk, u64)> {
     let mut kept = Vec::new();
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut spare_card = SPARE_CARD.lock().unwrap_or_else(|e| e.into_inner());
     let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
     for (chunk, size) in chunks {
-        match spare.give(chunk, size, limit) {
+        // (Chunks in the card's memory to their own pool, ProjectLeonida/mandy 7b907de52.)
+        let given = if chunk.card { spare_card.give(chunk, size, SPARE_CARD_MOST) } else { spare.give(chunk, size, limit) };
+        match given {
             None => {
                 ALIVE[3].fetch_add(1, Ordering::Relaxed);
                 ALIVE[4].fetch_add(size, Ordering::Relaxed);
