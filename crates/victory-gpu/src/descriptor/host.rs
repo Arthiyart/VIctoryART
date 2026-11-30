@@ -564,6 +564,40 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     Some(texture.clone())
 }
 
+/// `VICTORY_HELD_GREY` for [`HostHeap::texture_slot_grey`]: `1` on, `0` off,
+/// unset on for the Series X profile only.
+fn held_grey() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        held_grey_from(std::env::var_os("VICTORY_HELD_GREY").as_deref(), crate::console::current())
+    })
+}
+
+fn held_grey_from(var: Option<&std::ffi::OsStr>, console: crate::console::Console) -> bool {
+    match var {
+        Some(v) if v == "1" => true,
+        Some(v) if v == "0" => false,
+        // From voidopcode/vilocity b81a5dcd (black faces with the card full
+        // at 1440p): on by default where the card fills, Series X.
+        _ => console == crate::console::Console::SeriesX,
+    }
+}
+
+#[cfg(test)]
+mod held_grey_tests {
+    use super::held_grey_from;
+    use crate::console::Console;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn held_grey_is_on_by_default_on_series_x_only() {
+        assert!(held_grey_from(None, Console::SeriesX));
+        assert!(!held_grey_from(None, Console::SeriesS));
+        assert!(!held_grey_from(Some(OsStr::new("0")), Console::SeriesX));
+        assert!(held_grey_from(Some(OsStr::new("1")), Console::SeriesS));
+    }
+}
+
 /// Slots given the grey by [`HostHeap::texture_slot_grey`] since the start.
 pub(crate) static HELD_GREY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2797,19 +2831,31 @@ impl HostHeap {
     /// 7aceabdb (GPL-3.0-or-later, as this; black faces and black streaks
     /// with the card full at 1440p there). Only reached when the card has
     /// no room for new textures, which it never lacks here in the prologue
-    /// (`VICTORY_CARD_ROOM_FOR_TARGETS_FOLLOW`). `VICTORY_HELD_GREY=1` (off
-    /// by default): forced full (`VICTORY_TEXTURE_ROOM_PERCENT=70`, runs
+    /// (`VICTORY_CARD_ROOM_FOR_TARGETS_FOLLOW`). `VICTORY_HELD_GREY=1` (off by
+    /// default on Series S): forced full (`VICTORY_TEXTURE_ROOM_PERCENT=70`, runs
     /// mem4 with, mem5 without, 180 s) 227,731 slots given the grey, no grey
     /// blotch and no black face on either contact sheet, cell 28.8 fps
     /// against 29.5: no gain seen, so left off.
+    ///
+    /// On the Series X profile it is on unless `VICTORY_HELD_GREY=0`: there
+    /// the title renders at 2560x1440 for its 4K output and its render
+    /// targets take 4.7 GB of the card (1.9 GB on Series S), so the card
+    /// passes the room line about ten seconds into the world (run x1: 13.5
+    /// GB in use of 14.4, 88,781 textures waiting) and the main character's
+    /// face and neck, whose textures come in close up after that, were drawn
+    /// pitch black (user screenshot 9), as were walls with blocky patches;
+    /// vilocity's black faces at 1440p, here. Not checkerboard: the X run's
+    /// indirect-light resolve is the plain one (`Resolve { cb: false }`).
     pub(crate) fn texture_slot_grey(&self, index: u32, handle: u64) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_HELD_GREY").is_some_and(|v| v == "1")) || self.kept_in(index).is_some() {
+        if !held_grey() || self.kept_in(index).is_some() {
             return;
         }
         let Some(view) = crate::descriptor::view(handle) else { return };
         if let Some(grey) = neutral_for(&view, self.at(index)) {
-            HELD_GREY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n = HELD_GREY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(50_000) {
+                tracing::info!(so_far = n, slot = index, "a texture slot held back for want of room on the card shows grey, not black (VICTORY_HELD_GREY; on by default on Series X, =0 off)");
+            }
             self.keep(index, Some(grey));
         }
     }
