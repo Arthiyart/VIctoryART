@@ -176,6 +176,95 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     .host(aniso_point_mip)
 }
 
+/// `VICTORY_ANISO=<2..16>` (unset: off): the least anisotropy of the
+/// sampler heap's plain filtering samplers with a range of mips (trilinear
+/// ones become anisotropic). Point, comparison, minimum/maximum and
+/// single-mip samplers (look-up tables, post-processing) are untouched, as
+/// are static samplers and immediate samplers in shader code.
+/// `VICTORY_MAX_ANISO` still caps it.
+/// From ITzNomadic/VIctory ce8f46eb6 (crates/victory-gpu/src/sampler.rs).
+fn forced_aniso() -> Option<u32> {
+    static SET: OnceLock<Option<u32>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = parse_aniso(std::env::var("VICTORY_ANISO").ok().as_deref());
+        if let Some(aniso) = v {
+            tracing::warn!(aniso, "material sampler anisotropy floor active (VICTORY_ANISO)");
+        }
+        v
+    })
+}
+
+fn parse_aniso(spec: Option<&str>) -> Option<u32> {
+    spec.and_then(|s| s.trim().parse::<u32>().ok()).filter(|&v| v >= 2).map(|v| v.clamp(2, 16))
+}
+
+/// `VICTORY_MIP_BIAS=<bias>` (unset: off; -3..3, e.g. `-0.45`): added to the
+/// LOD bias of the same samplers [`forced_aniso`] picks (sharper mips when
+/// negative). From ITzNomadic/VIctory ce8f46eb6.
+fn extra_mip_bias() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = parse_mip_bias(std::env::var("VICTORY_MIP_BIAS").ok().as_deref());
+        if v != 0.0 {
+            tracing::warn!(bias = v, "material sampler mip LOD bias active (VICTORY_MIP_BIAS)");
+        }
+        v
+    })
+}
+
+fn parse_mip_bias(spec: Option<&str>) -> f32 {
+    spec.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && v.abs() > 1e-4)
+        .map_or(0.0, |v| v.clamp(-3.0, 3.0))
+}
+
+/// [`forced_aniso`] and [`extra_mip_bias`] applied to `desc`: only plain
+/// trilinear (0x15) or anisotropic (0x54 point mips, 0x55 linear mips)
+/// samplers with more than one mip. A trilinear one raised to anisotropic
+/// keeps linear mips (0x55). `cap`: [`max_aniso`].
+fn tune_fields(desc: &mut D3D12_SAMPLER_DESC, aniso: Option<u32>, bias: f32, cap: u32) {
+    let f = desc.Filter.0 as u32;
+    let plain = f == 0x15 || f == 0x54 || f == 0x55;
+    let multi_mip = desc.MaxLOD > desc.MinLOD + 0.5;
+    if !plain || !multi_mip {
+        return;
+    }
+    if let Some(floor) = aniso {
+        if f == 0x15 {
+            desc.Filter = D3D12_FILTER(0x55);
+        }
+        desc.MaxAnisotropy = clamp_aniso(desc.MaxAnisotropy.max(floor), cap);
+    }
+    if bias != 0.0 {
+        let base = if desc.MipLODBias.is_finite() { desc.MipLODBias } else { 0.0 };
+        desc.MipLODBias = (base + bias).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+    }
+}
+
+/// A heap sampler as the host makes it, with `VICTORY_ANISO` and
+/// `VICTORY_MIP_BIAS` applied (both off by default: then `desc` as given).
+/// From ITzNomadic/VIctory ce8f46eb6.
+pub(crate) fn tune(desc: &mut D3D12_SAMPLER_DESC) {
+    let (aniso, bias) = (forced_aniso(), extra_mip_bias());
+    if aniso.is_none() && bias == 0.0 {
+        return;
+    }
+    let before = (desc.Filter.0, desc.MaxAnisotropy, desc.MipLODBias.to_bits());
+    tune_fields(desc, aniso, bias, max_aniso());
+    if (desc.Filter.0, desc.MaxAnisotropy, desc.MipLODBias.to_bits()) != before {
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n == 16 || n == 256 {
+            tracing::info!(
+                upgraded = n,
+                aniso = desc.MaxAnisotropy,
+                bias = desc.MipLODBias,
+                "tuned heap material samplers (VICTORY_ANISO / VICTORY_MIP_BIAS)"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,5 +444,39 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn tuning_touches_only_plain_samplers_with_mips() {
+        // From ITzNomadic/VIctory ce8f46eb6.
+        let desc = |filter: i32, max_lod: f32| D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER(filter),
+            MaxAnisotropy: 1,
+            MinLOD: 0.0,
+            MaxLOD: max_lod,
+            ..Default::default()
+        };
+        // Trilinear with mips: anisotropic (linear mips) and biased.
+        let mut d = desc(0x15, 12.0);
+        tune_fields(&mut d, Some(16), -0.5, 16);
+        assert_eq!((d.Filter.0, d.MaxAnisotropy, d.MipLODBias), (0x55, 16, -0.5));
+        // Anisotropic with point mips keeps them; the cap holds.
+        let mut d = desc(0x54, 12.0);
+        d.MaxAnisotropy = 2;
+        tune_fields(&mut d, Some(16), 0.0, 8);
+        assert_eq!((d.Filter.0, d.MaxAnisotropy, d.MipLODBias), (0x54, 8, 0.0));
+        // One mip, comparison, point, bilinear-with-linear-mips-on-mag only: untouched.
+        for (filter, max_lod) in [(0x15, 0.0), (0x95, 10.0), (0x00, 10.0), (0x05, 10.0)] {
+            let mut d = desc(filter, max_lod);
+            tune_fields(&mut d, Some(16), -0.5, 16);
+            assert_eq!((d.Filter.0, d.MaxAnisotropy, d.MipLODBias), (filter, 1, 0.0));
+        }
+        assert_eq!(parse_aniso(Some("16")), Some(16));
+        assert_eq!(parse_aniso(Some("1")), None);
+        assert_eq!(parse_aniso(Some("64")), Some(16));
+        assert_eq!(parse_aniso(None), None);
+        assert_eq!(parse_mip_bias(Some("-0.45")), -0.45);
+        assert_eq!(parse_mip_bias(Some("-9")), -3.0);
+        assert_eq!(parse_mip_bias(Some("x")), 0.0);
     }
 }

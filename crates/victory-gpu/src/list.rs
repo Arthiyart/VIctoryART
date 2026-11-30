@@ -2754,7 +2754,157 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(windows)]
+    let need = if count > 0 && barrier_filter() {
+        barrier_groups_need(count, groups)
+    } else {
+        BarrierNeed::Global
+    };
+    #[cfg(not(windows))]
+    let (need, _) = (BarrierNeed::Global, groups);
+    barrier_groups_with_need(this, count, need);
+}
+
+/// Whether [`barrier_groups`] leaves out the card-wide barrier for groups
+/// that order no shader or copy write ([`barrier_groups_need`]):
+/// `VICTORY_BARRIER_FILTER=1` (off unless set). The texture transitions such
+/// groups name (a render target or depth to shader reads, a texture to no
+/// access) are made per texture where the host uses it (`ensure_state`), as
+/// the legacy barriers' are (no card-wide barrier for those either); a
+/// barrier on every resource for them only drains the card. Groups that
+/// follow a write (unordered access, copy, structure build, common) keep it.
+/// From ITzNomadic/VIctory 976209a0c (`barrier_groups_need_uav`, with
+/// ce8f46eb6's classification).
+#[cfg(windows)]
+fn barrier_filter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BARRIER_FILTER"))
+}
+
+/// What a call of enhanced barriers needs on the host ([`barrier_groups_need`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum BarrierNeed {
+    /// Nothing card-wide: no group follows a shader or copy write.
+    None,
+    /// The barrier on every resource, as always before.
+    Global,
+}
+
+impl BarrierNeed {
+    /// As a word of the thin list's stream ([`thin`]).
+    pub(super) fn word(self) -> u64 {
+        match self {
+            Self::None => 1,
+            Self::Global => 0,
+        }
+    }
+
+    pub(super) fn from_word(word: Option<&u64>) -> Self {
+        if word == Some(&1) { Self::None } else { Self::Global }
+    }
+}
+
+/// One `D3D12_BARRIER_GROUP` as the title passes it: type, count, records.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawBarrierGroup {
+    ty: i32,
+    num_barriers: u32,
+    ptr: usize,
+}
+
+/// Whether `groups[0..count]` (the title's enhanced barriers) need the
+/// card-wide barrier ([`barrier_filter`]): any record whose earlier access
+/// wrote (unordered access, copy destination, structure build) or is
+/// `COMMON` does, as does anything unreadable (a null or odd pointer, an
+/// unknown group type); records that wait for nothing (`SYNC_NONE`,
+/// `NO_ACCESS` before) do not. From ITzNomadic/VIctory 976209a0c.
+#[cfg(windows)]
+pub(super) fn barrier_groups_need(count: u32, groups: *const u8) -> BarrierNeed {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_NO_ACCESS,
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
+        D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    };
+    const TEXTURE_STRIDE: usize = size_of::<D3D12_TEXTURE_BARRIER>();
+    const _: () = assert!(TEXTURE_STRIDE == 64);
+    const BUFFER_STRIDE: usize = size_of::<D3D12_BUFFER_BARRIER>();
+    const _: () = assert!(BUFFER_STRIDE == 40);
+    const GLOBAL_STRIDE: usize = size_of::<D3D12_GLOBAL_BARRIER>();
+    const _: () = assert!(GLOBAL_STRIDE == 16);
+    const WRITE_ACCESS: i32 = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
+    const ADDRESSES: std::ops::Range<usize> = 0x10000..0x0001_0000_0000_0000;
+    if count == 0 {
+        return BarrierNeed::None;
+    }
+    if groups.is_null() {
+        return BarrierNeed::Global;
+    }
+    for i in 0..count as usize {
+        // SAFETY: the title's live array of `count` barrier groups.
+        let g = unsafe { groups.cast::<RawBarrierGroup>().add(i).read_unaligned() };
+        if g.num_barriers == 0 {
+            continue;
+        }
+        if !ADDRESSES.contains(&g.ptr) {
+            return BarrierNeed::Global;
+        }
+        let (stride, resource_at) = match g.ty {
+            t if t == D3D12_BARRIER_TYPE_TEXTURE.0 => (TEXTURE_STRIDE, Some(24)),
+            t if t == D3D12_BARRIER_TYPE_BUFFER.0 => (BUFFER_STRIDE, Some(16)),
+            t if t == D3D12_BARRIER_TYPE_GLOBAL.0 => (GLOBAL_STRIDE, None),
+            _ => return BarrierNeed::Global,
+        };
+        for j in 0..g.num_barriers as usize {
+            // SAFETY: `g.ptr` holds `g.num_barriers` records of the group's
+            // type; sync before is their first word, access before their third.
+            let (sync_before, access_before, resource) = unsafe {
+                let entry = (g.ptr as *const u8).add(j * stride);
+                (
+                    entry.cast::<i32>().read_unaligned(),
+                    entry.add(8).cast::<i32>().read_unaligned(),
+                    resource_at.map(|at| entry.add(at).cast::<usize>().read_unaligned()),
+                )
+            };
+            // A resource pointer out of range: the layout is not what was
+            // thought, so the barrier stays.
+            if resource.is_some_and(|r| !ADDRESSES.contains(&r)) {
+                return BarrierNeed::Global;
+            }
+            if sync_before == D3D12_BARRIER_SYNC_NONE.0 || access_before == D3D12_BARRIER_ACCESS_NO_ACCESS.0 {
+                continue;
+            }
+            if access_before & WRITE_ACCESS != 0 || access_before == D3D12_BARRIER_ACCESS_COMMON.0 {
+                return BarrierNeed::Global;
+            }
+            // Buffers and global barriers: reads before a write after
+            // (write after read) keep the barrier too; title buffers stay
+            // in one state on the host, with no transition to order them.
+            if resource_at != Some(24) {
+                // SAFETY: as above; sync after is the second word, access
+                // after the fourth.
+                let (sync_after, access_after) = unsafe {
+                    let entry = (g.ptr as *const u8).add(j * stride);
+                    (entry.add(4).cast::<i32>().read_unaligned(), entry.add(12).cast::<i32>().read_unaligned())
+                };
+                let after_writes = access_after & WRITE_ACCESS != 0
+                    || (sync_after != D3D12_BARRIER_SYNC_NONE.0 && access_after == D3D12_BARRIER_ACCESS_COMMON.0);
+                if after_writes {
+                    return BarrierNeed::Global;
+                }
+            }
+        }
+    }
+    BarrierNeed::None
+}
+
+/// [`barrier_groups`] once it is known what the call needs.
+pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2769,13 +2919,22 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        // ([`barrier_filter`]: the title still waits, as far as our own
+        // batching knows, but nothing card-wide is recorded.)
+        if need == BarrierNeed::None {
+            static FILTERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if FILTERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                tracing::info!("enhanced barriers that order no write are left out (VICTORY_BARRIER_FILTER)");
+            }
+            return;
+        }
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.barriers(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, need);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2996,6 +3155,65 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which enhanced barriers keep the card-wide barrier
+    /// (`VICTORY_BARRIER_FILTER`). From ITzNomadic/VIctory 976209a0c.
+    #[cfg(windows)]
+    #[test]
+    fn only_barriers_after_writes_stay_card_wide() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let res = 0x244_3e19_afa0usize;
+        let tex = |sync_before: i32, access_before: i32, access_after: i32| {
+            let mut w = [0u32; 16];
+            w[0] = sync_before as u32;
+            w[1] = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+            w[2] = access_before as u32;
+            w[3] = access_after as u32;
+            w[6] = res as u32;
+            w[7] = (res >> 32) as u32;
+            w
+        };
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Buf(i32, i32, i32, i32, usize, u64, u64);
+        let buf = |before: i32, after: i32| {
+            Buf(D3D12_BARRIER_SYNC_ALL_SHADING.0, D3D12_BARRIER_SYNC_ALL_SHADING.0, before, after, res, 0, 4096)
+        };
+        fn need<T>(ty: D3D12_BARRIER_TYPE, records: &[T]) -> BarrierNeed {
+            let group = [RawBarrierGroup { ty: ty.0, num_barriers: records.len() as u32, ptr: records.as_ptr() as usize }];
+            barrier_groups_need(1, group.as_ptr().cast())
+        }
+        let (rt, sr, uav) = (
+            D3D12_BARRIER_ACCESS_RENDER_TARGET.0,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+        );
+        let all = D3D12_BARRIER_SYNC_ALL_SHADING.0;
+        // Texture transitions after reads or render targets: nothing card-wide.
+        assert_eq!(need(D3D12_BARRIER_TYPE_TEXTURE, &[tex(all, rt, sr), tex(all, sr, uav)]), BarrierNeed::None);
+        assert_eq!(need(D3D12_BARRIER_TYPE_TEXTURE, &[tex(0, D3D12_BARRIER_ACCESS_NO_ACCESS.0, rt)]), BarrierNeed::None);
+        // After unordered access, a copy or COMMON: kept.
+        for before in [uav, D3D12_BARRIER_ACCESS_COPY_DEST.0, D3D12_BARRIER_ACCESS_COMMON.0] {
+            assert_eq!(need(D3D12_BARRIER_TYPE_TEXTURE, &[tex(all, before, sr)]), BarrierNeed::Global);
+        }
+        // Buffers: reads to reads go; a write before or after stays.
+        assert_eq!(need(D3D12_BARRIER_TYPE_BUFFER, &[buf(sr, sr), buf(D3D12_BARRIER_ACCESS_NO_ACCESS.0, sr)]), BarrierNeed::None);
+        assert_eq!(need(D3D12_BARRIER_TYPE_BUFFER, &[buf(sr, sr), buf(uav, sr)]), BarrierNeed::Global);
+        assert_eq!(need(D3D12_BARRIER_TYPE_BUFFER, &[buf(sr, uav)]), BarrierNeed::Global);
+        // Unreadable: kept.
+        assert_eq!(barrier_groups_need(1, std::ptr::null()), BarrierNeed::Global);
+        let odd = [RawBarrierGroup { ty: 7, num_barriers: 1, ptr: res }];
+        assert_eq!(barrier_groups_need(1, odd.as_ptr().cast()), BarrierNeed::Global);
+        let mut bad = tex(all, rt, sr);
+        bad[6] = 1;
+        bad[7] = 0;
+        assert_eq!(need(D3D12_BARRIER_TYPE_TEXTURE, &[bad]), BarrierNeed::Global);
+        // The thin list's word round-trips.
+        for n in [BarrierNeed::None, BarrierNeed::Global] {
+            assert_eq!(BarrierNeed::from_word(Some(&n.word())), n);
+        }
+        assert_eq!(BarrierNeed::from_word(None), BarrierNeed::Global);
+    }
 
     /// A 2D texture's [`Shape`].
     fn flat(format: u32, side: u32, levels: u32) -> Shape {

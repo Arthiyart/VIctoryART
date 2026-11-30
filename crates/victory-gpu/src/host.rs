@@ -4441,8 +4441,35 @@ fn relay_exact() -> bool {
 /// the title's, newer than what the flights wrote. A later flight's bytes
 /// may be in what is fetched, as before.
 fn relay_copy() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+    relay_copy_queue() != RelayCopyQueue::Direct
+}
+
+/// Which queue the relay's fetches go to ([`relay_copy`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RelayCopyQueue {
+    /// The drawing queue (unset, `0`, anything else): as before.
+    Direct,
+    /// A copy queue of its own (`VICTORY_RELAY_COPY=1`).
+    Copy,
+    /// A compute queue of its own (`VICTORY_RELAY_COPY=2` or `compute`), at
+    /// normal priority: the fetches run on the card's asynchronous compute
+    /// engines. ITzNomadic measured 15-18.9 fps moving with it on an RX
+    /// 5700 XT, whose copy engine hung (DMA) under the relay. Off by default.
+    /// From ITzNomadic/VIctory ce8f46eb6.
+    Compute,
+}
+
+fn relay_copy_queue() -> RelayCopyQueue {
+    static MODE: OnceLock<RelayCopyQueue> = OnceLock::new();
+    *MODE.get_or_init(|| parse_relay_copy(std::env::var("VICTORY_RELAY_COPY").ok().as_deref()))
+}
+
+fn parse_relay_copy(spec: Option<&str>) -> RelayCopyQueue {
+    match spec.map(str::trim) {
+        Some("1") => RelayCopyQueue::Copy,
+        Some("2") | Some("compute") => RelayCopyQueue::Compute,
+        _ => RelayCopyQueue::Direct,
+    }
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -4565,6 +4592,32 @@ fn flagged_in_range(fetched: &[(usize, u32)], copy: usize, first: u32, pieces: u
 mod relay_tests {
     use super::{flagged_pieces, landable};
 
+    /// `VICTORY_RELAY_COPY`: 1 a copy queue, 2 (or `compute`) a compute
+    /// queue, anything else the drawing queue. From ITzNomadic/VIctory ce8f46eb6.
+    #[test]
+    fn relay_copy_names_the_fetch_queue() {
+        use super::{RelayCopyQueue as Q, parse_relay_copy};
+        assert_eq!(parse_relay_copy(None), Q::Direct);
+        assert_eq!(parse_relay_copy(Some("0")), Q::Direct);
+        assert_eq!(parse_relay_copy(Some("1")), Q::Copy);
+        assert_eq!(parse_relay_copy(Some("2")), Q::Compute);
+        assert_eq!(parse_relay_copy(Some(" compute ")), Q::Compute);
+        assert_eq!(parse_relay_copy(Some("yes")), Q::Direct);
+    }
+
+    /// `VICTORY_LATE_SHARED_CAP`: fewer lists in the air as the shared
+    /// memory nears its budget. From ITzNomadic/VIctory ce8f46eb6.
+    #[test]
+    fn lists_in_the_air_shrink_near_the_shared_budget() {
+        use super::late_most_for_shared as cap;
+        assert_eq!(cap(256, 50, 100), 256);
+        assert_eq!(cap(256, 89, 100), 96);
+        assert_eq!(cap(256, 95, 100), 64);
+        assert_eq!(cap(80, 95, 100), 64);
+        assert_eq!(cap(48, 99, 100), 48);
+        assert_eq!(cap(256, 99, 0), 256);
+    }
+
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
     /// before the flight.
@@ -4636,6 +4689,45 @@ fn late_most() -> usize {
     *MOST.get_or_init(|| {
         std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
     })
+}
+
+/// The memory shared with the card (non-local segment) at the last look,
+/// in use and budget ([`Host::sample_video_memory`]), for [`late_most_now`].
+static LAST_SHARED_MEM: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `VICTORY_LATE_SHARED_CAP=1` (off unless set): on a host of limited RAM
+/// ([`crate::residency::limited_host_ram`]), [`late_most`] is lowered while
+/// the memory shared with the card nears its budget, so that fewer lists
+/// (with their upload memory, scratch chunks and allocators) are held in
+/// the air during streaming spikes: 96 at 89% of the budget, 64 at 92%.
+/// From ITzNomadic/VIctory ce8f46eb6 (16 GB RAM, avoiding 0x887A0007).
+fn late_shared_cap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LATE_SHARED_CAP"))
+}
+
+/// [`late_most`], lowered by [`late_shared_cap`] when it is on.
+fn late_most_now() -> usize {
+    let base = late_most();
+    if !late_shared_cap() || !crate::residency::limited_host_ram() {
+        return base;
+    }
+    late_most_for_shared(base, LAST_SHARED_MEM[0].load(Ordering::Relaxed), LAST_SHARED_MEM[1].load(Ordering::Relaxed))
+}
+
+fn late_most_for_shared(base: usize, used: u64, budget: u64) -> usize {
+    if base <= 48 || budget == 0 {
+        return base;
+    }
+    let pct = u128::from(used) * 100 / u128::from(budget);
+    let cap = if pct >= 92 {
+        64
+    } else if pct >= 89 {
+        96
+    } else {
+        base
+    };
+    base.min(cap)
 }
 
 /// Whether a submission with bottom-of-pipe writes may fly
@@ -7505,17 +7597,24 @@ impl Host {
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
         // SAFETY: plain object creation.
+        // From ITzNomadic/VIctory ce8f46eb6: a compute queue instead of a
+        // copy queue with `VICTORY_RELAY_COPY=2`.
+        let mode = relay_copy_queue();
         let copying = relay_copy().then(|| unsafe {
             (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
-                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                let (kind, priority) = match mode {
+                    RelayCopyQueue::Compute => (D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0),
+                    _ => (D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0),
+                };
+                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    Type: kind,
+                    Priority: priority,
                     ..Default::default()
                 })?;
+                tracing::info!(queue = ?mode, "the relay fetches what shaders wrote over a queue of its own (VICTORY_RELAY_COPY)");
                 Ok(((allocator, list), queue))
             })()
         });
@@ -8232,7 +8331,7 @@ impl Host {
             }));
             *pushed += 1 + sent.writes.len() as u64;
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            *flying >= late_most()
+            *flying >= late_most_now()
         };
         // Published: in the air from here on (its flight is in the line,
         // before any wait below looks there); the sender sends it.
@@ -8248,7 +8347,8 @@ impl Host {
             self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            let limit = late_most_now();
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
@@ -14690,6 +14790,9 @@ impl Host {
         // once, at the start; what we reserve: `reserve_video_memory`.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
+        // From ITzNomadic/VIctory ce8f46eb6 ([`late_most_now`]).
+        LAST_SHARED_MEM[0].store(shared.CurrentUsage, Ordering::Relaxed);
+        LAST_SHARED_MEM[1].store(shared.Budget, Ordering::Relaxed);
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::info!(

@@ -6595,18 +6595,22 @@ fn make_twinned(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            // From ITzNomadic/VIctory ce8f46eb6: VICTORY_ANISO / VICTORY_MIP_BIAS.
+            crate::sampler::tune(&mut desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
         }
         View::ConsoleSampler(words) => {
             // From Vice-Tay dbfb5a9: point mips kept when anisotropic.
-            let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
+            let mut desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
+            // From ITzNomadic/VIctory ce8f46eb6: VICTORY_ANISO / VICTORY_MIP_BIAS.
+            crate::sampler::tune(&mut desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
