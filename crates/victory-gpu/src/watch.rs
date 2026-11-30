@@ -3940,9 +3940,103 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// does.
 static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// Whether a read in place that names its range ([`title_memory_reading_range`])
+/// waits only for the changes of mapping that touch that range
+/// (`VICTORY_REMAP_SPANS=0`: for every change, as before; `VICTORY_AB` can
+/// name it).
+///
+/// [`MAPPING`] is one lock for all of title memory, and while the world
+/// streams the runtime holds it most of the time: the GPU's page mappings come
+/// many pages to a hold, each page an unmapping and a mapping the kernel takes
+/// 0.1 to 3 ms for. Nearly every texture refresh that waited was of a texture
+/// whose pages the change did not touch: the title maps the pages of the
+/// textures that arrive, and the refreshes are of all the textures the frame
+/// draws with.
+///
+/// What a change unmaps for its moment is known before it begins: the views
+/// its pages lie in ([`title_memory_remapping_of`]; a page of a longer view
+/// takes the whole view away and brings the rest back). A read of memory
+/// outside those views meets no gap, so it goes on beside the change. A
+/// change that does not say what it touches counts as touching everything.
+///
+/// From ProjectLeonida/mandy 8f54f8371 (LEONIDA_REMAP_SPANS; walking and
+/// turning at a save, Series X, RTX 4060 Ti: mean 153.3 -> 129.5 ms a frame,
+/// median 117.2 -> 103.1, p90 305.1 -> 230.5).
+fn remap_spans() -> bool {
+    crate::toggled!("VICTORY_REMAP_SPANS")
+}
+
+/// What changes of mapping touch and what is read in place beside them
+/// ([`remap_spans`]).
+struct Spans {
+    /// The number of the last change that declared its spans.
+    last: u64,
+    /// Changes under way or waiting to begin: their number, and the spans
+    /// (first byte, past the last) they may unmap for their moment.
+    changing: Vec<(u64, Vec<(usize, usize)>)>,
+    /// Ranges being read in place by readers that named them.
+    reading: Vec<(usize, usize)>,
+}
+
+impl Spans {
+    /// Whether a change touches `[start, end)`.
+    fn changes(&self, start: usize, end: usize) -> bool {
+        self.changing.iter().any(|(_, of)| of.iter().any(|&(a, b)| a < end && start < b))
+    }
+
+    /// Whether a named read is under way in what change `number` touches.
+    fn read(&self, number: u64) -> bool {
+        self.changing.iter().find(|(n, _)| *n == number).is_some_and(|(_, of)| {
+            self.reading.iter().any(|&(start, end)| of.iter().any(|&(a, b)| a < end && start < b))
+        })
+    }
+}
+
+static SPANS: Mutex<Spans> = Mutex::new(Spans { last: 0, changing: Vec::new(), reading: Vec::new() });
+
+/// A change or a named read ended: who waits for it looks again.
+static SPANS_MOVED: Condvar = Condvar::new();
+
+/// `of`, in order and with those that touch joined.
+fn joined(of: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut sorted: Vec<(usize, usize)> = of.iter().copied().filter(|&(a, b)| a < b).collect();
+    sorted.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    for (a, b) in sorted {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// A change of mapping is to begin that may unmap `of` for its moment: no
+/// named read of them begins from now on, and those under way are waited
+/// for. Its number, for [`undeclare`].
+fn declare(of: &[(usize, usize)]) -> u64 {
+    let mut spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    spans.last += 1;
+    let number = spans.last;
+    spans.changing.push((number, joined(of)));
+    while spans.read(number) {
+        spans = SPANS_MOVED.wait(spans).unwrap_or_else(|e| e.into_inner());
+    }
+    number
+}
+
+/// Change `number` is done.
+fn undeclare(number: u64) {
+    let mut spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    spans.changing.retain(|(n, _)| *n != number);
+    drop(spans);
+    SPANS_MOVED.notify_all();
+}
+
 /// What the runtime holds while it changes what title memory shows
-/// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+/// ([`title_memory_remapping`]): the lock, and its number among the changes
+/// that declared what they touch ([`SPANS`]).
+pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>, u64);
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -3951,6 +4045,9 @@ impl Drop for Remapping {
             guards().changing.clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // What it took away is back: named reads of it may begin (the others
+        // when the lock goes, right after this). ProjectLeonida/mandy 8f54f8371.
+        undeclare(self.1);
     }
 }
 
@@ -4089,6 +4186,17 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
+    // Nothing said of what it touches: everything.
+    title_memory_remapping_of(&[(0, usize::MAX)])
+}
+
+/// [`title_memory_remapping`], for a change that unmaps nothing outside `of`
+/// (first byte, past the last) for its moment: every view that holds a page
+/// it changes, whole (a page of a longer view takes the view away and brings
+/// the rest back). Reads in place that named a range outside `of` go on
+/// beside it ([`title_memory_reading_range`]); all others wait as before.
+/// From ProjectLeonida/mandy 8f54f8371.
+pub fn title_memory_remapping_of(of: &[(usize, usize)]) -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -4099,10 +4207,59 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
+    // The named reads of what it touches end first, and none begins; then
+    // the reads that named nothing.
+    let number = declare(of);
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing)
+    Remapping(changing, number)
+}
+
+/// What a read of a range of title memory in place holds
+/// ([`title_memory_reading_range`]). From ProjectLeonida/mandy 8f54f8371.
+pub enum RangeReading {
+    /// As [`title_memory_reading`]: no change of mapping at all meanwhile.
+    Whole(#[allow(dead_code)] Reading),
+    /// The range, noted in [`SPANS`]: no change that touches it meanwhile.
+    Range(usize, usize),
+}
+
+impl Drop for RangeReading {
+    fn drop(&mut self) {
+        let RangeReading::Range(start, end) = *self else {
+            return;
+        };
+        let mut spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = spans.reading.iter().position(|&r| r == (start, end)) {
+            spans.reading.swap_remove(at);
+        }
+        let waited_for = !spans.changing.is_empty();
+        drop(spans);
+        if waited_for {
+            SPANS_MOVED.notify_all();
+        }
+    }
+}
+
+/// For reading `[at, at + len)` of title memory in place: until what it
+/// returns is dropped, the runtime changes no mapping that touches the range,
+/// so memory found mapped there stays mapped. A change elsewhere goes on
+/// beside the read ([`remap_spans`]; without it this is
+/// [`title_memory_reading`]). Not to be taken by a thread that holds another
+/// of these or a [`Reading`], nor held across anything that maps title memory.
+/// From ProjectLeonida/mandy 8f54f8371.
+pub fn title_memory_reading_range(at: usize, len: usize) -> RangeReading {
+    if !remap_spans() {
+        return RangeReading::Whole(title_memory_reading());
+    }
+    let (start, end) = (at, at.saturating_add(len.max(1)));
+    let mut spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    while spans.changes(start, end) {
+        spans = SPANS_MOVED.wait(spans).unwrap_or_else(|e| e.into_inner());
+    }
+    spans.reading.push((start, end));
+    RangeReading::Range(start, end)
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
@@ -5822,6 +5979,75 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+
+    /// Addresses no test maps anything at: what is asked of them is only
+    /// who waits for whom.
+    const FAR: usize = 0x7a00_0000_0000;
+
+    /// Runs `f` on a thread of its own; what tells when it is done.
+    fn beside(f: impl FnOnce() + Send + 'static) -> (std::thread::JoinHandle<()>, mpsc::Receiver<()>) {
+        let (done, wait) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            f();
+            let _ = done.send(());
+        });
+        (thread, wait)
+    }
+
+    /// A read that names its range waits for a change that touches the range,
+    /// and a change for the named reads of what it touches. From
+    /// ProjectLeonida/mandy 8f54f8371.
+    #[test]
+    fn a_named_read_and_a_change_of_its_memory_wait_for_each_other() {
+        use super::{title_memory_reading_range, title_memory_remapping_of};
+        // A change holds two spans; a read of a byte of the second does not begin.
+        let changing = title_memory_remapping_of(&[(FAR, FAR + 0x1_0000), (FAR + 0x4_0000, FAR + 0x5_0000)]);
+        let (touched, done) = beside(|| drop(title_memory_reading_range(FAR + 0x4_ffff, 16)));
+        assert!(done.recv_timeout(Duration::from_millis(100)).is_err(), "a read began in memory being changed");
+        drop(changing);
+        done.recv_timeout(Duration::from_secs(60)).expect("the read went on after the change");
+        touched.join().unwrap();
+        // A read holds a range; a change of a view around its second page does not begin.
+        const AT: usize = FAR + 0x100_0000;
+        let reading = title_memory_reading_range(AT + 0x1_0000, 0x2_0000);
+        let (touching, done) = beside(|| drop(title_memory_remapping_of(&[(AT + 0x2_0000, AT + 0x3_0000)])));
+        assert!(done.recv_timeout(Duration::from_millis(100)).is_err(), "the mapping changed under a named read");
+        drop(reading);
+        done.recv_timeout(Duration::from_secs(60)).expect("the change went on after the read");
+        touching.join().unwrap();
+    }
+
+    /// What touches what, to the byte: a change's spans and a read's range
+    /// that only meet at their ends do not wait for each other, and a change
+    /// that names nothing touches everything. From ProjectLeonida/mandy
+    /// 8f54f8371.
+    #[test]
+    fn only_what_touches_waits() {
+        use super::{Spans, joined};
+        let mut spans = Spans { last: 2, changing: Vec::new(), reading: Vec::new() };
+        spans.changing.push((1, joined(&[(0x1_0000, 0x2_0000), (0x4_0000, 0x5_0000)])));
+        assert!(!spans.changes(0x2_0000, 0x4_0000));
+        assert!(!spans.changes(0, 0x1_0000) && !spans.changes(0x5_0000, 0x6_0000));
+        assert!(spans.changes(0x1_ffff, 0x2_0000) && spans.changes(0x3_ffff, 0x4_0001) && spans.changes(0, usize::MAX));
+        spans.reading.push((0x2_0000, 0x4_0000));
+        assert!(!spans.read(1));
+        spans.reading.push((0x4_8000, 0x4_8010));
+        assert!(spans.read(1));
+        spans.changing.push((2, joined(&[(0, usize::MAX)])));
+        assert!(spans.read(2) && spans.changes(0x2_0000, 0x2_0001));
+        spans.reading.clear();
+        assert!(!spans.read(1) && !spans.read(2));
+        assert!(!spans.read(7));
+    }
+
+    /// The spans a change declares are kept in order, those that touch as one.
+    #[test]
+    fn declared_spans_are_joined() {
+        use super::joined;
+        assert_eq!(joined(&[(30, 40), (10, 20), (20, 25), (5, 5), (38, 50)]), vec![(10, 25), (30, 50)]);
+        assert_eq!(joined(&[(0, usize::MAX), (7, 9)]), vec![(0, usize::MAX)]);
+        assert!(joined(&[]).is_empty());
     }
 }
 
