@@ -894,6 +894,15 @@ fn log_memory() {
         tracing::info!(
             "memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers;              small buffers (VICTORY_SMALL_BUFFER_POOL): {uploads} MB of upload buffers ({uploads_held} MB held), {shared} MB of shared              buffers ({shared_held} MB held)"
         );
+        // From trustno1-coder/VIctory-NVIDIA b4c33f1b7e.
+        let stood = crate::descriptor::host::NEUTRAL_KINDS.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(
+            "texture slots shown a gray stand-in since the start, by kind: 2D {} 1D {} 3D {} cube {} (VICTORY_NEUTRAL_ALL_KINDS=0: 1D, 3D and cubes a null view, as before)",
+            stood[0],
+            stood[1],
+            stood[2],
+            stood[3],
+        );
     }
     // Textures the card had no room for are asked for again instead of
     // staying without a host copy for the run. From ProjectLeonida/mandy bcf8afc59
