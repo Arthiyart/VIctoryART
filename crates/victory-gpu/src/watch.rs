@@ -401,6 +401,23 @@ impl Ahead {
     }
 }
 
+// From trustno1-coder/VIctory-NVIDIA 5c604fec1 (its KEPT fast path)
+/// [`Journal::kept`], read with no lock: stored with the journal held alone,
+/// whenever `kept` is. Who finds it false would have found `kept` false had
+/// it taken the journal then; only the submitting thread sets it.
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a submission's one asking stands ([`KEPT`]).
+fn is_kept() -> bool {
+    KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Sets [`Journal::kept`] and [`KEPT`] together (`j` held alone).
+fn set_kept(j: &mut Journal, kept: bool) {
+    j.kept = kept;
+    KEPT.store(kept, std::sync::atomic::Ordering::Release);
+}
+
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_read() {
         return j;
@@ -950,6 +967,11 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    // From trustno1-coder/VIctory-NVIDIA 5c604fec1: the standing asking
+    // known before the pieces are sorted out (looked at again below).
+    if is_kept() {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -1192,6 +1214,13 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    // From trustno1-coder/VIctory-NVIDIA 5c604fec1: standing, nothing to do.
+    if is_kept() {
+        if port_journal() {
+            port7_count(P7_SKIPPED, 1);
+        }
+        return;
+    }
     // Renderer port #7: nothing to change is seen shared.
     if port_journal() {
         let j = journal();
@@ -1303,7 +1332,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         let now = note_shared(&written);
         let mut j = journal_mut();
         j.ahead_asked = now;
-        j.kept = !ahead.is_empty();
+        set_kept(&mut j, !ahead.is_empty());
         j.ahead.set(ahead);
         return;
     }
@@ -1313,7 +1342,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     for (page, parts) in written {
         j.notes.note(page, parts, now);
     }
-    j.kept = !ahead.is_empty();
+    set_kept(&mut j, !ahead.is_empty());
     j.ahead.set(ahead);
 }
 
@@ -1363,6 +1392,13 @@ pub(crate) fn alone_line(frames: f64) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    // From trustno1-coder/VIctory-NVIDIA 5c604fec1: none standing, no lock.
+    if !is_kept() {
+        if port_journal() {
+            port7_count(P7_SKIPPED, 1);
+        }
+        return;
+    }
     // Renderer port #7: none standing is seen shared.
     if port_journal() && !journal().kept {
         port7_count(P7_SKIPPED, 1);
@@ -1370,7 +1406,7 @@ pub(crate) fn ask_once_end() {
     }
     let mut j = journal_mut();
     if j.kept {
-        j.kept = false;
+        set_kept(&mut j, false);
         j.ahead.clear();
     }
 }
@@ -1379,6 +1415,13 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    // From trustno1-coder/VIctory-NVIDIA 5c604fec1: nothing standing, no lock.
+    if len == 0 || !is_kept() {
+        if port_journal() {
+            port7_count(P7_SKIPPED, 1);
+        }
+        return;
+    }
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if port_journal() && (len == 0 || !journal().kept) {
@@ -4681,6 +4724,8 @@ mod tests {
         // The submission's asking holds the range: both answer from the
         // journal, the same, and again from inside the call.
         ask_once(&[(start, end)]);
+        // (The standing asking read with no lock, 5c604fec1.)
+        assert!(is_kept());
         let plain = writes(start, end, false).expect("watched");
         let (now, notes, inner) = writes_with(start, end, false, |now, written| {
             let inner = writes_with(p + PAGE, p + 2 * PAGE, false, |n, w| (n, w.to_vec())).expect("watched");
@@ -4691,6 +4736,7 @@ mod tests {
         assert_eq!(new(&notes).iter().map(|n| n.0).collect::<Vec<_>>(), [p / PAGE + 1, p / PAGE + 3]);
         assert_eq!(inner, writes(p + PAGE, p + 2 * PAGE, false).expect("watched"));
         ask_once_end();
+        assert!(!is_kept());
         // Not held: `writes` is asked, and says what it says.
         // SAFETY: as above.
         unsafe { ((p + 2 * PAGE) as *mut u8).write_volatile(1) };
