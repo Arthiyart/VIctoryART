@@ -158,11 +158,21 @@ pub(crate) enum Own {
     /// The host FidelityFX upscaler (FSR 4).
     Upscaler,
     /// What closing a list records (indirect commons, budget notes,
-    /// textures sent back).
+    /// textures sent back): with the parts below apart, what is left, and
+    /// the card finishing the title's last work before it.
     Close,
+    /// At the list's close: depth textures brought up to date from their
+    /// colour twins (copies and plane passes).
+    CloseTwins,
+    /// At the list's close: textures shaders wrote copied into read-back
+    /// buffers (`crate::texback`).
+    CloseBack,
+    /// At the list's close: the indirect budget's notes copied out to the
+    /// memory the CPU maps (statistics only; `VICTORY_LEAN_CLOSE`).
+    CloseNotes,
 }
 
-const OWNS: [Own; 9] = [
+const OWNS: [Own; 12] = [
     Own::Head,
     Own::TitleCopy,
     Own::Clamp,
@@ -172,6 +182,9 @@ const OWNS: [Own; 9] = [
     Own::CardSteps,
     Own::Upscaler,
     Own::Close,
+    Own::CloseTwins,
+    Own::CloseBack,
+    Own::CloseNotes,
 ];
 
 impl Own {
@@ -194,7 +207,10 @@ impl Own {
             Own::TextureUpload => "ours: texture uploads (title texels to host textures)",
             Own::CardSteps => "ours: card steps (title copies done on the card)",
             Own::Upscaler => "host FidelityFX upscaler (FSR 4)",
-            Own::Close => "ours: list close work (indirect commons, budget notes)",
+            Own::Close => "ours: list close work (indirect commons, barriers; the card finishing the list's last work)",
+            Own::CloseTwins => "ours: list close: depth textures from their colour twins",
+            Own::CloseBack => "ours: list close: textures shaders wrote, into read-back buffers",
+            Own::CloseNotes => "ours: list close: indirect budget notes copied out",
         }
     }
 
@@ -916,6 +932,19 @@ mod tests {
 
     fn mark(label: u32, draws: u32, dispatches: u32) -> Mark {
         Mark { label, draws, dispatches, indirect: 0 }
+    }
+
+    #[test]
+    fn our_groups_are_labelled_in_their_order() {
+        // A group's label is its place in `OWNS`, which the state's labels
+        // are made from.
+        for (i, own) in OWNS.iter().enumerate() {
+            assert_eq!(own.label() as usize, i);
+            assert_eq!(own.key(), i + 1);
+        }
+        let names: std::collections::HashSet<&str> = OWNS.iter().map(|o| o.name()).collect();
+        assert_eq!(names.len(), OWNS.len());
+        assert!(OWNS.iter().filter(|o| o.name().starts_with("ours: list close")).all(|o| o.cat() == Cat::Ours));
     }
 
     #[test]

@@ -3174,6 +3174,50 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// largest cost of one (told from 2^22 on), likewise.
 static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether a list that charged the card's copy of its indirect budget
+/// copies the budget's notes out only one frame in [`NOTES_EVERY`]
+/// (`VICTORY_LEAN_CLOSE=1`; off by default: every list, as before).
+///
+/// The notes (the largest mesh group count asked for, the groups asked in
+/// all, the records refused and the largest cost) feed the frame line's
+/// "indirect mesh dispatches" statistics and nothing else; the budget word
+/// the clamps charge stays on the card and works the same. Each copy was a
+/// barrier out of unordered access that waits for the list's last work, a
+/// copy of 16 bytes across the bus into the PC's memory, and another
+/// barrier, at the end of every list with a clamp: the GPU profile's "list
+/// close work" was 0.99 ms a frame in 234 lists (run g1). With the switch
+/// the other lists only move the buffer back to common. The frame line's
+/// mesh figures then count one frame in [`NOTES_EVERY`] (said on it).
+fn lean_close() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LEAN_CLOSE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LEAN_CLOSE"))
+}
+
+/// With [`lean_close`], the budget notes are copied out in one frame of so
+/// many.
+const NOTES_EVERY: u64 = 32;
+
+/// Whether a list closed in `frame` copies its budget notes out.
+fn notes_now(lean: bool, frame: u64) -> bool {
+    !lean || frame.is_multiple_of(NOTES_EVERY)
+}
+
+#[cfg(test)]
+mod lean_close_tests {
+    use super::*;
+
+    #[test]
+    fn budget_notes_go_out_every_frame_unless_lean() {
+        assert!((0..100).all(|f| notes_now(false, f)));
+        let sampled: Vec<u64> = (0..100).filter(|&f| notes_now(true, f)).collect();
+        assert_eq!(sampled, vec![0, 32, 64, 96]);
+    }
+}
+
 /// Whether a list's indirect-work budget lives in the card's own memory
 /// (`VICTORY_INDIRECT_CARD_BUDGET=0` keeps it in memory the CPU maps, as
 /// before). The clamp charges it with atomics, at least two in a row for
@@ -10230,6 +10274,9 @@ impl HostList {
         }
         self.twins_to_depth();
         self.textures_back();
+        // (The GPU profile: what follows is the close's own again, after
+        // the parts above timed apart.)
+        self.prof_own(gpuprof::Own::Close);
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
@@ -10816,6 +10863,9 @@ impl HostList {
             })
             .collect();
         drop(twins);
+        if !written.is_empty() {
+            self.prof_own(gpuprof::Own::CloseTwins);
+        }
         for (depth, twin, copy) in &written {
             #[cfg(feature = "diagnostics")]
             crate::capture::op(std::ptr::from_ref(self) as usize, || {
@@ -10890,6 +10940,9 @@ impl HostList {
     fn textures_back(&self) {
         const COPY_SOURCE: u32 = 0x800;
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
+        if !wanted.is_empty() {
+            self.prof_own(gpuprof::Own::CloseBack);
+        }
         for target in wanted {
             self.settle(&target.copy, COPY_SOURCE);
             if let Some(back) = crate::texback::record(&self.list, target) {
@@ -11541,6 +11594,22 @@ impl HostList {
         else {
             return;
         };
+        // The notes are statistics only (the frame line's mesh groups and
+        // refused records): with `VICTORY_LEAN_CLOSE` copied one frame in
+        // [`NOTES_EVERY`], the other lists only going back to common.
+        if !notes_now(lean_close(), crate::frame::current()) {
+            // SAFETY: an open list; the list's own buffer, left for
+            // unordered access since its zeroing.
+            unsafe {
+                self.list.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            return;
+        }
+        self.prof_own(gpuprof::Own::CloseNotes);
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -14364,7 +14433,8 @@ impl Meter {
             let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
             let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
             tracing::info!(
-                "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
+                "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22){}",
+                if lean_close() { " (VICTORY_LEAN_CLOSE: counted in one frame of 32)" } else { "" }
             );
             crate::shadow::exact_line(frames);
             crate::shadow::class_line(frames);
