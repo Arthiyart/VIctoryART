@@ -523,6 +523,15 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+/// Whether a slot that waits for its texture, one made null again, or one
+/// the host cannot make reads the neutral grey of [`neutral_for`] rather
+/// than a null view (black): on; `VICTORY_WAIT_GREY=0`: null, as before.
+/// Leila saw green and black textures on 8 GB cards where those slots were
+/// read. From tshadofr/Leila aa1c8154b (its patch 0022).
+fn wait_grey() -> bool {
+    crate::toggled!("VICTORY_WAIT_GREY")
+}
+
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
@@ -4063,13 +4072,22 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
-        }
+        // From tshadofr/Leila aa1c8154b (`VICTORY_WAIT_GREY`): the neutral
+        // grey of a texture's kind, not black.
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) if wait_grey() => neutral_for(&view, self.at(index)),
+            Some(view) => {
+                null_for(&view, self.at(index));
+                None
+            }
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -4371,9 +4389,15 @@ impl HostHeap {
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         let bias = take_twin_bias();
-        if kept.is_none() {
-            null_for(view, self.at(index));
-        }
+        // (The neutral grey: tshadofr/Leila aa1c8154b, `VICTORY_WAIT_GREY`.)
+        let stand_in = match kept {
+            None if wait_grey() => neutral_for(view, self.at(index)),
+            None => {
+                null_for(view, self.at(index));
+                None
+            }
+            Some(_) => None,
+        };
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         // From ProjectLeonida/mandy 1bb188cf5: the slot's word with its
@@ -4381,7 +4405,7 @@ impl HostHeap {
         if victory_shader::emit::twin_bias() {
             self.write_stride(index, if kept.is_some() { with_twin_bias(view_stride_word(view), bias) } else { 0 });
         }
-        self.keep(index, kept.flatten());
+        self.keep(index, kept.flatten().or(stand_in));
     }
 
     /// Writes `word` for slot `index` in the table of strides.
@@ -5162,9 +5186,19 @@ impl HostHeap {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
             let bias = take_twin_bias();
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
-            }
+            // A slot that waits (or that the host cannot make) reads the
+            // neutral grey of its kind, not black: tshadofr/Leila aa1c8154b
+            // (`VICTORY_WAIT_GREY`).
+            let stand_in = if kept.is_none() && !self.sampler {
+                if wait_grey() {
+                    neutral_for(&view, self.at(index))
+                } else {
+                    null_for(&view, self.at(index));
+                    None
+                }
+            } else {
+                None
+            };
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
@@ -5174,7 +5208,7 @@ impl HostHeap {
                 // From ProjectLeonida/mandy 1bb188cf5
                 self.set_twin_bias_bits(index, bias);
             }
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(stand_in));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
