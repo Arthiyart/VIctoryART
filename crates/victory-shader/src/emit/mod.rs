@@ -393,6 +393,15 @@ pub fn bvh_miss() -> bool {
     lower::intersect::bvh_miss()
 }
 
+/// Whether the node test answers all ones for instance and procedural nodes
+/// (kinds 6 and 7), as the hardware does (trustno1-coder/VIctory-NVIDIA
+/// a26579867); `VICTORY_BVH_NODE_ONES=0`: a triangle miss, as before. Part
+/// of the translation: the shader cache keys on it when off.
+pub fn bvh_node_ones() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_NODE_ONES").is_none_or(|v| v != "0"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

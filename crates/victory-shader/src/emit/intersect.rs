@@ -19,7 +19,7 @@
 //! box (4, 5):  4 child pointers; 24 box floats (kind 5) or 24 halves widened (kind 4);
 //!              four slab tests; the sorting network
 //! triangle (0-3): the id dword, three vertices at the bytes it names; the watertight test
-//! other (6, 7): a triangle miss
+//! other (6, 7): all ones (-1, as the hardware returns)
 //! ```
 //!
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
@@ -246,7 +246,17 @@ impl<'a> Lower<'a> {
         self.cur = join;
         // Kinds 6 and 7 (an instance, a procedural primitive): not known
         // what the console returns; the title's programs do not read it.
-        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        // From trustno1-coder/VIctory-NVIDIA a26579867: the hardware returns
+        // 0xFFFFFFFF in all four dwords (AMD GPURT IntersectCommon.hlsl:
+        // "User defined node. HW returns -1"); a traversal tells such a node
+        // by that answer and handles it itself (an instance: the ray goes
+        // into the object's structure).
+        // `VICTORY_BVH_NODE_ONES=0`: the triangle miss, as before.
+        let other = if crate::emit::bvh_node_ones() {
+            [u32::MAX; 4].map(|v| self.s.m.i32(v))
+        } else {
+            bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
+        };
         let i32t = self.s.t.i32;
         let mut results = Vec::with_capacity(4);
         for k in 0..4 {

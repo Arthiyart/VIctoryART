@@ -174,6 +174,11 @@ fn build() -> [u8; 32] {
         // without it (every ray missing structures that were built), and the
         // other way round. Keyed only where the switch is set: the caches of
         // runs without it keep their key.
+        // Instance and procedural nodes answered as before (a26579867's
+        // switch): only when off, so the caches made with it keep their key.
+        if !victory_shader::emit::bvh_node_ones() {
+            bytes.extend_from_slice(b"VICTORY_BVH_NODE_ONES=0 ");
+        }
         if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(if victory_shader::emit::bvh_miss() {
                 b"rays miss every node\0".as_slice()
