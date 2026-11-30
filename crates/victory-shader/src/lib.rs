@@ -82,7 +82,9 @@ pub mod structure;
 /// `VICTORY_LOOP_TRIPS`; 8e53c2c512: shadow rays occluded under
 /// `VICTORY_BVH_MISS`, `VICTORY_SHADOW_RAYS_LIT=1` as before; crossducking/
 /// RAZDA4A-XEN 60c32be13e: a dot4 with a constant operand byte by byte,
-/// signed, `VICTORY_SIGNED_DOT4_IMM`.)
+/// signed, `VICTORY_SIGNED_DOT4_IMM`; on RDNA, the legacy multiply-add
+/// compares its factors with 0 only where the legacy product can differ,
+/// ProjectLeonida/mandy 3c2bfd429.)
 pub const TRANSLATOR_VERSION: u32 = 13;
 
 pub use dxbc::{Container, FourCC, Part};

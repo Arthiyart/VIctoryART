@@ -89,6 +89,14 @@ rem profile picks and which comes out wrong here: no anti-aliasing, grainy hair,
 rem and 5 fps slower (run up6: 30 fps, the title's cap, against 25 in run sk1).
 rem VICTORY_UPSCALER=7 is FidelityFX again.
 if not defined VICTORY_UPSCALER set "VICTORY_UPSCALER=6"
+rem The title's motion blur is left out (its velocity downsample, the four
+rem CS_MotionBlurDownSample programs): with the blur off in the game's menu,
+rem advancedGraphics/motionBlur in its settings.xml was still true and every
+rem run of 30 Nov made 51e19585b4753814 (x9 to x22). It
+rem blurs by one frame's movement, so at 13 fps its smears are twice as long
+rem as at the console's 30 (ProjectLeonida/mandy's launcher leaves it out
+rem unless -MotionBlur; c0e16af85). VICTORY_MOTION_BLUR=1 keeps it.
+if not defined VICTORY_MOTION_BLUR set "VICTORY_MOTION_BLUR=0"
 rem Stage 3: the title records the next frame while the card finishes this one.
 rem It used to stretch skinned meshes and cloth for a frame; three fixes close the
 rem paths that sent older bytes over what the card had just written:
@@ -125,6 +133,10 @@ rem   only AMD-signed copies are loaded. With series-s and the title's upscaler
 rem   it has no depth or motion: the frame between comes from the pictures alone
 rem   (smearing on rain and edges). Real inputs only with VICTORY_FSR_4K.
 rem     set "VICTORY_FSR_FRAMEGEN=1"
+rem   The title's own dynamic resolution from a lowest height up (the title's
+rem   upscaler, not with VICTORY_FSR_4K; mandy fc48622c2: 1080 to 1440 lines
+rem   at a 2560x1440 output, about 13% shorter frames than a fixed 1440):
+rem     set "VICTORY_DYNAMIC_RES=1080"
 rem   ReVIctory's raw light slot for the typical-light tally (needs both):
 rem     set "VICTORY_AMBIENT_TYPICAL=1" and set "VICTORY_RAW_LIGHT=1"
 rem The console profile: series-x (the default) or series-s (VIctory.cmd's
