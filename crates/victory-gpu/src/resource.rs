@@ -2573,6 +2573,33 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// The limit `VICTORY_TEXTURE_BUDGET_MB` sets on the bytes of host copies of
+/// the title's textures, if it is set.
+#[cfg(windows)]
+fn texture_budget_bytes() -> Option<u64> {
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+    })
+}
+
+/// The card's keep rule (`a`) and the `VICTORY_TEXTURE_BUDGET_MB` one (`b`)
+/// together: whichever lets idle copies go sooner, and the larger trim. The
+/// budget stopped new copies ([`room`]) but let none of the idle ones go.
+// From ProjectLeonida/mandy 02d422a9f (there from maren-halv/VIctory-DXR
+// d32bc4f, GPL-3.0).
+#[cfg(any(windows, test))]
+fn tighter_keep(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+    if b.1 == u64::MAX {
+        a
+    } else if a.1 == u64::MAX {
+        if a.0 <= b.0 { a } else { b }
+    } else {
+        (a.0.min(b.0), a.1.max(b.1))
+    }
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -2584,15 +2611,10 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
-    });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
+    if let Some(limit) = texture_budget_bytes() {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
@@ -3302,7 +3324,7 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
+    let mut policy = match memory {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room() + crate::pool::staging_card_bytes())
                 + crate::shadow::card_room_kept()
@@ -3311,6 +3333,13 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // Above `VICTORY_TEXTURE_BUDGET_MB` idle copies go too, not only new
+    // ones refused. From ProjectLeonida/mandy 02d422a9f
+    if let Some(limit) = texture_budget_bytes() {
+        let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+        policy = tighter_keep(policy, crate::host::vram_keep(limit, filled));
+    }
+    let (idle_ms, most) = policy;
     // Under the commit lines (`crate::commit`, From ReTerryDavis/ReVIctory
     // 3a4aeb18e): every copy idle for 30 s goes (low line) or 3 s (floor),
     // whatever room the card has.
@@ -6111,6 +6140,21 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    // From ProjectLeonida/mandy 02d422a9f
+    #[test]
+    fn budget_capped_keep_evicts_before_vram_pressure() {
+        const MIB: u64 = 1 << 20;
+        let calm = crate::host::vram_keep(15_000 * MIB, 9_500 * MIB);
+        let under = crate::host::vram_keep(3_072 * MIB, 2_500 * MIB);
+        let over = crate::host::vram_keep(3_072 * MIB, 2_900 * MIB);
+        assert_eq!(tighter_keep(calm, under), calm);
+        assert_eq!(tighter_keep(calm, over), over);
+        assert!(over.0 <= 5_000 && over.1 > 0 && over.1 < u64::MAX);
+        // Both over 90 %: the earlier deadline and the larger trim.
+        let vram_over = crate::host::vram_keep(15_000 * MIB, 13_800 * MIB);
+        assert_eq!(tighter_keep(vram_over, over), (over.0.min(vram_over.0), over.1.max(vram_over.1)));
     }
 
     #[test]
