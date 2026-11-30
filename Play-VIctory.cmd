@@ -68,10 +68,9 @@ if not defined VICTORY_KEEP_OTHER set "VICTORY_KEEP_OTHER=1"
 if not defined VICTORY_THIN set "VICTORY_THIN=1"
 if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
-rem Levels on demand only for Series S: on Series X its textures waited without
-rem their levels and showed black walls, ceilings and faces (runs x7 against x8,
-rem 30 Nov); held levels let a full card hand out small levels (cxchhh 9bbd30e1f).
-if not defined VICTORY_LEVELS_ON_DEMAND if /i "%VICTORY_CONSOLE%"=="series-s" set "VICTORY_LEVELS_ON_DEMAND=1"
+rem No levels on demand: textures waited without their levels and showed black
+rem walls, ceilings and faces on Series X (runs x7 against x8, 30 Nov); held
+rem levels let a full card hand out small levels (cxchhh 9bbd30e1f).
 if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=0"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
 rem Renderer ports 1, 2, 6 and 7 (avatarmanz; off by default in the runtime):

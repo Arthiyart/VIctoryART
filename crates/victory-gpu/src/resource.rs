@@ -1434,13 +1434,201 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     skip
 }
 
+/// Whether `format` is BC1 to BC7 (world, material and character textures;
+/// not the uncompressed UI, HUD, font, loading-screen and table surfaces).
+// From vix0e0e/VIctory-LITE f702b8022.
+pub(crate) fn is_bc_format(format: u32) -> bool {
+    matches!(pc_format(format), 70..=84 | 94..=99)
+}
+
+/// Whether `format` is BC4 or BC5: normal, roughness, occlusion and mask
+/// maps, never the colour a surface shows.
+// From vix0e0e/VIctory-LITE f702b8022.
+pub(crate) fn is_bc_aux_format(format: u32) -> bool {
+    matches!(pc_format(format), 79..=84)
+}
+
+/// A side in texels from a switch: unset, 0 or not a number: none; else at
+/// least 64.
+fn side_from(asked: Option<&str>) -> Option<u32> {
+    asked.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&v| v > 0).map(|v| v.max(64))
+}
+
+/// The largest side of a block-compressed world texture's host copy
+/// (`VICTORY_TEXTURE_MAX_DIM`, e.g. 512 or 1024; unset or 0: none of its
+/// own, [`over_cap`] alone), and of a BC4/BC5 one
+/// (`VICTORY_TEXTURE_MAX_DIM_AUX`, e.g. 256: normal and mask maps smaller
+/// than the colour). Only for [`capped_world_mip`]'s textures.
+// From vix0e0e/VIctory-LITE f702b8022 (`texture::max_dim`, `max_dim_aux`).
+fn max_dims() -> (Option<u32>, Option<u32>) {
+    static CAPS: std::sync::OnceLock<(Option<u32>, Option<u32>)> = std::sync::OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let caps = (
+            side_from(std::env::var("VICTORY_TEXTURE_MAX_DIM").ok().as_deref()),
+            side_from(std::env::var("VICTORY_TEXTURE_MAX_DIM_AUX").ok().as_deref()),
+        );
+        if caps != (None, None) {
+            tracing::info!(
+                max_dim = ?caps.0,
+                max_dim_aux = ?caps.1,
+                "BC world textures capped (VICTORY_TEXTURE_MAX_DIM, VICTORY_TEXTURE_MAX_DIM_AUX)"
+            );
+        }
+        caps
+    })
+}
+
+/// Largest levels of a block-compressed world texture always left out
+/// (`VICTORY_TEXTURE_DROP_MIPS`, 0 to 4; unset: 0).
+// From vix0e0e/VIctory-LITE f702b8022 (`texture::drop_mips`).
+fn drop_mips() -> u32 {
+    static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *DROP.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_DROP_MIPS").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(4)
+    })
+}
+
+/// The first of `levels` levels of a `width` x `height` texture whose
+/// larger side is `cap` or less (the last if none is).
+// From vix0e0e/VIctory-LITE f702b8022 (`texture::capped_first_mip`).
+pub(crate) fn capped_first_mip(width: u32, height: u32, levels: usize, cap: u32) -> usize {
+    let largest = width.max(height);
+    (0..levels.min(32)).find(|&level| (largest >> level).max(1) <= cap).unwrap_or_else(|| levels.saturating_sub(1))
+}
+
+/// Whether the cap of [`capped_world_mip`] steps down for want of room
+/// (`VICTORY_TEXTURE_PRESSURE_CAP`, on unless `0`): from
+/// `VICTORY_TEXTURE_PRESSURE_PERCENT` (90) of the card's budget in use, or
+/// from less than `VICTORY_TEXTURE_PRESSURE_RAM_MB` (1024) of the PC's RAM
+/// free; until the card is 5 points below and the RAM half as much again
+/// above. Looked at every quarter of a second.
+///
+/// The Series X settings tier asks for larger textures: on a 16 GB card and
+/// a 16 GB PC (run x1, the open-world save) the card's memory went from 7.1
+/// to 13.4 GB in eight seconds, 2 GB more spilled into shared memory, the
+/// commit went from 14.6 to 23.5 GB with it and the free RAM to 0.6 GB (51
+/// MB in run x4): 57,000-79,000 slots waited for uploads, black surfaces.
+/// Told it is a Series S the title fits (run x6: 19.4 GB of commit, no
+/// black). LITE steps down at 90 % of the card only, and only a cap set by
+/// hand; here the RAM counts too (the card spills into it), and with none
+/// set the step goes down from [`over_cap`]'s.
+// From vix0e0e/VIctory-LITE f702b8022 (`pressure_cap_on`,
+// `cached_vram_percent`; adapted: hysteresis, the RAM, a step with no cap set).
+#[cfg(windows)]
+fn under_pressure() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<(bool, u64, u64)> = std::sync::OnceLock::new();
+    let (on, percent, ram) = *ON.get_or_init(|| {
+        let env = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        (
+            crate::toggled!("VICTORY_TEXTURE_PRESSURE_CAP"),
+            env("VICTORY_TEXTURE_PRESSURE_PERCENT").unwrap_or(90).clamp(50, 100),
+            env("VICTORY_TEXTURE_PRESSURE_RAM_MB").unwrap_or(1024) << 20,
+        )
+    });
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static STATE: AtomicBool = AtomicBool::new(false);
+    if !on {
+        return false;
+    }
+    let slot = crate::host::coarse_ms() / 250 + 1;
+    if LAST.swap(slot, Relaxed) == slot {
+        return STATE.load(Relaxed);
+    }
+    let was = STATE.load(Relaxed);
+    let card = video_memory_percent();
+    let free = crate::residency::memory_status().map_or(u64::MAX, |s| s.ullAvailPhys);
+    let now = next_pressure(was, card, free, percent, ram);
+    if now != was {
+        STATE.store(now, Relaxed);
+        tracing::info!(
+            under = now,
+            card_percent = card,
+            ram_free_mb = free >> 20,
+            "BC world textures: cap stepped {} for want of room (VICTORY_TEXTURE_PRESSURE_CAP=0: never)",
+            if now { "down" } else { "back up" }
+        );
+    }
+    now
+}
+
+/// [`under_pressure`]'s latch: `was`, the card's use in percent, the RAM
+/// free in bytes, the percent and the RAM it begins at.
+fn next_pressure(was: bool, card: u64, free: u64, percent: u64, ram: u64) -> bool {
+    if was { card + 5 >= percent || free < ram + ram / 2 } else { card >= percent || free < ram }
+}
+
+/// The cap [`over_cap`] has with room: `VICTORY_TEXTURE_MAX` as set (0:
+/// none), else 1,024.
+fn over_cap_with_room() -> Option<u32> {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| std::env::var("VICTORY_TEXTURE_MAX").ok().and_then(|v| v.trim().parse::<u64>().ok()));
+    match set {
+        Some(0) => None,
+        Some(max) => Some(max.min(1 << 16) as u32),
+        None => Some(1024),
+    }
+}
+
+/// Whether the 3D world's render targets are made: every host texture's
+/// bytes less those of the copies the title fills, 280 MiB or more. Menus
+/// and loading screens stay at 250 MiB or less: none of their textures are
+/// capped by [`capped_world_mip`].
+// From vix0e0e/VIctory-LITE f702b8022.
+#[cfg(windows)]
+fn world_targets_active() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    targets >= (280 << 20)
+}
+
+/// [`capped_world_mip`]'s cap from what is set and whether the card or RAM
+/// is short ([`under_pressure`]): the smaller of `max_dim` and, for a
+/// BC4/BC5 texture, `max_aux`; short of room, half of that (at least 128),
+/// or with none set half of [`over_cap`]'s with room (`with_room`; 2,048
+/// if it has none).
+fn world_cap(max_dim: Option<u32>, max_aux: Option<u32>, aux: bool, pressure: bool, with_room: Option<u32>) -> Option<u32> {
+    let aux = if aux { max_aux } else { None };
+    let cap = match (max_dim, aux) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if pressure { Some((cap.or(with_room).unwrap_or(4096) / 2).max(128)) } else { cap }
+}
+
+/// The first level of a block-compressed world texture's host copy by
+/// `VICTORY_TEXTURE_MAX_DIM`, `_MAX_DIM_AUX`, `_DROP_MIPS` and the step down
+/// for want of room ([`world_cap`]). 0 before the world's targets are made
+/// (menus, loading screens), and for textures not BC, of a side not a power
+/// of two (screens, banners) or of fewer than 4 levels (UI cards): those
+/// keep [`over_cap`] alone.
+// From vix0e0e/VIctory-LITE f702b8022 (`capped_world_mip`).
+#[cfg(windows)]
+fn capped_world_mip(desc: &ResourceDesc) -> u32 {
+    if desc.mip_levels < 4 || !is_bc_format(desc.format) || !desc.width.is_power_of_two() || !desc.height.is_power_of_two() {
+        return 0;
+    }
+    let (max_dim, max_aux) = max_dims();
+    let drop = drop_mips();
+    let pressure = under_pressure();
+    if (max_dim.is_none() && max_aux.is_none() && drop == 0 && !pressure) || !world_targets_active() {
+        return 0;
+    }
+    let mut first = drop;
+    if let Some(cap) = world_cap(max_dim, max_aux, is_bc_aux_format(desc.format), pressure, over_cap_with_room()) {
+        let width = desc.width.min(u64::from(u32::MAX)) as u32;
+        first = first.max(capped_first_mip(width, desc.height, usize::from(desc.mip_levels), cap) as u32);
+    }
+    first.min(u32::from(desc.mip_levels - 1))
+}
+
 /// The level a host copy begins at for views that start at `first`: one the
-/// host can have as a texture's level 0 ([`read_from`], [`over_cap`];
-/// block-compressed formats in whole blocks).
+/// host can have as a texture's level 0 ([`read_from`], [`over_cap`],
+/// [`capped_world_mip`]; block-compressed formats in whole blocks).
 #[cfg(windows)]
 fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
-    let first = first.max(over_cap(desc));
+    let first = first.max(over_cap(desc)).max(capped_world_mip(desc));
     if first == 0
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
@@ -2287,6 +2475,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             base = base_level(&r.desc, if first == u32::MAX { 0 } else { first });
             // The store has its larger levels: made whole at once.
             if over_cap(&r.desc) == 0
+                && capped_world_mip(&r.desc) == 0
                 && base > 0
                 && tiled.is_none()
                 && let Some(found) = stored_levels(r, first)
@@ -4455,6 +4644,37 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// From vix0e0e/VIctory-LITE f702b8022: the BC families, the first level
+    /// under a cap, and the step down for want of room.
+    #[test]
+    fn bc_world_textures_are_capped_and_step_down_short_of_room() {
+        assert!(is_bc_format(71) && is_bc_format(98) && is_bc_format(95));
+        assert!(!is_bc_format(28) && !is_bc_format(87) && !is_bc_format(85));
+        assert!(is_bc_aux_format(80) && is_bc_aux_format(83) && !is_bc_aux_format(77) && !is_bc_aux_format(98));
+        assert_eq!(capped_first_mip(4096, 4096, 13, 1024), 2);
+        assert_eq!(capped_first_mip(4096, 1024, 13, 512), 3);
+        assert_eq!(capped_first_mip(512, 512, 10, 1024), 0);
+        assert_eq!(capped_first_mip(4096, 4096, 2, 64), 1);
+        assert_eq!((side_from(None), side_from(Some("0")), side_from(Some("16")), side_from(Some("512"))), (None, None, Some(64), Some(512)));
+        // Nothing set and room: no cap of its own.
+        assert_eq!(world_cap(None, None, false, false, Some(1024)), None);
+        // Short of room: half of over_cap's, of the one set, of the aux one.
+        assert_eq!(world_cap(None, None, false, true, Some(1024)), Some(512));
+        assert_eq!(world_cap(None, None, false, true, None), Some(2048));
+        assert_eq!(world_cap(Some(512), Some(256), false, false, Some(1024)), Some(512));
+        assert_eq!(world_cap(Some(512), Some(256), true, false, Some(1024)), Some(256));
+        assert_eq!(world_cap(Some(512), Some(256), true, true, Some(1024)), Some(128));
+        assert_eq!(world_cap(Some(128), None, false, true, Some(1024)), Some(128));
+        // The latch: on at 90 % or under 1 GiB free, off at 85 % and 1.5 GiB.
+        let gib = 1u64 << 30;
+        assert!(!next_pressure(false, 89, 4 * gib, 90, gib));
+        assert!(next_pressure(false, 90, 4 * gib, 90, gib));
+        assert!(next_pressure(false, 50, gib - 1, 90, gib));
+        assert!(next_pressure(true, 86, 4 * gib, 90, gib));
+        assert!(next_pressure(true, 50, gib + gib / 4, 90, gib));
+        assert!(!next_pressure(true, 84, 2 * gib, 90, gib));
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

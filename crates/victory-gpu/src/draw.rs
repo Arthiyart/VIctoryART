@@ -183,6 +183,34 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
+/// The bytes the early pass of a frame may upload (`VICTORY_EARLY_TEXTURES_MB`,
+/// 64; LITE's 128 with `VICTORY_EARLY_TEXTURES_MS=35`).
+// From vix0e0e/VIctory-LITE f702b8022 (128 MiB / 35 ms early pre-draw pass).
+fn early_bytes() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| early_mb_from(std::env::var("VICTORY_EARLY_TEXTURES_MB").ok().as_deref())) << 20
+}
+
+/// [`early_bytes`] in MiB from what the switch says: 64 unset, 1 to 1,024.
+fn early_mb_from(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0).map_or(64, |mb| mb.min(1024))
+}
+
+/// The due slots a texture pass takes from the queue at most
+/// (`VICTORY_TEXTURE_SCAN`, 4,096; 1,024 to 65,536). A pass that ends by
+/// time does not reach most of them; one that gets through them all waits
+/// for the next pass for the rest (LITE: 16,384).
+// From vix0e0e/VIctory-LITE f702b8022 (16,384-slot scan window per pass).
+fn scan_window() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| scan_window_from(std::env::var("VICTORY_TEXTURE_SCAN").ok().as_deref()))
+}
+
+/// [`scan_window`] from what the switch says.
+fn scan_window_from(asked: Option<&str>) -> usize {
+    asked.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).map_or(4096, |n| n.clamp(1024, 1 << 16))
+}
+
 /// Whether a draw of the title's bake finds the textures it picks by index
 /// as title memory has them at that moment (`VICTORY_BAKE_EXACT=0`: as the
 /// pass leaves them, as before). The pass looks at a slot whose memory was
@@ -2904,7 +2932,7 @@ impl State {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)
         } else if first && early_ms > 0 {
-            (early_ms, 64 << 20)
+            (early_ms, early_bytes())
         } else {
             return;
         };
@@ -3152,7 +3180,7 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let baking = crate::texture::BAKING.get();
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { scan_window() });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -6560,7 +6588,24 @@ fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std:
 
 #[cfg(test)]
 mod tests {
-    use super::{depth_companion, pass_span_left, staging_budget_per_frame, stencil_view, texspk_catchup_from};
+    use super::{
+        depth_companion, early_mb_from, pass_span_left, scan_window_from, staging_budget_per_frame, stencil_view,
+        texspk_catchup_from,
+    };
+
+    /// `VICTORY_TEXTURE_SCAN` and `VICTORY_EARLY_TEXTURES_MB` (from
+    /// vix0e0e/VIctory-LITE f702b8022): unset as before, held in range.
+    #[test]
+    fn the_scan_window_and_early_bytes_are_asked() {
+        assert_eq!(scan_window_from(None), 4096);
+        assert_eq!(scan_window_from(Some("16384")), 16384);
+        assert_eq!(scan_window_from(Some("10")), 1024);
+        assert_eq!(scan_window_from(Some("1000000")), 1 << 16);
+        assert_eq!(scan_window_from(Some("0")), 4096);
+        assert_eq!(early_mb_from(None), 64);
+        assert_eq!(early_mb_from(Some("128")), 128);
+        assert_eq!(early_mb_from(Some("5000")), 1024);
+    }
 
     /// A backlog's catch-up multiplies the texture pass cap: three times on
     /// Series X unless told, the plain cap on Series S; what is asked is
