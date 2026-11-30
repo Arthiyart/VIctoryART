@@ -650,16 +650,226 @@ pub(crate) fn host_written(resource: This) {
             HOST_WRITTEN_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize, heir_key(&words)));
         }
     }
 }
 
+/// A description as words without the filler of its layout (words 1 and
+/// 13, as `crate::resource::texture_at` keys placed textures): what two
+/// textures alike share.
+fn heir_key(words: &[u32; 14]) -> [u32; 14] {
+    let mut key = *words;
+    key[1] = 0;
+    key[13] = 0;
+    key
+}
+
+/// Whether a texture made over one the host copied into, at its address
+/// with its description, takes that one's texels from its host copy
+/// instead of title memory ([`made_over`]; on unless
+/// `VICTORY_GPU_WRITE_INHERIT=0`: filled from title memory, as before).
+// From xcl-dev/xcl 0b985d7e0
+pub(crate) fn gpu_write_inherit() -> bool {
+    crate::toggled!("VICTORY_GPU_WRITE_INHERIT")
+}
+
+/// Textures made over a live texture the host copied into, at its address
+/// with its description ([`made_over`]), whose host copy has not taken that
+/// one's texels yet: the old texture and the address, by the new texture.
+static HEIRS: Mutex<Option<HashMap<usize, (usize, u64)>>> = Mutex::new(None);
+
+/// Since the start: textures made over one the host copied into
+/// ([`made_over`]), of them those that took its texels ([`inherit`]), and
+/// those filled from title memory after all (the old one gone, or its host
+/// copy unlike or without the levels).
+pub(crate) static INHERITED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The table of [`HOST_WRITTEN_AT`].
+type WrittenAt = std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize, [u32; 14])>;
+
+/// The texture the host copied into that lies at `address` in `map` with
+/// the description `key` ([`heir_key`]), if it is another than `resource`.
+fn written_alike(map: &WrittenAt, address: u64, key: &[u32; 14], resource: usize) -> Option<usize> {
+    map.get(&address).filter(|d| d.6 == *key && d.5 != resource).map(|d| d.5)
+}
+
+/// The title made texture `resource` (description `words`) at `address`.
+/// One the host copied into lies there with the same description and is
+/// alive: on the console the new one shows that memory, which holds what
+/// the copy wrote. Here the copy wrote the old texture's host copy (and
+/// title memory only by the copy back, `crate::texback`, which leaves out
+/// host copies of a later level and memory the title changed or remapped
+/// since), and the new one was filled from title memory: what lay there
+/// before the copy. With [`gpu_write_inherit`] its first upload takes the
+/// old texture's host copy instead ([`inherit`]), and it counts as copied
+/// into from then on. Said now and then (also with the switch off).
+///
+/// The risk (as upstream's): a title that puts new texels in the memory
+/// while the old texture lives gets the old ones in the new texture.
+// From xcl-dev/xcl 0b985d7e0 (adapted: there both textures share video
+// memory; here the new host copy is given the old one's levels by a copy).
+pub(crate) fn made_over(resource: usize, address: u64, words: &[u32; 14]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if address == 0 {
+        return;
+    }
+    let key = heir_key(words);
+    let old = {
+        let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        written_alike(&map, address, &key, resource)
+    };
+    let Some(old) = old else { return };
+    let inherit = gpu_write_inherit();
+    if inherit {
+        HEIRS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(resource, (old, address));
+    }
+    let n = INHERITED[0].fetch_add(1, Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        let what = if inherit {
+            "takes its texels from that one's host copy (VICTORY_GPU_WRITE_INHERIT=0 reads the memory)"
+        } else {
+            "reads the memory (VICTORY_GPU_WRITE_INHERIT=1 takes that one's texels)"
+        };
+        tracing::info!(
+            n,
+            address = format_args!("{address:#x}"),
+            width = words[4],
+            height = words[6],
+            format = words[8],
+            taken = INHERITED[1].load(Relaxed),
+            from_memory_after_all = INHERITED[2].load(Relaxed),
+            "a texture made over one the host copied into, with its description, {what}"
+        );
+    }
+}
+
+/// Whether `resource` waits to take the texels of a texture the host copied
+/// into ([`made_over`]).
+pub(crate) fn heir(resource: usize) -> bool {
+    HEIRS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|heirs| heirs.contains_key(&resource))
+}
+
+/// For [`upload_from`]: if `resource` was made over a texture the host
+/// copied into ([`made_over`]), records the copy of that one's host copy
+/// into its own, level by level, and it counts as copied into from then on
+/// ([`host_written`]). Leaves it in the copy destination state, as an
+/// upload does. False (it is filled from title memory) if it was not, or
+/// the old texture is gone, or its host copy lacks levels the new one has
+/// or is unlike it.
+fn inherit(list: &HostList, resource: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    let taken = {
+        let mut heirs = HEIRS.lock().unwrap_or_else(|e| e.into_inner());
+        heirs.as_mut().filter(|h| !h.is_empty()).and_then(|h| h.remove(&(resource as usize)))
+    };
+    let Some((old, address)) = taken else {
+        return false;
+    };
+    let fell = || {
+        INHERITED[2].fetch_add(1, Relaxed);
+        false
+    };
+    // Pinned while its entry is in the table: a texture leaves it
+    // (`forget`) before it is freed.
+    let held = {
+        let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let there = map.get(&address).is_some_and(|d| d.5 == old);
+        if there { crate::resource::pin(old as This) } else { None }
+    };
+    let Some(_held) = held else { return fell() };
+    let (Some(to), Some(from)) = (crate::resource::host_copy(resource), crate::resource::made_copy(old as This)) else {
+        return fell();
+    };
+    // SAFETY: live textures.
+    let (d_to, d_from) = unsafe { (to.texture.GetDesc(), from.texture.GetDesc()) };
+    let Some(shift) = to.base.checked_sub(from.base) else { return fell() };
+    if !alike_from(&d_to, &d_from, shift) {
+        return fell();
+    }
+    let volume = d_to.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let layers = if volume { 1 } else { u32::from(d_to.DepthOrArraySize) };
+    let (levels_to, levels_from) = (u32::from(d_to.MipLevels), u32::from(d_from.MipLevels));
+    card_writes(list, resource, &to.texture, None);
+    let _ = list.first_use(resource as usize);
+    crate::list::ensure_state(list, old as This, COPY_SOURCE);
+    crate::list::ensure_state(list, resource, COPY_DEST);
+    let part = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+    };
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("copy of {old:#x}'s host copy into {resource:?}, made over it"));
+    for layer in 0..layers {
+        for level in 0..levels_to {
+            // SAFETY: an open list; both textures are live and held by the
+            // list's states, in the copy states, and alike part by part.
+            unsafe {
+                list.list.CopyTextureRegion(
+                    &part(&to.texture, level + layer * levels_to),
+                    0,
+                    0,
+                    0,
+                    &part(&from.texture, level + shift + layer * levels_from),
+                    None,
+                )
+            };
+        }
+    }
+    host_written(resource);
+    INHERITED[1].fetch_add(1, Relaxed);
+    true
+}
+
+/// Whether host copy `to` (description) is `from`'s from its level `shift`
+/// on: the same format, kind and layers, `from`'s level `shift` the size of
+/// `to`'s first, and every level of `to` in `from` ([`inherit`]).
+fn alike_from(to: &D3D12_RESOURCE_DESC, from: &D3D12_RESOURCE_DESC, shift: u32) -> bool {
+    let smaller = |size: u64| size.checked_shr(shift).unwrap_or(0).max(1);
+    let volume = to.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    to.Format == from.Format
+        && to.Dimension == from.Dimension
+        && to.SampleDesc.Count == from.SampleDesc.Count
+        && smaller(from.Width) == to.Width
+        && smaller(u64::from(from.Height)) == u64::from(to.Height)
+        && if volume {
+            smaller(u64::from(from.DepthOrArraySize)) == u64::from(to.DepthOrArraySize)
+        } else {
+            from.DepthOrArraySize == to.DepthOrArraySize
+        }
+        && to.MipLevels >= 1
+        && u32::from(to.MipLevels) + shift <= u32::from(from.MipLevels)
+}
+
+/// Whether a texture the host copied into keeps its host copy when a view
+/// asks for a larger level than the copy holds (`crate::resource::want_level`):
+/// on unless `VICTORY_GPU_WRITE_STAYS=0` (replaced by an empty copy that
+/// nothing fills, as before).
+// From xcl-dev/xcl c06cf4191
+pub(crate) fn gpu_write_stays() -> bool {
+    crate::toggled!("VICTORY_GPU_WRITE_STAYS")
+}
+
+/// Host copies of textures the host copied into kept over a view that asked
+/// for larger levels ([`gpu_write_stays`]), since the start.
+pub(crate) static STAYED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
-/// format).
-static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
-    Mutex::new(std::collections::BTreeMap::new());
+/// format), the texture, and its description ([`heir_key`]).
+static HOST_WRITTEN_AT: Mutex<WrittenAt> = Mutex::new(std::collections::BTreeMap::new());
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
@@ -680,7 +890,7 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
             .filter(|(at, d)| address < **at + d.0)
             .map(|(at, d)| (*at, *d))
     };
-    if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
+    if let Some((at, (bytes, width, height, layers_levels, format, ..))) = hit {
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
             tracing::warn!(
@@ -726,6 +936,12 @@ pub(crate) fn forget(resource: usize) {
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    // Neither an heir any more, nor anything to inherit from ([`made_over`]).
+    if let Some(heirs) = HEIRS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && !heirs.is_empty()
+    {
+        heirs.retain(|&heir, &mut (old, _)| heir != resource && old != resource);
+    }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -889,6 +1105,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         Some(_) if upload_held() => held_first(resource).unwrap_or(first),
         _ => first,
     };
+    // Made over a texture the host copied into: that one's texels
+    // (`VICTORY_GPU_WRITE_INHERIT`; from xcl-dev/xcl 0b985d7e0).
+    if inherit(list, resource) {
+        return;
+    }
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2736,6 +2957,73 @@ mod title_memory_tests {
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
         }
+    }
+}
+
+/// Textures made over one the host copied into (after xcl-dev/xcl 0b985d7e0).
+#[cfg(test)]
+mod made_over_tests {
+    use super::*;
+
+    fn desc(width: u32, filler: u32) -> [u32; 14] {
+        [3, filler, 0, 0, width, 0, width, 0x8_0001, 98, 1, 0, 0x105, 0, filler]
+    }
+
+    /// Only a live texture the host copied into, at the same address with
+    /// the same description (filler words aside), is inherited from; its
+    /// release or the heir's own ends the wait.
+    #[test]
+    fn an_heir_is_only_made_over_a_like_host_written_texture() {
+        if !gpu_write_inherit() {
+            return;
+        }
+        // Keys of no resource, never dereferenced.
+        let (old, new, other) = (0x7E57_0000_1000usize, 0x7E57_0000_2000usize, 0x7E57_0000_3000usize);
+        let address = 0x7E57_1000_0000u64;
+        HOST_WRITTEN_AT.lock().unwrap().insert(address, (1 << 16, 128, 128, 0x8_0001, 98, old, heir_key(&desc(128, 0))));
+        let made = INHERITED[0].load(std::sync::atomic::Ordering::Relaxed);
+        made_over(other, address, &desc(64, 0));
+        assert!(!heir(other), "another description");
+        made_over(other, address + 0x1000, &desc(128, 0));
+        assert!(!heir(other), "another address");
+        made_over(old, address, &desc(128, 0));
+        assert!(!heir(old), "itself");
+        made_over(new, address, &desc(128, 0x55));
+        assert!(heir(new), "alike but for the filler");
+        assert!(INHERITED[0].load(std::sync::atomic::Ordering::Relaxed) > made, "counted");
+        forget(old);
+        assert!(!heir(new), "the old one released");
+        assert!(HOST_WRITTEN_AT.lock().unwrap().get(&address).is_none());
+        HOST_WRITTEN_AT.lock().unwrap().insert(address, (1 << 16, 128, 128, 0x8_0001, 98, old, heir_key(&desc(128, 0))));
+        made_over(new, address, &desc(128, 0));
+        assert!(heir(new));
+        forget(new);
+        assert!(!heir(new), "the heir released");
+        forget(old);
+    }
+
+    /// A host copy takes another's levels from that one's level `shift` on.
+    #[test]
+    fn a_host_copy_is_alike_from_a_level() {
+        let d = |width: u64, height: u32, levels: u16, layers: u16| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: layers,
+            MipLevels: levels,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(alike_from(&d(256, 256, 9, 1), &d(256, 256, 9, 1), 0));
+        assert!(alike_from(&d(64, 64, 7, 1), &d(256, 256, 9, 1), 2));
+        assert!(alike_from(&d(64, 64, 3, 1), &d(256, 256, 9, 1), 2));
+        assert!(!alike_from(&d(64, 64, 8, 1), &d(256, 256, 9, 1), 2), "a level the old copy lacks");
+        assert!(!alike_from(&d(128, 128, 7, 1), &d(256, 256, 9, 1), 2), "another size");
+        assert!(!alike_from(&d(256, 256, 9, 2), &d(256, 256, 9, 1), 0), "other layers");
+        let mut other = d(256, 256, 9, 1);
+        other.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC3_UNORM;
+        assert!(!alike_from(&d(256, 256, 9, 1), &other, 0), "another format");
     }
 }
 
