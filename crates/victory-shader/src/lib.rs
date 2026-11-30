@@ -46,7 +46,9 @@ pub mod structure;
 /// `VICTORY_NAN_SCRUB_INF`, `VICTORY_NAN_SCRUB_STORE_INF`, `VICTORY_LDS_BOUNDS`.)
 /// (9: stride bits narrowed to 24 for raw twins' bias in bits 24..27,
 /// ProjectLeonida/mandy 1bb188cf5, `VICTORY_TWIN_BIAS`.)
-pub const TRANSLATOR_VERSION: u32 = 9;
+/// (10: the GPU particle emitters from models widened by default on hosts
+/// of 32-lane waves, readmet3xt-lab/foxhound 4ec928a61, `VICTORY_WAVE_WIDE`.)
+pub const TRANSLATOR_VERSION: u32 = 10;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
