@@ -409,6 +409,25 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     out
 }
 
+/// Whether one of the 64 KiB pages of `[start, end)` is one
+/// [`shown_elsewhere`] gives, without making the list.
+pub(crate) fn any_shown_elsewhere(start: usize, end: usize) -> bool {
+    let v = views();
+    if start >= end || v.pages_twice == 0 {
+        return false;
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            if v.pages.get(&(section, offset + (page - base) as u64)).is_some_and(|shown| (2..=crate::watch::MANY_VIEWS).contains(&shown.len())) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
@@ -1383,6 +1402,25 @@ pub(crate) mod tests {
         assert_eq!(stretch_in(&views, at + 5 * K64, 2 * K64), None, "into the other section");
         assert_eq!(stretch_in(&views, at + 6 * K64, K64), Some((at + 6 * K64, K64, 8, 16 * K64 as u64)));
         assert_eq!(stretch_in(&views, at + 7 * K64, K64), None, "the gap");
+    }
+
+    /// A page of a section shown at two addresses is shown elsewhere from
+    /// both, and the quick question says what the list does.
+    #[test]
+    fn a_page_shown_twice_is_shown_elsewhere() {
+        let (a, b) = (0x7_6000_0000usize, 0x7_6100_0000usize);
+        title_memory_view(a, 2 * K64, 78, 0);
+        assert!(!any_shown_elsewhere(a, a + 2 * K64));
+        title_memory_view(b, K64, 78, K64 as u64);
+        for (from, to) in [(a, a + 2 * K64), (a + K64, a + K64 + 10), (a, a + K64), (b, b + K64)] {
+            assert_eq!(any_shown_elsewhere(from, to), !shown_elsewhere(from, to).is_empty(), "{from:#x}..{to:#x}");
+        }
+        assert!(any_shown_elsewhere(a, a + 2 * K64));
+        assert!(any_shown_elsewhere(b, b + K64));
+        assert!(!any_shown_elsewhere(a, a + K64), "the first page is shown at one address");
+        views_gone(a, 2 * K64);
+        views_gone(b, K64);
+        assert!(!any_shown_elsewhere(b, b + K64));
     }
 
     /// What the runtime forgets when memory is mapped anew.

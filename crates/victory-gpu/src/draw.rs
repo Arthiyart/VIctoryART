@@ -1090,6 +1090,35 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// [`RECHECK_FRAMES`] of a texture whose pages the title shows at other
+/// addresses too ([`recheck_aliased`]).
+const RECHECK_ALIASED_FRAMES: [u64; 8] = [1, 1, 2, 4, 12, 40, 120, 400];
+
+/// Whether a texture picked by index whose pages the title shows at other
+/// addresses too (`crate::inplace::shown_elsewhere`) is looked at again
+/// sooner after its upload: 1, 1, 2 and 4 frames, then as any other
+/// (`VICTORY_RECHECK_ALIASED`, on; `0`: 4 frames first, as before). What the
+/// title writes through the other address is told of there alone: all of
+/// the 206 textures the open-world run ow2 logged as changed after their
+/// upload with nothing to tell of it had such pages (6,000 such changes in
+/// three minutes, most found 4 frames after the upload), each shown with the
+/// bytes its memory held before (another texture's) until then. After
+/// crossducking/RAZDA4A-XEN 75333d7b (aliased textures checked sooner).
+fn recheck_aliased() -> bool {
+    crate::toggled!("VICTORY_RECHECK_ALIASED")
+}
+
+/// The frames to wait before each look again at the texture whose levels
+/// lie at `at`, `len` bytes ([`RECHECK_FRAMES`] or, aliased,
+/// [`RECHECK_ALIASED_FRAMES`]).
+fn recheck_frames(at: u64, len: u64) -> &'static [u64] {
+    if recheck_aliased() && crate::inplace::any_shown_elsewhere(at as usize & !0xffff, (at + len) as usize) {
+        &RECHECK_ALIASED_FRAMES
+    } else {
+        &RECHECK_FRAMES
+    }
+}
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -3267,7 +3296,7 @@ impl State {
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                    match recheck_frames(at, len).get(usize::from(looks) + 1) {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
                         }
@@ -3511,6 +3540,7 @@ impl State {
                 match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
+                        let again_in = again_in.min(recheck_frames(at, len)[0]);
                         host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                     }
                     None => host.texture_slot_done(index, write, again),
@@ -3683,6 +3713,7 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
+                    let again_in = again_in.min(recheck_frames(at, len)[0]);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
