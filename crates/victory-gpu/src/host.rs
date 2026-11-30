@@ -5520,6 +5520,30 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     blamed(why, us);
 }
 
+/// As [`relay_wait`], for [`sender`], which does not hold the submission
+/// lock: the wait alone. None of that thread's counts are touched, which are
+/// the lock holder's and may be moving on its thread at this moment: whether
+/// it works or stands ([`WORKING`], the card's clock), the settles and their
+/// waits by reason ([`LATE_STATS`], `LATE_WAITED`), the frame line's wait for
+/// the card (`SUBMISSION_US`), and what the lock holder last named as the
+/// memory it waits for (`blamed`). The sender's wait has its own count
+/// ([`SEND_STATS`]). Gives up on an empty line, as [`relay_wait`] does.
+// From readmet3xt-lab/foxhound 662ed959b (trustno1-coder/VIctory-NVIDIA 608332a3e).
+fn sender_wait(done: impl Fn(&Line) -> bool) {
+    let mut line = line();
+    if done(&line) {
+        return;
+    }
+    let _waiting = crate::timeline::span("waiting for landings: lists in the air");
+    while !done(&line) {
+        if line.line.is_empty() && !line.settling {
+            RELAY_IDLE_WAITS.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// What the thread that lands flights fetches card copies' pieces with
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
@@ -7723,14 +7747,31 @@ impl Host {
         let split = Split::begin_sending();
         let mut stage = crate::timeline::span("sending: copies in the card's memory");
         // The compare's results start from the beginning only when no plan
-        // is out: until the flights sent so far have landed (those published
-        // behind them have none yet, and only this thread sends them).
+        // is out: until every flight ahead of this one has landed (those
+        // published behind it have no plan yet, and only this thread sends
+        // them). Ahead of it is every flight with a lower fence value, and
+        // each has been sent by now, so the wait ends: the values are given
+        // under the submission lock in the order of publishing, this thread
+        // sends the published ones in that order, and one sent under the
+        // lock (the present's copy, a submission that fell back from
+        // publishing) was on the queue before the lock was let go, which is
+        // before this one was published. Those hold plans too: left out,
+        // their plans stayed out and the results never started again.
+        // The wait is the sender's own ([`sender_wait`]): none of the lock
+        // holder's counts. `VICTORY_SEND_WAIT_AHEAD=0`: as before (the
+        // flights through the last one this thread sent, with relay_wait).
+        // From readmet3xt-lab/foxhound 662ed959b (trustno1-coder/VIctory-NVIDIA
+        // 290ce3d38 and 608332a3e).
         if h.flown && self.card_results_low() {
-            let sent = SENT_FENCE.load(Ordering::Relaxed);
             let waiting = std::time::Instant::now();
-            relay_wait(WHY_MOST, |line| {
-                !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence <= sent))
-            });
+            if crate::toggled!("VICTORY_SEND_WAIT_AHEAD") {
+                sender_wait(|line| !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence < h.fence)));
+            } else {
+                let sent = SENT_FENCE.load(Ordering::Relaxed);
+                relay_wait(WHY_MOST, |line| {
+                    !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence <= sent))
+                });
+            }
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         // (The order of the queue is not held: the taking was numbered under
