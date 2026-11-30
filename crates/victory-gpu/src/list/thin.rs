@@ -268,6 +268,9 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// call ([`in_order`]) and the microseconds the title waited before them.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Since the last line: waits for a recording to be translated to its end
+/// ([`Recording::wait`], the lanes that submit), and their microseconds.
+static WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -321,10 +324,17 @@ impl Recording {
 
     /// Waits until it is translated.
     pub(crate) fn wait(&self) {
+        if self.done() {
+            return;
+        }
+        let began = std::time::Instant::now();
         let mut inner = held(&self.inner);
         while !self.done() {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
+        drop(inner);
+        WAITED[0].fetch_add(1, Relaxed);
+        WAITED[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 
     /// The list of ours it went to (null: it was never begun).
@@ -485,8 +495,13 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// The threads that translate (`VICTORY_THIN_THREADS`, 8).
+fn thread_count() -> usize {
+    std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32)
+}
+
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let threads = thread_count();
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
@@ -536,7 +551,7 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={})",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={}); submissions waited for translation {:.1} times, {:.2} ms a frame (VICTORY_THIN_THREADS={})",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -545,7 +560,10 @@ pub(crate) fn line(frames: f64) {
         s[4],
         s[4] * frames,
         s[5] / 1000.0,
-        in_order()
+        in_order(),
+        WAITED[0].swap(0, Relaxed) as f64 / frames,
+        WAITED[1].swap(0, Relaxed) as f64 / frames / 1000.0,
+        thread_count()
     );
 }
 
