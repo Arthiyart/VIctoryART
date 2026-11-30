@@ -4591,6 +4591,64 @@ fn flagged_in_range(fetched: &[(usize, u32)], copy: usize, first: u32, pieces: u
 }
 
 #[cfg(test)]
+mod quiet_tests {
+    use super::{Flight, Late, Line, lands_nothing, line_quiet};
+
+    fn flight(number: u64, quiet: bool) -> Late {
+        Late::Run(Flight {
+            number,
+            fence: number,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            own: None,
+            texture_back_ranges: Vec::new(),
+            quiet,
+        })
+    }
+
+    fn line_of(items: Vec<Late>, settling: bool) -> Line {
+        Line {
+            line: items,
+            written: Vec::new(),
+            lists: 0,
+            target: 0,
+            settling,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+            landing: Vec::new(),
+            pushed: 0,
+            landed_seq: 0,
+        }
+    }
+
+    /// `VICTORY_FRAMES_IN_FLIGHT_CLEAN`: a submission with nothing to land
+    /// is quiet; a texture read-back or a bottom-of-pipe write is not.
+    #[test]
+    fn only_a_flight_with_nothing_to_land_is_quiet() {
+        assert!(lands_nothing(&[], &[], None, None, 0, &[]));
+        assert!(!lands_nothing(&[], &[(0x1000, 0x2000)], None, None, 0, &[]));
+        assert!(!lands_nothing(&[], &[], None, None, 1, &[]));
+    }
+
+    /// The frame is let go only when every flight in the air is quiet, no
+    /// bottom-of-pipe write waits, and nothing is being landed this moment.
+    #[test]
+    fn the_line_is_quiet_only_when_nothing_in_it_writes_back() {
+        assert!(line_quiet(&line_of(Vec::new(), false)));
+        assert!(line_quiet(&line_of(vec![flight(1, true), flight(2, true)], false)));
+        assert!(!line_quiet(&line_of(vec![flight(1, false), flight(2, true)], false)));
+        assert!(!line_quiet(&line_of(vec![flight(1, true), flight(2, false)], false)));
+        assert!(!line_quiet(&line_of(vec![flight(1, true)], true)));
+        assert!(!line_quiet(&line_of(Vec::new(), true)));
+        let write = Late::Write(0x1000, crate::queue::Written::Value(1), 8);
+        assert!(!line_quiet(&line_of(vec![flight(1, true), write], false)));
+    }
+}
+
+#[cfg(test)]
 mod relay_tests {
     use super::{flagged_pieces, landable};
 
@@ -5039,6 +5097,85 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    /// Its landing writes nothing into title memory ([`lands_nothing`]),
+    /// for [`flight_limit::clean`]. Known when it joins the line; false for
+    /// a published one, whose plan the sender adds later.
+    quiet: bool,
+}
+
+/// Whether a flight's landing writes nothing into title memory: no ranges
+/// declared written (copies in the PC's or the card's memory), no copies in
+/// the card's memory to compare and fetch (ranges only looked at for
+/// `crate::picked` are never landed), no copies done on the card, no
+/// texture or buffer read-backs and no bottom-of-pipe writes in its lists
+/// (`writes`: the submission's own, which follow it in the line). What
+/// [`card_steps::writers`] and [`Host::relay_land`] take, all of it.
+/// [`flight_limit::clean`].
+fn lands_nothing(
+    back: &[Declared],
+    texture_back_ranges: &[(usize, usize)],
+    own: Option<&card_steps::Taken>,
+    card: Option<&CardPlan>,
+    writes: usize,
+    runs: &[&HostList],
+) -> bool {
+    writes == 0
+        && texture_back_ranges.is_empty()
+        && back.iter().all(|(_, ranges)| ranges.is_empty())
+        && own.is_none_or(card_steps::Taken::writes_nothing)
+        && card.is_none_or(|plan| plan.ranges.iter().all(|r| r.picked))
+        && runs.iter().all(|list| {
+            let deferred = list.deferred();
+            deferred.backs.is_empty() && deferred.texture_backs.is_empty() && deferred.writes.is_empty()
+        })
+}
+
+/// Whether nothing in the line will write title memory when it lands, and
+/// nothing is being landed now ([`flight_limit::clean`]): every flight
+/// quiet, no bottom-of-pipe write; fence signals only tell the title.
+fn line_quiet(line: &Line) -> bool {
+    !line.settling
+        && line.line.iter().all(|item| match item {
+            Late::Run(flight) => flight.quiet,
+            Late::Write(..) => false,
+            Late::Signal(..) => true,
+        })
+}
+
+/// With [`flight_limit::stats`], since the last frame-rate line: the frame
+/// limit's waits for the frame (count, µs), of that µs after the line was
+/// quiet ([`line_quiet`]), frames let go early ([`flight_limit::clean`]);
+/// its waits for room (count, µs); waits for lists in the air (count); the
+/// byte cap at the last wait for room (bytes), the bytes held then; µs
+/// waited for lists in the air.
+static OVERLAP_STATS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// For the frame-rate line ([`flight_limit::stats`]).
+fn overlap_line(frames: f64) {
+    if flight_limit::limit().is_none() || !flight_limit::stats() {
+        return;
+    }
+    // (The cap and the bytes held are the last seen, not sums.)
+    let s: Vec<u64> = OVERLAP_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed)).collect();
+    let per = |i: usize| s[i] as f64 / frames;
+    let ms = |i: usize| s[i] as f64 / 1000.0 / frames;
+    tracing::info!(
+        "the frame limit per frame (VICTORY_FRAMES_IN_FLIGHT, VICTORY_OVERLAP_STATS): {:.1} waits for the frame before, {:.1} ms, \
+         {:.1} ms of it after the flights in the air had nothing left to write back, {:.2} frames let go then \
+         (VICTORY_FRAMES_IN_FLIGHT_CLEAN={}); {:.1} waits for room, {:.1} ms (byte cap {} MB, {} MB held at the last); \
+         {:.1} waits for lists in the air, {:.1} ms",
+        per(0),
+        ms(1),
+        ms(2),
+        per(3),
+        u8::from(flight_limit::clean()),
+        per(4),
+        ms(5),
+        s[7] >> 20,
+        s[8] >> 20,
+        per(6),
+        ms(9),
+    );
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -8312,6 +8449,11 @@ impl Host {
         };
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        // ([`flight_limit::clean`]; a published one gets its plan later.)
+        let quiet = flight_limit::stats() && sent.handoff.is_none() && {
+            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            lands_nothing(&sent.back, &sent.texture_back_ranges, sent.own.as_ref(), sent.card.as_ref(), sent.writes.len(), &runs)
+        };
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, pushed, .. } = &mut *line;
@@ -8333,6 +8475,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                quiet,
             }));
             *pushed += 1 + sent.writes.len() as u64;
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -8353,7 +8496,12 @@ impl Host {
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
             let limit = late_most_now();
+            let waiting = std::time::Instant::now();
             relay_wait(WHY_MOST, |line| line.lists < limit);
+            if flight_limit::stats() {
+                OVERLAP_STATS[6].fetch_add(1, Ordering::Relaxed);
+                OVERLAP_STATS[9].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
@@ -8395,6 +8543,8 @@ impl Host {
             );
             *flying += 1;
             *target = *submitted;
+            let quiet = flight_limit::stats()
+                && lands_nothing(&sent.back, &sent.texture_back_ranges, sent.own.as_ref(), sent.card.as_ref(), sent.writes.len(), &[list]);
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,
@@ -8404,6 +8554,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                quiet,
             }));
             *pushed += 1 + sent.writes.len() as u64;
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -8770,10 +8921,57 @@ impl Host {
             let mut pending = self.pending_frames.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 pending.retire(FINISHED.load(Ordering::Acquire));
-                let Some(through) = pending.wait_through(frames, late_most()) else {
+                let Some((through, why)) = pending.wait_for(frames, late_most()) else {
                     break;
                 };
-                if relay() {
+                if relay() && flight_limit::stats() {
+                    // Told apart ([`overlap_line`]); with
+                    // [`flight_limit::clean`] the frame is let go once
+                    // nothing in the air writes title memory by landing.
+                    let waiting = std::time::Instant::now();
+                    let frame = why == flight_limit::Waits::Frame;
+                    let release = frame && flight_limit::clean();
+                    let quiet_at: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
+                    relay_wait(WHY_MOST, |line| {
+                        if FINISHED.load(Ordering::Acquire) >= through {
+                            return true;
+                        }
+                        if frame && quiet_at.get().is_none() && line_quiet(line) {
+                            quiet_at.set(Some(std::time::Instant::now()));
+                        }
+                        release && quiet_at.get().is_some()
+                    });
+                    let us = waiting.elapsed().as_micros() as u64;
+                    if frame {
+                        OVERLAP_STATS[0].fetch_add(1, Ordering::Relaxed);
+                        OVERLAP_STATS[1].fetch_add(us, Ordering::Relaxed);
+                        if let Some(at) = quiet_at.get() {
+                            OVERLAP_STATS[2].fetch_add(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        }
+                    } else {
+                        OVERLAP_STATS[4].fetch_add(1, Ordering::Relaxed);
+                        OVERLAP_STATS[5].fetch_add(us, Ordering::Relaxed);
+                        OVERLAP_STATS[7].store(pending.max_bytes(), Ordering::Relaxed);
+                        OVERLAP_STATS[8].store(pending.bytes(), Ordering::Relaxed);
+                    }
+                    if release && FINISHED.load(Ordering::Acquire) < through && quiet_at.get().is_some() {
+                        // What is still in the air lands nothing into title
+                        // memory: the next frame is prepared over what it
+                        // would find after the wait.
+                        pending.release_frame(through);
+                        OVERLAP_STATS[3].fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if FINISHED.load(Ordering::Acquire) < through {
+                        let idle = {
+                            let line = line();
+                            line.line.is_empty() && !line.settling
+                        };
+                        if idle {
+                            break;
+                        }
+                    }
+                } else if relay() {
                     relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= through);
                     // relay_wait gives up on an empty line (ScarlettPort
                     // f400db19f): nothing in the air can finish `through`
@@ -13955,6 +14153,7 @@ impl Meter {
             crate::draw::constant_views_line(frames);
             crate::descriptor::sync_line(frames);
             late_line(frames);
+            overlap_line(frames);
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);

@@ -115,6 +115,11 @@ if not defined VICTORY_CARD_WRITES_HELD set "VICTORY_CARD_WRITES_HELD=1"
 if not defined VICTORY_CROSS_CARD set "VICTORY_CROSS_CARD=1"
 if not defined VICTORY_FRAMES_IN_FLIGHT set "VICTORY_FRAMES_IN_FLIGHT=1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
+rem Opt-in, off here (ours, A/B pending): the frame limit lets the next frame
+rem be prepared once the flights still on the card write nothing back into
+rem title memory (the frame's tail), not only once its present has landed;
+rem VICTORY_OVERLAP_STATS=1 alone only counts the limit's waits (log line).
+rem     set "VICTORY_FRAMES_IN_FLIGHT_CLEAN=1"
 rem Opt-in, off here (Belobug's ports):
 rem   HUD overlay (FPS, frame-time graph, VRAM/RAM, CPU), F3 toggles it:
 rem     set "VICTORY_PANEL=1"
