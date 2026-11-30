@@ -446,8 +446,10 @@ struct Counting;
 /// What [`Counting`] counts the blocks of: the system's allocator, or
 /// mimalloc with the `mimalloc` feature (from kyokyotosh/VIctory-6700XT
 /// 882eced1a).
+/// (Big blocks straight from the system's virtual memory: `VICTORY_BIG_DIRECT`,
+/// from ReTerryDavis/ReVIctory be01a442d.)
 #[cfg(not(feature = "mimalloc"))]
-static INNER: std::alloc::System = std::alloc::System;
+static INNER: victory_core::bigalloc::Direct = victory_core::bigalloc::Direct::SYSTEM;
 #[cfg(feature = "mimalloc")]
 static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

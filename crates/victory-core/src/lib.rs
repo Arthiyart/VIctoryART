@@ -5,7 +5,9 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`oom`]: the allocator that says so when memory runs out.
+//! * [`bigalloc`]: big blocks outside the process heap's lock.
 
+pub mod bigalloc;
 pub mod config;
 pub mod logging;
 #[cfg(windows)]
