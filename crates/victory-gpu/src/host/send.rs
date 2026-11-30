@@ -368,6 +368,46 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+/// Whether [`take`] lays out a copy's runs and counts the words of each
+/// piece of work in one walk over its dirty ranges
+/// (`VICTORY_SEND_CHUNK_LAYOUT=1`; off by default: three walks, as before).
+/// The layout is the same either way. From ProjectLeonida/mandy 16c121c5d.
+fn chunk_layout() -> bool {
+    crate::switch::on("VICTORY_SEND_CHUNK_LAYOUT")
+}
+
+/// `(a, b)` cut into runs of at most `most` bytes, onto `these` (offset,
+/// length) and `sizes`.
+fn cut_run((a, b): (usize, usize), most: u64, these: &mut Vec<(usize, usize)>, sizes: &mut Vec<u64>) {
+    let mut a = a;
+    while a < b {
+        let n = (b - a).min(most as usize);
+        these.push((a, n));
+        sizes.push(n as u64);
+        a += n;
+    }
+}
+
+/// One walk over a copy's dirty `ranges`: its runs (not short) cut onto
+/// `these` and `sizes` as [`take`] lays them out, and the words of the short
+/// ones in each piece of work of [`RUNS_AT_A_TIME`] ranges. From
+/// ProjectLeonida/mandy 16c121c5d (its `plan_chunks`).
+fn plan_chunks(ranges: &[(usize, usize)], most: u64, these: &mut Vec<(usize, usize)>, sizes: &mut Vec<u64>) -> Vec<usize> {
+    let mut words = Vec::with_capacity(ranges.len().div_ceil(RUNS_AT_A_TIME));
+    for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+        let mut w = 0;
+        for &(a, b) in chunk {
+            if short(a, b - a) {
+                w += (b - a) / 4;
+            } else {
+                cut_run((a, b), most, these, sizes);
+            }
+        }
+        words.push(w);
+    }
+    words
+}
+
 /// Where sends of these sizes go: parts of at most `most` bytes (one longer
 /// only for a single thing longer), each thing on 16 bytes. Returns, for
 /// each, the part and the offset in it, and the bytes used of each part.
@@ -429,18 +469,23 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let mut runs: Vec<Vec<(usize, usize)>> = Vec::with_capacity(dirty.len());
     let mut words: Vec<usize> = Vec::with_capacity(dirty.len());
     let mut sizes: Vec<u64> = Vec::new();
+    // From ProjectLeonida/mandy 16c121c5d: the words of each piece of work,
+    // counted in the same walk as the runs ([`chunk_layout`]).
+    let chunked = chunk_layout();
+    let mut chunk_words: Vec<Vec<usize>> = Vec::with_capacity(if chunked { dirty.len() } else { 0 });
     for (_, ranges) in dirty {
         let mut these = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            let mut a = a;
-            while a < b {
-                let n = (b - a).min(most as usize);
-                these.push((a, n));
-                sizes.push(n as u64);
-                a += n;
+        let w: usize = if chunked {
+            let per = plan_chunks(ranges, most, &mut these, &mut sizes);
+            let w = per.iter().sum();
+            chunk_words.push(per);
+            w
+        } else {
+            for &(a, b) in ranges.iter().filter(|r| !short(r)) {
+                cut_run((a, b), most, &mut these, &mut sizes);
             }
-        }
-        let w: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+            ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum()
+        };
         if w > 0 {
             sizes.push(w as u64 * 8);
         }
@@ -506,13 +551,16 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+    for (i, ((shadow, ranges), copy)) in dirty.iter().zip(&copies).enumerate() {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, p, to, n)| (from + a, memory.0[p].data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.0[copy.pairs.0].data + copy.pairs.1 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        for (j, ranges) in ranges.chunks(RUNS_AT_A_TIME).enumerate() {
+            let words: usize = match chunk_words.get(i) {
+                Some(per) => per[j],
+                None => ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum(),
+            };
             if words > 0 {
                 work.push((from, ranges, to));
                 to += words * 8;
@@ -730,6 +778,41 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::lay_out;
+
+    /// One walk lays out the runs and counts each piece of work's words as
+    /// the three walks did, across pieces of work with only runs, only
+    /// words, and both. From ProjectLeonida/mandy 16c121c5d.
+    #[test]
+    fn one_walk_plans_as_the_three_walks() {
+        use super::{RUNS_AT_A_TIME, cut_run, plan_chunks, short};
+        let mut cursor = 0;
+        let ranges: Vec<(usize, usize)> = (0..RUNS_AT_A_TIME * 3 + 19)
+            .map(|i| {
+                let len = if (RUNS_AT_A_TIME..2 * RUNS_AT_A_TIME).contains(&i) {
+                    260
+                } else {
+                    [4, 8, 12, 252, 256, 257, 9000][i % 7]
+                };
+                let start = cursor + usize::from(i % 13 == 0);
+                cursor = (start + len + 4).next_multiple_of(4);
+                (start, start + len)
+            })
+            .collect();
+        let most = 4096;
+        let (mut these, mut sizes) = (Vec::new(), Vec::new());
+        let per = plan_chunks(&ranges, most, &mut these, &mut sizes);
+        let (mut want_these, mut want_sizes) = (Vec::new(), Vec::new());
+        for &(a, b) in ranges.iter().filter(|&&(a, b)| !short(a, b - a)) {
+            cut_run((a, b), most, &mut want_these, &mut want_sizes);
+        }
+        let want_per: Vec<usize> = ranges
+            .chunks(RUNS_AT_A_TIME)
+            .map(|c| c.iter().filter(|&&(a, b)| short(a, b - a)).map(|&(a, b)| (b - a) / 4).sum())
+            .collect();
+        assert_eq!((these, sizes), (want_these, want_sizes));
+        assert_eq!(per, want_per);
+        assert_eq!(per[1], 0, "the middle piece of work has runs only");
+    }
 
     #[test]
     fn sends_lay_out_in_parts_of_at_most_most() {
