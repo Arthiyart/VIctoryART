@@ -44,6 +44,9 @@ pub(crate) struct Pending {
     /// for ([`resolves_not_waited`]). From fxceless/victory-fork 52dfd12ea.
     no_wait: bool,
     made: OnceLock<Option<HostPipeline>>,
+    /// Signalled when this pipeline is made, for its own waiters
+    /// ([`own_wake`]). From TaynanGT/Vice-Tay 59c47e63a2.
+    completion: (Mutex<()>, Condvar),
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -203,6 +206,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            completion: (Mutex::new(()), Condvar::new()),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             waited_us: AtomicU64::new(0),
@@ -249,9 +253,21 @@ impl Pending {
                 self.defer();
             }
         }
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        self.notify_made();
+    }
+
+    /// Wakes whoever waits for this pipeline: its own waiters and, for
+    /// waits begun on the shared signal, every waiter ([`own_wake`]).
+    fn notify_made(&self) {
+        for (lock, done) in [&self.completion, &DONE] {
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+    }
+
+    /// What a wait for this pipeline sleeps on ([`own_wake`]).
+    fn completion(&self) -> &(Mutex<()>, Condvar) {
+        if own_wake() { &self.completion } else { &DONE }
     }
 }
 
@@ -508,11 +524,7 @@ fn lost(slot: usize) {
         queue.resolves_now = queue.resolves_now.saturating_sub(1);
         AVAILABLE.notify_all();
     }
-    {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
-    }
+    p.notify_made();
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         drained();
     }
@@ -553,6 +565,16 @@ pub(crate) fn hashes(p: &Pending) -> String {
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+/// `VICTORY_PIPELINE_OWN_WAKE=1` (off by default): a thread waiting for a
+/// pipeline sleeps on that pipeline's own signal, woken when it is made, not
+/// whenever any pipeline is (every waiter woke at every completion while
+/// shaders compile). Both signals are given at each completion either way.
+/// From TaynanGT/Vice-Tay 59c47e63a2.
+fn own_wake() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PIPELINE_OWN_WAKE"))
+}
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -731,7 +753,7 @@ pub(crate) fn on_worker(p: &Arc<Pending>, limit: Duration) -> Option<bool> {
         }
         start(p, REQUESTED);
         let started = Instant::now();
-        let (lock, done) = &DONE;
+        let (lock, done) = p.completion();
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         while p.made.get().is_none() {
             let rest = limit.saturating_sub(started.elapsed());
@@ -922,7 +944,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
-    let (lock, done) = &DONE;
+    let (lock, done) = p.completion();
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
@@ -1565,6 +1587,41 @@ mod low_memory_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From TaynanGT/Vice-Tay 59c47e63a2: another pipeline's completion does
+    /// not settle this one's waiters; this one's wakes them all.
+    #[test]
+    fn completed_pipeline_wakes_its_waiters() {
+        let pending = Pending::new(Vec::new(), None);
+        let other = Pending::new(Vec::new(), None);
+        std::thread::scope(|scope| {
+            let (ready, entered) = std::sync::mpsc::channel();
+            let mut waiters = Vec::new();
+            for _ in 0..4 {
+                let ready = ready.clone();
+                let p = &pending;
+                waiters.push(scope.spawn(move || {
+                    let (lock, done) = &p.completion;
+                    let guard = lock.lock().unwrap();
+                    ready.send(()).unwrap();
+                    let (_held, _) =
+                        done.wait_timeout_while(guard, Duration::from_secs(2), |_| p.made.get().is_none()).unwrap();
+                    assert!(matches!(p.made.get(), Some(None)));
+                }));
+            }
+            for _ in 0..4 {
+                entered.recv().unwrap();
+            }
+            let _ = other.made.set(None);
+            other.notify_made();
+            assert!(pending.made.get().is_none());
+            let _ = pending.made.set(None);
+            pending.notify_made();
+            for waiter in waiters {
+                waiter.join().unwrap();
+            }
+        });
+    }
 
     /// From foxhound b364baa70: hashes as the pipeline lines print them.
     #[test]
