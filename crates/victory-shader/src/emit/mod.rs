@@ -408,6 +408,98 @@ pub fn bvh_node_ones() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_NODE_ONES").is_none_or(|v| v != "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The tests' stand-in for `VICTORY_BVH_BUILDER=1` ([`rt_translation`]):
+    /// the card tests translate with the ray-tracing forms on this thread.
+    pub(crate) static TEST_RT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the translations made now are for a run with the structure
+/// builder (`VICTORY_BVH_BUILDER=1`, the launcher's ray tracing): the forms
+/// below change only those, so a run without it translates as before (and
+/// its cached translations keep their key).
+fn rt_translation() -> bool {
+    #[cfg(test)]
+    if TEST_RT.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// A switch of a ray-tracing form: on with the builder unless set to `0`.
+fn rt_form(name: &str, on: &'static std::sync::OnceLock<bool>) -> bool {
+    rt_translation() && *on.get_or_init(|| std::env::var_os(name).is_none_or(|v| v != "0"))
+}
+
+/// Whether the ray-tracing node test reads the second half of a 128-byte box
+/// node through the first half's copy of title memory when both lie in one
+/// 64 KiB page (all but nodes that start in a page's last 64 bytes), instead
+/// of looking at the directory and taking a copy's view again
+/// (`VICTORY_BVH_PAGE_REUSE=0`: always looked at again, as before). The same
+/// bytes either way. With the builder only. From ReTerryDavis/ReVIctory
+/// d6b7c52d4.
+pub fn bvh_page_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    rt_form("VICTORY_BVH_PAGE_REUSE", &ON)
+}
+
+/// Whether the node test reads a node's first 64 bytes once, inside the lane
+/// guard and only for kinds 0 to 5, before it tells boxes from triangles: a
+/// triangle takes its vertices out of those dwords instead of four dependent
+/// loads, and boxes are tested one at a time (fewer values live across the
+/// join). `VICTORY_BVH_ONE_FETCH=0`: as before. The same results. With the
+/// builder only. From ReTerryDavis/ReVIctory 925ac0a32.
+pub fn bvh_one_fetch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    rt_form("VICTORY_BVH_ONE_FETCH", &ON)
+}
+
+/// Whether consecutive `global_load_*` of title memory by address from the
+/// same base and under the same guard (a top-level instance's 3x4 matrix in
+/// seven loads) take one look in the directory and vector loads, and a single
+/// such load runs only for the lanes that run it
+/// (`VICTORY_MEMORY_CLUSTERS=0`: each load looks for itself, as before). With
+/// the builder only. From ReTerryDavis/ReVIctory 925ac0a32.
+pub fn memory_clusters() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    rt_form("VICTORY_MEMORY_CLUSTERS", &ON)
+}
+
+/// Whether `s_load_dword*` of title memory by address takes its copy's view
+/// as wave-uniform (its address is in SGPRs: no descriptor waterfall)
+/// (`VICTORY_MEMORY_SMEM_UNIFORM=0`: non-uniform, as before). With the
+/// builder only. From ReTerryDavis/ReVIctory 925ac0a32.
+pub fn memory_smem_uniform() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    rt_form("VICTORY_MEMORY_SMEM_UNIFORM", &ON)
+}
+
+/// Whether a missing page's note takes its place in the faults by a mask
+/// instead of an unsigned remainder (`VICTORY_MEMORY_FAULT_MASK=0`: the
+/// remainder, as before). The host reads every place either way. With the
+/// builder only. From ReTerryDavis/ReVIctory 925ac0a32.
+pub fn memory_fault_mask() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    rt_form("VICTORY_MEMORY_FAULT_MASK", &ON)
+}
+
+/// The ray-tracing forms for the shader cache's key: None without the
+/// builder (the key stays as it was), else which are on.
+pub fn rt_translation_key() -> Option<String> {
+    rt_translation().then(|| {
+        format!(
+            "VICTORY_BVH_BUILDER=1 page_reuse={} one_fetch={} clusters={} smem_uniform={} fault_mask={}",
+            bvh_page_reuse(),
+            bvh_one_fetch(),
+            memory_clusters(),
+            memory_smem_uniform(),
+            memory_fault_mask()
+        )
+    })
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

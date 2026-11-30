@@ -53,12 +53,17 @@ pub mod structure;
 /// `VICTORY_PAIR_REWRITE_UNREAD`; the GPU particle emitters from models
 /// widened by default on hosts of 32-lane waves, readmet3xt-lab/foxhound
 /// 4ec928a61, `VICTORY_WAVE_WIDE`.)
-/// (11: walks of the title's ray-tracing structure made host DXR ray
-/// queries, edsuuu/VI-BR-PORT eb7978fa1 and 0264232cf, `VICTORY_RT_QUERY`,
-/// only with `VICTORY_BVH_BUILDER=1` and `VICTORY_DXR_NATIVE`; and the
-/// ray-tracing node test, trustno1-coder/VIctory-NVIDIA 0721b910b, 23cd9aa4c,
-/// a26579867: `VICTORY_BVH_MISS` inert while the builder runs, a miss that
-/// reads nothing, instance and procedural nodes answered all ones.)
+/// (11, one release: walks of the title's ray-tracing structure made host
+/// DXR ray queries, edsuuu/VI-BR-PORT eb7978fa1 and 0264232cf,
+/// `VICTORY_RT_QUERY`, only with `VICTORY_BVH_BUILDER=1` and
+/// `VICTORY_DXR_NATIVE`; the ray-tracing node test, trustno1-coder/
+/// VIctory-NVIDIA 0721b910b, 23cd9aa4c, a26579867: `VICTORY_BVH_MISS` inert
+/// while the builder runs, a miss that reads nothing, instance and
+/// procedural nodes answered all ones; and with the builder only, the
+/// ray-tracing forms of ReTerryDavis/ReVIctory d6b7c52d4 and 925ac0a32:
+/// `VICTORY_BVH_PAGE_REUSE`, `VICTORY_BVH_ONE_FETCH`,
+/// `VICTORY_MEMORY_CLUSTERS`, `VICTORY_MEMORY_SMEM_UNIFORM`,
+/// `VICTORY_MEMORY_FAULT_MASK`.)
 pub const TRANSLATOR_VERSION: u32 = 11;
 
 pub use dxbc::{Container, FourCC, Part};

@@ -179,6 +179,14 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // What the title asks of its structure builder, counted (VICTORY_BVH_PROBE,
+    // on with VICTORY_BVH_BUILDER=1). From ReTerryDavis/ReVIctory 0aed2647c.
+    // Innermost: it wraps only what binds to the title's own DLL
+    // (`Provenance::Title`) and keeps that provenance, so the size watch and
+    // the interposer below still see the title's and wrap it in turn (the
+    // interposer's wrappers are `Hle`, which the probe would pass over); it
+    // counts what reaches the title's builder.
+    let with_dlls = victory_hle::bvh_probe::BuilderProbe { inner: &with_dlls };
     // From trustno1-coder/VIctory-NVIDIA 801070ae1: the builder's prebuild and
     // batched-build methods get wrappers when compacted sizes are answered
     // (`VICTORY_BVH_SIZE_ANSWER`, with `VICTORY_BVH_BUILDER=1`); every other
@@ -270,6 +278,11 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::stream_limits::apply_asked(image.base(), size) };
+        // The title's GI preset 1 tuned for the PC's ray tracing
+        // (VICTORY_RT_PRESET=balanced|performance; off without it). From
+        // ReTerryDavis/ReVIctory 925ac0a32 (its launcher's control not taken).
+        // SAFETY: as above.
+        unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).

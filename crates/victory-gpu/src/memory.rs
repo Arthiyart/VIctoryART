@@ -88,6 +88,43 @@ const COPIES: u32 = (1 << 12) - 1;
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
+/// Arenas in one pool ([`one_arena`]): 32 of 64 MiB, 2 GiB.
+const POOL_CHUNKS: usize = 32;
+const POOL_BYTES: u64 = ARENA * POOL_CHUNKS as u64;
+
+/// Whether arenas are chunks of reserved buffers of 2 GiB, memory mapped in
+/// 64 MiB at a time (`VICTORY_BVH_ONE_ARENA`, on with the structure builder;
+/// `0`: a buffer of its own per arena, as before). A pool's arenas are one
+/// view, in one slot of the heap: a wave whose lanes read nodes in several
+/// arenas took a descriptor waterfall over their views for each node (AMD).
+/// Off without the builder. From ReTerryDavis/ReVIctory 925ac0a32.
+fn one_arena() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::pipeline::ray_tracing::asked_on() && crate::toggled!("VICTORY_BVH_ONE_ARENA"))
+}
+
+/// Whether the arenas of a pool nothing changed in for a few frames, and
+/// the directory, are not brought up to date ([`Memory::bring_up`]: each
+/// refresh of a 64 MiB arena asked the kernel about its writes, ~12 ms a
+/// frame of the submitting thread in a steady ray-traced scene upstream)
+/// (`VICTORY_ARENA_COLD_SKIP`, on with the builder; `0`: all of them every
+/// time, as before). Of pooled arenas only ([`one_arena`]). From
+/// ReTerryDavis/ReVIctory 925ac0a32.
+fn cold_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::pipeline::ray_tracing::asked_on() && crate::toggled!("VICTORY_ARENA_COLD_SKIP"))
+}
+
+/// Whether, once no more pages are taken from faults ([`FAULTS_ALL`], with
+/// `VICTORY_RT_FAULT_KEEP=0` alone: recycled faulted pages never stop),
+/// shaders note them in a buffer of the card's own memory nobody reads
+/// instead of over the bus (`VICTORY_FAULT_SINK`, on with the builder; `0`:
+/// read and logged every frame as before). From ReTerryDavis/ReVIctory
+/// 925ac0a32.
+fn fault_sink() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::pipeline::ray_tracing::asked_on() && crate::toggled!("VICTORY_FAULT_SINK"))
+}
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -153,9 +190,14 @@ pub(crate) enum Use {
 
 /// A page of title memory in an arena.
 struct Held {
-    /// Where in the arena's memory, and the arena's place in `copies`.
+    /// Where in the arena's memory (ours, the CPU's), and its place there
+    /// for shaders: the slot of its view (in `views`), the byte in that
+    /// view; its chunk of a pool (in `chunks`) if pooled; the arena's copy.
     at: usize,
-    copy: usize,
+    slot: usize,
+    gpu_offset: u64,
+    chunk: Option<usize>,
+    shadow: Arc<Shadow>,
     /// The write-watch asking after which it was last taken (0: never).
     taken: u64,
     /// The frame it was last looked at in, and the one it came in.
@@ -165,6 +207,33 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+}
+
+/// A reserved buffer of [`POOL_BYTES`] whose [`ARENA`]-sized chunks get
+/// memory one at a time, all one view in slot `slot` ([`one_arena`]).
+struct ArenaPool {
+    buffer: ID3D12Resource,
+    slot: usize,
+    next_chunk: usize,
+    /// The memory mapped in it, kept as long as the pool.
+    _heaps: Vec<ID3D12Heap>,
+}
+
+/// An arena that is a chunk of an [`ArenaPool`]: the last frame something
+/// changed in it, and its free pages ([`cold_skip`]).
+struct ArenaChunk {
+    shadow: Arc<Shadow>,
+    dirty_frame: u64,
+    free_pages: u32,
+}
+
+/// A free page of an arena, as [`Held`] has it.
+struct FreePage {
+    slot: usize,
+    gpu_offset: u64,
+    chunk: Option<usize>,
+    at: usize,
+    shadow: Arc<Shadow>,
 }
 
 /// A packed structure the builder came to.
@@ -180,12 +249,24 @@ struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
     faults: (ID3D12Resource, *mut u32, u64),
-    /// Copy `n` is `copies[n - 1]`.
-    copies: Vec<Arc<Shadow>>,
-    /// Places of title buffers' copies among `copies`.
+    /// Where shaders note faults once no more are taken ([`fault_sink`]).
+    fault_sink: Option<(ID3D12Resource, u64)>,
+    /// Copy `n` is `views[n - 1]`: the buffer of its view and its bytes.
+    views: Vec<(ID3D12Resource, u64)>,
+    /// Per view, its copy (None: a pool's, whose chunks are `chunks`).
+    slot_shadows: Vec<Option<Arc<Shadow>>>,
+    /// The pools ([`one_arena`]) and their chunks.
+    pools: Vec<ArenaPool>,
+    chunks: Vec<ArenaChunk>,
+    /// The last frame the directory changed in ([`cold_skip`]).
+    directory_dirty_frame: u64,
+    /// Goes up when the directory or a chunk turns dirty in a frame: lists
+    /// bring the copies up again ([`ready`]).
+    dirty_epoch: u64,
+    /// Places of title buffers' copies among `views`.
     numbers: HashMap<usize, usize>,
-    /// Arenas: place in `copies`, address.
-    arenas: Vec<(usize, usize)>,
+    /// Arenas: their copy, address.
+    arenas: Vec<(Arc<Shadow>, usize)>,
     /// By title page.
     pages: HashMap<u64, Held>,
     /// Their numbers in the order they came, and where the sweep is.
@@ -198,8 +279,8 @@ struct Memory {
     /// Their addresses in the order they came, and where the sweep is.
     packed_order: Vec<u64>,
     packed_sweep: usize,
-    /// Places of pages that are free: the copy, the address in the arena.
-    free: Vec<(usize, usize)>,
+    /// Places of pages that are free.
+    free: Vec<FreePage>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Pages still held after a fault.
@@ -211,6 +292,9 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// A page of title memory at a time ([`Memory::bring`]: one copy of it,
+    /// not 16 of 4 KiB; From ReTerryDavis/ReVIctory 925ac0a32).
+    bring_buf: Box<[u8; PAGE as usize]>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -373,10 +457,16 @@ impl Memory {
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
-        Some(Memory {
+        let mut m = Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
-            copies: Vec::new(),
+            fault_sink: None,
+            views: Vec::new(),
+            slot_shadows: Vec::new(),
+            pools: Vec::new(),
+            chunks: Vec::new(),
+            directory_dirty_frame: 0,
+            dirty_epoch: 0,
             numbers: HashMap::new(),
             arenas: Vec::new(),
             pages: HashMap::new(),
@@ -392,12 +482,90 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            bring_buf: Box::new([0; PAGE as usize]),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
             #[cfg(feature = "diagnostics")]
             trace: Default::default(),
-        })
+        };
+        // The first pool first: its view is copy 1, the first slot after the
+        // null view (no memory until arenas come).
+        if one_arena() {
+            m.pool();
+        }
+        Some(m)
+    }
+
+    /// Another pool ([`one_arena`]), if a slot and a reserved buffer are left.
+    fn pool(&mut self) -> Option<usize> {
+        if self.views.len() >= COPIES as usize {
+            return None;
+        }
+        let buffer = host()?.reserved_uav_buffer(POOL_BYTES)?;
+        let n = self.pools.len();
+        crate::host::name(&buffer, || format!("title memory by address: arena pool {n}"));
+        let slot = self.views.len();
+        self.views.push((buffer.clone(), POOL_BYTES));
+        self.slot_shadows.push(None);
+        self.pools.push(ArenaPool { buffer, slot, next_chunk: 0, _heaps: Vec::new() });
+        tracing::info!(
+            pool = n,
+            slot,
+            mb = POOL_BYTES >> 20,
+            "title memory by address: a pool of arenas, one view (VICTORY_BVH_ONE_ARENA=0: a view per arena)"
+        );
+        Some(n)
+    }
+
+    /// Where shaders note faults: once no more pages are taken from them,
+    /// with [`fault_sink`], a buffer of the card's own nobody reads.
+    fn faults_gpu(&mut self) -> u64 {
+        // Only with the once-only budget (`VICTORY_RT_FAULT_KEEP=0`): pages
+        // recycled under a budget (the default) are taken from faults for
+        // the whole run, so faults are always read.
+        if fault_sink() && !fault_recycle() && self.fault_held.len() >= FAULTS_ALL {
+            if self.fault_sink.is_none()
+                && let Some(host) = host()
+                && let Some(buffer) = host.uav_buffer(u64::from(MEMORY_FAULTS) * 4)
+            {
+                crate::host::name(&buffer, || "title memory by address: faults nobody reads".into());
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                self.fault_sink = Some((buffer, gpu));
+            }
+            if let Some((_, gpu)) = &self.fault_sink {
+                return *gpu;
+            }
+        }
+        self.faults.2
+    }
+
+    /// The directory changed this frame ([`cold_skip`]).
+    fn mark_directory_dirty(&mut self) {
+        if self.directory_dirty_frame != self.frame {
+            self.directory_dirty_frame = self.frame;
+            self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
+        }
+    }
+
+    /// The pooled arena `chunk` changed this frame ([`cold_skip`]).
+    fn mark_chunk_dirty(&mut self, chunk: Option<usize>) {
+        if let Some(c) = chunk.and_then(|c| self.chunks.get_mut(c))
+            && c.dirty_frame != self.frame
+        {
+            c.dirty_frame = self.frame;
+            self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
+        }
+    }
+
+    /// A free page, counted off its chunk's.
+    fn pop_free(&mut self) -> Option<FreePage> {
+        let page = self.free.pop()?;
+        if let Some(c) = page.chunk.and_then(|c| self.chunks.get_mut(c)) {
+            c.free_pages = c.free_pages.saturating_sub(1);
+        }
+        Some(page)
     }
 
     /// The directory's entry of `page`.
@@ -407,7 +575,7 @@ impl Memory {
         unsafe { self.directory.0.add(page as usize * 2) }
     }
 
-    /// The place in `copies` of the copy that holds `page`, if one does.
+    /// The place in `views` of the copy that holds `page`, if one does.
     fn copy_of(&self, page: u64) -> Option<usize> {
         if page >= u64::from(MEMORY_PAGES) {
             return None;
@@ -441,7 +609,7 @@ impl Memory {
         if let Some(&n) = self.numbers.get(&key) {
             return Some(n);
         }
-        if self.copies.len() >= COPIES as usize {
+        if self.views.len() >= COPIES as usize {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros"));
             return None;
@@ -451,8 +619,10 @@ impl Memory {
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return None;
         }
-        self.copies.push(shadow);
-        let n = self.copies.len() - 1;
+        let len = shadow.span().1;
+        self.views.push((shadow.buffer.clone(), len));
+        self.slot_shadows.push(Some(shadow));
+        let n = self.views.len() - 1;
         self.numbers.insert(key, n);
         Some(n)
     }
@@ -489,10 +659,12 @@ impl Memory {
                     }
                     at += PAGE;
                 }
+                self.mark_directory_dirty();
             }
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
                 close(self.entry(page), n, start - shadow.span().0);
+                self.mark_directory_dirty();
             }
             return true;
         }
@@ -504,6 +676,7 @@ impl Memory {
             {
                 self.windows += 1;
                 fill(self.entry(page), n, 0);
+                self.mark_directory_dirty();
                 return true;
             }
             return false;
@@ -513,18 +686,41 @@ impl Memory {
             ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
             return false;
         }
-        if let Some((copy, at)) = self.free.pop() {
-            self.hold(page, at, copy);
+        if let Some(free) = self.pop_free() {
+            self.hold(page, free);
             return true;
         }
         if !self.another() {
             return false;
         }
-        let Some((copy, at)) = self.free.pop() else {
+        let Some(free) = self.pop_free() else {
             return false;
         };
-        self.hold(page, at, copy);
+        self.hold(page, free);
         true
+    }
+
+    /// An arena at `at` as the next chunk of a pool ([`one_arena`]): its
+    /// view's slot, its place in the view, its chunk and its copy. None
+    /// without pools, or where the memory could not be made (a buffer of its
+    /// own then).
+    fn another_pooled(&mut self, at: usize) -> Option<(usize, u64, Option<usize>, Arc<Shadow>)> {
+        if !one_arena() {
+            return None;
+        }
+        let n = match self.pools.iter().position(|p| p.next_chunk < POOL_CHUNKS) {
+            Some(n) => n,
+            None => self.pool()?,
+        };
+        let (offset, slot) = (self.pools[n].next_chunk as u64 * ARENA, self.pools[n].slot);
+        let (shadow, heap) = crate::shadow::by_address_in(at as u64, ARENA, &self.pools[n].buffer, offset)?;
+        let pool = &mut self.pools[n];
+        pool.next_chunk += 1;
+        pool._heaps.push(heap);
+        let chunk = self.chunks.len();
+        self.chunks.push(ArenaChunk { shadow: shadow.clone(), dirty_frame: self.frame, free_pages: (ARENA / PAGE) as u32 });
+        self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
+        Some((slot, offset, Some(chunk), shadow))
     }
 
     /// Another arena's pages.
@@ -561,32 +757,67 @@ impl Memory {
         // write told: with `VICTORY_MEMORY_OWNED=1` the kernel is not asked
         // about 64 MiB for each list that brings the arenas up to date.
         crate::watch::own(at, ARENA as usize);
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
-            failed(1);
-            crate::watch::disown(at);
-            return false;
+        let (slot, offset, chunk, shadow) = match self.another_pooled(at) {
+            Some(pooled) => pooled,
+            None => {
+                let Some(shadow) = crate::shadow::by_address(at as u64, ARENA) else {
+                    failed(1);
+                    crate::watch::disown(at);
+                    return false;
+                };
+                let Some(slot) = self.number(shadow.clone()) else {
+                    failed(1);
+                    crate::watch::disown(at);
+                    return false;
+                };
+                (slot, 0, None, shadow)
+            }
         };
-        self.arenas.push((n, at));
+        self.arenas.push((shadow.clone(), at));
         // The lowest first.
-        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| FreePage {
+            slot,
+            gpu_offset: offset + i as u64 * PAGE,
+            chunk,
+            at: at + i * PAGE as usize,
+            shadow: shadow.clone(),
+        }));
         true
     }
 
-    /// `page` is held at `at` in the arena that is `copy`.
-    fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+    /// `page` is held at the free page `free`.
+    fn hold(&mut self, page: u64, free: FreePage) {
+        let (slot, gpu_offset) = (free.slot, free.gpu_offset);
+        let held = Held {
+            at: free.at,
+            slot,
+            gpu_offset,
+            chunk: free.chunk,
+            shadow: free.shadow,
+            taken: 0,
+            looked: u64::MAX,
+            born: self.frame,
+            owners: 0,
+            theirs: false,
+        };
+        self.pages.insert(page, held);
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        fill(self.entry(page), slot, gpu_offset);
+        self.mark_directory_dirty();
     }
 
     /// Gives `page`'s arena place back and clears its directory entry.
     fn release(&mut self, page: u64) {
         self.fault_held.forgot(page);
         let Some(held) = self.pages.remove(&page) else { return };
-        self.free.push((held.copy, held.at));
+        if let Some(c) = held.chunk.and_then(|c| self.chunks.get_mut(c)) {
+            c.free_pages += 1;
+        }
+        self.free.push(FreePage { slot: held.slot, gpu_offset: held.gpu_offset, chunk: held.chunk, at: held.at, shadow: held.shadow });
         // SAFETY: an entry of the directory, under the mutex.
         unsafe { self.entry(page).write_volatile(0) };
         crate::watch::owner_told(self.entry(page) as usize, 8);
+        self.mark_directory_dirty();
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -695,9 +926,12 @@ impl Memory {
         if self.pages.contains_key(&(address / PAGE)) || !self.open.insert(n) {
             return;
         }
+        let Some(shadow) = self.slot_shadows.get(n).cloned().flatten() else {
+            return;
+        };
         // (Its pages hold what the CPU writes beside the builder's scratch.)
-        self.copies[n].keep_stores();
-        let (first, len) = self.copies[n].span();
+        shadow.keep_stores();
+        let (first, len) = shadow.span();
         tracing::info!(
             start = format_args!("{first:#x}"),
             len,
@@ -708,6 +942,7 @@ impl Memory {
                 fill(self.entry(page), n, page * PAGE - first);
             }
         }
+        self.mark_directory_dirty();
     }
 
     /// [`Memory::map`] of the pages of `[address, address + len)`, up to the
@@ -759,28 +994,32 @@ impl Memory {
                 continue;
             }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
-            let shadow = &self.copies[held.copy];
-            let base = held.at - shadow.span().0 as usize;
-            let mut title = [0u8; PIECE];
+            let (held_at, chunk, shadow) = (held.at, held.chunk, held.shadow.clone());
+            let base = held_at - shadow.span().0 as usize;
+            // The whole page at once (pages that are not there read as
+            // zeros; From ReTerryDavis/ReVIctory 925ac0a32), compared a piece
+            // at a time.
+            crate::host::copy_mapped(self.bring_buf.as_mut_ptr(), (page * PAGE) as *const u8, PAGE as usize, false);
             // The pieces that took something: from the first to past the last.
             let mut wrote = (usize::MAX, 0);
             for piece in (0..PAGE as usize).step_by(PIECE) {
-                let from = (page * PAGE) as usize + piece;
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
+                let title: &[u8; PIECE] = self.bring_buf[piece..piece + PIECE].try_into().expect("a piece");
                 // SAFETY: a page of an arena of ours, under the mutex.
-                let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                let changed = merge(&title, ours, never);
+                let ours = unsafe { std::slice::from_raw_parts_mut((held_at + piece) as *mut u8, PIECE) };
+                let changed = merge(title, ours, never);
                 if changed != 0 {
                     wrote = (wrote.0.min(piece), piece + PIECE);
                 }
                 self.stats.changed += changed as u64 * 4;
             }
             if wrote.0 < wrote.1 {
-                crate::watch::owner_told(held.at + wrote.0, wrote.1 - wrote.0);
+                crate::watch::owner_told(held_at + wrote.0, wrote.1 - wrote.0);
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
+            }
+            if never || wrote.0 < wrote.1 {
+                self.mark_chunk_dirty(chunk);
             }
         }
         self.stats.micros += started.elapsed().as_micros() as u64;
@@ -862,10 +1101,10 @@ impl Memory {
         {
             return false;
         }
-        let Some((copy, at)) = self.free.pop() else {
+        let Some(free) = self.pop_free() else {
             return false;
         };
-        self.hold(page, at, copy);
+        self.hold(page, free);
         // (`fill` told the directory's write when it is owned.)
         crate::watch::owner_wrote(self.entry(page) as usize, 8);
         self.take(page, 0, PAGE as usize, true);
@@ -877,28 +1116,38 @@ impl Memory {
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         let Some(held) = self.pages.get(&page) else { return };
-        let shadow = &self.copies[held.copy];
-        let base = held.at - shadow.span().0 as usize;
+        let (held_at, chunk, shadow) = (held.at, held.chunk, held.shadow.clone());
+        let base = held_at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
         let mut at = from;
+        let mut wrote = whole;
         while at < to {
             let n = (PIECE - at % PIECE).min(to - at);
             crate::host::copy_mapped(title.as_mut_ptr(), (page as usize * PAGE as usize + at) as *const u8, n, false);
             // SAFETY: a page of an arena of ours, under the mutex.
-            let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
+            let ours = unsafe { std::slice::from_raw_parts_mut((held_at + at) as *mut u8, n) };
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
-                crate::watch::owner_wrote(held.at + at, n);
+                crate::watch::owner_wrote(held_at + at, n);
+                wrote = true;
             }
             at += n;
         }
         if whole {
             shadow.resend(base + from, base + to);
         }
+        if wrote {
+            self.mark_chunk_dirty(chunk);
+        }
     }
 
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
+        // Shaders note them where nobody reads ([`fault_sink`]): no page is
+        // taken from them any more.
+        if self.fault_sink.is_some() {
+            return;
+        }
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
@@ -972,10 +1221,20 @@ impl Memory {
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
-        let mut seen = std::collections::HashSet::new();
-        for &word in words {
-            if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
-                let page = word / PAGE;
+        // Not the pages that have a place and were looked at this frame
+        // already, nor any twice (From ReTerryDavis/ReVIctory 925ac0a32: no
+        // set of them hashed per list).
+        let frame = self.frame;
+        let mut pages: Vec<u64> = words
+            .iter()
+            .filter(|&&word| word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word))
+            .map(|&word| word / PAGE)
+            .filter(|&page| self.copy_of(page).is_none() || self.pages.get(&page).is_some_and(|h| h.looked != frame))
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        for page in pages {
+            if self.map(page) {
                 self.bring(page, page + 1);
             }
         }
@@ -991,9 +1250,10 @@ impl Memory {
             self.map(page);
             if let Some(k) = self.copy_of(page)
                 && !self.pages.contains_key(&page)
+                && let Some(shadow) = self.slot_shadows.get(k).cloned().flatten()
             {
-                self.copies[k].refresh(list, at, n);
-                self.copies[k].shader_writes(list, at, n, 1);
+                shadow.refresh(list, at, n);
+                shadow.shader_writes(list, at, n, 1);
                 self.stats.back += 1;
             }
             at += n;
@@ -1002,13 +1262,30 @@ impl Memory {
 
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
-    fn bring_up(&self, list: &HostList) {
+    ///
+    /// With [`cold_skip`] not the pooled arenas nothing changed in for some
+    /// frames, nor the directory: each refresh asked the kernel about the
+    /// writes to all 64 MiB. `land`: the list's submission takes title memory
+    /// into arenas ([`Memory::land`]): the directory, and the chunks with
+    /// free pages it may take, are brought up too.
+    fn bring_up(&self, list: &HostList, land: bool) {
         let _timed = timing::Timed::new(&timing::BRING_UP);
-        let (start, len) = self.directory.1.span();
-        self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
+        // (Frames a list recorded in one may be submitted in.)
+        const DIRTY_WINDOW: u64 = YOUNG + 4;
+        let skip = cold_skip();
+        if !skip || land || self.frame <= self.directory_dirty_frame.saturating_add(DIRTY_WINDOW) {
+            let (start, len) = self.directory.1.span();
+            self.directory.1.refresh(list, start, len);
+        }
+        for shadow in self.slot_shadows.iter().flatten() {
             let (start, len) = shadow.span();
             shadow.refresh(list, start, len);
+        }
+        for chunk in &self.chunks {
+            if !skip || (land && chunk.free_pages > 0) || self.frame <= chunk.dirty_frame.saturating_add(DIRTY_WINDOW) {
+                let (start, len) = chunk.shadow.span();
+                chunk.shadow.refresh(list, start, len);
+            }
         }
     }
 
@@ -1031,7 +1308,7 @@ impl Memory {
             timing::take(&timing::BRING_UP),
         );
         tracing::info!(
-            "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
+            "title memory by address: {} pages ({} MB) in {} arenas ({} pools), {} views in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms, {:.1} looks put off; {} windows; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
@@ -1040,7 +1317,8 @@ impl Memory {
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
-            self.copies.len(),
+            self.pools.len(),
+            self.views.len(),
             s.uses[0] as f64 / frames,
             s.uses[1] as f64 / frames,
             s.faults as f64 / frames,
@@ -1210,9 +1488,16 @@ pub(crate) fn home(address: u64) -> Option<(ID3D12Resource, u64, bool)> {
     let n = m.copy_of(page)?;
     // SAFETY: an entry of the directory, under the mutex.
     let offset = u64::from(unsafe { m.entry(page).add(1).read() });
-    let shadow = m.copies.get(n)?;
-    let at = shadow.offset(shadow.span().0 + offset) + address % PAGE;
-    Some((shadow.buffer.clone(), at, m.arenas.iter().any(|&(k, _)| k == n)))
+    match m.slot_shadows.get(n)? {
+        Some(shadow) => {
+            let at = shadow.offset(shadow.span().0 + offset) + address % PAGE;
+            let arena = m.arenas.iter().any(|(k, _)| Arc::ptr_eq(k, shadow));
+            Some((shadow.buffer.clone(), at, arena))
+        }
+        // A pool of arenas ([`one_arena`]): the entry's offset is in the
+        // pool's buffer, chunk and all.
+        None => Some((m.views[n].0.clone(), offset + address % PAGE, true)),
+    }
 }
 
 /// [`fill`] of a page stores by address do not reach.
@@ -1335,11 +1620,14 @@ pub(crate) fn ready(
     }
     let mut came = [held(m) - before, 0, 0, 0];
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+        // The title buffer it is in, looked for once.
+        let mut in_buffer: Option<Option<(u64, u64)>> = None;
+        let mut buffer = || *in_buffer.get_or_insert_with(|| crate::shadow::in_buffer(at, 1));
         // (Several structures to a page.)
         let mut packed = false;
         if builds
             && list.first_use(usize::MAX - (3 << 33) - (at >> 8) as usize)
-            && crate::shadow::in_buffer(at, 1).is_none()
+            && buffer().is_none()
             && m.possible(at / PAGE)
         {
             // What it needs, as far as it is known now; the rest when the
@@ -1357,16 +1645,23 @@ pub(crate) fn ready(
                 }
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
+            // The arenas `land` may take into at the submission, brought up
+            // by it ([`cold_skip`]).
+            let land_len = m.packed.get(&at).map_or(VIEW, |p| p.len);
+            for page in at / PAGE..=(at + land_len.saturating_sub(1)) / PAGE {
+                let chunk = m.pages.get(&page).and_then(|h| h.chunk);
+                m.mark_chunk_dirty(chunk);
+            }
             list.defer_host(move || {
                 let _timed = timing::Timed::new(&timing::LAND);
                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     m.land(at);
                 }
             });
-            m.bring_up(list);
+            m.bring_up(list, true);
         }
         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
-            if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
+            if let Some((start, len)) = buffer()
                 && len <= BACK
                 && use_ == (Use::Builds { back: true })
                 && list.first_use(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize)
@@ -1374,7 +1669,7 @@ pub(crate) fn ready(
                 m.small(list, start, len);
             }
             m.opens(at);
-            if !packed && crate::shadow::in_buffer(at, 1).is_none() {
+            if !packed && buffer().is_none() {
                 #[cfg(feature = "diagnostics")]
                 {
                     let built = m.dump.built.entry(at).or_insert((frame, frame, 0));
@@ -1389,7 +1684,7 @@ pub(crate) fn ready(
             continue;
         }
         let before = held(m);
-        match crate::shadow::in_buffer(at, 1) {
+        match buffer() {
             Some(_) => {
                 m.ready(at, 1);
                 m.named_in_upload(at);
@@ -1408,8 +1703,8 @@ pub(crate) fn ready(
     // Slots held for the heap's life keep what they show themselves, not the
     // list that binds now (`crate::descriptor::host::keep_by_list`).
     let _not_keeping = crate::descriptor::host::not_keeping();
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
+    let (base, made, had) = match m.heaps.get(&key) {
+        Some(&(base, made)) => (base, made, true),
         None => {
             // Held for the heap's life: not given back with a list's slots.
             let base = heap.dynamic(COPIES + 1)?;
@@ -1417,14 +1712,16 @@ pub(crate) fn ready(
             for n in 0..=COPIES {
                 heap.null_raw_uav_at(base + n);
             }
-            (base, 0)
+            (base, 0, false)
         }
     };
-    for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+    let views = m.views.len() as u32;
+    for (n, (buffer, len)) in m.views.iter().enumerate().skip(made as usize) {
+        heap.raw_uav_at(base + 1 + n as u32, buffer, 0, *len);
     }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    if !had || made < views {
+        m.heaps.insert(key, (base, views));
+    }
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
@@ -1432,11 +1729,24 @@ pub(crate) fn ready(
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
     let first_read = list.first_use(READ);
-    if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
-        m.bring_up(list);
+    // Again when a copy came (a view, or a pool's chunk), and with
+    // `cold_skip` when one turned dirty (From ReTerryDavis/ReVIctory
+    // 925ac0a32): a copy skipped before it did would not be brought up.
+    let copies = m.views.len() + m.chunks.len();
+    let bring_key = if cold_skip() {
+        copies.wrapping_mul(1_000_003).wrapping_add(m.dirty_epoch as usize) & 0x7FFF_FFFF
+    } else {
+        copies
+    };
+    if list.first_use(usize::MAX - (6 << 33) - bring_key) {
+        m.bring_up(list, false);
     }
+    let faults = m.faults_gpu();
     if first_read {
         list.keep(&m.faults.0);
+        if let Some((sink, _)) = &m.fault_sink {
+            list.keep(sink);
+        }
         #[cfg(feature = "diagnostics")]
         m.dump(list, addresses);
     }
@@ -1447,7 +1757,7 @@ pub(crate) fn ready(
     let directory = &m.directory.1;
     Some(Ready {
         directory: directory.gpu(directory.span().0),
-        faults: m.faults.2,
+        faults,
         base,
     })
 }
@@ -1617,7 +1927,9 @@ mod dump {
                 }
                 text += &format!("frame {}\n", self.frame);
                 for (page, held) in &self.pages {
-                    let arena = self.arenas.iter().position(|a| a.0 == held.copy).unwrap_or(usize::MAX);
+                    let Some(arena) = self.arenas.iter().position(|a| Arc::ptr_eq(&a.0, &held.shadow)) else {
+                        continue;
+                    };
                     let at = held.at - self.arenas[arena].1;
                     text += &format!("{:#x} {arena} {at:#x}\n", page * PAGE);
                 }
@@ -1637,14 +1949,14 @@ mod dump {
             self.dump.done = true;
             let Some(host) = host() else { return };
             let mut copies = Vec::new();
-            for &(n, _) in &self.arenas {
-                let buffer = &self.copies[n].buffer;
+            for (shadow, _) in &self.arenas {
+                let (buffer, offset) = (&shadow.buffer, shadow.card_offset());
                 let Some((to, data)) = host.shared_buffer(ARENA) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    list.list.CopyBufferRegion(&to, 0, buffer, offset, ARENA);
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);
@@ -1744,5 +2056,149 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    /// Chunks of a reserved pool with memory mapped at 0, 64 MiB and
+    /// 1280 MiB take copies and a shader's stores through a root view at
+    /// their offset, and give them back (From ReTerryDavis/ReVIctory
+    /// 925ac0a32, `reserved_arena_pool_maps_chunks_and_copies_roundtrip`).
+    #[test]
+    fn a_pools_chunks_take_copies_and_stores_at_their_offsets() {
+        use windows::core::Interface;
+        let Some(host) = host() else { return };
+        let Some(reserved) = host.reserved_uav_buffer(POOL_BYTES) else { return };
+        let tile = 64u64 << 10;
+        let (off0, off1, off20) = (0, ARENA, 20 * ARENA);
+        let heaps: Vec<ID3D12Heap> = [off0, off1, off20]
+            .iter()
+            .map(|&off| host.map_buffer_tiles(&reserved, off, tile).expect("tiles"))
+            .collect();
+        let (src, src_ptr) = host.shared_buffer(256).expect("upload");
+        let (dst, dst_ptr) = host.shared_buffer(256).expect("readback");
+        const WRITE: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer card : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    card.Store(0u, 0xCAFEBABEu);
+    card.Store(4u, 0x12345678u);
+}
+"#;
+        let code = crate::host::compile(WRITE, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("compile");
+        // And through a view of the whole pool in a heap, as shaders read
+        // arenas: past 1 GiB of it.
+        const WRITE_VIEW: &str = r#"
+#define RS "DescriptorTable(UAV(u0))"
+RWByteAddressBuffer pool : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    pool.Store(0x50000010u, 0xD00DFEEDu);
+}
+"#;
+        let code_view = crate::host::compile(WRITE_VIEW, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("compile");
+        // SAFETY: fresh mappings of 256 bytes.
+        unsafe {
+            std::ptr::write_bytes(src_ptr, 0xA5, 64);
+            std::ptr::write_bytes(src_ptr.add(64), 0x5A, 64);
+            std::ptr::write_bytes(dst_ptr, 0, 256);
+        }
+        let turn = |before, after| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: the same pointer, not counted; used while the
+                    // buffer lives.
+                    pResource: unsafe { std::mem::transmute_copy(&reserved) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        };
+        // SAFETY: a live device and queue; the reserved buffer's tiles that
+        // are used have memory.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            list.CopyBufferRegion(&reserved, off0, &src, 0, 64);
+            list.CopyBufferRegion(&reserved, off1, &src, 64, 64);
+            list.ResourceBarrier(&[turn(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootUnorderedAccessView(0, reserved.GetGPUVirtualAddress() + off1);
+            list.Dispatch(1, 1, 1);
+            list.SetComputeRootUnorderedAccessView(0, reserved.GetGPUVirtualAddress() + off20);
+            list.Dispatch(1, 1, 1);
+            let root_view: ID3D12RootSignature = host.device.CreateRootSignature(0, &code_view).unwrap();
+            let pso_view: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root_view),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code_view.as_ptr().cast(), BytecodeLength: code_view.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            let views: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: (POOL_BYTES / 4) as u32,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    },
+                },
+            };
+            host.device.CreateUnorderedAccessView(&reserved, None::<&ID3D12Resource>, Some(&view), views.GetCPUDescriptorHandleForHeapStart());
+            list.SetDescriptorHeaps(&[Some(views.clone())]);
+            list.SetComputeRootSignature(&root_view);
+            list.SetPipelineState(&pso_view);
+            list.SetComputeRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[turn(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&dst, 0, &reserved, off0, 64);
+            list.CopyBufferRegion(&dst, 64, &reserved, off1, 64);
+            list.CopyBufferRegion(&dst, 128, &reserved, off20, 64);
+            list.Close().unwrap();
+            let cmd: ID3D12CommandList = list.cast().unwrap();
+            host.queue().ExecuteCommandLists(&[Some(cmd)]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue().Signal(&fence, 1).unwrap();
+            if fence.GetCompletedValue() < 1 {
+                fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            }
+            let out = std::slice::from_raw_parts(dst_ptr, 192);
+            assert!(out[..64].iter().all(|&b| b == 0xA5), "chunk 0's copy");
+            assert_eq!(u32::from_le_bytes(out[64..68].try_into().unwrap()), 0xCAFE_BABE, "chunk 1's store, word 0");
+            assert_eq!(u32::from_le_bytes(out[68..72].try_into().unwrap()), 0x1234_5678, "chunk 1's store, word 1");
+            assert!(out[72..128].iter().all(|&b| b == 0x5A), "chunk 1's copy past the stores");
+            assert_eq!(u32::from_le_bytes(out[128..132].try_into().unwrap()), 0xCAFE_BABE, "chunk 20's store, word 0");
+            assert_eq!(u32::from_le_bytes(out[132..136].try_into().unwrap()), 0x1234_5678, "chunk 20's store, word 1");
+            assert_eq!(u32::from_le_bytes(out[144..148].try_into().unwrap()), 0xD00D_FEED, "chunk 20's store through the pool's view");
+        }
+        drop((heaps, reserved));
     }
 }

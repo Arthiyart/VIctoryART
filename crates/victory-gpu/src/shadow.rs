@@ -172,6 +172,10 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Where the copy starts in `Shadow::buffer`: 0, but for a chunk of a
+    /// reserved arena pool ([`by_address_in`]). From ReTerryDavis/ReVIctory
+    /// 925ac0a32.
+    offset: u64,
 }
 
 /// Whether the CPU's side of a copy whose card side is in the card's own
@@ -6451,6 +6455,13 @@ impl Shadow {
         self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
+    /// Where the copy starts in `buffer` (0, but for a chunk of a reserved
+    /// arena pool, [`by_address_in`]): what offsets in the copy are counted
+    /// from on the card. From ReTerryDavis/ReVIctory 925ac0a32.
+    pub(crate) fn card_offset(&self) -> u64 {
+        self.card.as_ref().map_or(0, |c| c.offset)
+    }
+
     /// Of a copy in the card's memory: the CPU's side (PC memory) if the
     /// card can read it (`None`: plain memory, [`plain_sides`]; what changed
     /// goes up only through `crate::host::send`), the card side's bytes from
@@ -6736,6 +6747,7 @@ impl Shadow {
                 touched: Default::default(),
                 me: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
+                offset: 0,
             });
         }
         let shadow = Arc::new(shadow);
@@ -6953,6 +6965,7 @@ mod land_tests {
                 touched: Default::default(),
                 me: Default::default(),
             size: len as u64,
+            offset: 0,
         });
         Some(shadow)
     }
@@ -7401,6 +7414,7 @@ fn make_copy(start: u64, len: u64, title_cannot_write: bool) -> Option<Arc<Shado
                 touched: Default::default(),
                 me: Default::default(),
                 size,
+                offset: 0,
             };
             (on_card, Some(card))
         }
@@ -7718,6 +7732,82 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
+/// For [`by_address`]: at most so much on the card's own memory (4 GiB unless
+/// `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past that
+/// the side shaders see is in the PC's memory. `len` more counted, if there
+/// is room for it: the count, to give it back if the memory is not made.
+/// (Shared with [`by_address_in`], From ReTerryDavis/ReVIctory 925ac0a32.)
+fn by_address_budget(host: &crate::host::Host, len: u64) -> Option<&'static AtomicU64> {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static USED: AtomicU64 = AtomicU64::new(0);
+    let most = *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        mb.unwrap_or(4096) << 20
+    });
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+        Some(&USED)
+    } else {
+        if room {
+            USED.fetch_sub(len, Ordering::Relaxed);
+        }
+        None
+    }
+}
+
+/// [`by_address`] on the card in `[offset, offset + len)` of the reserved
+/// buffer `reserved` (a chunk of a pool of [`crate::memory`]'s arenas):
+/// memory mapped there for it, so all the pool's arenas are one view and one
+/// slot of the heap, and a wave's lanes that read nodes in several arenas
+/// take one view, not a descriptor waterfall over several. With the copy, the
+/// heap behind it (kept as long as the copy). None past the card's budget or
+/// where the memory could not be mapped: [`by_address`] then.
+/// From ReTerryDavis/ReVIctory 925ac0a32.
+pub(crate) fn by_address_in(
+    start: u64,
+    len: u64,
+    reserved: &ID3D12Resource,
+    offset: u64,
+) -> Option<(Arc<Shadow>, windows::Win32::Graphics::Direct3D12::ID3D12Heap)> {
+    let host = host()?;
+    if !cards() || !host.card_ready() {
+        return None;
+    }
+    let used = by_address_budget(host, len)?;
+    let made = host
+        .map_buffer_tiles(reserved, offset, len)
+        .and_then(|heap| cpu_side(len, true).map(|side| (heap, side)));
+    let Some((heap, (staging, plain, data))) = made else {
+        used.fetch_sub(len, Ordering::Relaxed);
+        return None;
+    };
+    BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    if let Some(staging) = &staging {
+        crate::host::name(staging, || format!("title memory {start:#x}+{len:#x} by address in a pool, the CPU's side"));
+    }
+    // (Counted down with the windows' on the card when it goes.)
+    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    // SAFETY: a live buffer; the offset is inside it.
+    let gpu = unsafe { reserved.GetGPUVirtualAddress() } + offset;
+    let mut shadow = Shadow::new(reserved.clone(), data, gpu, start, len);
+    shadow.window = true;
+    shadow.changes_only.store(true, Ordering::Relaxed);
+    shadow.card = Some(Card {
+        staging,
+        plain,
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        me: Default::default(),
+        size: len,
+        offset,
+    });
+    let shadow = Arc::new(shadow);
+    card_joins(&shadow);
+    Some((shadow, heap))
+}
+
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
 /// for the programs that find memory by address, on the card: the structures
@@ -7731,27 +7821,12 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if !cards() || !host.card_ready() {
         return None;
     }
-    // At most so much on the card's own memory (4 GiB unless
-    // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
-    // that the side shaders see is in the PC's memory.
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
-    let most = *MOST.get_or_init(|| {
-        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
-    });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+    let on_card = by_address_budget(host, len).and_then(|used| {
         host.uav_buffer(len).or_else(|| {
-            USED.fetch_sub(len, Ordering::Relaxed);
+            used.fetch_sub(len, Ordering::Relaxed);
             None
         })
-    } else {
-        if room {
-            USED.fetch_sub(len, Ordering::Relaxed);
-        }
-        None
-    };
+    });
     // The CPU's side: with `plain_sides`, plain memory whether the side
     // shaders see is on the card or in the PC's memory (`crate::host::send`
     // takes what goes up out of it either way), so a copy past the card's
@@ -7784,6 +7859,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         me: Default::default(),
         size: len,
+        offset: 0,
     });
     let shadow = Arc::new(shadow);
     card_joins(&shadow);
@@ -7902,6 +7978,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 touched: Default::default(),
                 me: Default::default(),
                 size: len,
+                offset: 0,
             };
             (on_card, Some(card))
         }

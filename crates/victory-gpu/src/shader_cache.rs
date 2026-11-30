@@ -202,6 +202,13 @@ fn build() -> [u8; 32] {
                 b"rays walk: the builder runs\0"
             });
         }
+        // The ray-tracing forms (From ReTerryDavis/ReVIctory d6b7c52d4,
+        // 925ac0a32): with the structure builder only, so a run without it
+        // keeps its key.
+        if let Some(key) = victory_shader::emit::rt_translation_key() {
+            bytes.extend_from_slice(key.as_bytes());
+            bytes.push(0);
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -775,15 +782,30 @@ mod tests {
 cache-key-of-child={}", blake3::Hash::from_bytes(build()));
             return;
         }
-        let clear = ["VICTORY_BVH_MISS", "VICTORY_BVH_BUILDER"];
+        // The ray-tracing forms (ReTerryDavis/ReVIctory d6b7c52d4, 925ac0a32)
+        // act with the builder: all off, it changes no translation.
+        const FORMS: [&str; 5] = [
+            "VICTORY_BVH_PAGE_REUSE",
+            "VICTORY_BVH_ONE_FETCH",
+            "VICTORY_MEMORY_CLUSTERS",
+            "VICTORY_MEMORY_SMEM_UNIFORM",
+            "VICTORY_MEMORY_FAULT_MASK",
+        ];
+        let clear = ["VICTORY_BVH_MISS", "VICTORY_BVH_BUILDER", FORMS[0], FORMS[1], FORMS[2], FORMS[3], FORMS[4]];
         let miss = key_with(ME, &clear, &[("VICTORY_BVH_MISS", "1")]);
         let miss_and_builder = key_with(ME, &clear, &[("VICTORY_BVH_MISS", "1"), ("VICTORY_BVH_BUILDER", "1")]);
         let miss_builder_off = key_with(ME, &clear, &[("VICTORY_BVH_MISS", "1"), ("VICTORY_BVH_BUILDER", "0")]);
         let neither = key_with(ME, &clear, &[]);
         let builder_alone = key_with(ME, &clear, &[("VICTORY_BVH_BUILDER", "1")]);
+        let mut forms_off: Vec<(&str, &str)> = FORMS.iter().map(|&f| (f, "0")).collect();
+        forms_off.push(("VICTORY_BVH_BUILDER", "1"));
+        let builder_forms_off = key_with(ME, &clear, &forms_off);
+        let forms_off_alone = key_with(ME, &clear, &forms_off[..FORMS.len()]);
         assert_ne!(miss, miss_and_builder, "rays that miss every node and rays that walk are two translations");
         assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
         assert_ne!(miss, neither);
-        assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
+        assert_ne!(neither, builder_alone, "with the builder the ray-tracing forms change translations");
+        assert_eq!(neither, forms_off_alone, "without the builder the forms' switches change nothing");
+        assert_ne!(builder_forms_off, builder_alone, "the forms are keyed");
     }
 }

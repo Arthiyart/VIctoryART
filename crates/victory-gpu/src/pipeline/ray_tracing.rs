@@ -78,7 +78,7 @@ pub(super) enum Work {
 
 /// Whether ray tracing is asked for: the structure builder's switch
 /// (`VICTORY_BVH_BUILDER=1`, the launcher's `-RayTracing`).
-pub(super) fn asked_on() -> bool {
+pub(crate) fn asked_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
 }

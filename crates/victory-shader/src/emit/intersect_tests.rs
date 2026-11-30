@@ -641,6 +641,67 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     run(false, descriptor, 0, true);
 }
 
+/// The ray-tracing translation forms ([`super::bvh_one_fetch`],
+/// [`super::bvh_page_reuse`]) on this thread until dropped, as with
+/// `VICTORY_BVH_BUILDER=1`.
+struct RtForms;
+
+impl RtForms {
+    fn on() -> Self {
+        super::TEST_RT.set(true);
+        assert!(super::bvh_one_fetch() && super::bvh_page_reuse());
+        Self
+    }
+}
+
+impl Drop for RtForms {
+    fn drop(&mut self) {
+        super::TEST_RT.set(false);
+    }
+}
+
+/// The node test with one fetch of the node's first 64 bytes, in host
+/// buffers and over title memory, 64- and 32-bit nodes, sorted and not
+/// (From ReTerryDavis/ReVIctory 925ac0a32).
+#[test]
+fn the_node_test_with_one_fetch_matches_the_reference_on_the_card() {
+    let _rt = RtForms::on();
+    run(true, Descriptor::Table, u64::from(NODES), true);
+    run(false, Descriptor::Table, u64::from(NODES), true);
+    {
+        let _memory = Memory::at(BASE);
+        run(true, WHOLE, BASE + u64::from(NODES), true);
+    }
+    let base = 0x312_3456_7800u64;
+    let structure = base + u64::from(NODES);
+    let _memory = Memory::at(base);
+    run(false, Descriptor::Numbers((structure >> 8) as u32, (structure >> 40) as u32), 0, false);
+}
+
+/// The first node of the scene is a 128-byte box node; here it starts in
+/// the last 64 bytes of a 64 KiB page, so its second half is looked up again
+/// (`bvh_second_words`), while the other box nodes read it through the first
+/// half's copy (From ReTerryDavis/ReVIctory d6b7c52d4).
+#[test]
+fn a_box_node_across_two_pages_of_title_memory_matches_the_reference_on_the_card() {
+    let base = 0x12_3456_f7c0u64;
+    assert_eq!((base + u64::from(NODES)) & 0xffff, 0x1_0000 - 64);
+    let _rt = RtForms::on();
+    let _memory = Memory::at(base);
+    run(true, WHOLE, base + u64::from(NODES), true);
+}
+
+/// Through the directory, with the ray-tracing forms: lowers and validates.
+#[test]
+fn the_node_test_with_one_fetch_lowers_through_the_directory() {
+    let _rt = RtForms::on();
+    for wide in [true, false] {
+        let (shader, _) = build(wide, WHOLE).expect("lowers through the directory");
+        assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
+        assert!(shader.root_uavs.contains(&super::SLOT_FAULTS));
+    }
+}
+
 #[test]
 fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     for wide in [true, false] {
@@ -1094,4 +1155,78 @@ fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
         ran += 1;
     }
     assert_eq!(ran, 2, "expected both hardware and WARP SM 6.6 devices");
+}
+
+/// Consecutive `global_load_*` of title memory from one base (with the
+/// ray-tracing forms: one look in the directory for the run, From
+/// ReTerryDavis/ReVIctory 925ac0a32) lower and validate, and come out
+/// otherwise than without them.
+#[test]
+fn a_run_of_global_loads_from_one_base_lowers_as_one() {
+    let lowered = |words: &[u32]| -> Vec<u8> {
+        let mut code_words = words.to_vec();
+        code_words.push(0xBF81_0000); // s_endpgm
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1, // s0, s1: 64-bit base address
+                threads: [64, 1, 1],
+            }),
+            code: code_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracked");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let mut dxil = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil;
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil).expect("DXIL validation failed");
+        }
+        dxil
+    };
+    let loads = [
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_0201, // v_mov_b32 v3, s1
+        0xDC30_8000,
+        0x047D_0002, // global_load_dword v4, v[2:3], off
+        0xDC30_8004,
+        0x057D_0002, // global_load_dword v5, v[2:3], off offset:4
+        0xDC34_8008,
+        0x067D_0002, // global_load_dwordx2 v[6:7], v[2:3], off offset:8
+        0xDC70_8040,
+        0x007D_0402, // global_store_dword v[2:3], v4, off offset:64
+        0xDC70_8044,
+        0x007D_0502, // global_store_dword v[2:3], v5, off offset:68
+        0xDC70_8048,
+        0x007D_0702, // global_store_dword v[2:3], v7, off offset:72
+    ];
+    let before = lowered(&loads);
+    super::TEST_RT.set(true);
+    assert!(super::memory_clusters());
+    let after = lowered(&loads);
+    super::TEST_RT.set(false);
+    assert_ne!(before, after, "the run lowered as before");
 }
