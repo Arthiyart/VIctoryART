@@ -3340,6 +3340,331 @@ fn land_echo() -> bool {
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+// From trustno1-coder/VIctory-NVIDIA c4a7a7be4e and 44c473be93: memory
+// classes of title memory, and shader writes copied back by class.
+
+/// Memory classes of title memory by the protection the title asked for
+/// (GDK `XMemVirtualAlloc`, graphics memory overview): who may read what
+/// the GPU writes there, on the console.
+pub(crate) mod mem_class {
+    /// No protection known for the address (not the title's XMem memory).
+    pub const UNKNOWN: usize = 0;
+    /// `PAGE_GRAPHICS_READONLY` / `EXECUTE` / `EXECUTE_READ`: shaders cannot write it.
+    pub const GPU_READONLY: usize = 1;
+    /// `PAGE_WRITECOMBINE` with a GPU-writable bit ("garlic"): the CPU writes
+    /// it and reads it only uncached, which titles avoid.
+    pub const WRITE_COMBINED: usize = 2;
+    /// `PAGE_GRAPHICS_COHERENT` ("onion"): CPU cached and GPU coherent, the
+    /// memory made for the CPU to read what the GPU wrote.
+    pub const COHERENT: usize = 3;
+    /// CPU cached, GPU-writable, not coherent ("cached garlic", 0x2004): the
+    /// CPU may read GPU writes only after the title's own GPU L2 write-back.
+    pub const NONCOHERENT: usize = 4;
+    /// No GPU bits (`PAGE_READWRITE` alone, `PAGE_GRAPHICS_NOACCESS`): the
+    /// GPU reaches it only through another mapping of the same pages.
+    pub const CPU_ONLY: usize = 5;
+    pub const COUNT: usize = 6;
+    pub const NAMES: [&str; COUNT] = ["unknown", "gpu-ro", "wc", "coherent", "noncoherent", "cpu-only"];
+
+    pub fn of_protection(p: u32) -> usize {
+        const RO: u32 = 0x1000 | 0x4000 | 0x8000;
+        const RW: u32 = 0x2000 | 0x1_0000;
+        if p & RW != 0 {
+            if p & 0x2_0000 != 0 {
+                COHERENT
+            } else if p & 0x400 != 0 {
+                WRITE_COMBINED
+            } else {
+                NONCOHERENT
+            }
+        } else if p & RO != 0 {
+            GPU_READONLY
+        } else {
+            CPU_ONLY
+        }
+    }
+}
+
+/// The protection the title last asked for each range of its memory, as
+/// non-overlapping `start -> (end, protection)` ([`title_memory_protection`]).
+static PROTECTIONS: RwLock<BTreeMap<u64, (u64, u32)>> = RwLock::new(BTreeMap::new());
+
+/// The title asked for `[at, at + len)` with `protect` (the console's flags,
+/// GPU bits included): a newer protection replaces older ones in the range.
+pub fn title_memory_protection(at: usize, len: usize, protect: u32) {
+    if len == 0 {
+        return;
+    }
+    let (a, b) = (at as u64, at as u64 + len as u64);
+    let mut all = PROTECTIONS.write().unwrap_or_else(|e| e.into_inner());
+    cut_protections(&mut all, a, b);
+    all.insert(a, (b, protect));
+}
+
+/// Takes `[a, b)` out of the records, keeping the parts of ranges outside it.
+fn cut_protections(all: &mut BTreeMap<u64, (u64, u32)>, a: u64, b: u64) {
+    let hit: Vec<(u64, u64, u32)> =
+        all.range(..b).rev().take_while(|(_, (e, _))| *e > a).map(|(&s, &(e, p))| (s, e, p)).collect();
+    // (A range starting before `a` that ends before it stops the walk; one
+    // further back cannot reach `a`, as the records do not overlap.)
+    for (s, e, p) in hit {
+        all.remove(&s);
+        if s < a {
+            all.insert(s, (a, p));
+        }
+        if e > b {
+            all.insert(b, (e, p));
+        }
+    }
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: of the record at `at`).
+pub(crate) fn protection_freed(at: usize, len: usize) {
+    let mut all = PROTECTIONS.write().unwrap_or_else(|e| e.into_inner());
+    if all.is_empty() {
+        return;
+    }
+    if len == 0 {
+        all.remove(&(at as u64));
+    } else {
+        cut_protections(&mut all, at as u64, at as u64 + len as u64);
+    }
+}
+
+/// `[address, address + len)` cut where its memory class changes.
+pub(crate) fn class_pieces(address: u64, len: u64) -> Vec<(u64, u64, usize)> {
+    let end = address.saturating_add(len);
+    let all = PROTECTIONS.read().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<(u64, u64, usize)> = Vec::new();
+    let mut push = |a: u64, b: u64, c: usize| {
+        if a >= b {
+            return;
+        }
+        match out.last_mut() {
+            Some(last) if last.2 == c && last.1 == a => last.1 = b,
+            _ => out.push((a, b, c)),
+        }
+    };
+    let mut at = address;
+    let first = all.range(..=address).next_back().filter(|(_, (e, _))| *e > address).map(|(&s, _)| s);
+    for (&s, &(e, p)) in all.range(first.unwrap_or(address)..end) {
+        if s > at {
+            push(at, s.min(end), mem_class::UNKNOWN);
+        }
+        push(s.max(at), e.min(end), mem_class::of_protection(p));
+        at = e.max(at);
+        if at >= end {
+            break;
+        }
+    }
+    if at < end {
+        push(at, end, mem_class::UNKNOWN);
+    }
+    out
+}
+
+/// Whether the per-class counters run (`VICTORY_UNIFIED_STATS=1`): each
+/// looks the class up under a lock shared by every refreshing thread.
+fn unified_stats() -> bool {
+    crate::switch::on("VICTORY_UNIFIED_STATS")
+}
+
+/// Shader-written bytes per memory class since the last frame-rate line:
+/// [0] declared, [1] given to the copy-back, [2] left on the card by
+/// [`unified_back`].
+static CLASS_BYTES: [[AtomicU64; mem_class::COUNT]; 3] = [const { [const { AtomicU64::new(0) }; mem_class::COUNT] }; 3];
+
+/// Which memory classes still get shader writes copied back to title memory
+/// (`VICTORY_UNIFIED_BACK`, a comma list of class names, `all`, or unset:
+/// every class, as before). Classes left out keep what shaders wrote on
+/// the host side: the title's CPU does not see it.
+///
+/// trustno1's measurement (RTX 5090, Series S, 4K DLSS Performance, the
+/// opening, 330 s runs alternating with unswitched ones), with
+/// `wc,coherent,cpu-only,unknown`, `VICTORY_WC_PIECES=2`,
+/// `VICTORY_WC_NO_BACK_PC=1`, `VICTORY_WC_NO_BACK_MIN_BYTES=1024` (and
+/// their launcher's `VICTORY_WC_NO_BACK=1`): frame time -8 % early (31.3 ->
+/// 28.9 ms), -5 % later; copy-back 12.9 -> 10 ms, +1 fps on a 5070 Ti, 5090
+/// and 4080 SUPER (#3838). Not used by them with hardware ray tracing (the
+/// DXR lighting is swapped every frame).
+fn unified_back() -> Option<[bool; mem_class::COUNT]> {
+    static KEEP: std::sync::OnceLock<Option<[bool; mem_class::COUNT]>> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let v = std::env::var("VICTORY_UNIFIED_BACK").ok()?;
+        if v.trim().is_empty() || v.trim() == "all" {
+            return None;
+        }
+        let mut keep = [false; mem_class::COUNT];
+        for name in v.split(',').map(str::trim) {
+            match mem_class::NAMES.iter().position(|n| *n == name) {
+                Some(i) => keep[i] = true,
+                None => tracing::warn!(name, "VICTORY_UNIFIED_BACK: no such memory class"),
+            }
+        }
+        tracing::info!(
+            kept = mem_class::NAMES.iter().zip(keep).filter(|(_, k)| *k).map(|(n, _)| *n).collect::<Vec<_>>().join(","),
+            "VICTORY_UNIFIED_BACK: shader writes copied back only in these memory classes"
+        );
+        Some(keep)
+    })
+}
+
+/// Shader writes into `[address, address + len)`: counted per class; with
+/// [`unified_back`], the pieces still to be copied back (all of it without).
+/// `left`: the caller leaves all of it on the host side (counted only).
+/// `wc_left`: the declared range is one the write-combined rule leaves on
+/// the card (`VICTORY_WC_NO_BACK`, `crate::wc`): its write-combined pieces
+/// stay there even when the class is kept (small write-combined copies hold
+/// results the title reads back, such as exposure: leaving all of them
+/// overexposed the opening).
+///
+/// `owner`: the copy the shaders write. A piece another host copy also holds
+/// is copied back whatever its class (`VICTORY_UNIFIED_ALIAS`, on unless 0):
+/// that copy is brought up to date from title memory, so a write left on
+/// the card is lost to it (faces came out with vertices pulled to one point
+/// without this).
+fn unified_pieces(address: u64, len: u64, left: bool, wc_left: bool, owner: Option<&Shadow>) -> Vec<(u64, u64)> {
+    let keep = unified_back();
+    if keep.is_none() && !unified_stats() {
+        return if left { Vec::new() } else { vec![(address, address + len)] };
+    }
+    let pieces = class_pieces(address, len);
+    let mut out = Vec::with_capacity(pieces.len());
+    for (a, b, c) in pieces {
+        CLASS_BYTES[0][c].fetch_add(b - a, Ordering::Relaxed);
+        let left_here = left || !keep.is_none_or(|k| k[c]) || wc_left && c == mem_class::WRITE_COMBINED;
+        let aliased = left_here
+            && !left
+            && unified_alias()
+            && owner.is_some_and(|o| o.len < unified_alias_max() && shared_with_others(o, a, b));
+        if aliased {
+            ALIASED_BACK.fetch_add(b - a, Ordering::Relaxed);
+        }
+        if !left_here || aliased {
+            CLASS_BYTES[1][c].fetch_add(b - a, Ordering::Relaxed);
+            out.push((a, b));
+        } else {
+            CLASS_BYTES[2][c].fetch_add(b - a, Ordering::Relaxed);
+        }
+    }
+    out
+}
+
+/// Whether [`unified_pieces`] copies back what another copy holds
+/// (`VICTORY_UNIFIED_ALIAS`, on unless `0`).
+fn unified_alias() -> bool {
+    crate::toggled!("VICTORY_UNIFIED_ALIAS")
+}
+
+/// The copies [`unified_pieces`] looks for other holders of
+/// (`VICTORY_UNIFIED_ALIAS_MAX`, bytes, 1 MiB unless given): smaller ones.
+fn unified_alias_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| std::env::var("VICTORY_UNIFIED_ALIAS_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1 << 20))
+}
+
+/// Whether a host copy other than `owner` holds any of `[a, b)`: title
+/// buffers', windows' ([`LOOSE`]) and views' own ([`EXACT`]). Each table is
+/// walked back from `b` at most 64 entries (every copy starting in `[a, b)`
+/// is met first).
+fn shared_with_others(owner: &Shadow, a: u64, b: u64) -> bool {
+    let other = |s: &Arc<Shadow>| !std::ptr::eq(Arc::as_ptr(s), owner);
+    if buffers_read().range(..(b, 0)).rev().take(64).any(|(_, e)| e.end > a && e.shadow.as_ref().is_some_and(other)) {
+        return true;
+    }
+    if LOOSE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..(b, 0))
+        .rev()
+        .take(64)
+        .any(|(&(s, n), shadow)| s + n > a && other(shadow))
+    {
+        return true;
+    }
+    let exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    exact.1.range(..(b, 0)).rev().take(64).any(|(&(s, n), (shadow, _))| s + n > a && other(shadow))
+}
+
+/// Bytes declared written that the class rule would have left on the card
+/// but another copy holds, so they were copied back ([`unified_pieces`]).
+static ALIASED_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// For the frame-rate line (`VICTORY_UNIFIED_STATS=1`): shader writes per
+/// memory class, MB a frame: declared, given to the copy-back, left on the
+/// host side; and those copied back because another copy holds them.
+pub(crate) fn class_line(frames: f64) {
+    if !unified_stats() {
+        return;
+    }
+    let take = |k: usize| -> Vec<f64> { CLASS_BYTES[k].iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames / 1e6).collect() };
+    let (declared, back, left) = (take(0), take(1), take(2));
+    let aliased = ALIASED_BACK.swap(0, Ordering::Relaxed) as f64 / frames / 1e6;
+    if declared.iter().all(|&v| v == 0.0) {
+        return;
+    }
+    let row = |v: &[f64]| mem_class::NAMES.iter().zip(v).map(|(n, v)| format!("{n} {v:.1}")).collect::<Vec<_>>().join(", ");
+    tracing::info!(
+        "unified memory: shader writes per frame by memory class, MB: declared [{}]; to copy back [{}]; left on the host side [{}]; copied back as another copy holds them {aliased:.1}",
+        row(&declared),
+        row(&back),
+        row(&left)
+    );
+}
+
+/// With `VICTORY_UNIFIED_BACK`: whether the write-combined size rule takes
+/// the write-combined pieces of any declared range, not only ranges all of
+/// whose memory is write-combined (`VICTORY_WC_PIECES=1`; `=2`: also in
+/// copies that are not in the card's memory). The title's main graphics
+/// pool is one buffer over shader code, write-combined and non-coherent
+/// regions.
+fn wc_pieces() -> u8 {
+    static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *N.get_or_init(|| match std::env::var("VICTORY_WC_PIECES").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether the write-combined size rule also takes copies in the PC's
+/// memory (`VICTORY_WC_NO_BACK_PC=1`; unset: only copies in the card's
+/// memory, as before). What shaders write stays in the copy; the title's
+/// CPU does not see it.
+fn wc_no_back_pc() -> bool {
+    crate::switch::on("VICTORY_WC_NO_BACK_PC")
+}
+
+#[cfg(test)]
+mod unified_class_tests {
+    use super::{class_pieces, mem_class as c, protection_freed, title_memory_protection};
+
+    #[test]
+    fn classes_follow_the_newest_protection_and_split_where_they_change() {
+        // Far from anything else the tests record.
+        let base = 0x7f00_0000_0000usize;
+        title_memory_protection(base, 0x30000, 0x2404);
+        title_memory_protection(base + 0x10000, 0x10000, 0x22004);
+        let p = class_pieces(base as u64 - 0x1000, 0x32000);
+        assert_eq!(
+            p,
+            vec![
+                (base as u64 - 0x1000, base as u64, c::UNKNOWN),
+                (base as u64, base as u64 + 0x10000, c::WRITE_COMBINED),
+                (base as u64 + 0x10000, base as u64 + 0x20000, c::COHERENT),
+                (base as u64 + 0x20000, base as u64 + 0x30000, c::WRITE_COMBINED),
+                (base as u64 + 0x30000, base as u64 + 0x31000, c::UNKNOWN),
+            ]
+        );
+        assert_eq!(c::of_protection(0x2004), c::NONCOHERENT);
+        assert_eq!(c::of_protection(0x1404), c::GPU_READONLY);
+        assert_eq!(c::of_protection(0x801), c::CPU_ONLY);
+        assert_eq!(c::of_protection(0x42404), c::WRITE_COMBINED);
+        protection_freed(base, 0x30000);
+        assert_eq!(class_pieces(base as u64, 0x100), vec![(base as u64, base as u64 + 0x100, c::UNKNOWN)]);
+    }
+}
+
 /// Whether a refresh of a copy in the card's memory takes, and sends up,
 /// the dwords that title memory changed and no others
 /// (`VICTORY_SEND_CHANGED=1`; off: the 64 KiB pages written since it last
@@ -5003,17 +5328,52 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // `VICTORY_UNIFIED_BACK`: the memory class of each piece decides
+        // (From trustno1-coder/VIctory-NVIDIA c4a7a7be4e, 44c473be93).
+        if unified_back().is_some() {
+            // What the write-combined size rule leaves on the card: its
+            // write-combined pieces stay there even in a kept class.
+            let floor = crate::wc::no_back() && len >= crate::wc::min_range();
+            let wc_left = floor
+                && match wc_pieces() {
+                    2 => true,
+                    p => {
+                        (self.card.is_some() || wc_no_back_pc() && !self.mapped)
+                            && (p == 1 || crate::wc::is_write_combined(address, len))
+                    }
+                };
+            let pieces = unified_pieces(address, len, false, wc_left, Some(self));
+            // Some left: what the title writes in the copy's pages goes up
+            // as the dwords it changed, as for the write-combined rule.
+            if pieces.iter().map(|&(a, b)| b - a).sum::<u64>() < len && crate::wc::dwords() {
+                self.keep_stores();
+            }
+            for (a, b) in pieces {
+                if crate::host::upcheck::on() {
+                    crate::host::upcheck::asked(self.id, a as usize, (b - a) as usize, true);
+                }
+                list.defer_gpu_write(self, a as usize, (b - a) as usize);
+            }
+            return;
+        }
         // Write-combined title memory, which the title's CPU is not meant to
         // read: what shaders write there stays on the card
-        // (`VICTORY_WC_NO_BACK`, `wc.rs`).
-        if self.card.is_some() && crate::wc::leave(address, len, self.window) {
+        // (`VICTORY_WC_NO_BACK`, `wc.rs`; with `VICTORY_WC_NO_BACK_PC=1` in a
+        // copy in the PC's memory too, from 44c473be93).
+        if (self.card.is_some() || wc_no_back_pc() && !self.mapped) && crate::wc::leave(address, len, self.window) {
             // What the title writes in the copy's pages goes up as the
             // dwords it changed: a whole page would take back what shaders
             // wrote beside them (`VICTORY_WC_NO_BACK=2`: whole pages).
             if crate::wc::dwords() {
                 self.keep_stores();
             }
+            if unified_stats() {
+                unified_pieces(address, len, true, false, None);
+            }
             return;
+        }
+        if unified_stats() {
+            unified_pieces(address, len, false, false, None);
         }
         if crate::host::upcheck::on() {
             crate::host::upcheck::asked(self.id, address as usize, len as usize, true);
@@ -5037,7 +5397,9 @@ impl Shadow {
         if len == 0 {
             return;
         }
+        // (With `VICTORY_UNIFIED_BACK` GPU-read-only pieces are a class.)
         if gpu_ro_skip()
+            && unified_back().is_none()
             && let Some(ranges) = writable_subranges(address, len)
         {
             let left_out = len - ranges.iter().map(|&(a, b)| b - a).sum::<u64>();
