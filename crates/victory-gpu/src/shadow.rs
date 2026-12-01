@@ -8467,16 +8467,17 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// [`window`] cuts the windows of asks that give a length on a finer grid.
 const WINDOW: u64 = 4 << 20;
 
-/// The grid the windows of asks with a length are cut on, in bytes: 4 MiB
-/// unless `VICTORY_WINDOW_KB` names a smaller power of two (64 at least).
+/// The grid the windows of asks with a length are cut on, in bytes:
+/// [`LARGE_HOST_WINDOW`] or [`SMALL_HOST_WINDOW`] unless `VICTORY_WINDOW_KB`
+/// names a power of two from 64 to 4096.
 /// A window is the PC's memory, all of it, however little of it is read:
 /// 803 windows held 3.3 GB in run 60's gameplay, and all that was ever
 /// asked for in them lay within 1.6 GB. On a grid of 1 MiB or 256 KiB a
 /// window ends nearer to what is read. An ask without a length keeps the
 /// 4 MiB grid whatever is set: a root view reads from its address to its
 /// window's end, and mesh streams bound that way reach megabytes.
-/// Unset, the grid is 4 MiB, or [`SMALL_HOST_WINDOW`] on a PC with 20 GiB of
-/// RAM or less ([`crate::residency::small_host_ram`]): Windows lets a card
+/// Unset, the grid is [`LARGE_HOST_WINDOW`], or [`SMALL_HOST_WINDOW`] on a PC
+/// with 20 GiB of RAM or less ([`crate::residency::small_host_ram`]): Windows lets a card
 /// share at most half the RAM there, and windows are most of what it shares.
 /// Upstream on a 16 GB laptop (RTX 3070 Laptop 8 GB, 2026-11-29) the intro's
 /// flashback ran that shared memory out on the 4 MiB grid (host command lists
@@ -8485,6 +8486,7 @@ const WINDOW: u64 = 4 << 20;
 /// on 4 MiB). The same memory asked for with different ranges can then lie
 /// in more than one window, which costs less than the cells nothing reads.
 /// (`Play-VIctory.cmd` sets 1024 on such PCs, which still decides.)
+/// `VICTORY_WINDOW_KB=4096` gives the old 4 MiB grid.
 // From ScarlettPort 3c0553e737 (letstalkaboutdune, #842).
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -8500,9 +8502,16 @@ fn window() -> u64 {
 /// The grid of [`window`] on a PC with 20 GiB of RAM or less.
 const SMALL_HOST_WINDOW: u64 = 256 << 10;
 
+/// The grid of [`window`] on a PC with more RAM (4 MiB before). With tails
+/// ([`tails`]) the windows of a 6-minute run held 1.86 GB against 3.04 GB on
+/// the 4 MiB grid, the process's private bytes 17.8 GB against 20.1 GB, at
+/// the same frame rate (bymsec/victory-rx580 9061cbc, runs simo33/simo32).
+// From bymsec/victory-rx580 9061cbc.
+const LARGE_HOST_WINDOW: u64 = 512 << 10;
+
 /// The grid [`window`] takes when `VICTORY_WINDOW_KB` is not set.
 fn default_grid(small_host: bool) -> u64 {
-    if small_host { SMALL_HOST_WINDOW } else { WINDOW }
+    if small_host { SMALL_HOST_WINDOW } else { LARGE_HOST_WINDOW }
 }
 
 /// [`grid`] of a setting, or `default` when there is none: a setting that is
@@ -8539,7 +8548,9 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// window is the cell's tail from the ask's step on ([`TAIL_STEP`]); an ask
 /// lower in the cell later makes a longer tail, which every ask from then
 /// on takes, and the shorter one goes when nothing holds it any more.
-/// shortcut: off unless `VICTORY_WINDOW_TAILS=1`. A longer tail is another
+/// shortcut: on unless `VICTORY_WINDOW_TAILS=0` (off before; on by default
+/// since the default grid is finer than 4 MiB on every host, from
+/// bymsec/victory-rx580 9061cbc). A longer tail is another
 /// host buffer than the shorter one: what was bound to the shorter stays
 /// right only because every list brings up to date the copy it bound
 /// (`draw.rs` keeps a root view's copy with its slot). It pays only
@@ -8548,7 +8559,7 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// tail is that.
 fn tails() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_none_or(|v| v != "0"))
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,
@@ -9201,17 +9212,18 @@ mod gpu_readonly_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, default_grid, grid, grid_or, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        LARGE_HOST_WINDOW, WINDOW, cover, default_card_limits_mb, default_grid, grid, grid_or, holder, longest_tail,
+        resolve_card_limits, tail_of, window_of, window_victims,
     };
 
     /// Unset, a small host cuts windows on 256 KiB and a larger one on
-    /// 4 MiB; a setting, taken or not, decides as before on either.
+    /// 512 KiB; a setting, taken or not, decides as before on either.
     /// From ScarlettPort 3c0553e737.
     #[test]
     fn a_small_host_defaults_to_a_finer_grid() {
         assert_eq!(default_grid(true), 256 << 10);
-        assert_eq!(default_grid(false), WINDOW);
+        assert_eq!(default_grid(false), LARGE_HOST_WINDOW);
+        assert_eq!(LARGE_HOST_WINDOW, 512 << 10);
         for small in [true, false] {
             let default = default_grid(small);
             assert_eq!(grid_or(None, default), default);

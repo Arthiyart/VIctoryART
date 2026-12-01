@@ -159,6 +159,7 @@ gave ideas only, re-implemented here.
 | [cxchhh/victory-gta6](https://github.com/cxchhh/victory-gta6) | Lighting and descriptor fixes |
 | [fxceless/VIctory](https://github.com/fxceless/VIctory) | Fixes |
 | [kyokyotosh/VIctory-6700XT](https://github.com/kyokyotosh/VIctory-6700XT) | RDNA2 memory limits, prelude pool (kyoto) |
+| [bymsec/victory-rx580](https://github.com/bymsec/victory-rx580) (Old Wolf) | Shared command allocators, finer shadow windows with tails, idle host list cap (4eb021c, 9061cbc) |
 | [crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN), [RAZDA4A/victory](https://github.com/RAZDA4A/victory) | Fixes |
 | [Kemerd/VIctory-NVIDIA-RT](https://github.com/Kemerd/VIctory-NVIDIA-RT), [Ahyildiz/nvidiart](https://github.com/Ahyildiz/nvidiart) | Ray tracing |
 | [codec-d/cool_fox](https://github.com/codec-d/cool_fox) | Residency, heap sweep, audio refill |

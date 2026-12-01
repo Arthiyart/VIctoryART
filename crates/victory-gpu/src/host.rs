@@ -2148,13 +2148,20 @@ fn trim_unneeded() {
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    /// Its command allocator and when it was made ([`now_ms`]): with
-    /// [`allocator_trim`] a reset now and then takes a new one, and the old
-    /// one, which keeps the most memory its list ever recorded into it, goes.
-    // From trustno1-coder/VIctory-NVIDIA 64d4931b3
-    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
-    /// With barriers held and joined (`rec`).
+    /// With barriers held and joined (`rec`). Declared before the allocators
+    /// so the list is dropped before the allocator it recorded into.
     pub(crate) list: rec::Rec,
+    /// The command allocator its recording is in. Without
+    /// [`allocator_pool`] its own: with [`allocator_trim`] a reset now and
+    /// then takes a new one, and the old one, which keeps the most memory its
+    /// list ever recorded into it, goes. With the pool a shared one, taken at
+    /// its reset ([`begin_recording`]) and let go when it is parked
+    /// ([`HostList::park`]): none while parked.
+    // From trustno1-coder/VIctory-NVIDIA 64d4931b3, bymsec/victory-rx580 4eb021c
+    allocator: Mutex<Option<std::sync::Arc<Slot>>>,
+    /// With [`allocator_pool`]: the shared allocator its prelude was last
+    /// recorded in, let go with the prelude ([`HostList::give_prelude`]).
+    prelude_allocator: Mutex<Option<std::sync::Arc<Slot>>>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     pub(crate) queries: Mutex<crate::query::Recording>,
@@ -2247,10 +2254,15 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// A host list's prelude: its own allocator (none with [`allocator_pool`]:
+/// it records into a shared one, [`HostList::prelude_allocator`]) and a
+/// closed list.
+type HostPrelude = (Option<ID3D12CommandAllocator>, ID3D12GraphicsCommandList);
+
 /// A host list's prelude, if it holds one ([`HostList::prelude`]); counted
 /// in [`PRELUDES_ALIVE`] while it lives. With it, when its allocator was
 /// made ([`allocator_trim`]).
-struct PreludeSlot(Mutex<Option<(Prelude, u64)>>);
+struct PreludeSlot(Mutex<Option<(HostPrelude, u64)>>);
 
 impl Drop for PreludeSlot {
     fn drop(&mut self) {
@@ -2262,7 +2274,7 @@ impl Drop for PreludeSlot {
 
 /// Preludes no host list holds ([`prelude_pool`]), each with when its
 /// allocator was made ([`allocator_trim`]).
-static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
+static PRELUDES: Mutex<Vec<(HostPrelude, u64)>> = Mutex::new(Vec::new());
 
 /// The most preludes [`PRELUDES`] keeps.
 const PRELUDES_KEPT: usize = 256;
@@ -2527,6 +2539,179 @@ fn record_preludes(jobs: Vec<Option<PreludeJob>>) -> Vec<Option<ID3D12CommandLis
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+}
+
+// Shared command allocators: from bymsec/victory-rx580 4eb021c (adapted to
+// our prelude pool, allocator trim and idle lists).
+
+/// Whether host lists share their command allocators (by default;
+/// `VICTORY_ALLOCATOR_POOL=0`: each list and prelude keeps its own, as
+/// before). On the RX 580 driver every allocator that recorded holds at
+/// least about 1 MB of write-combined memory shared with the card, and keeps
+/// what it grew to over its resets (measured there: 1000 lists of 10 copies,
+/// one allocator each, 1062 MB; 3000 such lists recorded one after another
+/// on 4 allocators, some 250 MB). Every host list and prelude kept its own:
+/// some 2400 after ten minutes of play. With the pool lists record one after
+/// another into shared allocators ([`Slot`]): a closed list's allocator goes
+/// on to the next list without a reset, and is reset once no list recorded
+/// in it is held any more. There, same flags, 2.5 min of play, without
+/// against with: private memory 20.0 -> 16.3 GB, memory shared with the card
+/// 7.3 -> 4.3 GB.
+fn allocator_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALLOCATOR_POOL").is_none_or(|v| v != "0"))
+}
+
+/// The most lists recorded into one allocator between its resets
+/// (`VICTORY_ALLOCATOR_APPENDS`, 32): an allocator grows by what its lists
+/// recorded and keeps that size, so one that is never free long enough to be
+/// reset is not given more.
+fn allocator_appends() -> u32 {
+    static MOST: OnceLock<u32> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_ALLOCATOR_APPENDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(32).max(1)
+    })
+}
+
+/// A direct command allocator lists record into, one at a time. Each list
+/// recorded in it holds it (an `Arc`) until the list is reset, parked or
+/// dropped, all after its submissions ran; with the pool the pool holds it
+/// too ([`SLOTS`]), so a count of one means nothing recorded in it is held
+/// and it may be reset.
+pub(crate) struct Slot {
+    allocator: ID3D12CommandAllocator,
+    /// When it was made ([`now_ms`]), for [`allocator_trim`].
+    made: u64,
+    /// A list is recording into it now (from its reset to its close).
+    recording: std::sync::atomic::AtomicBool,
+    /// Lists recorded into it since its last reset.
+    appends: AtomicU32,
+    /// The host fence value the card must have passed before a reset, set
+    /// when it was first seen free (0: not seen free since taken).
+    free_after: std::sync::atomic::AtomicU64,
+}
+
+/// The highest host fence value signalled so far ([`signaled`]).
+static SIGNALED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The host queue was asked to signal its fence with `value`, after the
+/// lists before it.
+pub(crate) fn signaled(value: u64) {
+    SIGNALED.fetch_max(value, Ordering::Release);
+}
+
+impl Slot {
+    fn made(device: &ID3D12Device) -> windows::core::Result<Self> {
+        // SAFETY: plain object creation.
+        let allocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }?;
+        ALLOCATOR_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        Ok(Slot {
+            allocator,
+            made: now_ms(),
+            recording: std::sync::atomic::AtomicBool::new(true),
+            appends: AtomicU32::new(1),
+            free_after: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// The list recording into it was closed: the next list may record here.
+    fn closed(&self) {
+        self.recording.store(false, Ordering::Release);
+    }
+}
+
+/// Every shared allocator ([`allocator_pool`]).
+static SLOTS: Mutex<Vec<std::sync::Arc<Slot>>> = Mutex::new(Vec::new());
+
+/// Allocators made for host lists and preludes; reset for reuse once free;
+/// given to a list after another without a reset.
+pub(crate) static ALLOCATOR_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// An allocator to record a new list into, marked as recording: without the
+/// pool a new one; with it one no list holds (reset; or, with
+/// [`allocator_trim`], let go if it is old), else one whose last list was
+/// closed and that took fewer than [`allocator_appends`] lists, else a new
+/// one.
+fn take_allocator(device: &ID3D12Device) -> windows::core::Result<std::sync::Arc<Slot>> {
+    if !allocator_pool() {
+        return Slot::made(device).map(std::sync::Arc::new);
+    }
+    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    // Only the pool holds it: nothing can name it but through the pool (whose
+    // lock this is). Its lists were let go after their runs, but as a guard
+    // against one let go early it is reset only once the card has passed a
+    // fence signalled after it was first seen free (two ahead: one may be
+    // between its lists and its signal).
+    // SAFETY: reading the host's fence.
+    let done = host().map_or(0, |h| unsafe { h.fence.GetCompletedValue() });
+    let ahead = SIGNALED.load(Ordering::Acquire) + 2;
+    let mut free = None;
+    for (i, slot) in slots.iter().enumerate().filter(|(_, s)| std::sync::Arc::strong_count(s) == 1) {
+        match slot.free_after.load(Ordering::Relaxed) {
+            0 => slot.free_after.store(ahead, Ordering::Relaxed),
+            after if done >= after && free.is_none() => free = Some(i),
+            _ => {}
+        }
+    }
+    if let Some(i) = free {
+        let old = allocator_trim().is_some_and(|secs| now_ms().saturating_sub(slots[i].made) >= secs * 1000);
+        if old {
+            // (`VICTORY_ALLOCATOR_TRIM`: it keeps the most its lists ever
+            // recorded into it; a new one takes its place below.)
+            retire(slots.swap_remove(i));
+            ALLOCATOR_TRIMS[0].fetch_add(1, Ordering::Relaxed);
+        } else {
+            let slot = &slots[i];
+            // SAFETY: no list records into it and what was recorded has run.
+            if unsafe { slot.allocator.Reset() }.is_ok() {
+                slot.recording.store(true, Ordering::Relaxed);
+                slot.appends.store(1, Ordering::Relaxed);
+                slot.free_after.store(0, Ordering::Relaxed);
+                ALLOCATOR_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                return Ok(slot.clone());
+            }
+            // A failed reset waits for a later fence, so the next call tries
+            // the other free slots instead of this one again.
+            slot.free_after.store(ahead, Ordering::Relaxed);
+        }
+    }
+    let most = allocator_appends();
+    if let Some(slot) = slots
+        .iter()
+        .find(|s| !s.recording.load(Ordering::Acquire) && s.appends.load(Ordering::Relaxed) < most)
+    {
+        slot.recording.store(true, Ordering::Relaxed);
+        slot.appends.fetch_add(1, Ordering::Relaxed);
+        slot.free_after.store(0, Ordering::Relaxed);
+        ALLOCATOR_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        return Ok(slot.clone());
+    }
+    let slot = std::sync::Arc::new(Slot::made(device)?);
+    slots.push(slot.clone());
+    Ok(slot)
+}
+
+/// Shared allocators there are, and of them free now (no list holds one).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pooled_allocators() -> (usize, usize) {
+    let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    (slots.len(), slots.iter().filter(|s| std::sync::Arc::strong_count(s) == 1).count())
+}
+
+/// With the pool: a recording begins in a shared allocator, which `held`
+/// holds from now on; the one it held so far is let go (what was recorded
+/// in it has run). The caller resets its list with it, records, closes, and
+/// then [`Slot::closed`].
+fn begin_recording(
+    device: &ID3D12Device,
+    held: &Mutex<Option<std::sync::Arc<Slot>>>,
+) -> windows::core::Result<std::sync::Arc<Slot>> {
+    let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+    *held = None;
+    let slot = take_allocator(device)?;
+    *held = Some(slot.clone());
+    Ok(slot)
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -7159,21 +7344,49 @@ impl Host {
         }
     }
 
+    /// A host list's prelude: as [`Host::make_prelude`], or with
+    /// [`allocator_pool`] a closed list alone, made in a shared allocator
+    /// it is no longer held by (it recorded nothing that runs).
+    fn make_host_prelude(&self) -> Option<HostPrelude> {
+        if !allocator_pool() {
+            return self.make_prelude().map(|(allocator, list)| (Some(allocator), list));
+        }
+        // SAFETY: plain object creation; nothing else records into the
+        // allocator now ([`take_allocator`]).
+        let made: windows::core::Result<ID3D12GraphicsCommandList> = (|| unsafe {
+            let slot = take_allocator(&self.device)?;
+            let list: windows::core::Result<ID3D12GraphicsCommandList> =
+                self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &slot.allocator, None);
+            let list = list.and_then(|l| l.Close().map(|()| l));
+            slot.closed();
+            list
+        })();
+        LISTS[1].fetch_add(1, Ordering::Relaxed);
+        match made {
+            Ok(list) => {
+                PRELUDES_ALIVE.fetch_add(1, Ordering::Relaxed);
+                Some((None, list))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no host list for a prelude");
+                None
+            }
+        }
+    }
+
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let allocator = take_allocator(&self.device)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
                 D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
+                &allocator.allocator,
                 None,
             )?;
             let prelude = PreludeSlot(Mutex::new(None));
             if !lazy_prelude() {
-                *prelude.0.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
+                *prelude.0.lock().unwrap_or_else(|e| e.into_inner()) = self.make_host_prelude().map(|p| (p, now_ms()));
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -7199,7 +7412,8 @@ impl Host {
                 );
             }
             let made = HostList {
-                allocator: Mutex::new((allocator, now_ms())),
+                allocator: Mutex::new(Some(allocator)),
+                prelude_allocator: Mutex::new(None),
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -8682,6 +8896,7 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
+                    signaled(*submitted);
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -9051,6 +9266,7 @@ impl Host {
             }
             self.queue.Signal(&self.fence, h.fence)
         };
+        signaled(h.fence);
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp);
@@ -9901,6 +10117,7 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            signaled(*submitted);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -9989,6 +10206,7 @@ impl Host {
                     .queue
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                signaled(*submitted);
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
                 match waited {
@@ -10540,6 +10758,15 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.allocator_closed();
+    }
+
+    /// The list was closed: the next list may record into its allocator
+    /// ([`take_allocator`]).
+    fn allocator_closed(&self) {
+        if let Some(slot) = self.allocator.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            slot.closed();
+        }
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -10634,6 +10861,7 @@ impl HostList {
         FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
         // SAFETY: our list, open; what went into it goes with the reset.
         let _ = unsafe { self.list.Close() };
+        self.allocator_closed();
         false
     }
 
@@ -10679,12 +10907,90 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
-        self.changed_something();
-        // (What `keep_once` kept goes with this reset.)
-        self.resets.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
+        self.forget();
+        // Open and empty since it was made or last reset: the allocator holds
+        // nothing, the list nothing recorded (`HostList::leave_open`).
+        if left_open {
+            // (Its first stamp, recorded at that opening, stays: never sent.)
+            FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
+        } else {
+            // Every submission of the list has run: its stamps are read and
+            // their chunks go back (`VICTORY_GPU_PROFILE`).
+            if gpuprof::on() {
+                self.prof.lock().unwrap_or_else(|e| e.into_inner()).reset();
+            }
+            let reset = if allocator_pool() {
+                // A shared allocator; the one it held is let go (what was
+                // recorded in it ran).
+                // SAFETY: the list is not executing.
+                (|| unsafe {
+                    let device = &host().ok_or_else(windows::core::Error::empty)?.device;
+                    let slot = begin_recording(device, &self.allocator)?;
+                    self.list.Reset(&slot.allocator, None)
+                })()
+            } else {
+                // (`VICTORY_ALLOCATOR_TRIM`: an old allocator is taken anew
+                // here, where it holds nothing that runs.)
+                // From trustno1-coder/VIctory-NVIDIA 64d4931b3
+                let mut held = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+                match held.as_mut().and_then(std::sync::Arc::get_mut) {
+                    Some(Slot { allocator, made, .. }) => {
+                        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+                        // SAFETY: the list is not executing; a fresh allocator
+                        // is new and empty.
+                        unsafe {
+                            (if fresh { Ok(()) } else { allocator.Reset() })
+                                .and_then(|()| self.list.Reset(&*allocator, None))
+                        }
+                    }
+                    // (Without the pool the list alone holds its allocator.)
+                    None => Err(windows::core::Error::empty()),
+                }
+            };
+            if let Err(e) = reset {
+                fail(format_args!("a host command list did not reset ({e})"));
+            }
+            if gpuprof::on() {
+                self.prof.lock().unwrap_or_else(|e| e.into_inner()).open(&self.list);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// With [`allocator_pool`], for a closed list whose submissions have all
+    /// run, kept idle: what a reset lets go, and its allocators go back to
+    /// the pool. Its next reset takes one ([`HostList::reset`]); until then
+    /// it must not run ([`HostList::parked`]). Whether it was parked (never
+    /// without the pool: it is reset instead).
+    pub(crate) fn park(&self) -> bool {
+        if !allocator_pool() {
+            return false;
+        }
+        self.forget();
+        // (Closed: not left open for a reset any more, `HostList::leave_open`.)
+        self.left_open.store(0, Ordering::Release);
+        *self.allocator.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        true
+    }
+
+    /// Whether the list gave its allocator back ([`HostList::park`]): it is
+    /// closed and empty, and running it would run what its old allocator
+    /// holds now, another list's commands.
+    pub(crate) fn parked(&self) -> bool {
+        self.allocator.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+
+    /// What a reset lets go of the list's recording, not its D3D12 objects
+    /// (but its prelude, [`HostList::give_prelude`]). Only after the list's
+    /// last submission finished.
+    fn forget(&self) {
+        self.changed_something();
+        // (What `keep_once` kept goes with this reset.)
+        self.resets.fetch_add(1, Ordering::Relaxed);
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.picks.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -10724,37 +11030,6 @@ impl HostList {
         }
         // Nor runs its prelude: the next submission to need one takes it.
         self.give_prelude();
-        // Open and empty since it was made or last reset: the allocator holds
-        // nothing, the list nothing recorded (`HostList::leave_open`).
-        if left_open {
-            // (Its first stamp, recorded at that opening, stays: never sent.)
-            FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
-        } else {
-            // Every submission of the list has run: its stamps are read and
-            // their chunks go back (`VICTORY_GPU_PROFILE`).
-            if gpuprof::on() {
-                self.prof.lock().unwrap_or_else(|e| e.into_inner()).reset();
-            }
-            // (`VICTORY_ALLOCATOR_TRIM`: an old allocator is taken anew here,
-            // where it holds nothing that runs.)
-            // From trustno1-coder/VIctory-NVIDIA 64d4931b3
-            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-            let (allocator, made) = &mut *allocator;
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
-            // SAFETY: the list is not executing; a fresh allocator is new and
-            // empty.
-            let reset = unsafe {
-                (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| self.list.Reset(&*allocator, None))
-            };
-            if let Err(e) = reset {
-                fail(format_args!("a host command list did not reset ({e})"));
-            }
-            if gpuprof::on() {
-                self.prof.lock().unwrap_or_else(|e| e.into_inner()).open(&self.list);
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
 
     /// Its submission has landed: the card read its scratch chunks for the
@@ -10781,6 +11056,9 @@ impl HostList {
     /// Its prelude to [`PRELUDES`] (or gone, past [`PRELUDES_KEPT`]), with
     /// [`prelude_pool`]. Only after the list's last submission finished.
     pub(crate) fn give_prelude(&self) {
+        // (`VICTORY_ALLOCATOR_POOL`: the shared allocator it recorded in is
+        // let go; it ran.)
+        *self.prelude_allocator.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if !prelude_pool() {
             return;
         }
@@ -11303,20 +11581,37 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let (allocator, list, fresh) = {
+        let (allocator, list, fresh, slot) = {
             let mut held = self.prelude.0.lock().unwrap_or_else(|e| e.into_inner());
             if held.is_none() {
                 let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
-                *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
+                *held = kept.or_else(|| host().and_then(|h| h.make_host_prelude()).map(|p| (p, now_ms())));
             }
-            let Some(((allocator, list), made)) = held.as_mut() else {
+            let Some(((own, list), made)) = held.as_mut() else {
                 fail(format_args!("no host list for a state prelude"));
             };
-            // (`VICTORY_ALLOCATOR_TRIM`: an old allocator is taken anew here,
-            // before the prelude records again; its last run has finished.)
-            // From trustno1-coder/VIctory-NVIDIA 64d4931b3
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
-            (allocator.clone(), list.clone(), fresh)
+            match own {
+                Some(allocator) => {
+                    // (`VICTORY_ALLOCATOR_TRIM`: an old allocator is taken anew
+                    // here, before the prelude records again; its last run has
+                    // finished.)
+                    // From trustno1-coder/VIctory-NVIDIA 64d4931b3
+                    let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
+                    (allocator.clone(), list.clone(), fresh, None)
+                }
+                // `VICTORY_ALLOCATOR_POOL`: a shared allocator, marked as
+                // recording until the job closes the prelude.
+                None => {
+                    let taken = host()
+                        .ok_or_else(windows::core::Error::empty)
+                        .and_then(|h| begin_recording(&h.device, &self.prelude_allocator));
+                    let slot = match taken {
+                        Ok(slot) => slot,
+                        Err(e) => fail(format_args!("no command allocator for a state prelude ({e})")),
+                    };
+                    (slot.allocator.clone(), list.clone(), false, Some(slot))
+                }
+            }
         };
         let uploads: Vec<crate::texture::PreludeUpload> = uploads.iter().map(|(upload, _)| upload.clone()).collect();
         let this = std::ptr::from_ref(self) as usize;
@@ -11325,9 +11620,11 @@ impl HostList {
             let this = unsafe { &*(this as *const HostList) };
             let mut _recording = crate::timeline::span("prelude: resets");
             // SAFETY: the prelude is not executing (every submission is waited
-            // for); the textures are live. A fresh allocator is new and empty.
+            // for); the textures are live. A fresh allocator is new and empty;
+            // a shared one is never reset here ([`take_allocator`]).
+            let shared = slot.is_some();
             let mut record = |fresh: bool| unsafe {
-                (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                (if fresh || shared { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                     list.Reset(&allocator, None)?;
                     _recording.next("prelude: recorded and closed");
                     if !aliasing.is_empty() {
@@ -11360,6 +11657,10 @@ impl HostList {
                 emergency_reclaim(e);
                 crate::shadow::let_go_idle();
                 recorded = record(false);
+            }
+            // The next list may record into the shared allocator.
+            if let Some(slot) = &slot {
+                slot.closed();
             }
             if let Err(e) = recorded {
                 fail(format_args!("a host state prelude did not record ({e})"));

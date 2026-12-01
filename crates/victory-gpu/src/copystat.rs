@@ -1110,6 +1110,17 @@ fn log_memory() {
             "memory by category (VICTORY_MEMORY_CATEGORIES=1, approximate and overlapping, not a sum): {}",
             category_text(fields)
         );
+        // From bymsec/victory-rx580 4eb021c
+        let counts = crate::host::ALLOCATOR_COUNTS.each_ref().map(|c| c.load(Relaxed));
+        let (shared, free) = crate::host::pooled_allocators();
+        tracing::info!(
+            "command allocators: {} made for host lists and preludes; shared (VICTORY_ALLOCATOR_POOL=0 turns it off): {} of them, {} free now, {} resets for reuse and {} lists recorded after another without one so far",
+            counts[0],
+            shared,
+            free,
+            counts[1],
+            counts[2],
+        );
     }
 }
 

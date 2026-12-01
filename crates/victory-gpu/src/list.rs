@@ -291,7 +291,26 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 // From voidopcode/vilocity 4ea5b295a
 #[cfg(windows)]
 fn idle_most(cap: Option<usize>) -> (usize, u64) {
-    cap.map_or((512, 256 << 20), |n| (n, n as u64 * (512 << 10)))
+    let (count, bytes) = cap.map_or((512, 256 << 20), |n| (n, n as u64 * (512 << 10)));
+    (idle_count_set().unwrap_or(count), bytes)
+}
+
+/// The count `VICTORY_LIST_IDLE_MOST=<n>` sets for [`idle_most`] in place of
+/// its own (the bytes stay). Each idle list keeps its two command allocators
+/// at the largest size they recorded (a D3D12 allocator never shrinks on a
+/// reset), a few MB each: fewer saves memory, too few makes lists again every
+/// frame (128 barely changed the lists alive in bymsec's simo33).
+// From bymsec/victory-rx580 9061cbc.
+#[cfg(windows)]
+fn idle_count_set() -> Option<usize> {
+    static SET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| idle_count_of(std::env::var("VICTORY_LIST_IDLE_MOST").ok().as_deref()))
+}
+
+/// [`idle_count_set`] of a setting: a whole number, anything else none.
+#[cfg(windows)]
+fn idle_count_of(set: Option<&str>) -> Option<usize> {
+    set.and_then(|v| v.trim().parse().ok())
 }
 
 #[cfg(all(test, windows))]
@@ -300,6 +319,14 @@ fn idle_lists_are_bounded_by_the_cap() {
     assert_eq!(idle_most(None), (512, 256 << 20));
     assert_eq!(idle_most(Some(256)), (256, 128 << 20));
     assert_eq!(idle_most(Some(1)), (1, 512 << 10));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn idle_list_count_setting_parses() {
+    assert_eq!(idle_count_of(None), None);
+    assert_eq!(idle_count_of(Some(" 128 ")), Some(128));
+    assert_eq!(idle_count_of(Some("lots")), None);
 }
 
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -414,7 +441,14 @@ fn fresh_list() -> Option<crate::host::HostList> {
         taken
     };
     match idle {
-        Some(Idle(list, _, _)) => Some(list),
+        Some(Idle(list, _, _)) => {
+            // Parked without an allocator (`VICTORY_ALLOCATOR_POOL`): its
+            // reset takes one.
+            if list.parked() {
+                list.reset();
+            }
+            Some(list)
+        }
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -460,8 +494,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes, its allocators stay; with the allocator pool they go back
+        // too and the list stays closed ([`fresh_list`] resets it).
+        if !host.park() {
+            host.reset();
+        }
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < most.0 && idle.1 + bytes <= most.1 {
@@ -504,7 +541,10 @@ pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
             crate::host::retire(host);
             continue;
         }
-        host.reset();
+        // (With the allocator pool: parked, as in [`recycle`].)
+        if !host.park() {
+            host.reset();
+        }
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < most.0 && idle.1 + bytes <= most.1 {
