@@ -151,7 +151,7 @@ gave ideas only, re-implemented here.
 | [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | Renderer fixes |
 | [vix0e0e/VIctory-LITE](https://github.com/vix0e0e/VIctory-LITE) | Low-memory modes |
 | [eikkapine/victory-amd](https://github.com/eikkapine/victory-amd) | AMD fixes, keyboard and mouse |
-| [ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort), [letstalkaboutdune/ScarlettPort](https://github.com/letstalkaboutdune/ScarlettPort), [DexNom/ScarlettPort](https://github.com/DexNom/ScarlettPort) | Fixes from outside its GPL-2.0 runtime |
+| [ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort), [letstalkaboutdune/ScarlettPort](https://github.com/letstalkaboutdune/ScarlettPort), [DexNom/ScarlettPort](https://github.com/DexNom/ScarlettPort) | Fixes from its `engine/` (GPL-3.0-or-later); nothing from its `runtime/xcl/` (GPL-2.0-only) |
 | [tshadofr/Leila](https://github.com/tshadofr/Leila) | Ray tracing and HDR fixes |
 | [ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory) | Fixes |
 | [DexNom/VIctory](https://github.com/DexNom/VIctory) | Ray tracing fixes, cube gradients, sparse textures, the Series X 4K profile and the PC FidelityFX bridge |
@@ -163,7 +163,7 @@ gave ideas only, re-implemented here.
 | [crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN), [RAZDA4A/victory](https://github.com/RAZDA4A/victory) | Fixes |
 | [Kemerd/VIctory-NVIDIA-RT](https://github.com/Kemerd/VIctory-NVIDIA-RT), [Ahyildiz/nvidiart](https://github.com/Ahyildiz/nvidiart) | Ray tracing |
 | [codec-d/cool_fox](https://github.com/codec-d/cool_fox) | Residency, heap sweep, audio refill |
-| [xcl-dev/xcl](https://github.com/xcl-dev/xcl) | Fixes from before its licence change (06f90c198) |
+| [xcl-dev/xcl](https://github.com/xcl-dev/xcl) (raylitebull, Alp Pesen) | GPU-written textures kept over page mappings (c06cf4191, 0b985d7e0), BVH box grow and inactive rays (f9fd4bfbc), the console-only CPU instruction decoder and emulation (`insn.rs`, `eh.rs`); all taken from its tree after its move to GPL-3.0-or-later (06f90c198) |
 | [skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack) | Memory |
 | [cocainebunnylaboratories/cblvictoryvi](https://github.com/cocainebunnylaboratories/cblvictoryvi) | Fixes |
 | [rorodev6/victory-nvidia-megafork](https://github.com/rorodev6/victory-nvidia-megafork) | Fixes |
@@ -181,8 +181,10 @@ gave ideas only, re-implemented here.
 - [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab) and
   [ImTaneax/VIctory-RTX3050-4gb](https://github.com/ImTaneax/VIctory-RTX3050-4gb):
   being ported.
-- [XCL](https://github.com/ivall/xcl) (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
+- [XCL](https://github.com/xcl-dev/xcl) (GPL-3.0-or-later since 06f90c198,
+  GPL-2.0-only before) was also read for how the same title behaves under
+  another layer. Its code here is only what is credited above, from its tree
+  after 06f90c198.
 
 Thanks also to everyone who tested and reported on these forks. This fork's
 changes were made with [Claude Code](https://claude.com/claude-code).
