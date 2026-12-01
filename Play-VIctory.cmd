@@ -132,6 +132,14 @@ rem thread tells the title at its first signal (RTX3050 fork):
 if not defined VICTORY_ASK_EMPTY_FAST set "VICTORY_ASK_EMPTY_FAST=1"
 if not defined VICTORY_ASK_HOLD_RANGES set "VICTORY_ASK_HOLD_RANGES=1"
 if not defined VICTORY_RELAY_EACH set "VICTORY_RELAY_EACH=1"
+rem Card copies: only those whose CPU side changed are looked at (edsuuu), and only
+rem those over the address when sending (Biskwit): "copies in the card's memory"
+rem 6.3 -> 4.0 ms a frame (1 Dec A/B).
+if not defined VICTORY_CARD_TOUCHED set "VICTORY_CARD_TOUCHED=1"
+if not defined VICTORY_CARD_NEAR set "VICTORY_CARD_NEAR=1"
+rem Refreshes the journal already said hold nothing new are dropped by a stamp before
+rem any lock (Biskwit): ~6,400 a frame; VICTORY_REFRESH_CHECK=1 found none differing.
+if not defined VICTORY_REFRESH_STAMPS set "VICTORY_REFRESH_STAMPS=1"
 rem The ~15 s startup video ends at its first frame; story videos play (eikka).
 rem VICTORY_SKIP_INTRO=0 shows it.
 if not defined VICTORY_SKIP_INTRO set "VICTORY_SKIP_INTRO=1"

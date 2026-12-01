@@ -144,7 +144,7 @@ gave ideas only, re-implemented here.
 | Person / project | What |
 |---|---|
 | [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (also trustno1/VIctory, trustno1/VIctory-NVIDIA) | Many renderer, memory and submit-path changes; card steps learning (from AvatarManz #434) |
-| [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) | Renderer and shader fixes, motion blur choice, only changed 4 KiB blocks sent up (TAKE_BLOCKS, 6d0ba44f03, d920d850d0) |
+| [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) | Renderer and shader fixes, motion blur choice, only changed 4 KiB blocks sent up (TAKE_BLOCKS, 6d0ba44f03, d920d850d0), write-combined parts of split placeholders registered (f85d1790a7) |
 | [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory), [zeex64/ReVIctory](https://github.com/zeex64/ReVIctory) | Renderer, memory and runtime work |
 | [voidopcode/vilocity](https://github.com/voidopcode/vilocity) | Stretch remedies, mesh shader fixes |
 | [edsuuu/VI-BR-PORT](https://github.com/edsuuu/VI-BR-PORT), [edsuuu/VIctory](https://github.com/edsuuu/VIctory) | Picture fixes |
@@ -159,7 +159,7 @@ gave ideas only, re-implemented here.
 | [cxchhh/victory-gta6](https://github.com/cxchhh/victory-gta6) | Lighting and descriptor fixes, only what reads a title write is flushed first (VICTORY_WRITTEN_AT, 872106959e) |
 | [fxceless/VIctory](https://github.com/fxceless/VIctory) | Fixes |
 | [kyokyotosh/VIctory-6700XT](https://github.com/kyokyotosh/VIctory-6700XT) | RDNA2 memory limits, prelude pool (kyoto) |
-| [Biskwit/VIctory-reloaded](https://github.com/Biskwit/VIctory-reloaded) | Preludes and Present on the sender, the card-steps plan once, one walk per list (75daf09, a82c8c6, 0cbf553, 0217262; by way of bymsec/victory-rx580) |
+| [Biskwit/VIctory-reloaded](https://github.com/Biskwit/VIctory-reloaded) | Preludes and Present on the sender, the card-steps plan once, one walk per list (75daf09, a82c8c6, 0cbf553, 0217262), refresh stamps (9d4a6d25c1, 7ca8d60133), card copies looked up by address (18d69b1d59); by way of bymsec/victory-rx580 |
 | [ImTaneax/VIctory-RTX3050-4gb](https://github.com/ImTaneax/VIctory-RTX3050-4gb) | The landing thread tells the title at its first signal (VICTORY_RELAY_EACH, bd79bb1825) |
 | [bymsec/victory-rx580](https://github.com/bymsec/victory-rx580) (Old Wolf) | Shared command allocators, finer shadow windows with tails, idle host list cap (4eb021c, 9061cbc) |
 | [crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN), [RAZDA4A/victory](https://github.com/RAZDA4A/victory) | Fixes |
@@ -170,7 +170,7 @@ gave ideas only, re-implemented here.
 | [cocainebunnylaboratories/cblvictoryvi](https://github.com/cocainebunnylaboratories/cblvictoryvi) | Fixes |
 | [rorodev6/victory-nvidia-megafork](https://github.com/rorodev6/victory-nvidia-megafork) | Fixes |
 | [Coldtrain/VIctory-RDNA2-Relay2](https://github.com/Coldtrain/VIctory-RDNA2-Relay2) | Relay |
-| [AirKyzzZ/VIctory-NVIDIA](https://github.com/AirKyzzZ/VIctory-NVIDIA) | XNetworking callback |
+| [AirKyzzZ/VIctory-NVIDIA](https://github.com/AirKyzzZ/VIctory-NVIDIA) | XNetworking callback; with trustno1 PR #3498, changed pieces captured by the card compare (VICTORY_LAND_CAPTURE, remijn 7addcfc7e4, after Belobug a95dc90a) |
 | [ReZOnGithub/VIctory-lap](https://github.com/ReZOnGithub/VIctory-lap), [aki-gta6/aki-runtime](https://github.com/aki-gta6/aki-runtime), [Biskwit/VIctory-reloaded](https://github.com/Biskwit/VIctory-reloaded), [BackseatDrivers-Unbound/VIctory-AMD-RT](https://github.com/BackseatDrivers-Unbound/VIctory-AMD-RT), [MystifiedSky/VIctory-NVIDIA-Improved](https://github.com/MystifiedSky/VIctory-NVIDIA-Improved), [maren-halv/VIctory-DXR](https://github.com/maren-halv/VIctory-DXR), [naixue2233/Yuk1-nvdia-gta6](https://github.com/naixue2233/Yuk1-nvdia-gta6), [neverresetbr/ICONIC-GDK-NVIDIA](https://github.com/neverresetbr/ICONIC-GDK-NVIDIA), [Op-lite/OP-lite](https://github.com/Op-lite/OP-lite), [D33T0X/Native-Runtime](https://github.com/D33T0X/Native-Runtime), [felicienradio/cold-project-vi](https://github.com/felicienradio/cold-project-vi), [vitutu1/victory-perf](https://github.com/vitutu1/victory-perf), [JMAN730/victory](https://github.com/JMAN730/victory), [Ajamix/victory-rdna1](https://github.com/Ajamix/victory-rdna1) | Smaller fixes, each credited where it was ported |
 
 **Ideas only**

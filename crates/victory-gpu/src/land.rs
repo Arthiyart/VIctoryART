@@ -174,6 +174,24 @@ pub(crate) fn log(frames: f64) {
             u8::from(taken()),
         );
     }
+    let d: Vec<f64> = TITLE.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if taken_title() && d[0] > 0.0 {
+        let mb = |v: f64| v / (1 << 20) as f64;
+        tracing::info!(
+            "landed through the title's address per frame (VICTORY_LAND_TAKEN_TITLE=1): {:.0} pieces with a new byte, {:.2} MB; \
+             {:.0} blocks asked about at once, {:.0} of them held by the copy they were landed through, which takes them no more \
+             (the refreshes after leave {:.1} MB alone), {:.0} not held (a 4 KiB differs, or never taken), {:.0} not memory the \
+             kernel watches; {:.2} ms on the landing's threads",
+            d[0],
+            mb(d[1]),
+            d[2],
+            d[3],
+            mb(d[3] * BLOCK as f64),
+            d[4],
+            d[5],
+            d[6] / 1000.0,
+        );
+    }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;
@@ -592,6 +610,11 @@ pub(crate) struct Notes {
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
     /// copy it was landed through (which the job holds until the flush).
     landed: Vec<(usize, *const crate::shadow::Shadow)>,
+    /// Per piece with a new byte put through the title's own address: its
+    /// 64 KiB block, its bytes from the first such page's start to the last
+    /// one's end, and the copy it was landed through (null: not to be noted).
+    /// Only with [`taken_title`].
+    direct: Vec<(usize, usize, *const crate::shadow::Shadow)>,
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
@@ -622,9 +645,45 @@ fn taken() -> bool {
 /// those of them the copy was noted as up to date with.
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether a copy a landing went through the title's own address with is
+/// noted as up to date with it, as [`taken`] does beside the guards
+/// (`VICTORY_LAND_TAKEN_TITLE=1`; off by default, to be measured).
+///
+/// Memory the kernel watches (not the title's views, which go beside the
+/// guards) is written through the title's address: some 550 pieces a frame.
+/// The kernel takes our write for any other, so the next asking found the
+/// pages written, and every refresh of a copy that holds them looked at them
+/// again (with `VICTORY_LAND_ECHO`, 4 KiB at a time): ~100 MB a frame, ~200
+/// with `VICTORY_TAKE_BLOCKS`, nearly all of it held already.
+///
+/// With the switch, once a job's pieces are in, the kernel is asked about
+/// each such block and what it found noted at once, with a number of its own
+/// ([`crate::watch::landed_title`]). The kernel cannot tell our write from
+/// one of the title's that came before the note, so the copy is noted as up
+/// to date with the block only if title memory and its CPU side are the same
+/// in every 4 KiB written since it last took the block
+/// ([`crate::shadow::holds_after_landing`]): done once here, on the landing's
+/// threads, instead of by each refresh. Whatever the title writes after the
+/// note has a higher number and is taken by the next refresh as before. Only
+/// where one copy alone landed in the block.
+fn taken_title() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LAND_TAKEN_TITLE"))
+}
+
+/// Since the last frame-rate line, for [`taken_title`]: pieces put through
+/// the title's address with a new byte, and their bytes; blocks of them
+/// asked about, those the copy was noted as up to date with, those it was
+/// not (a 4 KiB differs, or it never took the block), and those not in memory
+/// the kernel watches; microseconds.
+static TITLE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
 impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
+        if !self.direct.is_empty() {
+            self.flush_direct();
+        }
         if self.pages.is_empty() {
             return;
         }
@@ -647,6 +706,34 @@ impl Notes {
         self.pages.clear();
         self.spans.clear();
         self.landed.clear();
+        spent(stat::NOTES, noting);
+    }
+
+    /// [`taken_title`]: the blocks the job wrote through the title's own
+    /// address, once their bytes are in.
+    fn flush_direct(&mut self) {
+        let noting = std::time::Instant::now();
+        let mut direct = std::mem::take(&mut self.direct);
+        TITLE[0].fetch_add(direct.len() as u64, Ordering::Relaxed);
+        TITLE[1].fetch_add(direct.iter().map(|d| d.1 as u64).sum(), Ordering::Relaxed);
+        // (In block order already, but for pieces of several copies.)
+        direct.sort_by_key(|d| d.0);
+        for group in direct.chunk_by(|a, b| a.0 == b.0) {
+            let copy = group[0].2;
+            if copy.is_null() || group.iter().any(|d| d.2 != copy) {
+                continue;
+            }
+            let block = group[0].0;
+            TITLE[2].fetch_add(1, Ordering::Relaxed);
+            let Some(now) = crate::watch::landed_title(block) else {
+                TITLE[5].fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            // SAFETY: the job holds its copies until this is done.
+            let copy = unsafe { &*copy };
+            TITLE[if copy.landed_title(block, now) { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
+        }
+        TITLE[6].fetch_add(noting.elapsed().as_micros() as u64, Ordering::Relaxed);
         spent(stat::NOTES, noting);
     }
 }
@@ -725,6 +812,7 @@ unsafe fn piece_at(
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
+    let mut direct_span: Option<(usize, usize)> = None;
     for_pages(title, parts, |from, n| {
         pages += 1;
         if !differing[(title + from) / PAGE - base] {
@@ -765,9 +853,17 @@ unsafe fn piece_at(
                 }
                 let s = span.get_or_insert((title + from, title + from + n));
                 s.1 = title + from + n;
+            } else {
+                let s = direct_span.get_or_insert((title + from, title + from + n));
+                s.1 = title + from + n;
             }
         }
     });
+    if let Some((from, to)) = direct_span.filter(|_| taken_title()) {
+        // (A piece of which some was not there: another way in, not noted.)
+        let through = if missing == 0 { copy } else { std::ptr::null() };
+        notes.direct.push((title / BLOCK, to - from, through));
+    }
     if let Some((from, to)) = span {
         notes.spans.push((from, to - from));
         // Not through a copy that is not to be noted, if that is asked: the

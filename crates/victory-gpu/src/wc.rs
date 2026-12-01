@@ -17,12 +17,38 @@ static WRITE_COMBINED: RwLock<Vec<(u64, u64, u64)>> = RwLock::new(Vec::new());
 /// The title asked for `[at, at + len)` write-combined: its CPU writes the
 /// memory and is not meant to read it (reads of such memory are uncached on
 /// the console).
+///
+/// The region is kept with the start of the host allocation it lies in: a
+/// part of a placeholder the title split (`MEM_REPLACE_PLACEHOLDER`) stays
+/// in the one host reservation, and goes when that is released at its start
+/// (`len` 0 in [`freed`]). From ProjectLeonida/mandy f85d1790a7.
 pub fn title_memory_write_combined(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    let base = allocation_base(at);
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.push((at as u64, (at + len) as u64, at as u64));
+    all.push((at as u64, (at + len) as u64, base as u64));
+}
+
+/// The start of the host allocation `at` lies in; `at` itself if none.
+fn allocation_base(at: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    match info.AllocationBase as usize {
+        base if n != 0 && base != 0 && base <= at => base,
+        _ => at,
+    }
+}
+
+/// Whether all of `[at, at + len)` lies in one region the title asked
+/// write-combined (for tests of the title's side).
+#[doc(hidden)]
+pub fn title_memory_is_write_combined(at: usize, len: usize) -> bool {
+    is_write_combined(at as u64, len as u64)
 }
 
 /// The title frees or decommits `[at, at + len)` (`len` 0: the allocation at

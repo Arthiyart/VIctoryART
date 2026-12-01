@@ -351,6 +351,9 @@ pub(crate) struct Shadow {
     len: u64,
     /// What title memory was taken, by page and by range.
     copied: Mutex<Copied>,
+    /// What of the copy is known to hold every write the journal holds
+    /// ([`crate::watch::Stamp`], [`Shadow::fresh`]; `VICTORY_REFRESH_STAMPS`).
+    stamp: crate::watch::Stamp,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -1027,8 +1030,27 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, each with the title memory it copies
+/// (from, to: [`send_copied`] looks only at those that hold its bytes, with
+/// [`card_near`]).
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
+
+/// Whether [`send_copied`] upgrades only the copies in the card's memory
+/// whose title memory holds some of the bytes copied (`VICTORY_CARD_NEAR=1`;
+/// unset: it makes a list of every one of [`CARDED`], an upgrade each, for
+/// each title buffer copy done at submission, as before). From
+/// Biskwit/VIctory-reloaded 18d69b1d59 (via bymsec/victory-rx580
+/// f2341cb652), its `send_copied` half (the `card_dirty` half is
+/// [`touched_listed`] here): 0.55 ms a frame of the lists' steps there with
+/// some 3,700 such copies. Off by default until measured here.
+fn card_near() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_NEAR") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_NEAR").is_some_and(|v| v == "1"))
+}
 
 /// The copies in the card's memory whose CPU side changed since
 /// [`card_dirty`] last took what changed: each once (its `touched` going up
@@ -1067,7 +1089,8 @@ fn card_joins(shadow: &Arc<Shadow>) {
     if let Some(card) = &shadow.card {
         let _ = card.me.set(Arc::downgrade(shadow));
     }
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+    let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push((start, end, Arc::downgrade(shadow)));
 }
 
 /// A copy's `touched` went up ([`touched_listed`]): it goes on [`TOUCHED`].
@@ -1098,7 +1121,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|c| c.2.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -1451,7 +1474,7 @@ fn card_dirty_from(sent_as: u64, listed: bool) -> Vec<(Arc<Shadow>, Vec<(usize, 
         // The copies that are gone leave the list of all now and then.
         static CALLS: AtomicU64 = AtomicU64::new(0);
         if CALLS.fetch_add(1, Ordering::Relaxed) % 1024 == 0 {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| weak.strong_count() > 0);
+            CARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.2.strong_count() > 0);
         }
         return out;
     }
@@ -1462,7 +1485,7 @@ fn card_dirty_from(sent_as: u64, listed: bool) -> Vec<(Arc<Shadow>, Vec<(usize, 
         TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.retain(|weak| {
+    carded.retain(|(_, _, weak)| {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
@@ -1553,7 +1576,14 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    let copies = if card_near() {
+        let end = dst + len;
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded.iter().filter(|c| c.0 < end && dst < c.1).filter_map(|c| c.2.upgrade()).collect()
+    } else {
+        carded_copies()
+    };
+    for shadow in copies {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -1569,7 +1599,7 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|c| c.2.upgrade()).collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -4783,8 +4813,60 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+// From Biskwit/VIctory-reloaded 9d4a6d25c1 (via bymsec/victory-rx580 64354d81ab).
+/// Since the last frame line, with `VICTORY_REFRESH_CHECK=1`: refreshes left
+/// out that were checked ([`Shadow::skip_check`]), the bytes compared, blocks
+/// found differing (the first time in a row), blocks said stale; refreshes
+/// left out by a stamp where the journal would not have ([`Skip::StampAlone`]),
+/// and those of them that differed.
+pub(crate) static SKIP_CHECKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// What left a refresh out, for [`Shadow::skip_check`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Skip {
+    /// The journal ([`Shadow::nothing_new`]), as without stamps.
+    Journal,
+    /// The copy's stamp, and the journal would have too.
+    StampAndJournal,
+    /// The copy's stamp, where the journal would have refreshed (or asked).
+    StampAlone,
+}
+
+impl Skip {
+    /// One in so many of the skips the journal makes too is checked.
+    const SAMPLE: usize = 16;
+}
+
+/// `VICTORY_REFRESH_CHECK=1` (also [`Shadow::refresh_check`]).
+fn refresh_checking() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// The line of [`SKIP_CHECKED`], per frame, while anything was checked.
+pub(crate) fn skip_check_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let c: Vec<f64> = SKIP_CHECKED.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if c[0] > 0.0 {
+        tracing::info!(
+            "refreshes left out as copying nothing, checked per frame (VICTORY_REFRESH_CHECK=1): {:.0}, {:.1} MB compared, {:.1} blocks \
+             found differing, {:.2} said stale; {:.1} left out by stamps where the journal would not have, {:.2} of them differing",
+            c[0],
+            c[1] / 1048576.0,
+            c[2],
+            c[3],
+            c[4],
+            c[5],
+        );
+    }
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // (Out of the journal's index of stamps before its memory goes.)
+        crate::watch::stamp_unregister(&self.stamp, self.start as usize, (self.start + self.len) as usize);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -5594,6 +5676,7 @@ impl Shadow {
                 memo: vec![(0, 0, 0); if range_memo() && len > 4096 { MEMO_SLOTS } else { 0 }],
                 cover: Default::default(),
             }),
+            stamp: Default::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -6697,7 +6780,21 @@ impl Shadow {
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
+    ///
+    /// With stamps ([`crate::watch::stamps_on`]) a yes stamps the range
+    /// ([`Shadow::fresh`]); the first yes puts the copy in the journal's
+    /// index of stamps instead. With `VICTORY_REFRESH_CHECK=1` some of the
+    /// yeses are compared with title memory ([`Shadow::skip_check`]).
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        let same = self.looks_same(address, len);
+        if same {
+            self.skip_check(address, len, Skip::Journal);
+        }
+        same
+    }
+
+    /// [`Shadow::nothing_new`], unchecked.
+    fn looks_same(&self, address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -6713,16 +6810,17 @@ impl Shadow {
         if self.writes_pending_in(from, to) {
             return false;
         }
+        let stamps = crate::watch::stamps_on();
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let (slots, memo) = copied.ranged_parts(from, to);
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots.max(memo));
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots.max(memo), stamps.then_some((&self.stamp, start)));
         #[cfg(not(feature = "diagnostics"))]
         let _ = slots;
         // What the memo alone answered (8ab3c0342c's count). Diagnostics
         // only: the count looks again with the slots alone (From
         // trustno1-coder/VIctory-NVIDIA 7ada6b2745).
         #[cfg(feature = "diagnostics")]
-        if same && memo > slots && !crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots) {
+        if same && memo > slots && !crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots, None) {
             MEMO_SAVED[0].fetch_add(1, Ordering::Relaxed);
             MEMO_SAVED[1].fetch_add((to - from) as u64, Ordering::Relaxed);
         }
@@ -6732,7 +6830,207 @@ impl Shadow {
             add(C::Checked, (to - from) as u64);
             add(C::Unchanged, (to - from) as u64);
         }
+        // (The copy's lock let go first: the index takes the journal alone.)
+        drop(copied);
+        if same && stamps && !self.stamp.registered() {
+            crate::watch::stamp_register(&self.stamp, start, end);
+        }
         same
+    }
+
+    /// Whether a refresh of `[address, address + len)` is known to copy
+    /// nothing by the copy's stamp alone (`VICTORY_REFRESH_STAMPS`): the
+    /// stamp holds the range, so no note of the journal came for it since a
+    /// look found nothing new there; and the journal is whole for the range
+    /// now (its blocks' bits, its owner, or the submission's standing asking
+    /// `standing`), as [`Shadow::nothing_new`] asks. No lock of the copy or
+    /// the journal is taken.
+    ///
+    /// Unlike [`Shadow::nothing_new`] it says yes under shader writes:
+    /// [`Shadow::update`] never writes the ranges shaders write, and around
+    /// them would copy only pages with a note newer than the copy's, of
+    /// which the stamp says there is none.
+    pub(crate) fn fresh(&self, address: usize, len: usize, standing: &crate::watch::Standing) -> bool {
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) || !self.stamp.covers(from - start, to - start) {
+            return false;
+        }
+        let known = crate::watch::journal_whole(from, to, standing);
+        if known {
+            crate::watch::STAMPS[0].fetch_add(1, Ordering::Relaxed);
+            if refresh_checking() {
+                // Whether the journal says so too, as without stamps.
+                let journal = self.looks_same(address, len);
+                self.skip_check(address, len, if journal { Skip::StampAndJournal } else { Skip::StampAlone });
+            }
+        }
+        known
+    }
+
+    /// Whether the copy's stamp holds offsets `[from, to)`.
+    #[cfg(test)]
+    pub(crate) fn stamped(&self, from: usize, to: usize) -> bool {
+        self.stamp.covers(from, to)
+    }
+
+    /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): a refresh of
+    /// `[address, address + len)` is left out as known to copy nothing (by
+    /// the journal, [`Shadow::nothing_new`], or by the copy's stamp,
+    /// [`Shadow::fresh`], `kind`). The copy's bytes there, but for ranges
+    /// shaders may be writing, are compared with title memory (a megabyte at
+    /// most, a part that moves on each time beyond that; of a window the CPU
+    /// maps in the card's memory, a sample; of the skips the journal would
+    /// make as well, one in [`Skip::SAMPLE`]). A 64 KiB block of the copy
+    /// that differs at three such looks with none between that found it the
+    /// same was changed with nothing to tell of it: said. One that differs
+    /// once is a write of the title's after the submission's asking, which
+    /// the next one finds.
+    fn skip_check(&self, address: usize, len: usize, kind: Skip) {
+        use std::collections::HashMap;
+        if !refresh_checking() {
+            return;
+        }
+        const MOST: usize = 1 << 20;
+        static TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static SAMPLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        // Per copy, its blocks found differing: at how many looks in a row.
+        static DIFFERING: Mutex<Option<HashMap<u64, HashMap<usize, u32>>>> = Mutex::new(None);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        let (from, to) = (address.max(start), (address + len).min(start + self.len as usize));
+        if from >= to || self.place.is_some() {
+            return;
+        }
+        if kind == Skip::StampAlone {
+            SKIP_CHECKED[4].fetch_add(1, Ordering::Relaxed);
+        } else if !SAMPLED.fetch_add(1, Ordering::Relaxed).is_multiple_of(Skip::SAMPLE) {
+            return;
+        }
+        let (from, to) = if to - from > MOST {
+            let at = from + TURN.fetch_add(MOST, Ordering::Relaxed) % (to - from - MOST + 1);
+            (at, at + MOST)
+        } else {
+            (from, to)
+        };
+        let mut busy: Vec<(usize, usize)> =
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, e)| a < to && e > from).collect();
+        busy.sort_unstable();
+        let runs_pending = !busy.is_empty();
+        // The runs outside shader writes.
+        let mut runs = Vec::new();
+        let mut at = from;
+        for (a, e) in busy {
+            if a > at {
+                runs.push((at, a));
+            }
+            at = at.max(e);
+        }
+        if at < to {
+            runs.push((at, to));
+        }
+        // A window in the card's memory that the CPU maps (resizable BAR) is
+        // read over the bus, uncached: of it the first 64 bytes of each 4 KiB.
+        let (step, sample) = if self.mapped { (4096, 64) } else { (PAGE, PAGE) };
+        let (mut same, mut differ) = (Vec::new(), Vec::new());
+        TITLE.with_borrow_mut(|title| {
+            for (a, e) in runs {
+                let mut at = a;
+                while at < e {
+                    let next = ((at / step + 1) * step).min(e);
+                    let n = (next - at).min(sample);
+                    title.resize(n, 0);
+                    if crate::host::read_into(at as *const u8, &mut title[..n]) {
+                        // SAFETY: `[at, next)` lies in the copy, inside its
+                        // mapping; no shader's range holds it.
+                        let held = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
+                        SKIP_CHECKED[1].fetch_add(n as u64, Ordering::Relaxed);
+                        if held == &title[..n] { same.push(at / PAGE) } else { differ.push((at / PAGE, at, first_difference(held, &title[..n]))) }
+                    }
+                    at = next;
+                }
+            }
+        });
+        SKIP_CHECKED[0].fetch_add(1, Ordering::Relaxed);
+        // (A sampled block once, differing if any sample of it differs.)
+        differ.dedup_by_key(|d| d.0);
+        same.dedup();
+        same.retain(|block| !differ.iter().any(|d| d.0 == *block));
+        if same.is_empty() && differ.is_empty() {
+            return;
+        }
+        let mut map = DIFFERING.lock().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(Default::default);
+        let blocks = map.entry(self.id).or_default();
+        for block in same {
+            blocks.remove(&block);
+        }
+        if kind == Skip::StampAlone && !differ.is_empty() {
+            SKIP_CHECKED[5].fetch_add(1, Ordering::Relaxed);
+            // Whether the journal knew of a write the copy had not taken
+            // (then the stamp was wrong) or not (the title wrote after the
+            // submission's asking, which the next one finds).
+            static TOLD: AtomicU64 = AtomicU64::new(0);
+            if TOLD.fetch_add(1, Ordering::Relaxed) < 32 {
+                let (block, at, first) = differ[0];
+                let (taken, ranged) = {
+                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    (copied.pages.get(block - start / PAGE).copied(), copied.ranged(from, to))
+                };
+                tracing::info!(
+                    copy = self.id,
+                    copy_start = format_args!("{start:#x}"),
+                    copy_bytes = self.len,
+                    refreshed = format_args!("{from:#x}..{to:#x}"),
+                    address = format_args!("{at:#x}"),
+                    first_difference = ?first.map(|d| format!("{:#x}", at + d)),
+                    journal = crate::watch::last_write(block),
+                    taken,
+                    ranged,
+                    shader_writes = runs_pending,
+                    "a refresh left out by its stamp alone differed from title memory (VICTORY_REFRESH_CHECK=1)"
+                );
+            }
+        }
+        for (block, at, first) in differ {
+            let times = blocks.entry(block).or_insert(0);
+            *times += 1;
+            if *times == 1 {
+                SKIP_CHECKED[2].fetch_add(1, Ordering::Relaxed);
+            }
+            if *times == 3 {
+                SKIP_CHECKED[3].fetch_add(1, Ordering::Relaxed);
+                let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                if said <= 64 || said.is_power_of_two() {
+                    tracing::warn!(
+                        said,
+                        skipped_by = ?kind,
+                        copy = self.id,
+                        copy_start = format_args!("{start:#x}"),
+                        copy_bytes = self.len,
+                        address = format_args!("{at:#x}"),
+                        first_difference = ?first.map(|d| format!("{:#x}", at + d)),
+                        stamped = self.stamp.registered(),
+                        watched = self.watched.load(Ordering::Relaxed),
+                        on_the_card = self.card.is_some(),
+                        window = self.window,
+                        "a refresh left out as copying nothing left a host copy stale, three times in a row (VICTORY_REFRESH_CHECK=1)"
+                    );
+                }
+            }
+        }
+        if blocks.is_empty() {
+            map.remove(&self.id);
+        }
     }
 
     /// What [`Shadow::nothing_new`] of `[from, to)` reads under this copy's
@@ -7931,6 +8229,163 @@ impl Shadow {
             *at = (*at).max(now);
         }
         held
+    }
+
+    /// What shaders wrote in 64 KiB block `block` (of title memory) of this
+    /// copy was put into title memory through the title's own address, and
+    /// noted as an asking with number `now` ([`crate::watch::landed_title`];
+    /// `VICTORY_LAND_TAKEN_TITLE`). If the copy holds title memory's bytes of
+    /// the block as of that asking ([`holds_after_landing`]) it is noted to;
+    /// whether it was.
+    pub(crate) fn landed_title(&self, block: usize, now: u64) -> bool {
+        let Some(page) = block.checked_sub(self.start as usize / PAGE) else {
+            return false;
+        };
+        let Some(taken) = self.copied.lock().unwrap_or_else(|e| e.into_inner()).pages.get(page).copied() else {
+            return false;
+        };
+        let (lo, hi) = (self.start as usize, (self.start + self.len) as usize);
+        // SAFETY: the CPU's side of the copy, `len` bytes, only read.
+        if !unsafe { holds_after_landing(block, taken, now, lo, hi, self.data) } {
+            return false;
+        }
+        // (A refresh that took the block meanwhile: its number stands.)
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        match copied.pages.get_mut(page) {
+            Some(at) if *at == taken => {
+                *at = now;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `VICTORY_LAND_TAKEN_TITLE` ([`crate::land`]): whether a copy that took
+/// 64 KiB block `block` (of title memory) after asking `taken` holds title
+/// memory's bytes of it as of asking `now`, the note of a landing through the
+/// title's own address ([`crate::watch::landed_title`]).
+///
+/// It does if every 4 KiB the journal has as written after `taken` is the
+/// same in title memory and in `held`, the copy's CPU side (title memory
+/// from `lo` to `hi`, `held` at `lo`): the landing's own writes, which went
+/// into both, and any write of the title's that the note took in with them
+/// (the kernel cannot tell them apart) and that the copy does not hold. The
+/// rest of the block was not written after `taken`. Title memory is read
+/// after the note: whatever the title writes from then on is noted later,
+/// with a number above `now`, and the next refresh takes it. `false` too for
+/// a copy that never took the block, or took it after `now`.
+///
+/// # Safety
+/// `held` is readable from 0 to `hi - lo`.
+pub(crate) unsafe fn holds_after_landing(block: usize, taken: u64, now: u64, lo: usize, hi: usize, held: *const u8) -> bool {
+    thread_local! {
+        static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if taken == 0 || taken >= now {
+        return false;
+    }
+    let parts = crate::watch::parts_written(&[(block, taken)])[0];
+    TITLE.with_borrow_mut(|title| {
+        crate::watch::part_runs(parts).all(|(a, b)| {
+            let (from, to) = ((block * PAGE + a * KERNEL_PAGE).max(lo), (block * PAGE + b * KERNEL_PAGE).min(hi));
+            if from >= to {
+                return true;
+            }
+            title.resize(to - from, 0);
+            // (Pages that are not there read as zeros, as a refresh reads them.)
+            crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+            // SAFETY: the caller's.
+            title[..] == *unsafe { std::slice::from_raw_parts(held.add(from - lo), to - from) }
+        })
+    })
+}
+
+#[cfg(test)]
+mod land_title_tests {
+    use super::{PAGE, holds_after_landing};
+    use crate::watch::{landed_title, writes};
+
+    /// A block of memory the kernel watches, as the title's plain memory.
+    fn watched() -> usize {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: a fresh allocation of our own, kept (the journal knows it).
+        let at = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        // (Written once first: a page's first touch counted as a write here.)
+        // SAFETY: the allocation.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0, PAGE) };
+        at
+    }
+
+    fn put(at: usize, value: u8) {
+        // SAFETY: inside the block.
+        unsafe { (at as *mut u8).write_volatile(value) };
+    }
+
+    /// A copy takes the block, as a refresh does: its bytes, and the asking
+    /// after which they were taken.
+    fn take(block: usize) -> (Vec<u8>, u64) {
+        let (now, _) = writes(block, block + PAGE, false).expect("watched");
+        // SAFETY: the block.
+        (unsafe { std::slice::from_raw_parts(block as *const u8, PAGE) }.to_vec(), now)
+    }
+
+    /// Whether the next refresh of a copy that took the block after `taken`
+    /// takes it again.
+    fn refreshed(block: usize, taken: u64) -> bool {
+        let (_, notes) = writes(block, block + PAGE, false).expect("watched");
+        notes.iter().any(|&(page, write)| page == block / PAGE && write > taken)
+    }
+
+    /// A landing through the title's address: what shaders wrote goes into
+    /// title memory and into the copy alike, then it is noted.
+    fn land(block: usize, copy: &mut [u8], offset: usize, value: u8) -> u64 {
+        put(block + offset, value);
+        copy[offset] = value;
+        landed_title(block / PAGE).expect("watched")
+    }
+
+    /// `VICTORY_LAND_TAKEN_TITLE`: a landing alone is not taken again by the
+    /// next refresh; a write of the title's after it is; one before its note
+    /// (which the kernel cannot tell from ours) keeps the copy from being
+    /// noted as up to date, so the refresh takes the block as before.
+    #[test]
+    fn a_landing_alone_is_left_and_a_title_write_after_it_is_taken() {
+        let block = watched();
+        let (mut copy, taken) = take(block);
+        assert!(!refreshed(block, taken));
+
+        // Landing only: skipped.
+        let now = land(block, &mut copy, 0x100, 0xab);
+        assert!(now > taken);
+        // SAFETY: `copy` holds the block.
+        assert!(unsafe { holds_after_landing(block / PAGE, taken, now, block, block + PAGE, copy.as_ptr()) });
+        let taken = now;
+        assert!(!refreshed(block, taken), "a landing alone is left");
+
+        // Landing, then a write of the title's: refreshed.
+        let now = land(block, &mut copy, 0x5100, 0xcd);
+        // SAFETY: as above.
+        assert!(unsafe { holds_after_landing(block / PAGE, taken, now, block, block + PAGE, copy.as_ptr()) });
+        let taken = now;
+        put(block + 0x5200, 7);
+        assert!(refreshed(block, taken), "the title wrote after the landing");
+
+        // A write of the title's before the landing's note, then the
+        // landing: not held, so the stamp stays and the block is refreshed.
+        let (mut copy, taken) = take(block);
+        put(block + 0x9000, 9);
+        let now = land(block, &mut copy, 0x9100, 0xef);
+        // SAFETY: as above.
+        assert!(!unsafe { holds_after_landing(block / PAGE, taken, now, block, block + PAGE, copy.as_ptr()) });
+        assert!(refreshed(block, taken), "the title wrote before the note");
+
+        // A copy that never took the block, or took it after the note: not held.
+        // SAFETY: as above.
+        assert!(!unsafe { holds_after_landing(block / PAGE, 0, now, block, block + PAGE, copy.as_ptr()) });
+        assert!(!unsafe { holds_after_landing(block / PAGE, now, now, block, block + PAGE, copy.as_ptr()) });
     }
 }
 

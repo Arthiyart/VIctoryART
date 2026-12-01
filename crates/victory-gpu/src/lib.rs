@@ -144,7 +144,7 @@ mod water;
 #[cfg(windows)]
 mod wc;
 #[cfg(windows)]
-pub use wc::title_memory_write_combined;
+pub use wc::{title_memory_is_write_combined, title_memory_write_combined};
 
 #[cfg(windows)]
 pub use host::on_failure;

@@ -284,6 +284,13 @@ pub extern "system" fn XMemVirtualAlloc(
             if !base.is_null() {
                 note_gpu_protection(base as usize, size, asked);
             }
+            // Its write-combined parts are said too (the 32-bit graphics
+            // heap's 0x8404 and 0x2404 parts), as for a whole allocation
+            // below (`VICTORY_WC_PLACEHOLDER=0`: not said, as before). From
+            // ProjectLeonida/mandy f85d1790a7.
+            if !base.is_null() && asked & 0x400 != 0 && wc_placeholder() {
+                victory_gpu::title_memory_write_combined(base as usize, size);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -492,6 +499,16 @@ fn watched_alloc() -> bool {
 /// as title memory; and the title's reservations at an address of its own
 /// are write-watched too. From edsuuu 39e18efaf (after
 /// trustno1-coder/VIctory-NVIDIA #1038, on by default there).
+/// Whether the write-combined parts of a split placeholder are said to the
+/// GPU side (`VICTORY_WC_PLACEHOLDER`, on unless `0`). Only what reads the
+/// registry sees it: the frame line's counts and, opted in,
+/// `VICTORY_WC_NO_BACK`, which then leaves those parts' shader writes on the
+/// card too.
+fn wc_placeholder() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_WC_PLACEHOLDER").is_none_or(|v| v != "0"));
+    *ON
+}
+
 fn watch_large() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_WATCH_LARGE_XMEM").is_some_and(|v| v == "1"));
     *ON
@@ -3718,5 +3735,25 @@ mod tests {
         );
         assert_eq!(classify_gpu_protection(PAGE_READWRITE), GpuProtection::Clear);
         assert_eq!(classify_gpu_protection(PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS), GpuProtection::Keep);
+    }
+
+    /// The write-combined parts of a split placeholder are said to the GPU
+    /// side, and forgotten when the reservation is released at its start.
+    /// From ProjectLeonida/mandy f85d1790a7.
+    #[test]
+    fn placeholder_parts_are_said_write_combined_until_released() {
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!base.is_null());
+        let at = |page: usize| base.wrapping_byte_add(page * PAGE);
+        // CPU read-write; write-combined, GPU read-only; write-combined, GPU
+        // read-write; cached, GPU read-write.
+        for (page, protect) in [0x1004u32, 0x8404, 0x2404, 0x2004].into_iter().enumerate() {
+            let p = XMemVirtualAlloc(at(page), PAGE, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | PAGES_64K, GRAPHICS | ADDRESS_32BIT, protect);
+            assert_eq!(p, at(page));
+        }
+        let wc = |page: usize| victory_gpu::title_memory_is_write_combined(at(page) as usize, PAGE);
+        assert_eq!((0..4).map(wc).collect::<Vec<_>>(), [false, true, true, false]);
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
+        assert_eq!((0..4).map(wc).collect::<Vec<_>>(), [false; 4], "forgotten with the reservation");
     }
 }
