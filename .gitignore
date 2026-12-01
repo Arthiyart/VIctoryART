@@ -76,3 +76,9 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Local tool and work folders
+/.claude/
+/target-*/
+/fidelityfx/
+/runs/

@@ -89,9 +89,8 @@ Inherited from the forks before it:
 - **Textures go up on a copy queue of their own**, and textures that shaders
   write go back to title memory (boats float).
 
-The full log of every session, run and measurement is in
-[reports/SESSION-HANDOFF-2026-11-27.md](reports/SESSION-HANDOFF-2026-11-27.md)
-(in French).
+Each change's commit message says what it does, where it comes from and what
+was measured.
 
 ## How to run it
 
