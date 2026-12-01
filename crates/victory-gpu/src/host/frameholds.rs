@@ -23,7 +23,10 @@
 //!   for memory in place), which is why `VICTORY_FLIGHT_READS` (even `=2`)
 //!   does not. Held: such a write waits until the card has run every flight
 //!   of an earlier frame (`=2`: every flight sent), only where the bytes it
-//!   writes differ from what is there.
+//!   writes differ from what is there. Title memory in place under the
+//!   relay (`VICTORY_INPLACE_BIG_RELAY=1`, `crate::inplace::big_relay_on`)
+//!   is held as `VICTORY_INPLACE_BIG_RELAY_HOLD` says (every flight sent
+//!   unless `1`), whether frames overlap or not.
 //! - `VICTORY_STAGING_HELD` (on unless `0`): a texture's staging buffer is
 //!   kept from upload to upload and detiled again in place when the title
 //!   writes the texture; the card copies out of it when the upload's list
@@ -212,20 +215,44 @@ pub(crate) fn in_place_level() -> u8 {
 /// ([`IN_PLACE`]): if that memory is in place and the bytes differ from what
 /// it holds, waits as [`in_place_level`] says.
 pub(crate) fn before_in_place_write(dst: usize, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    // Title memory in place under the relay (`crate::inplace::big_relay_on`,
+    // point 3): as `VICTORY_INPLACE_BIG_RELAY_HOLD` says, whether frames
+    // overlap or not (a flight of this frame may read it too).
+    let relay = relay_level(dst, bytes.len());
     let level = in_place_level();
-    if level == 0 || bytes.is_empty() || !crate::port::touches(dst, bytes.len()) {
+    let port = level > 0 && crate::port::touches(dst, bytes.len());
+    if relay == 0 && !port {
         return;
     }
     let mut now = vec![0u8; bytes.len()];
     if super::read_into(dst as *const u8, &mut now) && now == bytes {
         return;
     }
-    hold(IN_PLACE, if level == 2 { Behind::All } else { Behind::EarlierFrames });
+    let all = relay == 2 || port && level == 2;
+    let held = std::time::Instant::now();
+    hold(IN_PLACE, if all { Behind::All } else { Behind::EarlierFrames });
+    if relay > 0 {
+        crate::inplace::relay_held(held.elapsed().as_micros() as u64);
+    }
+}
+
+/// [`crate::inplace::relay_hold`] for a store into `[dst, dst + len)`: 0 if
+/// it touches no title memory in place under the relay (or with
+/// `VICTORY_INPLACE_WRITES_HELD=0`, which turns every such hold off).
+fn relay_level(dst: usize, len: usize) -> u8 {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !crate::inplace::relay_touches(dst, len) || !*ALLOWED.get_or_init(|| level_of("VICTORY_INPLACE_WRITES_HELD", 1) > 0) {
+        return 0;
+    }
+    crate::inplace::relay_hold()
 }
 
 /// [`before_in_place_write`] of a copy from `src` to `dst` of `len` bytes.
 pub(crate) fn before_in_place_copy(dst: usize, src: usize, len: usize) {
-    if in_place_level() == 0 || len == 0 || !crate::port::touches(dst, len) {
+    if len == 0 || !(in_place_level() > 0 && crate::port::touches(dst, len) || relay_level(dst, len) > 0) {
         return;
     }
     let mut bytes = vec![0u8; len];

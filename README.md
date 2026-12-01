@@ -155,7 +155,7 @@ gave ideas only, re-implemented here.
 | [tshadofr/Leila](https://github.com/tshadofr/Leila) | Ray tracing and HDR fixes |
 | [ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory) | Fixes |
 | [DexNom/VIctory](https://github.com/DexNom/VIctory) | Ray tracing fixes, cube gradients, sparse textures, the Series X 4K profile and the PC FidelityFX bridge |
-| [TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay), [rayane-creato1r/Vice-Tay](https://github.com/rayane-creato1r/Vice-Tay) | Placed view leak fix, copies at their place handed back to COMMON (6ca29bc1b8, Belobug#425 by MamaLeVrai) and others |
+| [TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay), [rayane-creato1r/Vice-Tay](https://github.com/rayane-creato1r/Vice-Tay) | Placed view leak fix, copies at their place handed back to COMMON (6ca29bc1b8, Belobug#425 by MamaLeVrai), a page map's stale owner dropped (fddf8c795e by ahmetbagci) and others |
 | [cxchhh/victory-gta6](https://github.com/cxchhh/victory-gta6) | Lighting and descriptor fixes, only what reads a title write is flushed first (VICTORY_WRITTEN_AT, 872106959e) |
 | [fxceless/VIctory](https://github.com/fxceless/VIctory) | Fixes |
 | [kyokyotosh/VIctory-6700XT](https://github.com/kyokyotosh/VIctory-6700XT) | RDNA2 memory limits, prelude pool (kyoto) |
@@ -179,7 +179,10 @@ gave ideas only, re-implemented here.
 - [fxceless/blackbebecomp](https://github.com/fxceless/blackbebecomp): the
   "zero-copy" memory model and the waits counted by cause.
 - [monte-alt/vesper](https://github.com/monte-alt/vesper): in-place hot memory
-  (tried, left off).
+  (tried, left off); keeping page-mapping destinations out of it (94799de91c,
+  `VICTORY_PORT_HOT_ALIASED`); hot pages given their place in a fresh run, the
+  fresh-run search and the commit marking of views (2b850a4637, 1c8e01205a,
+  `VICTORY_ARRANGE_HOT`).
 - [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab): being ported.
 - [XCL](https://github.com/xcl-dev/xcl) (GPL-3.0-or-later since 06f90c198,
   GPL-2.0-only before) was also read for how the same title behaves under

@@ -66,7 +66,8 @@ pub(crate) fn probe_level() -> u8 {
 /// buffers that lies in private memory committed whole is not copied: a
 /// part of the title's allocation is opened as a host heap and the window
 /// is a buffer placed over it ([`place_for`]). 2: title buffers too,
-/// except the big ones in the card's memory.
+/// except the big ones in the card's memory (those named with
+/// `VICTORY_INPLACE_BIG`, [`place_big`], at 1 or 2).
 ///
 /// What stage 1 covers is private memory (`XMemVirtualAlloc`'s). View
 /// memory (the page pool) is turned down here: its section is made
@@ -77,7 +78,8 @@ pub(crate) fn probe_level() -> u8 {
 /// not yet run writes through such a buffer. With every submission waited
 /// for (the default) that holds; with `VICTORY_LATE_WAIT` it does not,
 /// since the flights' rules know shader writes only by the ranges copies
-/// declare. Do not combine 2 with late wait.
+/// declare. Do not combine 2 with late wait, unless
+/// `VICTORY_INPLACE_BIG_RELAY=1` ([`big_relay_on`]) declares them.
 ///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows
@@ -156,6 +158,13 @@ impl Only {
         let end = start.saturating_add(len.max(1));
         self.classes.get(class).copied().unwrap_or(false) || self.ranges.iter().any(|&(a, b)| a < end && start < b)
     }
+
+    /// Whether `[start, start + len)` overlaps a named range; classes are
+    /// not looked at ([`place_big`]: big buffers are taken by name only).
+    pub(crate) fn touches_range(&self, start: u64, len: u64) -> bool {
+        let end = start.saturating_add(len.max(1));
+        self.ranges.iter().any(|&(a, b)| a < end && start < b)
+    }
 }
 
 /// `VICTORY_INPLACE_ONLY` (with `VICTORY_INPLACE`): only the windows (and,
@@ -198,6 +207,9 @@ pub(crate) struct Placed {
     /// ours the heap was opened on, unmapped when the last holder goes
     /// (`crate::port`'s hot regions).
     pub(crate) view: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// Placed at another address of a hot buffer's pages, in the heap of
+    /// that buffer's region (`crate::port::share_for`).
+    pub(crate) shared: bool,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -214,13 +226,30 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, view: None })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, view: None, shared: false })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    let placed = place_for_inner(start, len, window);
+    // A window over a big buffer in place ([`place_big`]) that stays a copy
+    // does not see what the card writes there: said, not mended.
+    if placed.is_none() && window && BIG_STATS[B_NOW].load(Ordering::Relaxed) > 0 && big_holding(start, len, false) {
+        let n = BIG_STATS[B_WINDOWS].fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::warn!(
+                start = format_args!("{start:#x}"),
+                len,
+                "VICTORY_INPLACE_BIG: a window over a big buffer in place stays a copy: it does not see what shaders write there"
+            );
+        }
+    }
+    placed
+}
+
+fn place_for_inner(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
@@ -246,6 +275,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
             STATS[at + 1].fetch_add(len, Ordering::Relaxed);
+            relay_placed(&placed, start, len, false);
             Some(placed)
         }
         Err(None) => {
@@ -274,6 +304,411 @@ pub(crate) fn gone(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_sub(1, Ordering::Relaxed);
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
+}
+
+/// `VICTORY_INPLACE_BIG=1` (off by default; with `VICTORY_INPLACE` at 1 or
+/// 2 and `VICTORY_INPLACE_ONLY` naming ranges): a big title buffer that
+/// `crate::shadow` would put in the card's memory (`cards`' size rule) is
+/// put in place instead ([`place_big`]) if it overlaps a range
+/// `VICTORY_INPLACE_ONLY` names (a class alone never takes one), is no
+/// bigger than [`big_most`], and nothing else holds a copy of its bytes.
+///
+/// What it is for: a buffer the title rewrites every frame and the card
+/// reads about once, kept on the card at the price of a refresh, an upload
+/// and a compare of what shaders wrote each frame (the copies' census names
+/// it, `crate::census`). In place none of that runs; the card reads the
+/// bytes over the bus where the title wrote them.
+///
+/// What it costs, beside [`level`]'s: the buffer's pages are locked into
+/// the PC's memory while it stands (all of them, at once), and the title
+/// cannot free or protect them meanwhile. Not with `VICTORY_LATE_WAIT`
+/// (or the relay): a flight still in the air writes the title's bytes;
+/// unless [`big_relay_on`] says how.
+fn big_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_INPLACE_BIG"))
+}
+
+/// `VICTORY_INPLACE_BIG_RELAY=1` (off by default; with [`big_on`]): big
+/// buffers ([`place_big`], [`place_inside_big`]) and what [`place_for`]
+/// places are put in place with `VICTORY_LATE_WAIT` or the relay on too, and
+/// then treated as the copies' flights treat a copy, less the copying.
+///
+/// What the relay does with a copy, and what of it a buffer in place lacks:
+/// a flight's shaders write the copy, and the title's bytes stay as they
+/// were until the flight lands (its writes merged, the ranges done with,
+/// then its bottom-of-pipe writes and fences told, in the line's order).
+/// Meanwhile what the next submissions read on the CPU at preparing (a title
+/// buffer copy, a fill of upload memory, a texture, a step of ours) waits
+/// for the flights that declared that memory written (`crate::host::late`,
+/// point 2), and our CPU's stores into title memory at preparing reach the
+/// copy only at its next refresh, never a flight in the air. In place,
+/// nothing is declared (nothing to copy back), so nothing waits: a step
+/// read the bytes before the flight's shaders wrote them; and a store went
+/// at once to the memory a flight in the air still reads.
+///
+/// The rule, then, for title memory in place under the relay:
+///
+/// 1. its shader writes are declared as a copy's are (the shadow notes
+///    writes, `Shadow::declare_in_place`): each flight carries them, they
+///    join the line's written memory, and the CPU reads of point 2 that
+///    touch them wait for those flights as they do for a copy's (`relay`
+///    stage 2: those flights alone). `crate::host` steps done on the card
+///    find no host copy to read from and wait too.
+/// 2. a flight's declared ranges land with nothing to copy or compare
+///    (`relay_hand_back` and `hand_back` leave buffers in place out);
+///    `Shadow::copy_back_done` notes the pages written by shaders
+///    (`crate::port::wrote_in_place`), so the copies, windows and textures
+///    at the same addresses take them again, as for a copy's landing.
+/// 3. a store of our CPU at preparing into it that changes its bytes (a
+///    title buffer copy done on the CPU, a copy at its place) waits until
+///    the card has run every flight sent (`crate::host::frameholds`,
+///    [`relay_hold`]): one of them may still read the old bytes, as a copy's
+///    flight would have.
+///
+/// What the title's own CPU does is left as on the console's one memory:
+/// it sees what the card writes as soon as the card writes it (it is told
+/// that a flight is done only once it has landed, as before), and the card
+/// sees what it writes at once.
+pub(crate) fn big_relay_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_INPLACE_BIG_RELAY");
+        if on && !big_on() {
+            tracing::warn!("VICTORY_INPLACE_BIG_RELAY=1 without VICTORY_INPLACE_BIG=1: nothing is put in place under the relay");
+        }
+        on && big_on()
+    })
+}
+
+/// Whether what is placed here now is under [`big_relay_on`]'s rule.
+fn relay_rule() -> bool {
+    big_relay_on() && crate::host::late()
+}
+
+/// `VICTORY_INPLACE_BIG_RELAY_HOLD`, [`big_relay_on`]'s point 3: 2 (unset)
+/// a store waits for every flight sent, 1 for every flight of an earlier
+/// frame (as renderer port 1's memory, `VICTORY_INPLACE_WRITES_HELD=1`), 0
+/// not at all.
+pub(crate) fn relay_hold() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("VICTORY_INPLACE_BIG_RELAY_HOLD").as_deref().map(str::trim) {
+        Ok("0") => 0,
+        Ok("1") => 1,
+        _ => 2,
+    })
+}
+
+/// Buffers placed under [`big_relay_on`]'s rule whose shadow is not made
+/// yet, by the buffer's interface pointer ([`writes_noted`] takes them).
+static NOTE_NEXT: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Title memory in place under the rule now, `[start, end)` each and
+/// whether a big buffer (the same may stand twice while an old one is
+/// retired).
+static RELAY: std::sync::RwLock<Vec<(u64, u64, bool)>> = std::sync::RwLock::new(Vec::new());
+
+/// [`big_relay_on`]'s counts: in place under the rule now, and their bytes;
+/// of them big buffers, and their bytes; then, since the last line:
+/// submissions that waited for flights writing such memory, their µs, of
+/// those the ones only such memory held up; stores held, their µs.
+static RELAY_STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+const R_NOW: usize = 0;
+const R_BYTES: usize = 1;
+const R_BIG: usize = 2;
+const R_BIG_BYTES: usize = 3;
+const R_WAITS: usize = 4;
+const R_WAIT_US: usize = 5;
+const R_ALONE: usize = 6;
+const R_HOLDS: usize = 7;
+const R_HOLD_US: usize = 8;
+/// Since the start: placed under the rule.
+const R_PLACED: usize = 9;
+
+/// `placed` (title memory `[start, start + len)`) was just placed here: under
+/// [`big_relay_on`]'s rule it is noted for its shadow and for the waits.
+fn relay_placed(placed: &Placed, start: u64, len: u64, big: bool) {
+    if relay_rule() {
+        relay_note(placed.buffer.as_raw() as usize, start, len, big);
+    }
+}
+
+/// [`relay_placed`] of the buffer `raw`.
+fn relay_note(raw: usize, start: u64, len: u64, big: bool) {
+    NOTE_NEXT.lock().unwrap_or_else(|e| e.into_inner()).push(raw);
+    RELAY.write().unwrap_or_else(|e| e.into_inner()).push((start, start + len, big));
+    RELAY_STATS[R_NOW].fetch_add(1, Ordering::Relaxed);
+    RELAY_STATS[R_BYTES].fetch_add(len, Ordering::Relaxed);
+    RELAY_STATS[R_PLACED].fetch_add(1, Ordering::Relaxed);
+    if big {
+        RELAY_STATS[R_BIG].fetch_add(1, Ordering::Relaxed);
+        RELAY_STATS[R_BIG_BYTES].fetch_add(len, Ordering::Relaxed);
+    }
+}
+
+/// Asked by `crate::shadow` as it makes the shadow of a buffer placed over
+/// title memory: whether its shader writes are declared and noted
+/// ([`big_relay_on`]'s points 1 and 2). Each placed buffer is answered once.
+pub(crate) fn writes_noted(buffer: &ID3D12Resource) -> bool {
+    RELAY_STATS[R_NOW].load(Ordering::Relaxed) > 0 && take_noted(buffer.as_raw() as usize)
+}
+
+/// [`writes_noted`] of the buffer `raw`.
+fn take_noted(raw: usize) -> bool {
+    let mut next = NOTE_NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    match next.iter().position(|&b| b == raw) {
+        Some(i) => {
+            next.swap_remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Title memory in place at `[start, start + len)` is gone: if it stood
+/// under [`big_relay_on`]'s rule, it no longer does.
+fn relay_gone(start: u64, len: u64) {
+    if RELAY_STATS[R_NOW].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut relay = RELAY.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = relay.iter().position(|&(a, b, _)| (a, b) == (start, start + len)) {
+        let (.., big) = relay.swap_remove(i);
+        RELAY_STATS[R_NOW].fetch_sub(1, Ordering::Relaxed);
+        RELAY_STATS[R_BYTES].fetch_sub(len, Ordering::Relaxed);
+        if big {
+            RELAY_STATS[R_BIG].fetch_sub(1, Ordering::Relaxed);
+            RELAY_STATS[R_BIG_BYTES].fetch_sub(len, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The title memory in place under [`big_relay_on`]'s rule, as `[start,
+/// end)` ranges in order, joined; empty if none.
+pub(crate) fn relay_ranges() -> Vec<(usize, usize)> {
+    if RELAY_STATS[R_NOW].load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    let mut ranges: Vec<(usize, usize)> = RELAY.read().unwrap_or_else(|e| e.into_inner()).iter().map(|&(a, b, _)| (a as usize, b as usize)).collect();
+    join(&mut ranges);
+    ranges
+}
+
+/// `ranges` in order, joined where they overlap or touch.
+fn join(ranges: &mut Vec<(usize, usize)>) {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for &(a, b) in ranges.iter() {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    *ranges = out;
+}
+
+/// Whether `[at, at + len)` touches title memory in place under
+/// [`big_relay_on`]'s rule.
+pub(crate) fn relay_touches(at: usize, len: usize) -> bool {
+    if RELAY_STATS[R_NOW].load(Ordering::Relaxed) == 0 || len == 0 {
+        return false;
+    }
+    let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
+    RELAY.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, b, _)| a < end && at < b)
+}
+
+/// `a` and `b` (each in order, joined): where they overlap, and what of `a`
+/// lies outside `b`, both in order.
+pub(crate) fn split_ranges(a: &[(usize, usize)], b: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let (mut both, mut rest) = (Vec::new(), Vec::new());
+    for &(from, to) in a {
+        let mut at = from;
+        let first = b.partition_point(|r| r.1 <= from);
+        for &(lo, hi) in b[first..].iter().take_while(|r| r.0 < to) {
+            if at < lo {
+                rest.push((at, lo));
+            }
+            let (x, y) = (lo.max(at), hi.min(to));
+            if x < y {
+                both.push((x, y));
+            }
+            at = at.max(hi);
+        }
+        if at < to {
+            rest.push((at, to));
+        }
+    }
+    (both, rest)
+}
+
+/// A submission waited `us` µs for flights that write title memory in place
+/// under [`big_relay_on`]'s rule; `alone`: nothing else it read was written
+/// by flights in the air.
+pub(crate) fn relay_waited(us: u64, alone: bool) {
+    RELAY_STATS[R_WAITS].fetch_add(1, Ordering::Relaxed);
+    RELAY_STATS[R_WAIT_US].fetch_add(us, Ordering::Relaxed);
+    RELAY_STATS[R_ALONE].fetch_add(u64::from(alone), Ordering::Relaxed);
+}
+
+/// A store into such memory was held `us` µs ([`relay_hold`]).
+pub(crate) fn relay_held(us: u64) {
+    RELAY_STATS[R_HOLDS].fetch_add(1, Ordering::Relaxed);
+    RELAY_STATS[R_HOLD_US].fetch_add(us, Ordering::Relaxed);
+}
+
+/// The biggest buffer [`place_big`] takes, in bytes
+/// (`VICTORY_INPLACE_BIG_MAX_MB`, 128).
+fn big_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_BIG_MAX_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(128) << 20)
+}
+
+/// Big buffers in place now: `[start, end)` each (the same one may stand
+/// twice while an old copy of a buffer made again is retired).
+static BIG: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// [`place_big`]'s counts: big buffers in place now and their bytes; since
+/// the start: placed, turned down (named, but not placed), title buffers
+/// inside a big one placed with it ([`place_inside_big`]), windows over one
+/// left as copies.
+static BIG_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const B_NOW: usize = 0;
+const B_BYTES: usize = 1;
+const B_PLACED: usize = 2;
+const B_REFUSED: usize = 3;
+const B_INSIDE: usize = 4;
+const B_WINDOWS: usize = 5;
+
+/// Whether a big buffer in place holds `[start, start + len)`: all of it
+/// (`whole`, and not that very buffer), or any of it.
+fn big_holding(start: u64, len: u64, whole: bool) -> bool {
+    let end = start.saturating_add(len.max(1));
+    BIG.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(a, b)| if whole { a <= start && end <= b && (a, b) != (start, end) } else { a < end && start < b })
+}
+
+/// A big title buffer `[start, start + len)` in place, if
+/// [`big_on`] and it may be (the type's header and [`big_on`] say when);
+/// `None` leaves the caller to put it in the card's memory, as before.
+/// `copy_over` says what host copy already holds some of its bytes, if
+/// one does (asked only of a buffer that is named): what shaders write in
+/// place reaches such a copy with nothing noted, so it is turned down.
+/// Each named buffer is said once, placed or not, with why.
+pub(crate) fn place_big(start: u64, len: u64, copy_over: impl FnOnce() -> Option<&'static str>) -> Option<Placed> {
+    if !big_on() || level() == 0 {
+        return None;
+    }
+    // Ranges named, never a class alone: a big buffer is the card's best
+    // kept, and only the census knows which are rewritten every frame.
+    if !only().is_some_and(|o| o.touches_range(start, len)) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if only().is_none() {
+            SAID.call_once(|| tracing::warn!("VICTORY_INPLACE_BIG=1 without ranges in VICTORY_INPLACE_ONLY: no big buffer is put in place (name the census's MiB)"));
+        }
+        return None;
+    }
+    let at = start & !(K64 as u64 - 1);
+    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let refused: Option<std::borrow::Cow<'static, str>> = if bytes > big_most() {
+        Some(format!("bigger than VICTORY_INPLACE_BIG_MAX_MB ({} MiB)", big_most() >> 20).into())
+    } else if crate::host::late() && !big_relay_on() {
+        Some("VICTORY_LATE_WAIT (or the relay) is on: a flight in the air would write the title's bytes unseen (VICTORY_INPLACE_BIG_RELAY=1 declares them)".into())
+    } else if cover(start as usize, len as usize) != Cover::None {
+        Some("view memory (the page pool), not private memory".into())
+    } else if any_shown_elsewhere(at as usize, (at + bytes) as usize) {
+        Some("pages shown at other addresses too".into())
+    } else if let Some(copy) = copy_over() {
+        Some(format!("another host copy holds some of it ({copy}): it would not see what shaders write in place").into())
+    } else if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
+        Some("over VICTORY_INPLACE_MB".into())
+    } else if !private_whole(at as usize, bytes as usize) {
+        Some("not private read-write memory committed whole".into())
+    } else {
+        None
+    };
+    let host = if refused.is_none() { crate::host::host() } else { None };
+    let result = match (refused, host) {
+        (Some(why), _) => Err(why),
+        (None, None) => Err("no host device yet".into()),
+        (None, Some(host)) => place_part(&host.device, start, len).map_err(|e| match e {
+            None => "not private read-write memory committed whole".into(),
+            Some(e) => format!("refused by the host: {e}").into(),
+        }),
+    };
+    match result {
+        Ok(placed) => {
+            counted(false, len);
+            BIG.lock().unwrap_or_else(|e| e.into_inner()).push((start, start + len));
+            BIG_STATS[B_NOW].fetch_add(1, Ordering::Relaxed);
+            BIG_STATS[B_BYTES].fetch_add(len, Ordering::Relaxed);
+            BIG_STATS[B_PLACED].fetch_add(1, Ordering::Relaxed);
+            relay_placed(&placed, start, len, true);
+            tracing::info!(
+                start = format_args!("{start:#x}"),
+                len,
+                locked_mb = bytes >> 20,
+                relay = relay_rule(),
+                "VICTORY_INPLACE_BIG: big title buffer in place (no card copy, no refresh, no upload, no compare-back); its pages stay locked while it stands"
+            );
+            Some(placed)
+        }
+        Err(why) => {
+            BIG_STATS[B_REFUSED].fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(start = format_args!("{start:#x}"), len, why = %why, "VICTORY_INPLACE_BIG: big title buffer not in place, in the card's memory as before");
+            None
+        }
+    }
+}
+
+/// A title buffer `[start, start + len)` inside a big buffer in place
+/// ([`place_big`]), in place on the same pages, whatever [`level`],
+/// `VICTORY_INPLACE_ONLY` and [`most`] say: a copy of it would not see what
+/// shaders write through the big one, nor the big one what they write
+/// through the copy. `None` if no big one holds it (or the host refused:
+/// then said, the copy made as before).
+pub(crate) fn place_inside_big(start: u64, len: u64) -> Option<Placed> {
+    if BIG_STATS[B_NOW].load(Ordering::Relaxed) == 0 || !big_holding(start, len, true) {
+        return None;
+    }
+    let host = crate::host::host()?;
+    match place_part(&host.device, start, len) {
+        Ok(placed) => {
+            counted(false, len);
+            relay_placed(&placed, start, len, false);
+            let n = BIG_STATS[B_INSIDE].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(start = format_args!("{start:#x}"), len, "VICTORY_INPLACE_BIG: a title buffer inside a big one in place is in place with it");
+            }
+            Some(placed)
+        }
+        Err(e) => {
+            tracing::warn!(
+                start = format_args!("{start:#x}"),
+                len,
+                error = e.map(|e| e.to_string()).unwrap_or_else(|| "not private memory committed whole".into()),
+                "VICTORY_INPLACE_BIG: a title buffer inside a big one in place could not be: a copy, which does not see what shaders write there"
+            );
+            None
+        }
+    }
+}
+
+/// Title memory in place at `[start, start + len)` is gone (with [`gone`]):
+/// if it was a big buffer ([`place_big`]), it no longer is.
+pub(crate) fn big_gone(start: u64, len: u64) {
+    relay_gone(start, len);
+    if BIG_STATS[B_NOW].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut big = BIG.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = big.iter().position(|&r| r == (start, start + len)) {
+        big.swap_remove(i);
+        BIG_STATS[B_NOW].fetch_sub(1, Ordering::Relaxed);
+        BIG_STATS[B_BYTES].fetch_sub(len, Ordering::Relaxed);
+    }
 }
 
 /// Title memory `[at, at + len)` is about to show something else, or the
@@ -314,6 +749,41 @@ fn say() {
         s[8],
         s[7]
     );
+    if big_on() {
+        let b: Vec<u64> = BIG_STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        tracing::info!(
+            "title memory in place, VICTORY_INPLACE_BIG: {} big buffers {} MB in place now (pages locked), {} placed and {} turned down since the start; \
+             {} title buffers inside them placed with them; {} windows over them left as copies (they do not see what shaders write there)",
+            b[B_NOW],
+            b[B_BYTES] >> 20,
+            b[B_PLACED],
+            b[B_REFUSED],
+            b[B_INSIDE],
+            b[B_WINDOWS]
+        );
+    }
+    if big_relay_on() {
+        let r: Vec<u64> = RELAY_STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        for i in [R_WAITS, R_WAIT_US, R_ALONE, R_HOLDS, R_HOLD_US] {
+            RELAY_STATS[i].fetch_sub(r[i], Ordering::Relaxed);
+        }
+        tracing::info!(
+            "title memory in place under the relay (VICTORY_INPLACE_BIG_RELAY=1, late wait {}): {} in place now, {} MB, of them {} big buffers {} MB; {} placed since the start; \
+             in the last 10 s: {} submissions waited for flights that write it, {:.1} ms ({} held up by it alone), {} stores into it held for flights (VICTORY_INPLACE_BIG_RELAY_HOLD={}), {:.1} ms",
+            crate::host::late(),
+            r[R_NOW],
+            r[R_BYTES] >> 20,
+            r[R_BIG],
+            r[R_BIG_BYTES] >> 20,
+            r[R_PLACED],
+            r[R_WAITS],
+            r[R_WAIT_US] as f64 / 1000.0,
+            r[R_ALONE],
+            r[R_HOLDS],
+            relay_hold(),
+            r[R_HOLD_US] as f64 / 1000.0,
+        );
+    }
 }
 
 /// What a heap is opened on.
@@ -1479,6 +1949,58 @@ pub(crate) mod tests {
         assert!(!only.takes(0xe0000_0000 - 1, 2, COHERENT));
         let only = Only::parse("0x1000-0x800").map(|o| o.ranges.len());
         assert_eq!(only, None, "an empty range is left out");
+    }
+
+    /// `VICTORY_INPLACE_BIG` takes a big buffer by a named range it
+    /// overlaps, never by its class: the census's suggested value names the
+    /// first MiB, which the 90 MiB buffer straddles.
+    #[test]
+    fn big_buffers_are_taken_by_named_ranges_alone() {
+        let only = Only::parse("wc,0xd60700000+1").unwrap();
+        assert!(only.touches_range(0xd_6076_0000, 0x5a0_0000));
+        assert!(!only.touches_range(0xd_6080_0000, 0x5a0_0000), "starts past the range");
+        assert!(!only.touches_range(0x10_0000_0000, 1 << 20), "a class does not take it");
+        assert!(!Only::parse("wc").unwrap().touches_range(0xd_6076_0000, 0x5a0_0000));
+    }
+
+    /// What flights write splits into what lies in memory in place under
+    /// the relay and the rest, each byte in one of the two.
+    #[test]
+    fn written_memory_splits_into_in_place_and_the_rest() {
+        let b = [(100usize, 200usize), (300, 400)];
+        assert_eq!(split_ranges(&[(0, 50)], &b), (vec![], vec![(0, 50)]));
+        assert_eq!(split_ranges(&[(150, 160)], &b), (vec![(150, 160)], vec![]));
+        assert_eq!(split_ranges(&[(50, 350)], &b), (vec![(100, 200), (300, 350)], vec![(50, 100), (200, 300)]));
+        assert_eq!(split_ranges(&[(0, 1000), (1200, 1300)], &b), (vec![(100, 200), (300, 400)], vec![(0, 100), (200, 300), (400, 1000), (1200, 1300)]));
+        assert_eq!(split_ranges(&[(200, 300)], &b), (vec![], vec![(200, 300)]), "touching ends are not inside");
+        assert_eq!(split_ranges(&[(10, 20)], &[]), (vec![], vec![(10, 20)]));
+        let mut r = vec![(5usize, 9usize), (1, 3), (3, 4), (8, 12), (20, 20)];
+        join(&mut r);
+        assert_eq!(r, vec![(1, 4), (5, 12)]);
+    }
+
+    /// Memory placed under the relay's rule: its buffer is answered once as
+    /// noting its writes (a buffer placed otherwise never), its range is
+    /// what stores and reads look at while it stands, and it is let go by
+    /// its range.
+    #[test]
+    fn memory_in_place_under_the_relay_is_noted_once_and_let_go() {
+        // Addresses and pointers no other test uses.
+        let (start, len, raw) = (0x7f3a_0000_0000u64, 0x5a0_0000u64, 0x7f3a_dead_0000usize);
+        assert!(!take_noted(raw));
+        relay_note(raw, start, len, true);
+        assert!(take_noted(raw), "its shadow notes its writes");
+        assert!(!take_noted(raw), "once");
+        assert!(relay_touches(start as usize + 0x100, 4));
+        assert!(relay_touches(start as usize - 4, 8));
+        assert!(!relay_touches((start + len) as usize, 64), "past its end");
+        assert!(!relay_touches(start as usize, 0));
+        assert!(relay_ranges().contains(&(start as usize, (start + len) as usize)));
+        relay_gone(start, len - 1);
+        assert!(relay_touches(start as usize, 4), "another range is not it");
+        relay_gone(start, len);
+        assert!(!relay_touches(start as usize, 4));
+        assert!(!relay_ranges().iter().any(|&(a, _)| a == start as usize));
     }
 
     /// Views as the runtime tells them: a range inside one view, or over

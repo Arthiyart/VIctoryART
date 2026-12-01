@@ -6362,6 +6362,21 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     }
 }
 
+/// With title memory in place under the relay (`crate::inplace::big_relay_on`):
+/// whether what flights in the air write of it holds `runs` up ([`blocked_by`]
+/// against that alone), and if so whether it alone does (nothing else the
+/// flights write does). `None`: it does not, or there is none.
+fn in_place_blocks(runs: &[&HostList]) -> Option<bool> {
+    let ranges = crate::inplace::relay_ranges();
+    if ranges.is_empty() {
+        return None;
+    }
+    let written = line().blocking().clone();
+    let (both, rest) = crate::inplace::split_ranges(&written, &ranges);
+    blocked_by(&both, runs, false)?;
+    Some(blocked_by(&rest, runs, false).is_none())
+}
+
 /// Since the last frame-rate line, ns of [`stale_under_flights`] looking
 /// through the lists' refreshes for copies shaders may be writing.
 static UNDER_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -7101,7 +7116,8 @@ struct RelayBack {
 fn relay_hand_back(back: &[Declared]) -> RelayBack {
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
-        if shadow.carded() {
+        // (In place, nothing to look through: `copy_back_done` notes it.)
+        if shadow.carded() || shadow.in_place() {
             continue;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -7613,7 +7629,8 @@ fn hand_back(back: &[Declared]) {
         // threads), then the merges, in order, as below.
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
         for (shadow, declared) in back {
-            if shadow.carded() {
+            // (In place, nothing to compare: `copy_back_done` notes it.)
+            if shadow.carded() || shadow.in_place() {
                 continue;
             }
             let mut sorted = declared.clone();
@@ -7644,7 +7661,8 @@ fn hand_back(back: &[Declared]) {
         return;
     }
     for (shadow, declared) in back {
-        if shadow.carded() {
+        // In place (`crate::port::wrote_in_place`): nothing to compare.
+        if shadow.carded() || shadow.in_place() {
             // Done before (`Host::card_back`).
             shadow.copy_back_done(declared);
             continue;
@@ -10351,6 +10369,10 @@ impl Host {
             && let Some(why) = late_blocked(runs)
         {
             waited_for_flights = true;
+            // Held up by title memory in place under the relay
+            // (`crate::inplace::big_relay_on`), for its line.
+            let in_place = in_place_blocks(runs);
+            let waiting = std::time::Instant::now();
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
@@ -10359,6 +10381,9 @@ impl Host {
                 });
             } else {
                 self.settle(&mut submitted, why);
+            }
+            if let Some(alone) = in_place {
+                crate::inplace::relay_waited(waiting.elapsed().as_micros() as u64, alone);
             }
             card_steps::waited(true);
         } else if own.is_none() {

@@ -2464,6 +2464,21 @@ pub(crate) fn unstage(resource: This) {
     }
 }
 
+/// The title memory of staged title textures that holds some of `[start,
+/// end)`, as `[start, end)` ranges (`crate::port::wrote_shared`: such a
+/// texture is detiled anew when the journal says its memory changed).
+pub(crate) fn staged_in(start: u64, end: u64) -> Vec<(u64, u64)> {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map.as_ref() else { return Vec::new() };
+    map.values()
+        .map(|s| {
+            let (at, len) = s.memory();
+            (at as u64, (at + len) as u64)
+        })
+        .filter(|&(a, b)| a < end && start < b)
+        .collect()
+}
+
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());

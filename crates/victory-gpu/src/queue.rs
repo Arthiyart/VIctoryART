@@ -1435,12 +1435,19 @@ extern "system" fn copy_page_mappings(
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
-    let mut map = |to: u64, from: u64, len: u64| match many {
-        Some(_) => {
-            gathered.push((to, from, len));
-            true
+    let mut map = |to: u64, from: u64, len: u64| {
+        // Destinations kept out of hot memory put in place with its aliases
+        // (`VICTORY_PORT_HOT_ALIASED`).
+        if from != 0 {
+            crate::port::alias_mapped(to, len);
         }
-        None => map(to, from, len),
+        match many {
+            Some(_) => {
+                gathered.push((to, from, len));
+                true
+            }
+            None => map(to, from, len),
+        }
     };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {

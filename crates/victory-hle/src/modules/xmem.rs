@@ -734,6 +734,10 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// The number first given to the section's page 0 (page `k`'s is
+    /// `first_page + k * FRAMES` until [`arrange`] or [`arrange_hot`]
+    /// exchange slices; [`Pages::moved`] keeps the others); 0 until known.
+    first_page: AtomicUsize,
 }
 
 impl Section {
@@ -894,6 +898,11 @@ impl Physical {
 struct Pages {
     next_page: usize,
     pages: HashMap<usize, Slice>,
+    /// Who was given a slice by [`arrange`] or [`arrange_hot`]: (section,
+    /// as `Arc::as_ptr`, and slice index) to page number. Checked against
+    /// [`Pages::pages`] on each look ([`slice_owner`]): an entry of a page
+    /// freed since, or of a section gone, names nobody.
+    moved: HashMap<(usize, usize), usize>,
 }
 
 /// The first page number given out; 0 stays unused.
@@ -1028,6 +1037,7 @@ static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
         // Page numbers are opaque to titles.
         next_page: FIRST_PAGE,
         pages: HashMap::new(),
+        moved: HashMap::new(),
     })
 });
 
@@ -1172,6 +1182,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             pages: here,
             window: std::sync::OnceLock::new(),
             committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            first_page: AtomicUsize::new(0),
         }));
     }
     tracing::debug!(
@@ -1194,6 +1205,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     };
+    for (k, section) in sections.iter().enumerate() {
+        section.first_page.store(first + k * per * FRAMES, Ordering::Relaxed);
+    }
     for index in 0..n {
         let slice = Slice {
             section: sections[index / per].clone(),
@@ -1304,6 +1318,11 @@ impl View {
         if !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
+        }
+        // Written now: never a fresh slice again, which [`arrange`] and
+        // [`arrange_hot`] would exchange. From monte-alt/vesper 1c8e01205a.
+        for p in slice.index..(slice.index + n).min(slice.section.pages) {
+            slice.section.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
         }
         Some(view)
     }
@@ -1703,15 +1722,23 @@ fn arrange(base: usize, pages: &[usize]) {
             ARRANGED[1].fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        let key = Arc::as_ptr(&section) as usize;
         if let Some(other) = owner.get(&want).copied()
             && let Some(slice) = table.pages.get_mut(&other)
         {
             slice.index = have;
             owner.insert(have, other);
+            table.moved.insert((key, have), other);
+        } else {
+            // Nobody has `want` (any more): `have` is nobody's either once
+            // `number` leaves it, or a later page moved to `have` would give
+            // `number` its slice again. From ahmetbagci fddf8c795e.
+            owner.remove(&have);
         }
         if let Some(slice) = table.pages.get_mut(number) {
             slice.index = want;
         }
+        table.moved.insert((key, want), *number);
         owner.insert(want, *number);
         moved += 1;
     }
@@ -1728,6 +1755,277 @@ fn arrange(base: usize, pages: &[usize]) {
     }
 }
 
+/// `VICTORY_ARRANGE_HOT=1` (off by default; with `VICTORY_PORT_HOT_ONLY`):
+/// the title's pages mapped into a range that names get, in their section,
+/// the slices of one run reserved for the range, each page the slice at the
+/// run's start plus its address's offset in the range by pages
+/// ([`arrange_hot`]). Hot memory in place (`victory_gpu`'s `port`) takes
+/// only a buffer that is one stretch of a section, and the title maps its
+/// buffers a page at a time from pages it keeps in a list of its own: a
+/// 50 MiB buffer showed slices from all over its section.
+///
+/// The ranges are read as `VICTORY_PORT_HOT_ONLY`'s (`0x<start>+<MiB>` or
+/// `0x<start>-0x<end>`, comma separated); its memory classes are no
+/// addresses and are passed over here.
+// After monte-alt/vesper 1c8e01205a (`VESPER_PORT_EXPAND`'s
+// `arrange_fresh_run` / `find_fresh_run`), which coalesces one call of two
+// pages or more; the title's calls are of one page, hence slots by address.
+fn hot() -> Option<&'static Mutex<Hot>> {
+    static HOT: LazyLock<Option<Mutex<Hot>>> = LazyLock::new(|| {
+        if !std::env::var("VICTORY_ARRANGE_HOT").is_ok_and(|v| v.trim() == "1") {
+            return None;
+        }
+        let ranges = std::env::var("VICTORY_PORT_HOT_ONLY").map(|v| hot_ranges(&v)).unwrap_or_default();
+        if ranges.is_empty() {
+            tracing::warn!("VICTORY_ARRANGE_HOT=1 without ranges in VICTORY_PORT_HOT_ONLY: no page is given another slice");
+            return None;
+        }
+        tracing::info!(
+            ranges = ranges.iter().map(|(a, b)| format!("{a:#x}-{b:#x}")).collect::<Vec<_>>().join(","),
+            "hot memory (VICTORY_ARRANGE_HOT=1): pages mapped into these ranges get slices of one run of their section, in address order"
+        );
+        Some(Mutex::new(Hot::new(&ranges)))
+    });
+    HOT.as_ref()
+}
+
+/// The ranges of a `VICTORY_PORT_HOT_ONLY` value, `[start, end)`, written
+/// as `victory_gpu`'s `inplace::Only::parse` reads them; memory class names
+/// are passed over, what is neither is said.
+fn hot_ranges(value: &str) -> Vec<(usize, usize)> {
+    const CLASSES: [&str; 6] = ["wc", "coherent", "noncoherent", "cpu-only", "gpu-ro", "unknown"];
+    let hex = |v: &str| usize::from_str_radix(v.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok();
+    let mut ranges = Vec::new();
+    for item in value.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        if CLASSES.contains(&item) {
+            continue;
+        }
+        let range = if let Some((a, mib)) = item.split_once('+') {
+            hex(a).zip(mib.trim().parse::<usize>().ok()).map(|(a, m)| (a, a.saturating_add(m.saturating_mul(MIB))))
+        } else if let Some((a, b)) = item.split_once('-') {
+            hex(a).zip(hex(b))
+        } else {
+            None
+        };
+        match range {
+            Some((a, b)) if a < b => ranges.push((a, b)),
+            _ => tracing::warn!(item, "VICTORY_ARRANGE_HOT: neither a memory class nor a range in VICTORY_PORT_HOT_ONLY, left out"),
+        }
+    }
+    ranges
+}
+
+/// [`hot`]'s ranges and what was done in each.
+struct Hot {
+    ranges: Vec<HotRange>,
+}
+
+struct HotRange {
+    /// `[start, end)`, `start` down to a page.
+    start: usize,
+    end: usize,
+    /// The run reserved in each section that gave the range a page: its
+    /// first slice, or `None` where the section had no fresh run as long
+    /// (not looked for again). The `Weak` keeps the address from naming
+    /// another section.
+    runs: Vec<(std::sync::Weak<Section>, Option<usize>)>,
+    /// Slices given, runs reserved; pages left where they were because no
+    /// run was found, because the page's slice or its place was not fresh.
+    arranged: u64,
+    reserved: u64,
+    no_run: u64,
+    not_fresh: u64,
+    /// Events (all of the above but `reserved`) when last said.
+    said: u64,
+}
+
+impl Hot {
+    fn new(ranges: &[(usize, usize)]) -> Hot {
+        Hot {
+            ranges: ranges
+                .iter()
+                .map(|&(a, b)| HotRange {
+                    start: a & !(PAGE - 1),
+                    end: b,
+                    runs: Vec::new(),
+                    arranged: 0,
+                    reserved: 0,
+                    no_run: 0,
+                    not_fresh: 0,
+                    said: 0,
+                })
+                .collect(),
+        }
+    }
+
+    /// Slices `(first, n)` of the runs reserved in `section`, any range.
+    fn reserved_in(&self, section: &Arc<Section>) -> Vec<(usize, usize)> {
+        let key = Arc::as_ptr(section);
+        self.ranges
+            .iter()
+            .flat_map(|r| {
+                let n = (r.end - r.start).div_ceil(PAGE);
+                r.runs.iter().filter(move |(w, _)| w.as_ptr() == key).filter_map(move |(_, s)| s.map(|s| (s, n)))
+            })
+            .collect()
+    }
+}
+
+impl HotRange {
+    /// The info line: with `why`, or when the events doubled since.
+    fn say(&mut self, why: &str) {
+        let events = self.arranged + self.no_run + self.not_fresh;
+        if why.is_empty() && events < (self.said * 2).max(1) {
+            return;
+        }
+        self.said = events;
+        tracing::info!(
+            range = format_args!("{:#x}-{:#x}", self.start, self.end),
+            arranged = self.arranged,
+            runs = self.reserved,
+            no_fresh_run = self.no_run,
+            not_fresh = self.not_fresh,
+            "hot memory (VICTORY_ARRANGE_HOT=1): pages given their place in the range's run{why}"
+        );
+    }
+}
+
+/// Whether `section`'s slice `index` is fresh: never mapped, never written
+/// (no commit bit), so that it reads as zeros wherever it goes.
+fn slice_fresh(section: &Section, index: usize) -> bool {
+    section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0
+}
+
+/// The last run of `need` fresh slices of `section` outside the `(first,
+/// n)` of `exclude`, from the section's end (the title hands its pages out
+/// from the start, as far as runs tell: the last are the least likely to
+/// be mapped by the time the range wants them). Its first slice.
+// After monte-alt/vesper 1c8e01205a (`find_fresh_run`).
+fn find_fresh_run(section: &Section, need: usize, exclude: &[(usize, usize)]) -> Option<usize> {
+    if need == 0 || need > section.pages {
+        return None;
+    }
+    let mut len = 0;
+    for index in (0..section.pages).rev() {
+        if slice_fresh(section, index) && !exclude.iter().any(|&(first, n)| first <= index && index < first + n) {
+            len += 1;
+            if len == need {
+                return Some(index);
+            }
+        } else {
+            len = 0;
+        }
+    }
+    None
+}
+
+/// The page number that has `section`'s slice `index`, if one has: the
+/// number it was first given, or the one [`Pages::moved`] says, each as far
+/// as [`Pages::pages`] agrees.
+fn slice_owner(table: &Pages, section: &Arc<Section>, index: usize) -> Option<usize> {
+    let has = |number: usize| table.pages.get(&number).is_some_and(|s| Arc::ptr_eq(&s.section, section) && s.index == index);
+    let first = section.first_page.load(Ordering::Relaxed);
+    let natural = first + index * FRAMES;
+    if first != 0 && has(natural) {
+        return Some(natural);
+    }
+    table.moved.get(&(Arc::as_ptr(section) as usize, index)).copied().filter(|&n| has(n))
+}
+
+/// [`hot`]: [`arrange_hot`] for each (address, pages) about to be mapped.
+/// Called under [`PHYSICAL`]'s lock.
+fn hot_slots(calls: &[(usize, &[usize])]) {
+    let Some(hot) = hot() else { return };
+    let low: Vec<(usize, usize)> = if port_on() {
+        LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    } else {
+        Vec::new()
+    };
+    let mut hot = hot.lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = page_table_mut();
+    for &(base, pages) in calls {
+        arrange_hot(&mut table, &mut hot, base, pages, &low);
+    }
+}
+
+/// Before `pages` are mapped at `base`: each page whose address lies in a
+/// range of `hot` (and in none of `low`, the 32-bit heap to which
+/// [`arrange`] gives its own order) is given, in its section, the slice at
+/// the range's run start plus the address's offset in the range by pages,
+/// the run reserved the first time the range has a page of that section.
+/// The number that had that slice gets the page's former one. Only fresh
+/// slices are exchanged (never mapped, never written), so which slice a
+/// number names is not observable by the title; a page mapped already (the
+/// same pages mapped again, at another address too) is not fresh and keeps
+/// the slice it has, as does a page whose place has been mapped or written.
+fn arrange_hot(table: &mut Pages, hot: &mut Hot, base: usize, pages: &[usize], low: &[(usize, usize)]) {
+    // 32-bit graphics memory of renderer port 1 ([`arrange`]) has slices
+    // from the first on, as many as its reservation's pages.
+    let low_slices = low.iter().map(|r| r.1.div_ceil(PAGE)).max().unwrap_or(0);
+    for (i, &number) in pages.iter().enumerate() {
+        let at = base + i * PAGE;
+        if low.iter().any(|&(a, len)| a <= at && at < a + len) {
+            continue;
+        }
+        let Some(r) = hot.ranges.iter().position(|r| r.start <= at && at < r.end) else {
+            continue;
+        };
+        let Some(Slice { section, index: have }) = table.pages.get(&number).cloned() else {
+            continue;
+        };
+        let key = Arc::as_ptr(&section);
+        let run = match hot.ranges[r].runs.iter().find(|(w, _)| w.as_ptr() == key) {
+            Some(&(_, run)) => run,
+            None => {
+                let need = (hot.ranges[r].end - hot.ranges[r].start).div_ceil(PAGE);
+                let mut exclude = hot.reserved_in(&section);
+                if low_slices > 0 {
+                    exclude.push((0, low_slices));
+                }
+                let run = find_fresh_run(&section, need, &exclude);
+                let range = &mut hot.ranges[r];
+                range.runs.push((Arc::downgrade(&section), run));
+                match run {
+                    Some(first) => {
+                        range.reserved += 1;
+                        range.say(&format!(": a run reserved, slices {first}.. of {}", section.pages));
+                    }
+                    None => range.say(&format!(": no run of {need} fresh slices in a section of {}", section.pages)),
+                }
+                run
+            }
+        };
+        let range = &mut hot.ranges[r];
+        let Some(first) = run else {
+            range.no_run += 1;
+            range.say("");
+            continue;
+        };
+        let want = first + (at - range.start) / PAGE;
+        if have == want {
+            continue;
+        }
+        if want >= section.pages || !slice_fresh(&section, have) || !slice_fresh(&section, want) {
+            range.not_fresh += 1;
+            range.say("");
+            continue;
+        }
+        let key = key as usize;
+        if let Some(other) = slice_owner(table, &section, want) {
+            if let Some(slice) = table.pages.get_mut(&other) {
+                slice.index = have;
+            }
+            table.moved.insert((key, have), other);
+        }
+        if let Some(slice) = table.pages.get_mut(&number) {
+            slice.index = want;
+        }
+        table.moved.insert((key, want), number);
+        range.arranged += 1;
+        range.say("");
+    }
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1740,17 +2038,21 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
-    if port_on()
-        && let Some(pages) = &pages
-    {
-        arrange(base, pages);
-    }
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
     let mut physical = physical();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
+    }
+    // Under the lock of the mappings: two calls must not both find a slice
+    // fresh and give it away before either maps (and so commits) it.
+    // From monte-alt/vesper 2b850a4637.
+    if let Some(pages) = &pages {
+        if port_on() {
+            arrange(base, pages);
+        }
+        hot_slots(&[(base, pages)]);
     }
     // From edsuuu/VI-BR-PORT d3fbbee60: the slices are looked up before
     // the unmapping, to pass the call over when they show already.
@@ -1929,6 +2231,15 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         let mut physical = physical();
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
+        }
+        // Under the lock of the mappings, as in `XMemMapPhysicalPages`: the
+        // group's pages (some may go in the next group: they keep their
+        // slices until mapped all the same).
+        if hot().is_some() {
+            let group: Vec<(usize, [usize; 1])> =
+                wanted[at..].iter().take(GROUP).filter(|w| w.1 != 0).map(|&(to, page)| (to, [page])).collect();
+            let calls: Vec<(usize, &[usize])> = group.iter().map(|(to, page)| (*to, &page[..])).collect();
+            hot_slots(&calls);
         }
         {
             let table = page_table();
@@ -2986,11 +3297,87 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
+    // From ahmetbagci fddf8c795e.
+    #[test]
+    fn arrange_clears_stale_owner_when_target_slice_is_unowned() {
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!base.is_null() && (base as usize) < 1 << 32);
+        let pages = allocate(4);
+        let index = |number: usize| page_table().pages.get(&number).map(|s| s.index);
+        let at = |page: usize| base.wrapping_byte_add(page * PAGE);
+        // Slice 1 freed: `want = 1` has no owner in the section.
+        assert_eq!(XMemFreePhysicalPages(1, &pages[1]), 1);
+        // `pages[2]` from slice 2 to 1 leaves slice 2 unowned; moving
+        // `pages[3]` from 3 to 2 next must not give `pages[2]` slice 2 again.
+        arrange(at(1) as usize, &pages[2..]);
+        assert_eq!([index(pages[2]), index(pages[3])], [Some(1), Some(2)]);
+        assert_eq!(XMemFreePhysicalPages(1, &pages[0]), 1);
+        assert_eq!(XMemFreePhysicalPages(2, pages[2..].as_ptr()), 1);
+    }
+
+    #[test]
+    fn hot_ranges_are_read_as_the_hot_memory_switch_writes_them() {
+        assert_eq!(
+            hot_ranges("wc, 0x10000+2, 0x40000-0x50000, nonsense, 0x9-0x1"),
+            [(0x10000, 0x10000 + (2 << 20)), (0x40000, 0x50000)]
+        );
+        assert!(hot_ranges("coherent").is_empty());
+    }
+
+    /// Pages mapped one at a time into a hot range, from the title's own
+    /// order, get consecutive slices of one run in address order; a page
+    /// written, or mapped already, keeps its slice.
+    #[test]
+    fn hot_range_pages_get_slices_of_one_run_in_address_order() {
+        let pages = allocate(8);
+        let slice = |number: usize| page_table().pages.get(&number).cloned().expect("known page");
+        let index = |number: usize| slice(number).index;
+        let section = slice(pages[0]).section;
+        // Two ranges of the address space (never mapped here), 4 and 2 pages.
+        let (a, b) = (0x7100_0000_0000usize, 0x7200_0000_0000usize);
+        let mut hot = Hot::new(&[(a, a + 4 * PAGE), (b + 1, b + 2 * PAGE)]);
+        let one = |hot: &mut Hot, at: usize, page: usize| arrange_hot(&mut page_table_mut(), hot, at, &[page], &[]);
+        // The title's order: pages 5, 1, 6, 2 at the range's four places.
+        for (k, &p) in [pages[5], pages[1], pages[6], pages[2]].iter().enumerate() {
+            one(&mut hot, a + k * PAGE, p);
+        }
+        // The run from the section's end: slices 4..8, in address order.
+        assert_eq!([index(pages[5]), index(pages[1]), index(pages[6]), index(pages[2])], [4, 5, 6, 7]);
+        assert_eq!((hot.ranges[0].reserved, hot.ranges[0].arranged), (1, 3)); // page 6 had slice 6
+        // Each slice still has one number (page 4 had slice 4, then 5: its
+        // owner the second time was found through `Pages::moved`).
+        let mut seen: Vec<usize> = pages.iter().map(|&p| index(p)).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..8).collect::<Vec<_>>());
+        assert!(pages.iter().all(|&p| Arc::ptr_eq(&slice(p).section, &section)));
+        // Mapped again at the same place: nothing moves.
+        one(&mut hot, a + PAGE, pages[1]);
+        assert_eq!(index(pages[1]), 5);
+        // Page 0 written: not fresh, it stays where it is.
+        assert!(write_physical(&[pages[0]], 0, &[1]));
+        let before = index(pages[0]);
+        // The second range's run: fresh slices outside 4..8 from the end.
+        one(&mut hot, b + PAGE, pages[0]);
+        assert_eq!(index(pages[0]), before);
+        assert_eq!((hot.ranges[1].reserved, hot.ranges[1].not_fresh, hot.ranges[1].arranged), (1, 1, 0));
+        // The first range's pages mapped again at the second range (an
+        // alias): written by then, they keep the first range's order.
+        assert!(write_physical(&[pages[5]], 0, &[1]));
+        one(&mut hot, b, pages[5]);
+        assert_eq!(index(pages[5]), 4);
+        // A range longer than the section: no run, left as it is.
+        let mut big = Hot::new(&[(a, a + 9 * PAGE)]);
+        one(&mut big, a, pages[3]);
+        assert_eq!((big.ranges[0].reserved, big.ranges[0].no_run), (0, 1));
+        assert_eq!(XMemFreePhysicalPages(8, pages.as_ptr()), 1);
+    }
+
     #[test]
     fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
         let mut table = Pages {
             next_page: PAGE_LIMIT - 2 * FRAMES,
             pages: HashMap::new(),
+            moved: HashMap::new(),
         };
         // The last numbers that fit, as before.
         assert_eq!(table.take(2), Some(PAGE_LIMIT - 2 * FRAMES));

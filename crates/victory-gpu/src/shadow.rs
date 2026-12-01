@@ -419,6 +419,14 @@ pub(crate) struct Shadow {
     /// access"): only we write its title memory ([`unwatched_changes`]).
     /// From voidopcode/vilocity 9dfacff1b.
     title_cannot_write: bool,
+    /// In place, with pages the title shows at other addresses too
+    /// (`crate::port::hot_aliased_on`): what shaders are declared to write
+    /// is noted written at all of them once the submission ran
+    /// ([`Shadow::copy_back_done`], `crate::port::wrote_in_place`).
+    notes_writes: bool,
+    /// In place at another address of a hot buffer's pages, in that
+    /// buffer's heap (`crate::port::share_for`, `VICTORY_PORT_HOT_SHARE`).
+    place_shared: bool,
     /// In place through a view of ours made for this memory alone
     /// (`crate::port`, `VICTORY_PORT_HOT`): what unmaps that view once the
     /// last holder goes. Last of the fields, so it goes after `buffer` and
@@ -4870,6 +4878,10 @@ impl Drop for Shadow {
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
+            crate::inplace::big_gone(self.start, self.len);
+            if self.place_shared {
+                crate::port::share_gone(self.start, self.len);
+            }
             return;
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -5625,6 +5637,8 @@ impl Shadow {
     /// that binds, views or keeps a copy works on it unchanged; what
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
+        // Under the relay (`crate::inplace::big_relay_on`): writes declared.
+        let relay_notes = crate::inplace::writes_noted(&placed.buffer);
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
         // Not a copy: not counted with them, and nothing asks what the
@@ -5635,7 +5649,29 @@ impl Shadow {
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
         shadow.place_view = placed.view;
+        // Shared (`crate::port::share_for`): its pages are shown at another
+        // address at least, what shaders write here is noted as for the
+        // buffer whose heap it is in.
+        shadow.place_shared = placed.shared;
+        shadow.notes_writes = relay_notes || placed.shared || crate::port::writes_noted(start, len);
         shadow
+    }
+
+    /// In place with writes noted ([`Shadow::notes_writes`]): shaders write
+    /// `[address, address + len)`, declared as for a copy so that the
+    /// submission's landing comes to [`Shadow::copy_back_done`]. A range
+    /// not inside the buffer (not known, or past its end) is the whole
+    /// buffer.
+    fn declare_in_place(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        if address >= self.start && len <= self.left(address) {
+            list.defer_gpu_write(self, address as usize, len as usize);
+        } else {
+            crate::port::noted_whole();
+            list.defer_gpu_write(self, self.start as usize, self.len as usize);
+        }
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -5699,6 +5735,8 @@ impl Shadow {
             by_address_card: false,
             place: None,
             title_cannot_write: false,
+            notes_writes: false,
+            place_shared: false,
             place_view: None,
         }
     }
@@ -5726,6 +5764,9 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            if self.notes_writes {
+                self.declare_in_place(list, address, len);
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -5793,6 +5834,9 @@ impl Shadow {
         #[cfg(not(feature = "diagnostics"))]
         let _ = pipeline;
         if self.place.is_some() {
+            if self.notes_writes {
+                self.declare_in_place(list, address, len);
+            }
             return;
         }
         let len = len.min(self.left(address));
@@ -6176,6 +6220,11 @@ impl Shadow {
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         if self.place.is_some() {
+            // In place: the shaders wrote title memory itself, and the
+            // submission ran. Other addresses of its pages are told.
+            if self.notes_writes {
+                crate::port::wrote_in_place(self.start, self.len, ranges);
+            }
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -8809,8 +8858,9 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// A host copy of the title buffer at `start` (`len` bytes), not in
 /// [`BUFFERS`] yet: in place if it can be, else made (in the card's memory
 /// with `cards` for a big one). A copy in the card's memory has not joined
-/// [`CARDED`] yet ([`card_joins`]).
-fn make_copy(start: u64, len: u64, title_cannot_write: bool) -> Option<Arc<Shadow>> {
+/// [`CARDED`] yet ([`card_joins`]). `map`: [`BUFFERS`] if the caller holds
+/// it (`None`: it is taken here if need be).
+fn make_copy(start: u64, len: u64, title_cannot_write: bool, map: Option<&BTreeMap<(u64, usize), Entry>>) -> Option<Arc<Shadow>> {
     // Rounded up so that views ending in the buffer's last 256 bytes fit.
     // Shaders write some buffers (unordered access), so not upload memory.
     let size = len.next_multiple_of(1 << 16);
@@ -8824,7 +8874,20 @@ fn make_copy(start: u64, len: u64, title_cannot_write: bool) -> Option<Arc<Shado
     if let Some(placed) = crate::port::place_for(start, len, false) {
         return Some(Arc::new(Shadow::placed(placed, start, len, false)));
     }
+    // Inside a big buffer in place (`VICTORY_INPLACE_BIG`): on the same
+    // pages, so that each sees what shaders write through the other.
+    if let Some(placed) = crate::inplace::place_inside_big(start, len) {
+        return Some(Arc::new(Shadow::placed(placed, start, len, false)));
+    }
     if !big && let Some(placed) = crate::inplace::place_for(start, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, start, len, false)));
+    }
+    // A big one in place after all, if `VICTORY_INPLACE_BIG` names it
+    // (`crate::inplace::place_big`), and no host copy holds its bytes.
+    if big && let Some(placed) = crate::inplace::place_big(start, len, || match map {
+        Some(map) => copy_over(map, start, start + len),
+        None => copy_over(&buffers_read(), start, start + len),
+    }) {
         return Some(Arc::new(Shadow::placed(placed, start, len, false)));
     }
     // A big one, with `cards`: shaders get a buffer in the card's own
@@ -8928,7 +8991,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     };
     if copy_made_unlocked() && entry_end != 0 {
         // From ReTerryDavis/ReVIctory 3e5cb1d44: made outside the lock.
-        let made = make_copy(key.0, entry_end - key.0, title_cannot_write)?;
+        let made = make_copy(key.0, entry_end - key.0, title_cannot_write, None)?;
         let lost = {
             let mut map = buffers();
             let Some(entry) = map.get_mut(&key) else {
@@ -8962,15 +9025,126 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         drop(map);
         return loose(address, end, len <= 1, any);
     };
-    let entry = map.get_mut(&key)?;
-    if entry.shadow.is_none() {
-        let shadow = make_copy(key.0, entry.end - key.0, entry.title_cannot_write)?;
+    let (made, entry_end, title_cannot_write) = map.get(&key).map(|e| (e.shadow.is_some(), e.end, e.title_cannot_write))?;
+    if !made {
+        let shadow = make_copy(key.0, entry_end - key.0, title_cannot_write, Some(&map))?;
         if shadow.card.is_some() {
             card_joins(&shadow);
         }
-        entry.shadow = Some(shadow);
+        map.get_mut(&key)?.shadow = Some(shadow);
     }
-    entry.shadow.clone()
+    map.get(&key)?.shadow.clone()
+}
+
+/// For a big buffer put in place (`crate::inplace::place_big`): which kind
+/// of host copy, other than title memory in place, already holds some of
+/// `[start, end)`, if one does: other title buffers' copies (`map`, which
+/// is [`BUFFERS`]), windows ([`LOOSE`]) and views' own ([`EXACT`]).
+fn copy_over(map: &BTreeMap<(u64, usize), Entry>, start: u64, end: u64) -> Option<&'static str> {
+    let copy = |s: &Arc<Shadow>| s.place.is_none();
+    // Every buffer starting inside, and 256 starting below that may reach in.
+    let inside = map.range((start, 0)..(end, 0));
+    let below = map.range(..(start, 0)).rev().take(256);
+    if inside.chain(below).any(|(_, e)| e.end > start && e.shadow.as_ref().is_some_and(copy)) {
+        return Some("a title buffer's copy");
+    }
+    {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if loose.range((start.saturating_sub(WINDOW), 0)..(end, 0)).any(|(key, s)| key.0 + key.1 > start && copy(s)) {
+            return Some("a window's copy");
+        }
+    }
+    let exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    // (`exact` copies at most 64 MiB.)
+    if exact.1.range((start.saturating_sub(64 << 20), 0)..(end, 0)).any(|(key, _)| key.0 + key.1 > start) {
+        return Some("a view's own copy");
+    }
+    None
+}
+
+/// For `crate::port::wrote_shared`: the host copies (not title memory in
+/// place) that hold some of `[start, end)`, as their `[start, end)` and
+/// kind (`crate::port::HELD_BUFFER`...): title buffers' copies, windows',
+/// views' own ([`EXACT`]), and copies in the card's memory ([`CARDED`],
+/// which has the copies by address too; those of buffers and windows come
+/// twice, the second time as copies on the card).
+pub(crate) fn copies_in(start: u64, end: u64) -> Vec<(u64, u64, usize)> {
+    use crate::port::{HELD_BUFFER, HELD_CARD, HELD_VIEW, HELD_WINDOW};
+    let mut out: Vec<(u64, u64, usize)> = Vec::new();
+    let copy = |s: &Arc<Shadow>| s.place.is_none();
+    {
+        let map = buffers_read();
+        // Every buffer starting inside, and 256 starting below that may reach in.
+        let inside = map.range((start, 0)..(end, 0));
+        let below = map.range(..(start, 0)).rev().take(256);
+        for (key, e) in inside.chain(below) {
+            if e.end > start && e.shadow.as_ref().is_some_and(copy) {
+                out.push((key.0, e.end, HELD_BUFFER));
+            }
+        }
+    }
+    {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for (key, s) in loose.range((start.saturating_sub(WINDOW), 0)..(end, 0)) {
+            if key.0 + key.1 > start && copy(s) {
+                out.push((key.0, key.0 + key.1, HELD_WINDOW));
+            }
+        }
+    }
+    {
+        let exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        // (`exact` copies at most 64 MiB.)
+        for (key, _) in exact.1.range((start.saturating_sub(64 << 20), 0)..(end, 0)) {
+            if key.0 + key.1 > start {
+                out.push((key.0, key.0 + key.1, HELD_VIEW));
+            }
+        }
+    }
+    {
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        for (from, to, me) in carded.iter() {
+            if (*from as u64) < end && start < *to as u64 && me.strong_count() > 0 {
+                out.push((*from as u64, *to as u64, HELD_CARD));
+            }
+        }
+    }
+    out
+}
+
+/// For `crate::port::wrote_shared`: the copies of title buffers over
+/// `[start, end)` that nothing holds (no list, no slot shows their buffer)
+/// and whose whole buffer `could_share` says could be placed now
+/// (`crate::port::could_share`) are let go: the next ask places the buffer
+/// in a hot region's heap instead. Returns how many.
+pub(crate) fn let_go_idle_copies(start: u64, end: u64, could_share: impl Fn(u64, u64) -> bool) -> u64 {
+    let idle = |s: &Arc<Shadow>| s.place.is_none() && Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1;
+    let found: Vec<(u64, usize, u64)> = {
+        let map = buffers_read();
+        let inside = map.range((start, 0)..(end, 0));
+        let below = map.range(..(start, 0)).rev().take(256);
+        inside.chain(below).filter(|(_, e)| e.end > start && e.shadow.as_ref().is_some_and(idle)).map(|(key, e)| (key.0, key.1, e.end)).collect()
+    };
+    let found: Vec<(u64, usize)> = found.into_iter().filter(|&(at, _, stop)| could_share(at, stop - at)).map(|(at, resource, _)| (at, resource)).collect();
+    if found.is_empty() {
+        return 0;
+    }
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        // (Taking it tells whoever remembers an answer that it is of before.)
+        let mut map = buffers();
+        for key in found {
+            if let Some(entry) = map.get_mut(&key)
+                && entry.shadow.as_ref().is_some_and(idle)
+            {
+                gone.extend(entry.shadow.take());
+            }
+        }
+    }
+    let n = gone.len() as u64;
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    n
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (

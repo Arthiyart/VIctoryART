@@ -3903,11 +3903,22 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    landed_noted(pages, spans, true)
+}
+
+/// As [`landed_beside`], at `spans` alone: not at the other addresses of
+/// their pages (the caller names those it wants noted, and leaves out those
+/// no copy holds: `crate::port::wrote_shared`, `VICTORY_PORT_HOT_SHARE`).
+pub(crate) fn landed_at(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    landed_noted(pages, spans, false)
+}
+
+fn landed_noted(pages: &[usize], spans: &[(usize, usize)], spread: bool) -> (u64, Vec<(usize, u64)>) {
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
     // what was put in either.
-    let elsewhere: Vec<(usize, Vec<usize>)> = spans.iter().flat_map(|&(at, len)| elsewhere(at, len)).collect();
+    let elsewhere: Vec<(usize, Vec<usize>)> = if spread { spans.iter().flat_map(|&(at, len)| elsewhere(at, len)).collect() } else { Vec::new() };
     for other in elsewhere.iter().flat_map(|(_, others)| others) {
         crate::shadow::alias_landed(*other);
     }
@@ -4420,7 +4431,7 @@ pub(crate) const MANY_VIEWS: usize = 64;
 
 /// Whether all the views of a guarded page are guarded together
 /// (`VICTORY_VIEW_GUARD`).
-fn view_guard() -> bool {
+pub(crate) fn view_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_GUARD").is_none_or(|v| v != "0"))
 }
