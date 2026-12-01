@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn reads_powershell_output() {
-        let text = "\u{feff}{\r\n    \"console\":  \"series-x\",\r\n    \"rayTracing\":  true,\r\n    \"frameGen\":  false,\r\n    \"gameDir\":  \"D:\\\\Games\\\\GTA6 \\u0027copy\\u0027\"\r\n}\r\n";
+        let text = "\u{feff}{\r\n    \"console\":  \"series-x\",\r\n    \"rayTracing\":  true,\r\n    \"frameGen\":  false,\r\n    \"gameDir\":  \"D:\\\\Games\\\\my \\u0027copy\\u0027\"\r\n}\r\n";
         let s = State::parse(text);
         assert_eq!(
             s,
