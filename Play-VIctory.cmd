@@ -42,7 +42,9 @@ if not defined VICTORY_CARD_STEPS set "VICTORY_CARD_STEPS=2"
 rem Card steps send fills before the title is done writing some constant buffers
 rem (skinning matrices): stretched characters. LEARN waits for the pages that
 rem changed after sending (trustno1 fc0a483653 via AirKyzzZ; user check 30 Nov: clean).
-if not defined VICTORY_CARD_STEPS_LEARN set "VICTORY_CARD_STEPS_LEARN=1"
+rem Off again (1 Dec): stretches came back with CARD_STEPS=0 too, and learned pages
+rem made the frame rate come in waves.
+if not defined VICTORY_CARD_STEPS_LEARN set "VICTORY_CARD_STEPS_LEARN=0"
 if not defined VICTORY_INDIRECT_BATCH set "VICTORY_INDIRECT_BATCH=2"
 if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
 if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
