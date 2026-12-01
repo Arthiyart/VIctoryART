@@ -4415,6 +4415,7 @@ fn wide_merge() -> bool {
 }
 
 /// One declared range of a copy in the card's memory, in a submission.
+#[derive(Clone)]
 struct CardRange {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     /// As declared (title addresses), for the statistics.
@@ -4506,6 +4507,9 @@ struct CardPlan {
     /// With [`land_capture`]: its slots of the capture, and the run of the
     /// ring they are (given back by `Host::card_done`).
     capture: Option<(Capture, (u32, u32))>,
+    /// With [`card_aside`]: the compare, being recorded beside; `check` and
+    /// its list in `lists` come with [`Host::card_join`].
+    aside: Option<CardAside>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -5560,6 +5564,330 @@ impl CardTake {
     /// refreshes.
     fn reads_cpu_sides(&self) -> bool {
         self.own.is_none() && !self.dirty.is_empty()
+    }
+}
+
+/// Whether the compare of a submission's declared ranges is recorded into
+/// its list by a thread of its own (`victory-card`), beside the submitting
+/// thread (`VICTORY_CARD_ASIDE=1`; off by default: recorded inline, as
+/// before).
+///
+/// From zortos293/XSEmu d1a0e46b5b and 07fa69eaf6 (GPL-3.0-or-later),
+/// adapted: there the whole second half of `Host::card_record` went to the
+/// thread; here only the recording of the compare's list does. What decides
+/// the compare — the ranges and their dwords in the results, the capture's
+/// slots, the batched jobs' entries, `lazy`'s picks, the plans counted out
+/// (all under `CARD_WORK`) — stays on the submitting thread, in the same
+/// order as before against the sends and the other plans, so nothing the
+/// other halves read changes with the switch. The thread records into a
+/// list of the pool that it alone holds until it is given back, and writes
+/// only the batched jobs' entries reserved for this plan.
+///
+/// Where the compare's list joins the submission's (last, as before;
+/// [`Host::card_join`]), the submitting thread waits for it; if the thread
+/// could not take it, lost it, or its recording failed, the compare is
+/// recorded there, on a fresh list, as without the switch.
+fn card_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_ASIDE"))
+}
+
+/// Since the last frame-rate line, of [`card_aside`]: compares recorded by
+/// its thread; the microseconds it spent recording them; the microseconds
+/// the submitting thread waited for one ([`Host::card_join`]); compares
+/// recorded on the submitting thread after all (no thread, lost, failed).
+static CARD_ASIDE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A job for [`card_thread`].
+type CardJob = Box<dyn FnOnce() + Send>;
+
+/// The thread that records compares beside the submitting thread
+/// ([`card_aside`]), one at a time, in the order given. `None` if it could
+/// not be started. (From zortos293/XSEmu d1a0e46b5b.)
+fn card_thread() -> Option<&'static Mutex<std::sync::mpsc::Sender<CardJob>>> {
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<CardJob>>>> = OnceLock::new();
+    THREAD
+        .get_or_init(|| {
+            let (send, jobs) = std::sync::mpsc::channel::<CardJob>();
+            std::thread::Builder::new()
+                .name("victory-card".into())
+                .spawn(move || {
+                    jobs.into_iter().for_each(|job| {
+                        // (However it ends, the submission that waits goes
+                        // on: a lost answer is recorded there.)
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    });
+                })
+                .ok()
+                .map(|_| Mutex::new(send))
+        })
+        .as_ref()
+}
+
+/// Hands a compare to [`card_thread`]; `Err` gives it back when there is no
+/// thread to take it. The answer comes on the receiver, once.
+fn card_spawn(job: CompareJob) -> Result<std::sync::mpsc::Receiver<CompareDone>, CompareJob> {
+    let Some(thread) = card_thread() else {
+        return Err(job);
+    };
+    let (send, answer) = std::sync::mpsc::sync_channel(1);
+    // (Given back if the thread is gone; the closure holds it until run.)
+    let held = std::sync::Arc::new(Mutex::new(Some(job)));
+    let taken = held.clone();
+    let run: CardJob = Box::new(move || {
+        let Some(job) = taken.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let _recording = crate::timeline::span("copies in the card's memory: the compare, beside");
+        let began = std::time::Instant::now();
+        let CompareJob { check, ranges, jobs_window, capture, flown } = job;
+        let recorded = match CARD_SHARED.get() {
+            // SAFETY: as `record_compare` asks: the list is this thread's
+            // until it answers (its last run finished before it was pooled);
+            // the plan holds the copies; the entries are the plan's.
+            Some(shared) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                record_compare(shared, &check, &ranges, jobs_window, capture, flown)
+            })),
+            None => Ok(Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))),
+        };
+        let done = match recorded {
+            Ok(Ok(list)) => CompareDone { check: Some(check), recorded: Ok(list) },
+            // (The list may be left open: not given back.)
+            Ok(Err(e)) => CompareDone { check: None, recorded: Err(e.to_string()) },
+            Err(_) => CompareDone { check: None, recorded: Err("its recording panicked".to_owned()) },
+        };
+        CARD_ASIDE[0].fetch_add(1, Ordering::Relaxed);
+        CARD_ASIDE[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        // (The submission that waits has the plan: a lost answer is recorded
+        // there.)
+        let _ = send.send(done);
+    });
+    let sent = thread.lock().unwrap_or_else(|e| e.into_inner()).send(run);
+    match sent {
+        Ok(()) => Ok(answer),
+        // (The job comes back with the error, never run.)
+        Err(_) => match held.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(job) => Err(job),
+            None => Ok(answer),
+        },
+    }
+}
+
+/// What [`card_thread`] records a compare from: a list of the pool, held by
+/// that thread alone until it answers, and what [`record_compare`] reads.
+struct CompareJob {
+    check: Prelude,
+    ranges: Vec<CardRange>,
+    jobs_window: Option<u32>,
+    capture: Option<Capture>,
+    flown: bool,
+}
+
+// SAFETY: the list and its allocator are used by one thread at a time (the
+// card thread, until it answers; the submitting thread after); the copies'
+// buffers and the compare's shared objects are only read (D3D12 resources
+// and pipeline objects are free-threaded).
+unsafe impl Send for CompareJob {}
+
+/// [`card_thread`]'s answer: the list it recorded the compare into, closed
+/// (`Ok`), or why not. The list comes back only when it was closed.
+struct CompareDone {
+    check: Option<Prelude>,
+    recorded: Result<ID3D12CommandList, String>,
+}
+
+// SAFETY: as `CompareJob`: made by the card thread, then read by the
+// submitting thread alone.
+unsafe impl Send for CompareDone {}
+
+/// A compare being recorded by [`card_thread`], in its plan
+/// ([`CardPlan::aside`]), until [`Host::card_join`] waits for it; with what
+/// it is recorded again from, on the submitting thread, if it is lost.
+struct CardAside {
+    answer: std::sync::mpsc::Receiver<CompareDone>,
+    jobs_window: Option<u32>,
+    flown: bool,
+}
+
+/// The compare of a plan's ranges, recorded into `check` (reset first) and
+/// closed: a UAV barrier behind the submission's lists, then a pass per
+/// range or group of ranges (see `Host::card_record`). Recorded by the
+/// submitting thread or by [`card_thread`] ([`card_aside`]).
+///
+/// # Safety
+/// `check`'s last run finished and no other thread uses it; the ranges'
+/// copies are alive; `jobs_window`'s entries of `shared.jobs` are this
+/// plan's alone.
+unsafe fn record_compare(
+    shared: &CardShared,
+    check: &Prelude,
+    ranges: &[CardRange],
+    jobs_window: Option<u32>,
+    capture: Option<Capture>,
+    flown: bool,
+) -> windows::core::Result<ID3D12CommandList> {
+    let (allocator, list) = check;
+    // SAFETY: the caller's; live buffers; the compare's own root signature.
+    unsafe {
+        allocator.Reset()?;
+        list.Reset(allocator, None)?;
+        // What the submission's shaders wrote, first.
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        }]);
+        let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
+        if let Some(mut next_job) = jobs_window {
+            // From readmet3xt-lab/foxhound 03cd74753: compared
+            // ranges grouped by copy, hashes, skew, size and
+            // mode, each group of more than one in a batched
+            // dispatch (`VICTORY_CARD_BATCH`) whose jobs lie in
+            // the entries taken with the dwords.
+            #[derive(PartialEq, Eq)]
+            struct BatchKey {
+                buffer: u64,
+                before: u64,
+                skew: u32,
+                size: u32,
+                mode: u32,
+            }
+            let mut groups: Vec<(BatchKey, u32, Vec<usize>)> = Vec::new();
+            for (idx, r) in ranges.iter().enumerate() {
+                if !r.compared || r.span.pieces == 0 {
+                    continue;
+                }
+                let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
+                    continue;
+                };
+                // (What is only looked at keeps its hashes: what
+                // changed there is the next declared range's to land.)
+                let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
+                let key = BatchKey {
+                    buffer: r.shadow.buffer.GetGPUVirtualAddress() + r.shadow.card_offset(),
+                    before: before.GetGPUVirtualAddress(),
+                    skew: r.span.skew,
+                    size: size as u32,
+                    mode,
+                };
+                if let Some((_, pieces, indices)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
+                    *pieces += r.span.pieces;
+                    indices.push(idx);
+                } else {
+                    groups.push((key, r.span.pieces, vec![idx]));
+                }
+            }
+            let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
+            let mut bound_batch: Option<bool> = None;
+            let mut last_bound = (0u64, 0u64);
+            for (key, pieces, indices) in groups {
+                let batched = indices.len() > 1;
+                if bound_batch != Some(batched) {
+                    if batched {
+                        list.SetComputeRootSignature(&shared.batch_root);
+                        list.SetPipelineState(&shared.batch_pso);
+                        list.SetComputeRootShaderResourceView(2, jobs_gpu);
+                        list.SetComputeRootUnorderedAccessView(4, differs_gpu);
+                    } else {
+                        list.SetComputeRootSignature(&shared.root);
+                        list.SetPipelineState(&shared.pso);
+                        list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                        shared.bind_capture(list);
+                    }
+                    bound_batch = Some(batched);
+                    last_bound = (0, 0);
+                }
+                if last_bound != (key.buffer, key.before) {
+                    list.SetComputeRootShaderResourceView(1, key.buffer);
+                    list.SetComputeRootUnorderedAccessView(if batched { 3 } else { 2 }, key.before);
+                    last_bound = (key.buffer, key.before);
+                }
+                if batched {
+                    let first_job = next_job;
+                    let mut out = (shared.jobs.1 as *mut [u32; 2]).add(first_job as usize);
+                    for idx in indices {
+                        let r = &ranges[idx];
+                        for p in 0..r.span.pieces {
+                            out.write([r.span.first + p, (r.at + p) * 4]);
+                            out = out.add(1);
+                        }
+                    }
+                    next_job += pieces;
+                    let dispatches = card_batch_pass(list, key.skew, key.size, first_job, pieces, key.mode);
+                    CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
+                } else {
+                    for idx in indices {
+                        let r = &ranges[idx];
+                        card_pass(list, &r.span, key.size, r.at, key.mode, [0; 3]);
+                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        } else {
+            list.SetComputeRootSignature(&shared.root);
+            list.SetPipelineState(&shared.pso);
+            list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+            shared.bind_capture(list);
+            // A flown range's pieces found differing are also
+            // captured into the plan's slots (4), while it has any
+            // ([`land_capture`]); the plan's counter, first slot
+            // and number of slots go with every pass told 4.
+            // From edsuuu 2f59f1df: ranges of one copy whose pieces
+            // and result places follow each other, in one mode, go
+            // in one pass (`VICTORY_CARD_COMPARE_JOIN=1`; off: a pass
+            // each). (Joined passes capture as well: the slots are
+            // beside the results, dword for dword.)
+            let join = compare_join();
+            let mut pending: Option<ComparePass> = None;
+            let flush = |p: Option<ComparePass>| {
+                if let Some((buffer, before, size, span, at, mode)) = p {
+                    list.SetComputeRootShaderResourceView(1, buffer);
+                    list.SetComputeRootUnorderedAccessView(2, before);
+                    let cap = match capture {
+                        Some(c) if mode & 4 != 0 => c.constants(),
+                        _ => [0; 3],
+                    };
+                    card_pass(list, &span, size, at, mode, cap);
+                    CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                }
+            };
+            for r in ranges.iter().filter(|r| r.compared) {
+                let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
+                    continue;
+                };
+                let (buffer, before_at) = (r.shadow.buffer.GetGPUVirtualAddress() + r.shadow.card_offset(), before.GetGPUVirtualAddress());
+                // (What is only looked at keeps its hashes: what
+                // changed there is the next declared range's to land.)
+                // (`lazy`'s keep what they find: a piece left out
+                // keeps its old hashes, one compared takes new ones.)
+                let mode = match (flown && !r.picked, capture) {
+                    (true, Some(_)) => 6,
+                    (true, None) => 2,
+                    (false, _) => {
+                        if r.lazy {
+                            2
+                        } else {
+                            1
+                        }
+                    }
+                };
+                let next = (buffer, before_at, size as u32, r.span, r.at, mode);
+                if join && let Some(last) = pending.as_mut() && compare_joins(last, &next) {
+                    last.3.pieces += r.span.pieces;
+                    last.3.to = r.span.to;
+                    continue;
+                }
+                flush(pending.take());
+                pending = Some(next);
+            }
+            flush(pending.take());
+        }
+        list.Close()?;
+        list.cast()
     }
 }
 
@@ -7397,12 +7725,15 @@ mod lazy;
 mod panel;
 pub(crate) mod place;
 pub(crate) mod rec;
+// From zortos293/XSEmu ed58ff898d and a87bdabd8f: the refreshes' time split.
+pub(crate) mod refresh_split;
 mod send;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 pub(crate) mod gpuprof;
+pub(crate) mod gpusplit;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -8097,7 +8428,7 @@ impl Host {
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         let take = self.card_take(declared, picked, order.as_deref_mut(), crossed)?;
-        self.card_record(take, order, flown)
+        self.card_record(take, order, flown, true)
     }
 
     /// [`Host::card_before`]'s first half: what changed on the copies' CPU
@@ -8173,7 +8504,11 @@ impl Host {
     /// taken goes to the queue (`order`, if held, is let go once it is
     /// there), and the compare of the declared ranges is recorded.
     // From trustno1/VIctory-NVIDIA ebcb7ce69 (split out of card_before).
-    fn card_record(&self, take: CardTake, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
+    ///
+    /// `aside`: the compare's list may be recorded by [`card_thread`]
+    /// ([`card_aside`]); the caller then has [`Host::card_join`] wait for it
+    /// where the list joins the submission's.
+    fn card_record(&self, take: CardTake, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool, aside: bool) -> Option<CardPlan> {
         use std::sync::Arc;
         let CardTake {
             declared,
@@ -8185,6 +8520,11 @@ impl Host {
             crossed,
         } = take;
         let shared = CARD_SHARED.get()?;
+        // The submitting thread's clock: the sends, then the compare, each a
+        // stage of its own inside "copies in the card's memory" (back to it
+        // however this ends; nothing on other threads).
+        let _back = clock::Back(clock::CARD, &[clock::CARD_SENDS, clock::CARD_COMPARE]);
+        clock::here_from(clock::CARD, clock::CARD_SENDS);
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         let mut up = None;
@@ -8443,6 +8783,8 @@ impl Host {
             used.push((false, sync));
         }
         drop(order);
+        clock::here_from(clock::CARD_SENDS, clock::CARD_COMPARE);
+        let _comparing = crate::timeline::span("copies in the card's memory: the compare");
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
@@ -8457,6 +8799,7 @@ impl Host {
             sends: own.map(send::Own::memory),
             up,
             capture: None,
+            aside: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air. The spans are
@@ -8587,181 +8930,89 @@ impl Host {
             let Some(check) = pooled.or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
-            let (allocator, list) = &check;
-            // SAFETY: the list's last run finished (its submission was
-            // waited for, and it came back after that); live buffers; the
-            // compare's own root signature.
-            let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
-                    let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
-                    if let Some(mut next_job) = jobs_window {
-                        // From readmet3xt-lab/foxhound 03cd74753: compared
-                        // ranges grouped by copy, hashes, skew, size and
-                        // mode, each group of more than one in a batched
-                        // dispatch (`VICTORY_CARD_BATCH`) whose jobs lie in
-                        // the entries taken above with the dwords.
-                        #[derive(PartialEq, Eq)]
-                        struct BatchKey {
-                            buffer: u64,
-                            before: u64,
-                            skew: u32,
-                            size: u32,
-                            mode: u32,
-                        }
-                        let mut groups: Vec<(BatchKey, u32, Vec<usize>)> = Vec::new();
-                        for (idx, r) in plan.ranges.iter().enumerate() {
-                            if !r.compared || r.span.pieces == 0 {
-                                continue;
-                            }
-                            let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
-                                continue;
-                            };
-                            // (What is only looked at keeps its hashes: what
-                            // changed there is the next declared range's to land.)
-                            let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
-                            let key = BatchKey {
-                                buffer: r.shadow.buffer.GetGPUVirtualAddress() + r.shadow.card_offset(),
-                                before: before.GetGPUVirtualAddress(),
-                                skew: r.span.skew,
-                                size: size as u32,
-                                mode,
-                            };
-                            if let Some((_, pieces, indices)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
-                                *pieces += r.span.pieces;
-                                indices.push(idx);
-                            } else {
-                                groups.push((key, r.span.pieces, vec![idx]));
-                            }
-                        }
-                        let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
-                        let mut bound_batch: Option<bool> = None;
-                        let mut last_bound = (0u64, 0u64);
-                        for (key, pieces, indices) in groups {
-                            let batched = indices.len() > 1;
-                            if bound_batch != Some(batched) {
-                                if batched {
-                                    list.SetComputeRootSignature(&shared.batch_root);
-                                    list.SetPipelineState(&shared.batch_pso);
-                                    list.SetComputeRootShaderResourceView(2, jobs_gpu);
-                                    list.SetComputeRootUnorderedAccessView(4, differs_gpu);
-                                } else {
-                                    list.SetComputeRootSignature(&shared.root);
-                                    list.SetPipelineState(&shared.pso);
-                                    list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                                    shared.bind_capture(list);
-                                }
-                                bound_batch = Some(batched);
-                                last_bound = (0, 0);
-                            }
-                            if last_bound != (key.buffer, key.before) {
-                                list.SetComputeRootShaderResourceView(1, key.buffer);
-                                list.SetComputeRootUnorderedAccessView(if batched { 3 } else { 2 }, key.before);
-                                last_bound = (key.buffer, key.before);
-                            }
-                            if batched {
-                                let first_job = next_job;
-                                let mut out = (shared.jobs.1 as *mut [u32; 2]).add(first_job as usize);
-                                for idx in indices {
-                                    let r = &plan.ranges[idx];
-                                    for p in 0..r.span.pieces {
-                                        out.write([r.span.first + p, (r.at + p) * 4]);
-                                        out = out.add(1);
-                                    }
-                                }
-                                next_job += pieces;
-                                let dispatches = card_batch_pass(list, key.skew, key.size, first_job, pieces, key.mode);
-                                CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
-                            } else {
-                                for idx in indices {
-                                    let r = &plan.ranges[idx];
-                                    card_pass(list, &r.span, key.size, r.at, key.mode, [0; 3]);
-                                    CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                    } else {
-                        list.SetComputeRootSignature(&shared.root);
-                        list.SetPipelineState(&shared.pso);
-                        list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                        shared.bind_capture(list);
-                        // A flown range's pieces found differing are also
-                        // captured into the plan's slots (4), while it has any
-                        // ([`land_capture`]); the plan's counter, first slot
-                        // and number of slots go with every pass told 4.
-                        let capture = plan.capture.map(|(c, _)| c);
-                        // From edsuuu 2f59f1df: ranges of one copy whose pieces
-                        // and result places follow each other, in one mode, go
-                        // in one pass (`VICTORY_CARD_COMPARE_JOIN=1`; off: a pass
-                        // each). (Joined passes capture as well: the slots are
-                        // beside the results, dword for dword.)
-                        let join = compare_join();
-                        let mut pending: Option<ComparePass> = None;
-                        let flush = |p: Option<ComparePass>| {
-                            if let Some((buffer, before, size, span, at, mode)) = p {
-                                list.SetComputeRootShaderResourceView(1, buffer);
-                                list.SetComputeRootUnorderedAccessView(2, before);
-                                let cap = match capture {
-                                    Some(c) if mode & 4 != 0 => c.constants(),
-                                    _ => [0; 3],
-                                };
-                                card_pass(list, &span, size, at, mode, cap);
-                                CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                            }
-                        };
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
-                            let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
-                                continue;
-                            };
-                            let (buffer, before_at) = (r.shadow.buffer.GetGPUVirtualAddress() + r.shadow.card_offset(), before.GetGPUVirtualAddress());
-                            // (What is only looked at keeps its hashes: what
-                            // changed there is the next declared range's to land.)
-                            // (`lazy`'s keep what they find: a piece left out
-                            // keeps its old hashes, one compared takes new ones.)
-                            let mode = match (flown && !r.picked, capture) {
-                                (true, Some(_)) => 6,
-                                (true, None) => 2,
-                                (false, _) => {
-                                    if r.lazy {
-                                        2
-                                    } else {
-                                        1
-                                    }
-                                }
-                            };
-                            let next = (buffer, before_at, size as u32, r.span, r.at, mode);
-                            if join && let Some(last) = pending.as_mut() && compare_joins(last, &next) {
-                                last.3.pieces += r.span.pieces;
-                                last.3.to = r.span.to;
-                                continue;
-                            }
-                            flush(pending.take());
-                            pending = Some(next);
-                        }
-                        flush(pending.take());
+            let capture = plan.capture.map(|(c, _)| c);
+            // Beside (`card_aside`): the card thread records the list, which
+            // it alone holds until it answers; this thread waits for it where
+            // the list joins the submission's (`card_join`).
+            let check = if aside && card_aside() {
+                match card_spawn(CompareJob { check, ranges: plan.ranges.clone(), jobs_window, capture, flown }) {
+                    Ok(answer) => {
+                        plan.aside = Some(CardAside { answer, jobs_window, flown });
+                        None
                     }
-                    list.Close()?;
-                    list.cast()
-                })()
+                    // (No thread to take it: recorded here.)
+                    Err(job) => {
+                        CARD_ASIDE[3].fetch_add(1, Ordering::Relaxed);
+                        Some(job.check)
+                    }
+                }
+            } else {
+                Some(check)
             };
-            match recorded {
-                Ok(list) => plan.check = Some(list),
-                Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+            if let Some(check) = check {
+                // SAFETY: the list's last run finished (its submission was
+                // waited for, and it came back after that); live buffers; the
+                // entries of `jobs_window` are this plan's.
+                match unsafe { record_compare(shared, &check, &plan.ranges, jobs_window, capture, flown) } {
+                    Ok(list) => plan.check = Some(list),
+                    Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+                }
+                plan.lists.push((true, check));
             }
-            plan.lists.push((true, check));
         }
         Some(plan)
+    }
+
+    /// Where the compare's list joins the submission's: with [`card_aside`],
+    /// the compare [`card_thread`] records for `plan` is waited for and goes
+    /// into it (`check`, and its list into `lists`). Lost or failed there, it
+    /// is recorded here on a fresh list, as without the switch.
+    fn card_join(&self, plan: &mut CardPlan) {
+        let Some(aside) = plan.aside.take() else {
+            return;
+        };
+        let waiting = crate::timeline::span("copies in the card's memory: the compare waited for");
+        clock::here_from(clock::CARD, clock::CARD_JOIN);
+        let began = std::time::Instant::now();
+        let answer = aside.answer.recv();
+        CARD_ASIDE[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        clock::here_from(clock::CARD_JOIN, clock::CARD);
+        waiting.end();
+        let why = match answer {
+            Ok(CompareDone { check: Some(check), recorded: Ok(list) }) => {
+                plan.check = Some(list);
+                plan.lists.push((true, check));
+                return;
+            }
+            Ok(CompareDone { recorded: Err(e), .. }) => e,
+            Ok(CompareDone { check: None, .. }) => "its list did not come back".to_owned(),
+            Err(_) => "no answer from the card thread".to_owned(),
+        };
+        CARD_ASIDE[3].fetch_add(1, Ordering::Relaxed);
+        static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TOLD.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            tracing::warn!(
+                times = n,
+                "the compare of copies in the card's memory recorded beside failed ({why}): recorded on the submitting thread (VICTORY_CARD_ASIDE)"
+            );
+        }
+        let Some(shared) = CARD_SHARED.get() else {
+            fail(format_args!("the compare of host copies in the card's memory was lost ({why})"));
+        };
+        // (A fresh list: the one handed over may be left open.)
+        let Some(check) = self.make_prelude() else {
+            fail(format_args!("no host list for the compare of host copies in the card's memory"));
+        };
+        let capture = plan.capture.map(|(c, _)| c);
+        // SAFETY: a list of our own, just made; live buffers; the entries of
+        // `jobs_window` are this plan's (the card thread is done with them:
+        // it answered, or is gone).
+        match unsafe { record_compare(shared, &check, &plan.ranges, aside.jobs_window, capture, aside.flown) } {
+            Ok(list) => plan.check = Some(list),
+            Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+        }
+        plan.lists.push((true, check));
     }
 
     /// With [`relay`]: whether the compare's result area is half taken by
@@ -9887,7 +10138,9 @@ impl Host {
         }
         // (The order of the queue is not held: the taking was numbered under
         // it, and only this thread sends the numbered sends, in order.)
-        let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
+        // (The compare recorded here too: `VICTORY_CARD_ASIDE` is for the
+        // submitting thread, and this one has nothing to do beside it.)
+        let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown, false));
         // The compare begins a call of its own ([`calls_with_compare`]).
         let mut compare_at = None;
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
@@ -10747,7 +11000,7 @@ impl Host {
                     drop(cause);
                     settled += settling.elapsed();
                 }
-                (take.and_then(|take| self.card_record(take, None, flown)), None)
+                (take.and_then(|take| self.card_record(take, None, flown, true)), None)
             } else {
                 (None, take)
             }
@@ -10758,6 +11011,12 @@ impl Host {
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
+        }
+        // The compare recorded beside the copies above (`card_aside`): waited
+        // for here, where its list joins the submission's, last.
+        let mut card = card;
+        if let Some(plan) = card.as_mut() {
+            self.card_join(plan);
         }
         // The compare reads the title's buffers as shader resources. They
         // stand in the common state and take the state of their first use
@@ -12539,6 +12798,7 @@ impl HostList {
             self.prof.lock().unwrap_or_else(|e| e.into_inner()).title(
                 &self.list,
                 p.pso.as_raw() as usize,
+                p.compute,
                 &p.name,
                 || gpuprof::identity(this, p),
                 op,
@@ -12546,11 +12806,12 @@ impl HostList {
         }
     }
 
-    /// GPU profile: the last call counted was an indirect execution.
+    /// GPU profile: the last call counted was an indirect execution (with
+    /// `VICTORY_GPU_SPLIT=2` it is timed on its own from here).
     #[inline]
     pub(crate) fn prof_indirect(&self) {
         if gpuprof::on() {
-            self.prof.lock().unwrap_or_else(|e| e.into_inner()).indirect();
+            self.prof.lock().unwrap_or_else(|e| e.into_inner()).indirect(&self.list);
         }
     }
 
@@ -13633,6 +13894,45 @@ fn split_line(frames: f64) {
     aside::log(frames);
 }
 
+/// Since the last frame-rate line, of [`Batch::spread_copies`]
+/// (`VICTORY_COPY_SPREAD=1`): nanoseconds planning the refreshes, cutting
+/// and sorting their pieces, copying them, and publishing the pages' marks;
+/// the dispatches over the threads, their pieces and wall; the copies made
+/// on the calling thread alone (too few bytes for a dispatch), their pieces
+/// and wall; the bytes, the spreads, the refreshes planned. After
+/// zortos293/XSEmu fee6cdc12f, 173c30dbb3, 5d4dd86f43.
+static SPREAD: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+
+/// The frame-rate line's word on [`SPREAD`], when a spread was made.
+fn spread_line(frames: f64) {
+    let s: [f64; 13] = std::array::from_fn(|i| SPREAD[i].swap(0, Ordering::Relaxed) as f64);
+    if s[11] == 0.0 {
+        return;
+    }
+    let ms = |ns: f64| ns / 1e6 / frames;
+    let per = |n: f64| n / frames;
+    tracing::info!(
+        "the spread's copies per frame (VICTORY_COPY_SPREAD=1): {:.1} spreads of {:.0} refreshes planned, {:.2} MB in {:.0} pieces; \
+         {:.2} ms planning, {:.2} ms cutting and sorting, {:.2} ms copying ({:.2} ms in {:.1} dispatches of {:.0} pieces, {:.2} ms \
+         each; {:.2} ms in {:.1} copied on the calling thread alone, {:.0} pieces), {:.2} ms publishing the marks",
+        per(s[11]),
+        per(s[12]),
+        s[10] / 1e6 / frames,
+        per(s[5] + s[8]),
+        ms(s[0]),
+        ms(s[1]),
+        ms(s[2]),
+        ms(s[6]),
+        per(s[4]),
+        per(s[5]),
+        if s[4] > 0.0 { s[6] / 1e6 / s[4] } else { 0.0 },
+        ms(s[9]),
+        per(s[7]),
+        per(s[8]),
+        ms(s[3]),
+    );
+}
+
 /// `VICTORY_NOTHING_FIRST=1` (off by default): a flush of many refreshes
 /// leaves out those known to copy nothing, on all threads, before the write
 /// watch is asked ahead (`Batch::refresh_spans`). From tshadofr/Leila
@@ -14577,7 +14877,13 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+        // (The refreshes' split: from zortos293/XSEmu ed58ff898d.)
+        let _split = refresh_split::Call::begin();
+        let sift = refresh_split::phase(refresh_split::SIFT);
+        let nothing = crate::watch::light() && shadow.nothing_new(from, to - from);
+        drop(sift);
+        if !nothing {
+            let _copying = refresh_split::pool();
             Self::update(&shadow, from, to);
         }
         #[cfg(feature = "diagnostics")]
@@ -14594,11 +14900,120 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
-        let us = started.elapsed().as_micros() as u64;
+        let took = started.elapsed();
+        refresh_split::updated(took.as_nanos() as u64, copied);
+        let us = took.as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+    }
+
+    /// Every copy of `entries` in one dispatch (`crate::shadow::copy_spread`,
+    /// `VICTORY_COPY_SPREAD=1`): the refreshes planned first on the threads
+    /// ([`crate::shadow::Shadow::plans`]; with `check`, those known to copy
+    /// nothing left out there, counted in `tried` otherwise), their runs cut
+    /// to whole-page pieces of at most 256 KiB and taken longest first, all
+    /// of them copied on every thread kept and on this one (a few hundred
+    /// kilobytes on this one alone: a dispatch's wake and join cost more),
+    /// and the pages' marks published only after every piece is in. Returns
+    /// the bytes copied; the time added to the refreshes' is its own wall.
+    ///
+    /// From zortos293/XSEmu 84f86a1822, 49722caa4d, 489b46a7e6, fee6cdc12f,
+    /// 173c30dbb3, 5d4dd86f43.
+    fn spread_copies(
+        entries: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+        check: bool,
+        tried: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> usize {
+        const PIECE: usize = 256 << 10;
+        const SMALL: usize = 1 << 20;
+        const PAGE: usize = crate::watch::PAGE;
+        if entries.is_empty() {
+            return 0;
+        }
+        let _spread = crate::timeline::span("a flush's copies, in one dispatch");
+        let started = std::time::Instant::now();
+        // Planned on the threads too: a plan is a journal lookup and a few
+        // vectors, and a thousand of them on this thread alone would be more
+        // than the copies save.
+        let ledger = std::sync::Mutex::new((Vec::new(), 0usize));
+        crate::shadow::wide_each_scoped(entries.len(), 8, &|lo, hi| {
+            let (mut made, mut whole) = (Vec::new(), 0);
+            for (shadow, from, to) in &entries[lo..hi] {
+                if check && shadow.nothing_new(*from, *to - *from) {
+                    #[cfg(feature = "diagnostics")]
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if let Some(tried) = tried {
+                    tried.fetch_add(1, Ordering::Relaxed);
+                }
+                let (plans, copied) = shadow.plans(*from, *to - *from);
+                made.extend(plans);
+                whole += copied;
+            }
+            if !made.is_empty() || whole != 0 {
+                let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+                ledger.0.extend(made);
+                ledger.1 += whole;
+            }
+        });
+        let (plans, whole) = ledger.into_inner().unwrap_or_else(|e| e.into_inner());
+        let planned = started.elapsed();
+        let mut pieces: Vec<(usize, usize, usize, bool)> = Vec::new();
+        for (index, plan) in plans.iter().enumerate() {
+            for &(a, b, known) in plan.runs() {
+                let mut at = a;
+                while at < b {
+                    // Whole pages to a piece, up to `PIECE` of them.
+                    let next = ((at / PAGE) * PAGE + PIECE).min(b);
+                    pieces.push((index, at, next, known));
+                    at = next;
+                }
+            }
+        }
+        // The longest first: the threads take them in that order, so the
+        // long ones start together and the short ones fill in.
+        pieces.sort_unstable_by_key(|&(_, from, to, _)| std::cmp::Reverse(to - from));
+        let weight: usize = plans.iter().map(|plan| plan.bytes()).sum();
+        let copying = std::time::Instant::now();
+        let threaded = weight >= SMALL && pieces.len() > 1;
+        if threaded {
+            crate::shadow::wide_each_scoped(pieces.len(), 1, &|lo, hi| {
+                for &(plan, from, to, known) in &pieces[lo..hi] {
+                    plans[plan].copy(from, to, known);
+                }
+            });
+        } else {
+            for &(plan, from, to, known) in &pieces {
+                plans[plan].copy(from, to, known);
+            }
+        }
+        let copied = copying.elapsed();
+        let settling = std::time::Instant::now();
+        for plan in &plans {
+            plan.settle();
+        }
+        let settled = settling.elapsed();
+        let bytes = whole + weight;
+        let ns = |d: std::time::Duration| d.as_nanos() as u64;
+        SPREAD[0].fetch_add(ns(planned), Ordering::Relaxed);
+        SPREAD[1].fetch_add(ns(copying.duration_since(started).saturating_sub(planned)), Ordering::Relaxed);
+        SPREAD[2].fetch_add(ns(copied), Ordering::Relaxed);
+        SPREAD[3].fetch_add(ns(settled), Ordering::Relaxed);
+        // (A piece is counted once, in the branch that copied it: XSEmu
+        // 173c30dbb3, 5d4dd86f43.)
+        let at = if threaded { 4 } else { 7 };
+        SPREAD[at].fetch_add(1, Ordering::Relaxed);
+        SPREAD[at + 1].fetch_add(pieces.len() as u64, Ordering::Relaxed);
+        SPREAD[at + 2].fetch_add(ns(copied), Ordering::Relaxed);
+        SPREAD[10].fetch_add(bytes as u64, Ordering::Relaxed);
+        SPREAD[11].fetch_add(1, Ordering::Relaxed);
+        SPREAD[12].fetch_add(plans.len() as u64, Ordering::Relaxed);
+        PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        PREPARING[1].fetch_add(bytes as u64, Ordering::Relaxed);
+        bytes
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -14856,6 +15271,9 @@ impl Batch {
         // (For the clock's line: how many there were, how many were known to
         // copy nothing; told however this ends.)
         let counted = RefreshCount::new(spans.len(), due.len());
+        // The refreshes' split, its parts in wall time (from zortos293/XSEmu
+        // ed58ff898d, de68b95d72): the call, its sifting below.
+        let _split = refresh_split::Call::begin();
         self.front = true;
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
@@ -14872,6 +15290,7 @@ impl Batch {
         // (Still held as refreshed ahead, as those are: the lists' steps
         // leave them out.)
         let mut spans = spans;
+        let sift = refresh_split::phase(refresh_split::SIFT);
         if let Some(standing) = &self.fresh {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
@@ -14947,8 +15366,10 @@ impl Batch {
                 return;
             }
         }
+        drop(sift);
         let ahead = spans.len() > 1;
         if ahead {
+            let _asking = refresh_split::phase(refresh_split::ASK);
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             if !ranges.is_empty() {
                 crate::watch::ask_ahead(&ranges);
@@ -14960,24 +15381,45 @@ impl Batch {
             counted.tried.store(spans.len(), Ordering::Relaxed);
         }
         let tried = counted.tried.clone();
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
+        let copying = refresh_split::pool();
+        if crate::shadow::copy_spread() && !spans.is_empty() {
+            // The textures first, one to a thread, then every copy of the
+            // spans in one dispatch (From zortos293/XSEmu 489b46a7e6).
+            crate::shadow::wide_each(due.len(), move |i| {
+                let at = refresh_split::texture_begins();
                 due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            if many {
-                tried.fetch_add(1, Ordering::Relaxed);
-            }
-            Self::update(shadow, *from, *to);
-        });
+                refresh_split::textured(at);
+            });
+            Self::spread_copies(&spans, many, many.then_some(&*tried));
+        } else {
+            crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+                // The textures first: they are the longer pieces.
+                let Some(i) = i.checked_sub(due.len()) else {
+                    let at = refresh_split::texture_begins();
+                    due[i].refresh();
+                    refresh_split::textured(at);
+                    return;
+                };
+                let (shadow, from, to) = &spans[i];
+                if many && {
+                    let at = refresh_split::sample();
+                    let nothing = shadow.nothing_new(*from, *to - *from);
+                    refresh_split::sifted(at);
+                    nothing
+                } {
+                    #[cfg(feature = "diagnostics")]
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                if many {
+                    tried.fetch_add(1, Ordering::Relaxed);
+                }
+                Self::update(shadow, *from, *to);
+            });
+        }
+        drop(copying);
         if ahead {
+            let _asking = refresh_split::phase(refresh_split::ASK);
             crate::watch::ask_ahead_done();
         }
         // The time counted is the time it took, not the threads' sum.
@@ -15026,7 +15468,10 @@ impl Batch {
         // on the threads beside.
         const FEW: usize = 256;
         let many = due.len() > FEW || crate::watch::port_guard_plan() && due.len() >= 4;
+        // The refreshes' split (from zortos293/XSEmu ed58ff898d).
+        let _split = refresh_split::Call::begin();
         if !many {
+            let _sift = refresh_split::phase(refresh_split::SIFT);
             due.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             if due.is_empty() {
                 #[cfg(feature = "diagnostics")]
@@ -15039,12 +15484,25 @@ impl Batch {
             }
         }
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each(due.len(), move |i| {
-            let (shadow, from, to) = &due[i];
-            if !many || !shadow.nothing_new(*from, *to - *from) {
-                Self::update(shadow, *from, *to);
-            }
-        });
+        let copying = refresh_split::pool();
+        if crate::shadow::copy_spread() {
+            // From zortos293/XSEmu 489b46a7e6.
+            Self::spread_copies(&due, many, None);
+        } else {
+            crate::shadow::wide_each(due.len(), move |i| {
+                let (shadow, from, to) = &due[i];
+                let nothing = many && {
+                    let at = refresh_split::sample();
+                    let nothing = shadow.nothing_new(*from, *to - *from);
+                    refresh_split::sifted(at);
+                    nothing
+                };
+                if !nothing {
+                    Self::update(shadow, *from, *to);
+                }
+            });
+        }
+        drop(copying);
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -15100,7 +15558,13 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        // The refreshes' split: the call opens before the textures, so they
+        // are inside its figure (from zortos293/XSEmu de68b95d72); an empty
+        // flush is not timed.
+        let _split = (!self.due.is_empty() || !self.refreshes.is_empty()).then(refresh_split::Call::begin);
+        let textures = (!self.due.is_empty()).then(|| refresh_split::phase(refresh_split::TEXTURES));
         self.refresh_textures();
+        drop(textures);
         self.index.clear();
         if self.refreshes.is_empty() {
             return;
@@ -15130,6 +15594,7 @@ impl Batch {
         let batch = crate::shadow::new_batch();
         let beside = !batch && light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
         if light && (batch || self.refreshes.len() <= FEW && !beside) {
+            let _sift = refresh_split::phase(refresh_split::SIFT);
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
@@ -15147,6 +15612,7 @@ impl Batch {
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
         if ahead {
+            let _asking = refresh_split::phase(refresh_split::ASK);
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
@@ -15157,7 +15623,16 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        let copying = refresh_split::pool();
+        if crate::shadow::copy_spread() && !self.refreshes.is_empty() {
+            // Every copy of the flush in one dispatch, the time counted its
+            // own wall (From zortos293/XSEmu 84f86a1822, 489b46a7e6).
+            #[cfg(feature = "diagnostics")]
+            FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
+            let refreshes = std::mem::take(&mut self.refreshes);
+            let check = light && !batch && (refreshes.len() > FEW || beside);
+            Self::spread_copies(&refreshes, check, None);
+        } else if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
@@ -15170,7 +15645,12 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if !batch && (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                    if !batch && (refreshes.len() > FEW || beside) && {
+                        let at = refresh_split::sample();
+                        let nothing = shadow.nothing_new(*from, *to - *from);
+                        refresh_split::sifted(at);
+                        nothing
+                    } {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
@@ -15192,7 +15672,9 @@ impl Batch {
                 Self::update(&shadow, from, to);
             }
         }
+        drop(copying);
         if ahead {
+            let _asking = refresh_split::phase(refresh_split::ASK);
             crate::watch::ask_ahead_done();
         }
     }
@@ -15320,7 +15802,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     // The copy failed: a source page is not there, or the destination is
     // not all mapped. Then the destination stays as it is (the kernel may
-    // have written its first pages).
+    // have written its first pages). (Counted once, here where the slow way
+    // begins: from zortos293/XSEmu 88c006ea0b.)
+    refresh_split::fell_back();
     if title_dst && !ask_first && !crate::texture::committed(dst, len) {
         crate::watch::lost("a copy of the title's", dst as usize, len);
         return;
@@ -15471,15 +15955,25 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // (Which way the bytes came, counted only when they all did: from
+    // zortos293/XSEmu ed58ff898d, 550e6de709.)
     if crate::safecopy::on() {
         // SAFETY: the destination is mapped writable memory of `len` bytes;
         // a source page that is not there fails the copy.
-        return unsafe { crate::safecopy::copy(dst, src, len) };
+        let whole = unsafe { crate::safecopy::copy(dst, src, len) };
+        if whole {
+            refresh_split::read_direct(len);
+        }
+        return whole;
     }
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
-    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }
+    let whole = unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 };
+    if whole {
+        refresh_split::read_kernel(len);
+    }
+    whole
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -15981,6 +16475,20 @@ impl Meter {
             }
             #[cfg(feature = "diagnostics")]
             split_line(frames);
+            // VICTORY_COPY_SPREAD.
+            spread_line(frames);
+            {
+                let [beside, recording, waited, here] = [0, 1, 2, 3].map(|i| CARD_ASIDE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if beside > 0.0 || here > 0.0 {
+                    tracing::info!(
+                        "compares of copies in the card's memory recorded beside the submitting thread per frame (VICTORY_CARD_ASIDE): \
+                         {beside:.1} compares, {:.2} ms recording them on that thread, {:.2} ms the submitting thread waited for them; \
+                         {here:.1} recorded on the submitting thread after all",
+                        recording / 1e3,
+                        waited / 1e3,
+                    );
+                }
+            }
             {
                 let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 let gpu_ro_left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
@@ -16463,6 +16971,8 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
+            // GPU profile / split: the present list's work is presentation.
+            copy.prof_own(gpuprof::Own::Present);
             copy.keep(texture);
             let list = &copy.list;
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
@@ -17758,6 +18268,48 @@ mod spare {
         assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2], "the oldest go");
         assert_eq!(spare.bytes, 4);
         assert_eq!(spare.take(4), Some(3));
+    }
+}
+
+#[cfg(test)]
+mod card_aside_tests {
+    use super::{card_aside, card_thread};
+
+    /// Off unless asked for (`VICTORY_CARD_ASIDE=1`), and its thread runs
+    /// what it is given, in order. (From zortos293/XSEmu d1a0e46b5b.)
+    #[test]
+    fn the_card_thread_runs_what_it_is_given_in_order() {
+        if std::env::var_os("VICTORY_CARD_ASIDE").is_none() {
+            assert!(!card_aside(), "off by default");
+        }
+        let Some(thread) = card_thread() else {
+            // (No thread could be started here: the compare is recorded on
+            // the submitting thread, `Host::card_record`'s other branch.)
+            return;
+        };
+        let (told, heard) = std::sync::mpsc::channel();
+        for n in 0..3 {
+            let told = told.clone();
+            thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(Box::new(move || {
+                    let _ = told.send(n);
+                }))
+                .expect("the card thread takes a job");
+        }
+        // (A job that panics does not take the thread with it.)
+        thread.lock().unwrap_or_else(|e| e.into_inner()).send(Box::new(|| panic!("a job that fails"))).expect("taken");
+        let late = told.clone();
+        thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(Box::new(move || {
+                let _ = late.send(3);
+            }))
+            .expect("taken");
+        let got: Vec<i32> = (0..4).map(|_| heard.recv_timeout(std::time::Duration::from_secs(10)).expect("run")).collect();
+        assert_eq!(got, [0, 1, 2, 3]);
     }
 }
 

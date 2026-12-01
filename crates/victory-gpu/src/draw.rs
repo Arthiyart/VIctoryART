@@ -603,8 +603,47 @@ fn in_place_indirect(arguments: u64, kind: u32) {
         10 => 2,
         _ => 0,
     };
-    let mut ranges = IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    // (`VICTORY_LOCKS_LIGHT=1`: in the recording thread's shard, merged by
+    // the line, so threads do not take turns at one lock per execution.)
+    let table = if crate::lockstat::light() { &IN_PLACE_SHARDS[in_place_shard()] } else { &IN_PLACE_RANGES };
+    let mut ranges = crate::lockstat::lock(crate::lockstat::L::InPlaceRanges, table);
     ranges.entry(arguments >> 20).or_default()[slot] += 1;
+}
+
+/// [`IN_PLACE_RANGES`] split by recording thread (`VICTORY_LOCKS_LIGHT=1`).
+static IN_PLACE_SHARDS: [std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>>; 8] =
+    [const { std::sync::Mutex::new(std::collections::BTreeMap::new()) }; 8];
+
+/// This thread's shard of [`IN_PLACE_SHARDS`]: threads in turn as they first ask.
+fn in_place_shard() -> usize {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static SHARD: usize = (NEXT.fetch_add(1, Ordering::Relaxed) % 8) as usize;
+    }
+    SHARD.with(|s| *s)
+}
+
+/// `into` with the counts of `from` added to it.
+fn merge_ranges(into: &mut std::collections::BTreeMap<u64, [u64; 3]>, from: std::collections::BTreeMap<u64, [u64; 3]>) {
+    for (mb, n) in from {
+        let at = into.entry(mb).or_default();
+        for (a, b) in at.iter_mut().zip(n) {
+            *a += b;
+        }
+    }
+}
+
+#[cfg(test)]
+mod in_place_shard_tests {
+    use super::merge_ranges;
+
+    #[test]
+    fn shards_merge_into_the_counts_one_table_would_have() {
+        let mut into = std::collections::BTreeMap::from([(1u64, [1u64, 0, 2]), (5, [0, 3, 0])]);
+        let from = std::collections::BTreeMap::from([(1u64, [2u64, 1, 0]), (7, [0, 0, 4])]);
+        merge_ranges(&mut into, from);
+        assert_eq!(into, std::collections::BTreeMap::from([(1, [3, 1, 2]), (5, [0, 3, 0]), (7, [0, 0, 4])]));
+    }
 }
 
 /// With the frame line: indirect executions with arguments in place per
@@ -614,7 +653,10 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     if all == 0 {
         return;
     }
-    let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
+    for shard in &IN_PLACE_SHARDS {
+        merge_ranges(&mut ranges, std::mem::take(&mut *shard.lock().unwrap_or_else(|e| e.into_inner())));
+    }
     let mut by: Vec<(u64, [u64; 3])> = ranges.into_iter().collect();
     by.sort_by_key(|(_, n)| std::cmp::Reverse(n.iter().sum::<u64>()));
     let top: Vec<String> = by
@@ -704,7 +746,7 @@ static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shad
 
 /// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
 fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
-    let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut copies = crate::lockstat::lock(crate::lockstat::L::ArgumentCopies, &ARGUMENT_COPIES);
     let live: Vec<_> = copies.iter().filter_map(std::sync::Weak::upgrade).filter(|s| s.id() != first.id()).collect();
     *copies = std::iter::once(first)
         .chain(&live)
@@ -1427,13 +1469,15 @@ fn painted_every() -> u64 {
 /// At most [`PAINTED_AT_MOST`] addresses; memory used again for another
 /// texture costs that one a look every few frames.
 /// From ProjectLeonida/mandy 8fb974878
-static PAINTED_AT: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+/// (Read for every upload's first look, written for a look that found one
+/// painted: behind a reader-writer lock.)
+static PAINTED_AT: std::sync::RwLock<Option<std::collections::HashSet<u64>>> = std::sync::RwLock::new(None);
 
 const PAINTED_AT_MOST: usize = 4096;
 
 /// `at` holds a texture a look found painted ([`PAINTED_AT`]).
 fn painted_at(at: u64) {
-    let mut set = PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = crate::lockstat::write(crate::lockstat::L::PaintedAt, &PAINTED_AT);
     let set = set.get_or_insert_with(Default::default);
     if set.len() >= PAINTED_AT_MOST {
         set.clear();
@@ -1445,7 +1489,7 @@ fn painted_at(at: u64) {
 /// pace for memory found painted before ([`PAINTED_AT`]), else as given.
 fn first_look(at: u64, wait: u64, looks: u8) -> (u64, u8) {
     if painted_every() > 0
-        && PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&at))
+        && crate::lockstat::read(crate::lockstat::L::PaintedAt, &PAINTED_AT).as_ref().is_some_and(|set| set.contains(&at))
     {
         (wait.min(painted_every()), PAINTED)
     } else {

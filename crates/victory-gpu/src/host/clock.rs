@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// The stages, in the order a submission goes through them.
-pub(super) const STAGES: [&str; 21] = [
+pub(super) const STAGES: [&str; 24] = [
     "the lock and the frame limit",
     "steps given to the card",
     "flights it reads from",
@@ -45,6 +45,9 @@ pub(super) const STAGES: [&str; 21] = [
     "the last refreshes",
     "snapshots",
     "copies in the card's memory",
+    "copies in the card's memory: the sends",
+    "copies in the card's memory: the compare",
+    "copies in the card's memory: the compare waited for",
     "waiting for the heaps' records",
     "sending",
     "after sending",
@@ -68,10 +71,18 @@ pub(super) const FILLS: usize = 13;
 pub(super) const LAST: usize = 14;
 pub(super) const SNAPSHOTS: usize = 15;
 pub(super) const CARD: usize = 16;
-pub(super) const HEAPS: usize = 17;
-pub(super) const SENDING: usize = 18;
-pub(super) const AFTER: usize = 19;
-pub(super) const BACK: usize = 20;
+/// Of [`CARD`] (marked from inside it, `Host::card_record`): the list that
+/// sends what changed up to the copies' card sides, recorded and sent; the
+/// compare of the declared ranges (with `VICTORY_CARD_ASIDE=1` only what is
+/// left on this thread: the ranges planned, the list handed over); the wait
+/// for the compare recorded beside (`CardAside`).
+pub(super) const CARD_SENDS: usize = 17;
+pub(super) const CARD_COMPARE: usize = 18;
+pub(super) const CARD_JOIN: usize = 19;
+pub(super) const HEAPS: usize = 20;
+pub(super) const SENDING: usize = 21;
+pub(super) const AFTER: usize = 22;
+pub(super) const BACK: usize = 23;
 
 /// Since the last line: nanoseconds per stage, then submissions timed.
 static CLOCK: [AtomicU64; STAGES.len() + 1] = [const { AtomicU64::new(0) }; STAGES.len() + 1];
@@ -137,6 +148,19 @@ pub(super) fn here_from(from: usize, stage: usize) {
     mark(stage, Some(from));
 }
 
+/// Dropped, however the scope ends: this thread's submission, if it is in
+/// one of `.1`, goes back to `.0` (the stage those were marked from inside
+/// of, [`here_from`]).
+pub(super) struct Back(pub(super) usize, pub(super) &'static [usize]);
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        for &inside in self.1 {
+            here_from(inside, self.0);
+        }
+    }
+}
+
 impl Drop for Clock {
     fn drop(&mut self) {
         let Some(outer) = self.outer.take() else {
@@ -149,6 +173,12 @@ impl Drop for Clock {
             n.set(outer.map(|(_, stage)| (Instant::now(), stage)));
         });
     }
+}
+
+/// The stage this thread's submission is in, if it prepares one (for the
+/// refreshes' split, `super::refresh_split`).
+pub(super) fn stage() -> Option<usize> {
+    NOW.with(|n| n.get().map(|(_, stage)| stage))
 }
 
 /// Whether this thread prepares a submission now, its clock running.
@@ -400,12 +430,15 @@ fn asking_line(frames: f64) -> Option<String> {
 
 /// The clock's line and the joins' line, with the frame lines.
 pub(super) fn line(frames: f64) {
-    if let Some((ms, submissions)) = take(frames) {
-        tracing::info!("{}", text(&ms, submissions));
+    let taken = take(frames);
+    if let Some((ms, submissions)) = &taken {
+        tracing::info!("{}", text(ms, *submissions));
     }
     if let Some(asking) = asking_line(frames) {
         tracing::info!("{asking}");
     }
+    // The refreshes' stages split (`VICTORY_REFRESH_SPLIT`).
+    super::refresh_split::line(frames, taken.as_ref().map(|(ms, _)| (ms[AHEAD], ms[LAST])));
     tracing::info!("{}", crate::join::line(frames));
 }
 
@@ -417,7 +450,7 @@ mod tests {
     fn every_stage_has_a_name_and_the_marks_are_in_range() {
         let marks = [
             LOCK, CARD_STEPS, FLIGHTS, SWEEP, GATHER, ASK, GUARD_AHEAD, UNDER, AHEAD_PLAN, AHEAD, STEPS, PRELUDE_PLAN, PRELUDE_RECORD, FILLS, LAST, SNAPSHOTS, CARD,
-            HEAPS, SENDING, AFTER, BACK,
+            CARD_SENDS, CARD_COMPARE, CARD_JOIN, HEAPS, SENDING, AFTER, BACK,
         ];
         for (i, stage) in marks.into_iter().enumerate() {
             assert_eq!(stage, i, "the marks follow the stages' order");
@@ -496,5 +529,21 @@ mod tests {
         assert!(ms[LOCK] >= 1.5 && ms[AHEAD_PLAN] >= 1.5 && ms[AHEAD] >= 1.5, "{ms:?}");
         assert!(ms.iter().enumerate().all(|(i, &m)| i == LOCK || i == AHEAD_PLAN || i == AHEAD || m == 0.0), "{ms:?}");
         assert!(take(1.0).is_none(), "taken: starts again");
+    }
+
+    #[test]
+    fn the_card_stages_are_split_and_given_back() {
+        let mut ms = vec![0.0; STAGES.len()];
+        ms[CARD] = 1.0;
+        ms[CARD_SENDS] = 2.5;
+        ms[CARD_COMPARE] = 1.75;
+        let line = text(&ms, 1.0);
+        assert!(line.contains("copies in the card's memory 1.00"), "{line}");
+        assert!(line.contains("copies in the card's memory: the sends 2.50"), "{line}");
+        assert!(line.contains("copies in the card's memory: the compare 1.75"), "{line}");
+        assert!(!line.contains("waited for"), "{line}");
+        // (No clock on this thread: a `Back` does nothing.)
+        drop(Back(CARD, &[CARD_SENDS, CARD_COMPARE]));
+        assert!(!submitting());
     }
 }

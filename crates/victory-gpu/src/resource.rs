@@ -2119,16 +2119,19 @@ static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
 
 #[cfg(windows)]
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
-    TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+    crate::lockstat::lock(crate::lockstat::L::Textures, &TEXTURES)
 }
 
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
+/// Behind a reader-writer lock: looked up for every shader view a draw
+/// shows, written when a target is made or released. A release takes the
+/// writer's lock, so it still waits for every lookup that may pin it.
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: std::sync::RwLock<std::collections::BTreeMap<u64, usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -2223,7 +2226,7 @@ fn alias_lookup<R>(this: This, found: impl FnOnce(This) -> Option<R>) -> Option<
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = crate::lockstat::read(crate::lockstat::L::TargetsAt, &TARGETS_AT);
     let other = *targets.get(&(r.data() as u64))? as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
@@ -4205,9 +4208,7 @@ fn hand_out_resource(
             crate::texture::made_over(at, resource.data() as u64, &words);
         }
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            crate::lockstat::write(crate::lockstat::L::TargetsAt, &TARGETS_AT)
                 .insert(resource.data() as u64, at);
         }
         if !lazy() {
@@ -4237,7 +4238,7 @@ impl Drop for Resource {
             crate::texlate::gone(address);
             textures().remove(&address);
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = crate::lockstat::write(crate::lockstat::L::TargetsAt, &TARGETS_AT);
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);

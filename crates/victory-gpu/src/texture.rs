@@ -198,7 +198,9 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+/// (Looked up for every texture slot brought up to date, changed when a
+/// staging buffer is made or let go: behind a reader-writer lock.)
+static STAGING: std::sync::RwLock<Option<HashMap<usize, Arc<Staging>>>> = std::sync::RwLock::new(None);
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -722,9 +724,7 @@ impl Drop for Staging {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
-    let kept = STAGING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let kept = crate::lockstat::read(crate::lockstat::L::Staging, &STAGING)
         .as_ref()
         .map_or(0, |map| map.len() as u64);
     [STAGED[0].load(Relaxed), STAGED[1].load(Relaxed), kept]
@@ -750,7 +750,7 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::lockstat::write(crate::lockstat::L::Staging, &STAGING);
     let Some(map) = map.as_mut() else {
         return;
     };
@@ -784,12 +784,14 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// (Asked for every texture slot brought up to date: behind a
+/// reader-writer lock.)
+static HOST_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<usize>>> = std::sync::RwLock::new(None);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = crate::lockstat::write(crate::lockstat::L::HostWritten, &HOST_WRITTEN);
         set.get_or_insert_with(Default::default).insert(resource as usize)
     };
     // Diagnostics (run 177): where its title memory is, for placed views
@@ -1069,26 +1071,28 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
-    HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    crate::lockstat::read(crate::lockstat::L::HostWritten, &HOST_WRITTEN)
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
 }
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::lockstat::write(crate::lockstat::L::Staging, &STAGING);
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = set.as_mut() {
-        set.remove(&resource);
-    }
+    // (Held to the end, as before.)
+    let mut set = crate::lockstat::write(crate::lockstat::L::HostWritten, &HOST_WRITTEN);
+    let was_written = set.as_mut().is_some_and(|set| set.remove(&resource));
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    // (`VICTORY_LOCKS_LIGHT=1`: only for a texture the host wrote, the only
+    // ones [`host_written`] puts there; else the whole table is walked under
+    // its lock at every release.)
+    if walk_written_at(was_written, crate::lockstat::light()) {
+        HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    }
     // Neither an heir any more, nor anything to inherit from ([`made_over`]).
     if let Some(heirs) = HEIRS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         && !heirs.is_empty()
@@ -1098,6 +1102,24 @@ pub(crate) fn forget(resource: usize) {
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
+    }
+}
+
+/// Whether [`forget`] walks [`HOST_WRITTEN_AT`] for a released texture:
+/// always, or (`light`) only for one [`HOST_WRITTEN`] held, as only those
+/// are put there.
+fn walk_written_at(was_written: bool, light: bool) -> bool {
+    was_written || !light
+}
+
+#[cfg(test)]
+mod walk_written_at_tests {
+    #[test]
+    fn the_table_is_walked_always_without_the_switch_and_for_written_ones_with_it() {
+        assert!(super::walk_written_at(false, false));
+        assert!(super::walk_written_at(true, false));
+        assert!(super::walk_written_at(true, true));
+        assert!(!super::walk_written_at(false, true));
     }
 }
 
@@ -1263,9 +1285,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if inherit(list, resource) {
         return;
     }
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let host_written = crate::lockstat::read(crate::lockstat::L::HostWritten, &HOST_WRITTEN)
         .as_ref()
         .is_some_and(|set| set.contains(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
@@ -2458,7 +2478,7 @@ impl Staging {
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::lockstat::write(crate::lockstat::L::Staging, &STAGING);
     if let Some(map) = map.as_mut() {
         map.remove(&(resource as usize));
     }
@@ -2468,7 +2488,7 @@ pub(crate) fn unstage(resource: This) {
 /// end)`, as `[start, end)` ranges (`crate::port::wrote_shared`: such a
 /// texture is detiled anew when the journal says its memory changed).
 pub(crate) fn staged_in(start: u64, end: u64) -> Vec<(u64, u64)> {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = crate::lockstat::read(crate::lockstat::L::Staging, &STAGING);
     let Some(map) = map.as_ref() else { return Vec::new() };
     map.values()
         .map(|s| {
@@ -2481,7 +2501,7 @@ pub(crate) fn staged_in(start: u64, end: u64) -> Vec<(u64, u64)> {
 
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = crate::lockstat::read(crate::lockstat::L::Staging, &STAGING);
     let (at, len) = map.as_ref()?.get(&(resource as usize))?.memory();
     Some((at as u64, len as u64))
 }
@@ -2524,7 +2544,7 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = crate::lockstat::read(crate::lockstat::L::Staging, &STAGING);
     let staging = map.as_ref()?.get(&(resource as usize))?;
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
 }
@@ -2532,7 +2552,7 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
 /// The first level a title texture's staging buffer holds; `u32::MAX`
 /// without one.
 fn staged_from(resource: This) -> u32 {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = crate::lockstat::read(crate::lockstat::L::Staging, &STAGING);
     map.as_ref()
         .and_then(|map| map.get(&(resource as usize)))
         .map_or(u32::MAX, |s| s.first)
@@ -2616,7 +2636,7 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = crate::lockstat::read(crate::lockstat::L::Staging, &STAGING);
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
 }
 
@@ -2625,7 +2645,7 @@ pub(crate) fn is_staged(resource: This) -> bool {
 /// (Whether it is mapped is asked only if `ask`; else it counts as mapped.)
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     let s = {
-        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let map = crate::lockstat::read(crate::lockstat::L::Staging, &STAGING);
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
     Some((s.read as u64, !ask || committed(s.memory, s.read)))
@@ -2860,8 +2880,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // d9cc1cf99.)
     let fits = |s: &Arc<Staging>| s.first <= first.max(copy.base) && s.serial == copy.serial;
     {
-        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = map.get_or_insert_with(HashMap::new).get(&(resource as usize)).filter(|s| fits(s)) {
+        // (Under the readers' lock: a table not made yet holds none.)
+        let map = crate::lockstat::read(crate::lockstat::L::Staging, &STAGING);
+        if let Some(s) = map.as_ref().and_then(|map| map.get(&(resource as usize))).filter(|s| fits(s)) {
             return Some(s.clone());
         }
     }
@@ -2982,7 +3003,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         why: if PICKING.get().is_some() { crate::upstat::CAUSE.get() } else { crate::upstat::TABLE },
         same: std::sync::atomic::AtomicBool::new(false),
     });
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::lockstat::write(crate::lockstat::L::Staging, &STAGING);
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(other) = map.get(&(resource as usize)).filter(|o| fits(o)) {
         return Some(other.clone());

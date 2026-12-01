@@ -55,14 +55,19 @@ fn parse_every(v: Option<&str>) -> u64 {
     v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
 }
 
+/// The profile's stamps are made: for the profile, or for the coarse split
+/// of every frame (`VICTORY_GPU_SPLIT`, [`super::gpusplit`]).
 #[inline]
 pub(crate) fn on() -> bool {
-    every() != 0
+    every() != 0 || super::gpusplit::on()
 }
 
 /// Whether what is recorded now is timed (the frame being presented next
-/// is one of the one in N).
+/// is one of the one in N; with the split, every frame).
 fn sampled_now() -> bool {
+    if super::gpusplit::on() {
+        return true;
+    }
     let n = every();
     n != 0 && crate::frame::current().is_multiple_of(n)
 }
@@ -82,7 +87,17 @@ pub(crate) struct ListProf {
     marks: Vec<Mark>,
     /// The group open: a pipeline's host object, or an [`Own`]'s key.
     open: usize,
+    /// With the split: the last title pipeline seen (its pipeline state),
+    /// its part and (`=2`) its label, and whether the group open is one
+    /// indirect execution or dispatch timed on its own.
+    pso: usize,
+    part: Option<super::gpusplit::Part>,
+    pso_label: u32,
+    single: bool,
 }
+
+/// With `VICTORY_GPU_SPLIT=2`: the key of a group of one call.
+const SINGLE_KEY: usize = usize::MAX;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Mark {
@@ -170,9 +185,12 @@ pub(crate) enum Own {
     /// At the list's close: the indirect budget's notes copied out to the
     /// memory the CPU maps (statistics only; `VICTORY_LEAN_CLOSE`).
     CloseNotes,
+    /// The present list: the copy to the swap chain, the composition of
+    /// two planes, the panel, frame generation's prepare.
+    Present,
 }
 
-const OWNS: [Own; 12] = [
+const OWNS: [Own; 13] = [
     Own::Head,
     Own::TitleCopy,
     Own::Clamp,
@@ -185,6 +203,7 @@ const OWNS: [Own; 12] = [
     Own::CloseTwins,
     Own::CloseBack,
     Own::CloseNotes,
+    Own::Present,
 ];
 
 impl Own {
@@ -211,6 +230,7 @@ impl Own {
             Own::CloseTwins => "ours: list close: depth textures from their colour twins",
             Own::CloseBack => "ours: list close: textures shaders wrote, into read-back buffers",
             Own::CloseNotes => "ours: list close: indirect budget notes copied out",
+            Own::Present => "ours: present list (copy to the swap chain, composition, panel, frame generation prepare)",
         }
     }
 
@@ -251,6 +271,9 @@ struct Label {
     cat: Cat,
     rt: bool,
     builder: bool,
+    /// Its part in the split (ours and the split's own groups; `None`: a
+    /// pipeline only the profile named).
+    part: Option<super::gpusplit::Part>,
 }
 
 /// One group's sums.
@@ -278,6 +301,11 @@ struct Agg {
     unread: u64,
     dead: u64,
     skipped: u64,
+    /// Stamps read, and the first begin and last end of the brackets read
+    /// (the split's span).
+    stamps: u64,
+    seg_first: u64,
+    seg_last: u64,
 }
 
 impl Agg {
@@ -299,6 +327,7 @@ impl Agg {
         }
         self.lists += values[values.len() - 1] - values[0];
         self.list_count += 1;
+        self.stamps += values.len() as u64;
         true
     }
 
@@ -309,6 +338,9 @@ impl Agg {
         }
         self.segs[seg.index()] += end - begin;
         self.seg_count[seg.index()] += 1;
+        self.stamps += 2;
+        self.seg_first = if self.seg_first == 0 { begin } else { self.seg_first.min(begin) };
+        self.seg_last = self.seg_last.max(end);
     }
 }
 
@@ -350,10 +382,24 @@ struct State {
 
 impl State {
     fn new() -> Self {
-        let labels = OWNS
+        let mut labels: Vec<Label> = OWNS
             .iter()
-            .map(|o| Label { name: o.name().to_owned(), cat: o.cat(), rt: false, builder: false })
+            .map(|o| Label {
+                name: o.name().to_owned(),
+                cat: o.cat(),
+                rt: false,
+                builder: false,
+                part: Some(super::gpusplit::own_part(*o)),
+            })
             .collect();
+        // The split's groups of the title's work, after ours ([`part_label`]).
+        labels.extend(super::gpusplit::TITLE_PARTS.iter().map(|&p| Label {
+            name: format!("title: {} (VICTORY_GPU_SPLIT group)", p.name()),
+            cat: p.cat(),
+            rt: p == super::gpusplit::Part::Rt,
+            builder: p == super::gpusplit::Part::Builder,
+            part: Some(p),
+        }));
         State {
             free: (0..CHUNKS).rev().collect(),
             slot_fence: vec![0; SLOTS as usize],
@@ -415,8 +461,9 @@ fn make_dev(host: &Host) -> windows::core::Result<Dev> {
         let frequency = host.queue.GetTimestampFrequency()?;
         tracing::info!(
             every = every(),
+            split = super::gpusplit::level(),
             frequency,
-            "GPU profile on (VICTORY_GPU_PROFILE): host lists stamped per group, brackets around our own lists"
+            "GPU profile on (VICTORY_GPU_PROFILE / VICTORY_GPU_SPLIT): host lists stamped per group, brackets around our own lists"
         );
         Ok(Dev {
             heap,
@@ -511,8 +558,8 @@ impl ListProf {
 
     /// Work of ours (or the title's non-draw work) is recorded next.
     pub(crate) fn own(&mut self, list: &super::rec::Rec, own: Own) {
-        if self.live() && self.open != own.key() {
-            self.stamp(list, own.key(), own.label());
+        if self.live() && self.open != own.key() && self.stamp(list, own.key(), own.label()) {
+            self.single = false;
         }
     }
 
@@ -523,11 +570,16 @@ impl ListProf {
         &mut self,
         list: &super::rec::Rec,
         key: usize,
+        compute: bool,
         name: &str,
         identity: impl FnOnce() -> (String, Cat, bool, bool),
         op: Option<Op>,
     ) {
         if !self.live() {
+            return;
+        }
+        if super::gpusplit::on() {
+            self.title_split(list, key, compute, name, identity, op);
             return;
         }
         if self.open != key {
@@ -546,11 +598,74 @@ impl ListProf {
         }
     }
 
-    /// The group's last call was an indirect execution.
-    pub(crate) fn indirect(&mut self) {
-        if self.live()
-            && let Some(m) = self.marks.last_mut()
-        {
+    /// The split's grouping ([`super::gpusplit`]): a stamp only when the
+    /// kind of work changes; with `=2` also one before each dispatch (and
+    /// each indirect execution, [`ListProf::indirect`]) and one after it.
+    fn title_split(
+        &mut self,
+        list: &super::rec::Rec,
+        key: usize,
+        compute: bool,
+        name: &str,
+        identity: impl FnOnce() -> (String, Cat, bool, bool),
+        op: Option<Op>,
+    ) {
+        use super::gpusplit;
+        if self.part.is_none() || self.pso != key {
+            let (part, label) = split_class(key, compute, name, identity);
+            self.pso = key;
+            self.part = Some(part);
+            self.pso_label = label;
+        }
+        let Some(part) = self.part else { return };
+        let singles = gpusplit::level() >= 2 && self.pso_label != u32::MAX;
+        if singles && op == Some(Op::Dispatch) {
+            // A dispatch timed on its own: to the next stamp.
+            if !self.stamp(list, SINGLE_KEY, self.pso_label) {
+                return;
+            }
+            self.single = true;
+        } else if self.single && op.is_none() {
+            // The next call's binding: left with the call timed on its own.
+        } else if self.single || self.open != gpusplit::group_key(part) {
+            if !self.stamp(list, gpusplit::group_key(part), part_label(part)) {
+                return;
+            }
+            self.single = false;
+        }
+        let Some(m) = self.marks.last_mut() else {
+            return;
+        };
+        match op {
+            Some(Op::Draw) => m.draws += 1,
+            Some(Op::Dispatch) => m.dispatches += 1,
+            None => {}
+        }
+    }
+
+    /// The group's last call was an indirect execution (with
+    /// `VICTORY_GPU_SPLIT=2`, an indirect draw gets a group of its own from
+    /// here: the execution is recorded right after).
+    pub(crate) fn indirect(&mut self, list: &super::rec::Rec) {
+        if !self.live() {
+            return;
+        }
+        if super::gpusplit::level() >= 2 && !self.single && self.pso_label != u32::MAX && self.part.is_some() {
+            let counted = self.marks.last_mut().is_some_and(|m| {
+                let draw = m.draws > 0;
+                if draw {
+                    m.draws -= 1;
+                }
+                draw
+            });
+            if self.stamp(list, SINGLE_KEY, self.pso_label) {
+                self.single = true;
+                if counted && let Some(m) = self.marks.last_mut() {
+                    m.draws += 1;
+                }
+            }
+        }
+        if let Some(m) = self.marks.last_mut() {
             m.indirect += 1;
         }
     }
@@ -609,6 +724,41 @@ impl ListProf {
     }
 }
 
+/// The label of the split's group of the title's work `part`.
+fn part_label(part: super::gpusplit::Part) -> u32 {
+    let i = super::gpusplit::TITLE_PARTS.iter().position(|&p| p == part).unwrap_or(0);
+    (OWNS.len() + i) as u32
+}
+
+/// The split's part of host pipeline `key` (and with `=2` its label, else
+/// `u32::MAX`), found the first time from its identity.
+fn split_class(
+    key: usize,
+    compute: bool,
+    name: &str,
+    identity: impl FnOnce() -> (String, Cat, bool, bool),
+) -> (super::gpusplit::Part, u32) {
+    use super::gpusplit;
+    if let Some(c) = gpusplit::cached(key) {
+        return c;
+    }
+    let (shown, cat, rt, builder) = identity();
+    let part = gpusplit::title_part(cat, rt, builder, compute);
+    let label = if gpusplit::level() >= 2 {
+        let id = label_of(name, move || (shown, cat, rt, builder));
+        if let Some(l) = state().as_mut().and_then(|s| s.labels.get_mut(id as usize))
+            && l.part.is_none()
+        {
+            l.part = Some(part);
+        }
+        id
+    } else {
+        u32::MAX
+    };
+    gpusplit::remember(key, part, label);
+    (part, label)
+}
+
 /// The label for a pipeline `name`, made by `identity` the first time.
 fn label_of(name: &str, identity: impl FnOnce() -> (String, Cat, bool, bool)) -> u32 {
     if let Some(&id) = state().get_or_insert_with(State::new).by_name.get(name) {
@@ -622,7 +772,7 @@ fn label_of(name: &str, identity: impl FnOnce() -> (String, Cat, bool, bool)) ->
         return id;
     }
     let id = s.labels.len() as u32;
-    s.labels.push(Label { name: shown, cat, rt, builder });
+    s.labels.push(Label { name: shown, cat, rt, builder, part: None });
     s.by_name.insert(name.to_owned(), id);
     id
 }
@@ -846,9 +996,55 @@ pub(crate) fn line(frames: f64) {
         harvest(s, dev, completed);
         (std::mem::take(&mut s.agg), s.labels.clone())
     };
+    if super::gpusplit::on() {
+        let span = super::gpusplit::take_span(agg.seg_first, agg.seg_last);
+        for line in super::gpusplit::report(&split_input(&agg, &labels), span, dev.ticks_per_ms, frames) {
+            tracing::info!("{line}");
+        }
+        return;
+    }
     for line in report(&agg, &labels, dev.ticks_per_ms, every() as f64 / frames, every()) {
         tracing::info!("{line}");
     }
+}
+
+/// The split's sums from what was read: each group's ticks to its part
+/// (a group of one call, `=2`, to its pipeline's part, and to its row).
+fn split_input(agg: &Agg, labels: &[Label]) -> super::gpusplit::Input {
+    use super::gpusplit::{Input, Part};
+    let mut input = Input {
+        submissions: agg.segs[Seg::Submission.index()],
+        compare: agg.segs[Seg::Compare.index()],
+        card_sync: agg.segs[Seg::CardSync.index()],
+        fetch: agg.segs[Seg::Fetch.index()],
+        lists: agg.lists,
+        list_count: agg.list_count,
+        submission_count: agg.seg_count[Seg::Submission.index()],
+        stamps: agg.stamps,
+        unread: agg.unread,
+        dead: agg.dead,
+        skipped: agg.skipped,
+        ..Input::default()
+    };
+    let split_groups = OWNS.len() + super::gpusplit::TITLE_PARTS.len();
+    for (&id, e) in &agg.entries {
+        let Some(l) = labels.get(id as usize) else { continue };
+        // (A pipeline named without its part: by its category.)
+        let part = l.part.unwrap_or(match l.cat {
+            Cat::RtWalk => Part::Rt,
+            Cat::Builder => Part::Builder,
+            Cat::Raster => Part::Graphics,
+            Cat::Upscaler => Part::Upscaler,
+            Cat::TitleCopies => Part::TitleCopies,
+            Cat::Ours => Part::Close,
+            Cat::Compute | Cat::Post => Part::Compute,
+        });
+        input.parts[part.index()] += e.ticks;
+        if id as usize >= split_groups {
+            input.singles.push((l.name.clone(), part, e.ticks, e.groups));
+        }
+    }
+    input
 }
 
 /// The lines of the profile: `scale` turns ms read into ms per frame.
@@ -1021,7 +1217,7 @@ mod tests {
     }
 
     fn label(name: &str, cat: Cat) -> Label {
-        Label { name: name.to_owned(), cat, rt: cat == Cat::RtWalk, builder: cat == Cat::Builder }
+        Label { name: name.to_owned(), cat, rt: cat == Cat::RtWalk, builder: cat == Cat::Builder, part: None }
     }
 
     #[test]

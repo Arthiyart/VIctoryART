@@ -413,6 +413,29 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     pages.iter().map(|&(page, taken)| j.notes.parts_since(page, taken)).collect()
 }
 
+/// Tests: page `page` noted written in `parts` (a bit each 4 KiB) by an
+/// asking of its own, whose number is returned; with `parts` 0, only a new
+/// asking's number (one a refresh would be given).
+#[cfg(test)]
+pub(crate) fn note_for_test(page: usize, parts: u16) -> u64 {
+    let mut j = journal_mut();
+    let now = next_asking();
+    if parts != 0 {
+        j.notes.note(page, parts, now);
+    }
+    now
+}
+
+/// Tests: the notes of page `page` forgotten (before its memory is given
+/// back, so that a test whose memory lands there later finds none).
+#[cfg(test)]
+pub(crate) fn forget_for_test(page: usize) {
+    let mut j = journal_mut();
+    let shard = j.notes.shard_mut(page);
+    shard.written.remove(&page);
+    shard.parts.remove(&page);
+}
+
 /// Consecutive written 4 KiB parts within one 64 KiB page, in address order.
 /// From trustno1 9780f5c46.
 pub(crate) fn part_runs(parts: u16) -> impl Iterator<Item = (usize, usize)> {
@@ -1388,7 +1411,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 
 // From ReTerryDavis/ReVIctory 9548f07ed
 /// Ranges of one submission closer than this are asked about together
-/// (`VICTORY_ASK_NEAR`, on: 512 KiB; `0`: 8 MiB, as before).
+/// (`VICTORY_ASK_NEAR`, on: 512 KiB; `0`: 8 MiB, as before, or
+/// `VICTORY_ASK_GAP_KB`, [`wide_gap`]).
 ///
 /// 8 MiB rested on a call that resets written pages costing 30 to 70
 /// microseconds whatever its range. Measured apart from the game (a program of
@@ -1415,11 +1439,51 @@ fn ahead_gap() -> usize {
     if let Some(near) = NEAR_IN_TEST.get() {
         return if near { NEAR_GAP } else { WIDE_GAP };
     }
-    if crate::toggled!("VICTORY_ASK_NEAR") { NEAR_GAP } else { WIDE_GAP }
+    if crate::toggled!("VICTORY_ASK_NEAR") { NEAR_GAP } else { wide_gap() }
 }
 
 const NEAR_GAP: usize = (512 << 10) / PAGE;
 const WIDE_GAP: usize = (8 << 20) / PAGE;
+
+/// The wide gap in pages: [`WIDE_GAP`], or `VICTORY_ASK_GAP_KB` (KiB, rounded
+/// down to whole pages, at least one), read once and logged once.
+///
+/// From xcl-dev/xcl 3bb095a07d: their write-watch merge gap went from 8 MiB to
+/// 4 (a 1.5 GiB resident benchmark walked 2.28x faster at 4 MiB than at 64,
+/// xcl #2891). Here a knob to measure it (`VICTORY_ASK_GAP_KB=4096`); the
+/// default stays 8 MiB. Only used with `VICTORY_ASK_NEAR=0`.
+fn wide_gap() -> usize {
+    static PAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let pages = gap_from_kb(std::env::var("VICTORY_ASK_GAP_KB").ok().as_deref());
+        if pages != WIDE_GAP {
+            tracing::info!(kib = pages * (PAGE >> 10), "write-watch wide merge gap (VICTORY_ASK_GAP_KB)");
+        }
+        pages
+    })
+}
+
+/// `VICTORY_ASK_GAP_KB`'s value in pages; [`WIDE_GAP`] when unset or not a number.
+fn gap_from_kb(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(kib) => (kib.min(1 << 30) / (PAGE >> 10)).max(1),
+        None => WIDE_GAP,
+    }
+}
+
+#[cfg(test)]
+mod gap_knob_tests {
+    use super::{gap_from_kb, PAGE, WIDE_GAP};
+
+    #[test]
+    fn the_gap_knob_reads_kib() {
+        assert_eq!(gap_from_kb(None), WIDE_GAP);
+        assert_eq!(gap_from_kb(Some("x")), WIDE_GAP);
+        assert_eq!(gap_from_kb(Some("4096")), (4 << 20) / PAGE);
+        assert_eq!(gap_from_kb(Some(" 8192 ")), WIDE_GAP);
+        assert_eq!(gap_from_kb(Some("0")), 1);
+    }
+}
 
 #[cfg(test)]
 thread_local! {

@@ -22,6 +22,8 @@ mod ambient;
 #[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
+mod lockstat;
+#[cfg(windows)]
 mod texlate;
 #[cfg(windows)]
 mod texstore;

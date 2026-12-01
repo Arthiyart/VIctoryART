@@ -165,7 +165,8 @@ gave ideas only, re-implemented here.
 | [crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN), [RAZDA4A/victory](https://github.com/RAZDA4A/victory) | Fixes |
 | [Kemerd/VIctory-NVIDIA-RT](https://github.com/Kemerd/VIctory-NVIDIA-RT), [Ahyildiz/nvidiart](https://github.com/Ahyildiz/nvidiart) | Ray tracing |
 | [codec-d/cool_fox](https://github.com/codec-d/cool_fox) | Residency, heap sweep, audio refill |
-| [xcl-dev/xcl](https://github.com/xcl-dev/xcl) (raylitebull, Alp Pesen) | GPU-written textures kept over page mappings (c06cf4191, 0b985d7e0), BVH box grow and inactive rays (f9fd4bfbc), the console-only CPU instruction decoder and emulation (`insn.rs`, `eh.rs`); all taken from its tree after its move to GPL-3.0-or-later (06f90c198) |
+| [zortos293/XSEmu](https://github.com/zortos293/XSEmu) | The refreshes' time split (ed58ff898d, f518cc9be1, 550e6de709, 4027f63cb9, de68b95d72, 88c006ea0b, a87bdabd8f), the copies spread in one dispatch (`VICTORY_COPY_SPREAD`: 84f86a1822, 49722caa4d, 489b46a7e6, fee6cdc12f, 173c30dbb3, 5d4dd86f43, 9277334331, 2d9265c3a3), the card's compares recorded aside (`VICTORY_CARD_ASIDE`: d1a0e46b5b, 07fa69eaf6); taken from its tree after its move to GPL-3.0-or-later (4507577529) |
+| [xcl-dev/xcl](https://github.com/xcl-dev/xcl) (raylitebull, Alp Pesen) | GPU-written textures kept over page mappings (c06cf4191, 0b985d7e0), BVH box grow and inactive rays (f9fd4bfbc), the console-only CPU instruction decoder and emulation (`insn.rs`, `eh.rs`), the write-watch gap knob (3bb095a07d, `VICTORY_ASK_GAP_KB`); all taken from its tree after its move to GPL-3.0-or-later (06f90c198) |
 | [skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack) | Memory |
 | [cocainebunnylaboratories/cblvictoryvi](https://github.com/cocainebunnylaboratories/cblvictoryvi) | Fixes |
 | [rorodev6/victory-nvidia-megafork](https://github.com/rorodev6/victory-nvidia-megafork) | Fixes |
