@@ -144,21 +144,23 @@ gave ideas only, re-implemented here.
 | Person / project | What |
 |---|---|
 | [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (also trustno1/VIctory, trustno1/VIctory-NVIDIA) | Many renderer, memory and submit-path changes; card steps learning (from AvatarManz #434) |
-| [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) | Renderer and shader fixes, motion blur choice |
+| [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) | Renderer and shader fixes, motion blur choice, only changed 4 KiB blocks sent up (TAKE_BLOCKS, 6d0ba44f03, d920d850d0) |
 | [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory), [zeex64/ReVIctory](https://github.com/zeex64/ReVIctory) | Renderer, memory and runtime work |
 | [voidopcode/vilocity](https://github.com/voidopcode/vilocity) | Stretch remedies, mesh shader fixes |
 | [edsuuu/VI-BR-PORT](https://github.com/edsuuu/VI-BR-PORT), [edsuuu/VIctory](https://github.com/edsuuu/VIctory) | Picture fixes |
 | [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | Renderer fixes |
 | [vix0e0e/VIctory-LITE](https://github.com/vix0e0e/VIctory-LITE) | Low-memory modes |
-| [eikkapine/victory-amd](https://github.com/eikkapine/victory-amd) | AMD fixes, keyboard and mouse |
+| [eikkapine/victory-amd](https://github.com/eikkapine/victory-amd) | AMD fixes, keyboard and mouse, the startup video skipped (VICTORY_SKIP_INTRO, 803a301c47) |
 | [ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort), [letstalkaboutdune/ScarlettPort](https://github.com/letstalkaboutdune/ScarlettPort), [DexNom/ScarlettPort](https://github.com/DexNom/ScarlettPort) | Fixes from its `engine/` (GPL-3.0-or-later); nothing from its `runtime/xcl/` (GPL-2.0-only) |
 | [tshadofr/Leila](https://github.com/tshadofr/Leila) | Ray tracing and HDR fixes |
 | [ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory) | Fixes |
 | [DexNom/VIctory](https://github.com/DexNom/VIctory) | Ray tracing fixes, cube gradients, sparse textures, the Series X 4K profile and the PC FidelityFX bridge |
-| [TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay), [rayane-creato1r/Vice-Tay](https://github.com/rayane-creato1r/Vice-Tay) | Placed view leak fix and others |
-| [cxchhh/victory-gta6](https://github.com/cxchhh/victory-gta6) | Lighting and descriptor fixes |
+| [TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay), [rayane-creato1r/Vice-Tay](https://github.com/rayane-creato1r/Vice-Tay) | Placed view leak fix, copies at their place handed back to COMMON (6ca29bc1b8, Belobug#425 by MamaLeVrai) and others |
+| [cxchhh/victory-gta6](https://github.com/cxchhh/victory-gta6) | Lighting and descriptor fixes, only what reads a title write is flushed first (VICTORY_WRITTEN_AT, 872106959e) |
 | [fxceless/VIctory](https://github.com/fxceless/VIctory) | Fixes |
 | [kyokyotosh/VIctory-6700XT](https://github.com/kyokyotosh/VIctory-6700XT) | RDNA2 memory limits, prelude pool (kyoto) |
+| [Biskwit/VIctory-reloaded](https://github.com/Biskwit/VIctory-reloaded) | Preludes and Present on the sender, the card-steps plan once, one walk per list (75daf09, a82c8c6, 0cbf553, 0217262; by way of bymsec/victory-rx580) |
+| [ImTaneax/VIctory-RTX3050-4gb](https://github.com/ImTaneax/VIctory-RTX3050-4gb) | The landing thread tells the title at its first signal (VICTORY_RELAY_EACH, bd79bb1825) |
 | [bymsec/victory-rx580](https://github.com/bymsec/victory-rx580) (Old Wolf) | Shared command allocators, finer shadow windows with tails, idle host list cap (4eb021c, 9061cbc) |
 | [crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN), [RAZDA4A/victory](https://github.com/RAZDA4A/victory) | Fixes |
 | [Kemerd/VIctory-NVIDIA-RT](https://github.com/Kemerd/VIctory-NVIDIA-RT), [Ahyildiz/nvidiart](https://github.com/Ahyildiz/nvidiart) | Ray tracing |
@@ -178,9 +180,7 @@ gave ideas only, re-implemented here.
   "zero-copy" memory model and the waits counted by cause.
 - [monte-alt/vesper](https://github.com/monte-alt/vesper): in-place hot memory
   (tried, left off).
-- [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab) and
-  [ImTaneax/VIctory-RTX3050-4gb](https://github.com/ImTaneax/VIctory-RTX3050-4gb):
-  being ported.
+- [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab): being ported.
 - [XCL](https://github.com/xcl-dev/xcl) (GPL-3.0-or-later since 06f90c198,
   GPL-2.0-only before) was also read for how the same title behaves under
   another layer. Its code here is only what is credited above, from its tree

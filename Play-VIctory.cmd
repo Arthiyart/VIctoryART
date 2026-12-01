@@ -114,6 +114,27 @@ if not defined VICTORY_OFF_LINE set "VICTORY_OFF_LINE=1"
 if not defined VICTORY_WIDE_WAKE set "VICTORY_WIDE_WAKE=1"
 if not defined VICTORY_ASK_FIRST set "VICTORY_ASK_FIRST=1"
 if not defined VICTORY_LAND_THREADS set "VICTORY_LAND_THREADS=6"
+rem Submitting-thread cuts (1 Dec, RX 9070 XT, 120 s A/B on the same save: open-world
+rem average 13.0 -> 17.8 fps, lowest 2.6 -> 15.1). Set any to 0 to turn it off.
+rem Preludes and Present on the sender, the card-steps plan once, one walk per list
+rem (Biskwit/VIctory-reloaded via bymsec/victory-rx580):
+if not defined VICTORY_PLAN_ONCE set "VICTORY_PLAN_ONCE=1"
+if not defined VICTORY_ONE_WALK set "VICTORY_ONE_WALK=1"
+if not defined VICTORY_PRELUDE_OFF_LINE set "VICTORY_PRELUDE_OFF_LINE=1"
+if not defined VICTORY_PRESENT_OFF_LINE set "VICTORY_PRESENT_OFF_LINE=1"
+rem Refreshes: only changed 4 KiB blocks go up (mandy), a title write forgets only the
+rem refreshed ranges it touches (after ScarlettPort) and flushes only what reads it (cxchhh):
+if not defined VICTORY_TAKE_BLOCKS set "VICTORY_TAKE_BLOCKS=1"
+if not defined VICTORY_WRITTEN_RANGE set "VICTORY_WRITTEN_RANGE=1"
+if not defined VICTORY_WRITTEN_AT set "VICTORY_WRITTEN_AT=1"
+rem Write watch: empty askings end early, askings hold only their pages; the landing
+rem thread tells the title at its first signal (RTX3050 fork):
+if not defined VICTORY_ASK_EMPTY_FAST set "VICTORY_ASK_EMPTY_FAST=1"
+if not defined VICTORY_ASK_HOLD_RANGES set "VICTORY_ASK_HOLD_RANGES=1"
+if not defined VICTORY_RELAY_EACH set "VICTORY_RELAY_EACH=1"
+rem The ~15 s startup video ends at its first frame; story videos play (eikka).
+rem VICTORY_SKIP_INTRO=0 shows it.
+if not defined VICTORY_SKIP_INTRO set "VICTORY_SKIP_INTRO=1"
 rem Stage 3: the title records the next frame while the card finishes this one.
 rem It used to stretch skinned meshes and cloth for a frame; three fixes close the
 rem paths that sent older bytes over what the card had just written:

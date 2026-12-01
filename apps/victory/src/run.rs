@@ -199,6 +199,16 @@ pub fn run(
     // way to the title's own, and with VICTORY_DXR_NATIVE handed to the
     // host's own structures after it (both off: bound as above).
     let with_dlls = victory_hle::modules::bvh_builder::Interpose { inner: &with_dlls };
+    // The startup intro video skipped (VICTORY_SKIP_INTRO=1, off by default):
+    // Bink2Scarlett.dll's BinkWait and BinkNextFrame get wrappers that end
+    // each video at once until the title enters its 3D world; story videos
+    // after it play. From eikkapine/victory-amd 803a301c47 (eikkapine).
+    // Off, it only records which Bink exports the title imports.
+    let skip_intro = victory_hle::skip_intro::enabled();
+    let with_dlls = victory_hle::skip_intro::SkipIntroResolver {
+        inner: &with_dlls,
+        active: skip_intro,
+    };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -216,6 +226,7 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    victory_hle::skip_intro::report(skip_intro && execute);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.

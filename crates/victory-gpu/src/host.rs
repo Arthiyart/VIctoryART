@@ -2473,20 +2473,63 @@ fn fresh_open_line(frames: f64) {
 
 /// A list's prelude with its states settled, still to be recorded
 /// ([`HostList::prelude_plan`]).
-struct PreludeJob(Box<dyn FnOnce() -> Option<ID3D12CommandList>>);
+struct PreludeJob {
+    record: Box<dyn FnOnce() -> Option<ID3D12CommandList>>,
+    /// The prelude's list, as it will be once recorded and closed.
+    list: Option<ID3D12CommandList>,
+    /// It records title textures' uploads (`crate::texture::prelude_textures`):
+    /// those read the list it is of, and are recorded by the submitting
+    /// thread ([`prelude_off_line`]).
+    uploads: bool,
+}
 
 // SAFETY: it holds the prelude's own allocator and list, which nothing else
 // uses until it has run; barriers that name live textures by borrowed
 // pointers; host textures and staging buffers shared behind their counts
-// (the card's objects are used from any thread, one at a time); and the
-// address of the list it is of, which outlives it: the submission waits
-// for every job before it goes on.
+// (the card's objects are used from any thread, one at a time); and, for its
+// uploads alone, the address of the list it is of, which outlives it: the
+// submission waits for every job with uploads before it goes on (a job
+// without them may be run later by [`sender`], [`prelude_off_line`]).
 unsafe impl Send for PreludeJob {}
 
 impl PreludeJob {
     fn run(self) -> Option<ID3D12CommandList> {
-        (self.0)()
+        (self.record)()
     }
+}
+
+// From Biskwit/VIctory-reloaded 75daf09 (via bymsec/victory-rx580
+// 240bb178f0), GPL-3.0-or-later: the lists' preludes recorded by the sender.
+/// Whether the preludes of a published submission ([`split_send`]) are
+/// recorded by [`sender`], before it sends the lists (opt-in with
+/// `VICTORY_PRELUDE_OFF_LINE=1`, or its phase of `VICTORY_AB`; unset: by the
+/// submitting thread, as before). What they do is still decided by the
+/// submitting thread, in the order of the submissions
+/// ([`HostList::prelude_plan`]: the textures' states, the twins' sides, the
+/// shared allocator taken). As in bymsec/victory-rx580, a prelude that
+/// uploads title textures stays on the submitting thread (it reads its list
+/// and the textures' staging as they are now). A submission that falls back
+/// from publishing records the ones it kept before it is sent.
+///
+/// What holds: the prelude's allocator is its own (reset when recorded:
+/// its last run has finished, the list it is of is reset only after its
+/// flight landed, which is after the sender sent it) or a shared one marked
+/// as recording until the job closes the list ([`Slot::closed`]), which no
+/// other list records into or resets meanwhile. The textures its barriers
+/// and copies name are held by its list's states and twins until that
+/// reset. The sender records every prelude of a submission before the
+/// ExecuteCommandLists that carries it, and sends in publishing order.
+///
+/// Upstream (Series S cell, noop-mc3-prof2): 6.6 % of the submitting thread,
+/// some 2.3 ms a frame, with the sender idle 20 ms and more; about half of it
+/// came back as waits for the sender. Not measured here.
+fn prelude_off_line() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PRELUDE_OFF_LINE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PRELUDE_OFF_LINE"))
 }
 
 /// Whether a submission's preludes are recorded together on several
@@ -4396,6 +4439,48 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
     }
+
+    /// [`Deferred::title_written`] for steps recorded last that write title
+    /// memory `[at, at + len)` and nothing else (a title's buffer copy, a copy
+    /// at its place): with [`written_range`] only the ranges refreshed whose
+    /// bytes that write may change (at its place, or wherever else the title
+    /// shows its pages: [`written_places`]) are refreshed again by a later
+    /// ask; the others would find the same bytes. Too many such places: all
+    /// of them, as before. (What shaders declared written and the scratch
+    /// filled are still forgotten whole.)
+    ///
+    /// After ZigZagBoi1/ScarlettPort 77f518ff2b (`SCARLETT_WRITTEN_RANGE`),
+    /// which does it for the copies refreshed ahead of a submission's steps
+    /// (here [`copy_scoped`]); here for the ranges a list records.
+    fn title_written_at(&mut self, at: usize, len: usize) {
+        if !written_range() {
+            return self.title_written();
+        }
+        self.gpu_written.clear();
+        self.filled.clear();
+        self.last_refresh = (0, 0, 0);
+        if self.refreshed.is_empty() {
+            return;
+        }
+        match written_places(at, len) {
+            Some(places) => self.forget_refreshed(&places),
+            None => {
+                WRITTEN_RANGE[3].fetch_add(1, Ordering::Relaxed);
+                self.refreshed.clear();
+            }
+        }
+    }
+
+    /// The ranges refreshed (host copy, address, bytes) that touch `places`
+    /// (in order, joined) are not any more ([`Deferred::title_written_at`]).
+    fn forget_refreshed(&mut self, places: &[(usize, usize)]) {
+        let before = self.refreshed.len();
+        self.refreshed.retain(|&(_, address, len)| !touches(places, address, address.saturating_add(len)));
+        WRITTEN_RANGE[0].fetch_add(1, Ordering::Relaxed);
+        WRITTEN_RANGE[1].fetch_add((before - self.refreshed.len()) as u64, Ordering::Relaxed);
+        WRITTEN_RANGE[2].fetch_add(self.refreshed.len() as u64, Ordering::Relaxed);
+    }
+
     /// Clears all recorded entries while preserving heap allocations for
     /// reuse: the same as replacing it with `Deferred::default()`. Every
     /// field is named, so a new one cannot be missed.
@@ -5251,6 +5336,11 @@ struct Handoff {
     frame: u64,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// Its lists' preludes, recorded by the sender ([`prelude_off_line`]).
+    preludes: Vec<PreludeJob>,
+    /// The swap chain the sender presents behind it, and whether the present
+    /// asks to be shown at once ([`present_off_line`]).
+    present: Option<(IDXGISwapChain3, bool)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -5308,6 +5398,82 @@ fn wait_sent() {
     let waiting = std::time::Instant::now();
     let _waiting = crate::timeline::span("waiting for published submissions to be sent");
     while sends.1 != sends.2 {
+        sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
+    }
+    SEND_STATS[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+// From Biskwit/VIctory-reloaded a82c8c6 (via bymsec/victory-rx580
+// 58337f726f), GPL-3.0-or-later: the sender presents, behind its copy.
+/// Whether the present's copy into the back buffer is published like the
+/// title's submissions, and [`sender`] makes the swap chain's Present behind
+/// it (opt-in with `VICTORY_PRESENT_OFF_LINE=1`, or its phase of
+/// `VICTORY_AB`; only with [`split_send`] and presents sent ahead,
+/// [`late_free_present`]; never with FSR 3 frame generation, whose swap chain
+/// is FidelityFX's; unset: the present's thread sends the copy and presents,
+/// as before). A present read back at once (a saved or listed frame) goes the
+/// old way, and so does a copy that falls back from publishing.
+///
+/// Why: a submission the present's thread sends itself goes behind every one
+/// published, so it waited for the sender ([`wait_sent`]): upstream 0.9 times
+/// and 1.42 ms a frame (Series S cell, noop-mc3-tl). Not measured here.
+///
+/// Who presents: the sender, behind the copy's lists and the signal of its
+/// fence value, so the Present is behind the copy on the queue as before.
+/// - The swap chain is called by one thread at a time. The sender calls only
+///   Present. Every other call (`GetCurrentBackBufferIndex`, `GetBuffer`,
+///   `ResizeBuffers`) is made under the presenter's lock by a thread that
+///   first waited until every present published was made
+///   ([`wait_presented`]). The back buffer a copy is recorded into is the
+///   current one, which moves at a Present: that same wait.
+/// - At most one present is published and not made: the next one waits for
+///   it. That and the Present itself, which blocks the sender at DXGI's frame
+///   latency as it blocked the present's thread, hold that thread back.
+/// - What the present's thread did with the Present's answer (the frame
+///   meter, the panel, whether the frame was shown) it does with the answer
+///   of the last present the sender made ([`PRESENT_STATUS`]): one present
+///   late. A present asked to be shown at once that is refused is made again
+///   at the next refresh by the sender, and the present's thread asks no
+///   more ([`PRESENT_TEARING_REFUSED`]).
+/// - `VICTORY_PRESENT_SMOOTH`'s hold stays on the present's thread, before
+///   the copy is published; the moment the Present returned is noted by the
+///   sender.
+/// - The window: the title's, pumped by its own thread, or ours, pumped by
+///   "victory-window"; the swap chain is windowed (Alt+Enter off), so a
+///   Present makes no mode change.
+fn present_off_line() -> bool {
+    let asked = || {
+        #[cfg(feature = "diagnostics")]
+        if let Some(on) = crate::ab::pick("VICTORY_PRESENT_OFF_LINE") {
+            return on;
+        }
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_PRESENT_OFF_LINE"))
+    };
+    asked() && split_send() && !crate::framegen::wanted() && !crate::framegen::active()
+}
+
+/// Presents [`sender`] made ([`present_off_line`]).
+static PRESENTS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The answer of the last Present [`sender`] made ([`present_off_line`]).
+static PRESENT_STATUS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// A present the sender was asked to show at once was refused
+/// ([`present_off_line`]): the present's thread asks no more.
+static PRESENT_TEARING_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Waits until [`sender`] has made `n` presents ([`present_off_line`]).
+fn wait_presented(n: u64) {
+    if PRESENTS_MADE.load(Ordering::Acquire) >= n {
+        return;
+    }
+    let waiting = std::time::Instant::now();
+    let _waiting = crate::timeline::span("waiting for the last present to be made");
+    // The sender counts a present before it counts its submission sent,
+    // which it does under this lock, and then wakes the waiters.
+    let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    while PRESENTS_MADE.load(Ordering::Acquire) < n {
         sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
     }
     SEND_STATS[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -6628,10 +6794,22 @@ fn relay_worker() {
                     drop(line);
                     fail(format_args!("relay: the host's fence reports the device removed"));
                 }
-                let n = landable(&fences, completed);
+                let mut n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
+                }
+                // `VICTORY_RELAY_EACH=1` (off by default, being A/B'd): up to
+                // and with the first signal the title waits for, not
+                // everything the card has run, so the title is told when the
+                // flights ahead of its signal have landed, not those after it
+                // too. From ImTaneax/VIctory-RTX3050-4gb bd79bb1825 (two A/B
+                // walks there: 5 of 6 comparable pairs faster, mean -8 ms).
+                static EACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *EACH.get_or_init(|| crate::switch::on("VICTORY_RELAY_EACH"))
+                    && let Some(at) = line.line.iter().take(n).position(|l| matches!(l, Late::Signal(..)))
+                {
+                    n = at + 1;
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -9111,9 +9289,20 @@ impl Host {
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
+        self.own_flight(list, None).0
+    }
+
+    /// [`Host::execute_own`]; with `present` (a swap chain, and whether the
+    /// present asks to be shown at once) the copy is published as a
+    /// submission of the title's would be with [`split_send`], and the sender
+    /// presents behind it ([`present_off_line`]). Also whether it did: a
+    /// submission that falls back from publishing is sent here, and its
+    /// present is the caller's to make.
+    // From Biskwit/VIctory-reloaded a82c8c6 (via bymsec/victory-rx580 58337f726f).
+    fn own_flight(&self, list: &HostList, present: Option<(&IDXGISwapChain3, bool)>) -> (u64, bool) {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
-            return 0;
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, present.is_some()) else {
+            return (0, false);
         };
         let number = sent.number;
         if flight_limit::limit().is_some() {
@@ -9131,7 +9320,9 @@ impl Host {
             let Line { line: items, lists: flying, target, pushed, .. } = &mut *line;
             *flying += 1;
             *target = *submitted;
+            // (A published one gets its plan later, as in `send_late`.)
             let quiet = flight_limit::stats()
+                && sent.handoff.is_none()
                 && lands_nothing(&sent.back, &sent.texture_back_ranges, sent.own.as_ref(), sent.card.as_ref(), sent.writes.len(), &[list]);
             items.push(Late::Run(Flight {
                 number,
@@ -9147,11 +9338,22 @@ impl Host {
             *pushed += 1 + sent.writes.len() as u64;
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
+        // Published: in the air from here on (its flight is in the line);
+        // the sender sends it and presents behind it.
+        let handed = match sent.handoff {
+            Some(mut handoff) => {
+                handoff.present = present.map(|(chain, tearing)| (chain.clone(), tearing));
+                let handed = handoff.present.is_some();
+                publish(handoff);
+                handed
+            }
+            None => false,
+        };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        (number, handed)
     }
 
     /// [`sender`]: the rest of [`Host::submit`] for a published submission
@@ -9214,6 +9416,15 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
+        // The lists' preludes are lists of the submission: recorded and
+        // closed before any is sent ([`prelude_off_line`]). From
+        // Biskwit/VIctory-reloaded 75daf09 (via bymsec/victory-rx580 240bb178f0).
+        if !h.preludes.is_empty() {
+            stage.next("sending: the lists' preludes");
+            h.preludes.drain(..).for_each(|job| {
+                job.run();
+            });
+        }
         stage.next("sending: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(h.heaps);
@@ -9277,6 +9488,26 @@ impl Host {
         SENT_FENCE.store(h.fence, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         split.part(5);
+        // The present behind its copy ([`present_off_line`]). From
+        // Biskwit/VIctory-reloaded a82c8c6 (via bymsec/victory-rx580 58337f726f).
+        if let Some((chain, tearing)) = h.present.take() {
+            stage.next("sending: the host's Present");
+            // SAFETY: our swap chain; no other thread calls it until this
+            // present is counted made ([`wait_presented`]).
+            let mut status = unsafe { chain.Present(0, if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
+            if tearing && status.is_err() {
+                // (As on the present's thread: trustno1 8fc22547.)
+                tracing::warn!(?status, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                PRESENT_TEARING_REFUSED.store(true, Ordering::Relaxed);
+                // SAFETY: as above.
+                status = unsafe { chain.Present(0, DXGI_PRESENT(0)) };
+            }
+            crate::smooth::presented();
+            PRESENT_STATUS.store(status.0, Ordering::Relaxed);
+            // (Before this submission is counted sent, under the lock
+            // [`wait_presented`] waits on.)
+            PRESENTS_MADE.fetch_add(1, Ordering::Release);
+        }
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
         SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -9747,6 +9978,10 @@ impl Host {
             // close; a list with none kept is gone through by its steps.
             // From ProjectLeonida/mandy 7b907de52.)
             let mode = if kept { FrontsMode::Off } else { list_fronts() };
+            // ([`one_walk`]: a list without kept fronts is gone through once
+            // here for both questions, and keeps what it found for
+            // `Batch::refresh_front`.)
+            let walk_once = mode == FrontsMode::On && one_walk() && refresh_front();
             let by_steps = |list: &HostList, spans: &mut ByCopy<(usize, usize)>| {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
@@ -9761,7 +9996,12 @@ impl Host {
             };
             for list in if kept { &[] } else { runs } {
                 if mode == FrontsMode::On {
-                    let deferred = list.deferred();
+                    let mut deferred = list.deferred();
+                    if walk_once && deferred.kept_fronts().is_none() {
+                        let made = fronts_of(&deferred.copies);
+                        deferred.fronts = Some(Box::new(made));
+                        ONE_WALKS.fetch_add(1, Ordering::Relaxed);
+                    }
                     if let Some(fronts) = deferred.kept_fronts() {
                         for ((_, shadow), (from, to)) in fronts.front.shadows.iter().zip(&fronts.asked) {
                             if shadow.asked_ahead() {
@@ -9888,9 +10128,30 @@ impl Host {
             timed.next(clock::STEPS);
         }
         timed.next(clock::PRELUDE_RECORD);
+        // Published, the preludes without uploads are recorded by the sender
+        // ([`prelude_off_line`]); their lists take their places here.
+        // From Biskwit/VIctory-reloaded 75daf09 (via bymsec/victory-rx580
+        // 240bb178f0).
+        let mut later_preludes: Vec<PreludeJob> = Vec::new();
+        let mut later_lists: Vec<Option<ID3D12CommandList>> = Vec::new();
+        if publish && prelude_off_line() {
+            later_lists = vec![None; preludes.len()];
+            for (job, place) in preludes.iter_mut().zip(later_lists.iter_mut()) {
+                if let Some(job) = job.take_if(|job| !job.uploads && job.list.is_some()) {
+                    *place = job.list.clone();
+                    later_preludes.push(job);
+                }
+            }
+        }
         let preludes = {
             let _recorded = crate::timeline::span("steps: the preludes recorded");
-            record_preludes(preludes)
+            let mut recorded = record_preludes(preludes);
+            for (made, later) in recorded.iter_mut().zip(later_lists) {
+                if later.is_some() {
+                    *made = later;
+                }
+            }
+            recorded
         };
         for ((_run, list), prelude) in runs.iter().enumerate().zip(preludes) {
             firsts.push(lists.len());
@@ -10017,6 +10278,14 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
+        // Fallen back from publishing: the preludes kept for the sender
+        // ([`prelude_off_line`]) are recorded here, before the lists go.
+        if !publish && !later_preludes.is_empty() {
+            let _recorded = crate::timeline::span("steps: the preludes kept for the sender recorded");
+            later_preludes.drain(..).for_each(|job| {
+                job.run();
+            });
+        }
         if publish {
             // From trustno1/VIctory-NVIDIA ebcb7ce69. Its fence value now,
             // under the lock: what is sent later, by any thread, signals a
@@ -10051,6 +10320,8 @@ impl Host {
                 heaps_on,
                 frame: frameholds::frame(),
                 slots: card_slots,
+                preludes: later_preludes,
+                present: None,
             };
             let sent = Sent {
                 number: this_submission,
@@ -11614,10 +11885,10 @@ impl HostList {
             }
         };
         let uploads: Vec<crate::texture::PreludeUpload> = uploads.iter().map(|(upload, _)| upload.clone()).collect();
+        let has_uploads = !uploads.is_empty();
+        let closed = list.cast::<ID3D12CommandList>().ok();
         let this = std::ptr::from_ref(self) as usize;
-        Some(PreludeJob(Box::new(move || {
-            // SAFETY: the list outlives its job (see `PreludeJob`).
-            let this = unsafe { &*(this as *const HostList) };
+        let job = Box::new(move || {
             let mut _recording = crate::timeline::span("prelude: resets");
             // SAFETY: the prelude is not executing (every submission is waited
             // for); the textures are live. A fresh allocator is new and empty;
@@ -11637,6 +11908,9 @@ impl HostList {
                         record_twin_copy(&list, &depth.texture, twin, *colour);
                     }
                     for upload in &uploads {
+                        // SAFETY: with uploads the list outlives its job (see
+                        // `PreludeJob`); without, this is never reached.
+                        let this = &*(this as *const HostList);
                         upload.record(this, &list);
                     }
                     if !barriers.is_empty() {
@@ -11666,7 +11940,12 @@ impl HostList {
                 fail(format_args!("a host state prelude did not record ({e})"));
             }
             list.cast().ok()
-        })))
+        });
+        Some(PreludeJob {
+            record: job,
+            list: closed,
+            uploads: has_uploads,
+        })
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -11817,13 +12096,18 @@ impl HostList {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
             if join_copies() {
                 *n += len;
+                // A range refreshed since the first part, asked again without
+                // a step (it is noted), may be what this part writes.
+                if written_range() {
+                    deferred.title_written_at(dst as usize, len);
+                }
                 return;
             }
         }
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
-        deferred.title_written();
+        deferred.title_written_at(dst as usize, len);
         self.changed_something();
     }
 
@@ -12375,7 +12659,10 @@ impl HostList {
                     {
                         copies += 1;
                     }
-                    batch.fill();
+                    // (VICTORY_WRITTEN_AT: only the fills that read what it writes.)
+                    if !written_at() {
+                        batch.fill();
+                    }
                     // From ProjectLeonida/mandy 1d22590b9: only the copies
                     // refreshed ahead that this write touches (VICTORY_COPY_SCOPED).
                     batch.title_written_at(dst, len);
@@ -12425,7 +12712,11 @@ impl HostList {
                         crate::port_journal::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    batch.fill();
+                    // (VICTORY_WRITTEN_AT: not free, title memory is not
+                    // written and what the fills read stays.)
+                    if !written_at() {
+                        batch.fill();
+                    }
                     if free {
                         // From ProjectLeonida/mandy 1d22590b9 (VICTORY_COPY_SCOPED).
                         batch.title_written_at(p.dst, p.len);
@@ -12786,6 +13077,29 @@ fn split_line(frames: f64) {
             scoped[2],
         );
     }
+    // After ZigZagBoi1/ScarlettPort 77f518ff2b.
+    let wr: [f64; 4] = std::array::from_fn(|i| WRITTEN_RANGE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if written_range() {
+        tracing::info!(
+            "title writes recorded per frame (VICTORY_WRITTEN_RANGE=1): {:.1} forgot only the ranges refreshed they touch, {:.1} \
+             ranges forgotten, {:.0} kept; {:.1} forgot all of them (shown at too many places)",
+            wr[0],
+            wr[1],
+            wr[2],
+            wr[3],
+        );
+    }
+    // From cxchhh/victory-gta6 872106959e.
+    let wa: [f64; 3] = std::array::from_fn(|i| WRITTEN_AT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if written_at() {
+        tracing::info!(
+            "title writes of the steps per frame (VICTORY_WRITTEN_AT=1): {:.1} at a known place, {:.1} of them did the fills \
+             pending first, {:.1} the refreshes pending",
+            wa[0],
+            wa[1],
+            wa[2],
+        );
+    }
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
@@ -12940,6 +13254,41 @@ fn copy_scoped() -> bool {
 /// of all of them not made), the copies kept, those that forgot all of them
 /// as the place was shown at too many others, and the copies forgotten.
 static SCOPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether a title write a list records at a known place (a title's buffer
+/// copy, a copy at its place) forgets only the ranges refreshed in that list
+/// whose bytes it may change, so a later ask of the others records no
+/// refresh again ([`Deferred::title_written_at`]): `VICTORY_WRITTEN_RANGE=1`;
+/// off by default (all of them, as before). After ZigZagBoi1/ScarlettPort
+/// 77f518ff2b (`SCARLETT_WRITTEN_RANGE`: open world, ~26 writes a frame
+/// dropped 19 copies and kept 5,600; submitting thread median 85 -> 75 ms).
+fn written_range() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WRITTEN_RANGE"))
+}
+
+/// Since the last frame-rate line, with [`written_range`]: title writes
+/// recorded that forgot only the ranges refreshed they touch, the ranges
+/// forgotten, those kept, and writes that forgot all of them (shown at too
+/// many places).
+static WRITTEN_RANGE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether, before a step that writes title memory at a known place (a
+/// title's buffer copy, a copy at its place), only the pending fills,
+/// refreshes and textures that read the bytes it may change are done first
+/// ([`Batch::before_write_at`]): `VICTORY_WRITTEN_AT=1`; off by default (all
+/// of them, as before). From cxchhh/victory-gta6 872106959e (ported from
+/// Mangrove, after trustno1-coder/VIctory-NVIDIA PR #3524, a8ef506 / fc05a1b5,
+/// Maverick0351a: submit-thread list steps 21.1 -> 18.3 ms a frame there).
+fn written_at() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WRITTEN_AT"))
+}
+
+/// Since the last frame-rate line, with [`written_at`]: title writes whose
+/// place was known, and of them those that did the pending fills, and the
+/// pending refreshes (all of them, one read the bytes written).
+static WRITTEN_AT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// The title memory a write of `[at, at + len)` may change, in order and
 /// joined: those bytes, and every 64 KiB page at another address that shows
@@ -13205,6 +13554,36 @@ fn list_fronts_kept() -> bool {
 /// Since the start: submissions whose [`Fronts`] gave other spans than their
 /// steps (`VICTORY_LIST_FRONTS=check`; must be 0), and those compared.
 static FRONTS_CHECK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+// From Biskwit/VIctory-reloaded 0217262 (via bymsec/victory-rx580
+// 5af669e172), GPL-3.0-or-later: a submission's steps walked once.
+/// Whether a list of a submission that has no kept [`Fronts`] (steps given
+/// at its submission, a list that picks views, one closed before
+/// [`list_fronts`] was on) is gone through once, at the submission's asking,
+/// for both of its questions: the spans asked about and what is refreshed
+/// in front ([`fronts_of`], kept on the list for [`Batch::refresh_front`]).
+/// Opt-in with `VICTORY_ONE_WALK=1`, or its phase of `VICTORY_AB`; unset: such
+/// a list is gone through for each, as before. Only with [`list_fronts`] on
+/// and [`refresh_front`]; the same spans are asked about and refreshed.
+///
+/// Adapted: upstream joined the asking's walk and the front's walk into one
+/// table, and looked at each copy's refresh stamp once. Here the lists'
+/// fronts made at their close already spare both walks for most lists, and
+/// there are no refresh stamps: what is left is the lists without kept
+/// fronts, each walked twice. Upstream (Series S cell, noop-m64-tl): the walk
+/// in front 1.06 ms a frame, the asking's 0.40. Not measured here.
+fn one_walk() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ONE_WALK") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ONE_WALK"))
+}
+
+/// Since the last frame-rate line: lists gone through once for both of a
+/// submission's questions ([`one_walk`]).
+static ONE_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the lists' [`Fronts`] are joined without a table of their copies
 /// ([`join_fronts`]) and let go of on a thread of their own
@@ -13729,14 +14108,52 @@ impl Batch {
     /// place): with [`copy_scoped`] only the copies refreshed ahead whose range
     /// that write may change are refreshed again by the steps behind it.
     /// From ProjectLeonida/mandy 1d22590b9.
+    ///
+    /// The fills pending are done by the caller first ([`Batch::fill`]), but
+    /// with [`written_at`], where [`Batch::before_write_at`] does what reads
+    /// the bytes written.
     fn title_written_at(&mut self, at: usize, len: usize) {
-        if !copy_scoped() {
+        if !copy_scoped() && !written_at() {
             self.title_written();
             return;
         }
-        self.flush();
+        let places = written_places(at, len);
+        match places.as_deref() {
+            Some(places) if written_at() => self.before_write_at(places),
+            _ => {
+                self.fill();
+                self.flush();
+            }
+        }
         self.textures.clear();
-        self.forget_ahead(written_places(at, len).as_deref());
+        if copy_scoped() {
+            self.forget_ahead(places.as_deref());
+        } else {
+            self.ahead.clear();
+        }
+    }
+
+    /// With [`written_at`], before a write of `places` (title memory, in
+    /// order, joined): the pending fills are done if one reads those bytes,
+    /// the pending refreshes (all of them) if one reads them, else the
+    /// textures due if one reads them; the rest stay pending, as what they
+    /// read does not change. From cxchhh/victory-gta6 872106959e (ported from
+    /// Mangrove, after trustno1-coder/VIctory-NVIDIA PR #3524).
+    fn before_write_at(&mut self, places: &[(usize, usize)]) {
+        WRITTEN_AT[0].fetch_add(1, Ordering::Relaxed);
+        if self.fills.iter().any(|&(_, src, n)| touches(places, src, src.saturating_add(n))) {
+            WRITTEN_AT[1].fetch_add(1, Ordering::Relaxed);
+            self.fill();
+        }
+        if self.refreshes.iter().any(|r| touches(places, r.1, r.2)) {
+            WRITTEN_AT[2].fetch_add(1, Ordering::Relaxed);
+            self.flush();
+        } else if self.due.iter().any(|staging| {
+            let (at, n) = staging.memory();
+            touches(places, at, at.saturating_add(n))
+        }) {
+            self.refresh_textures();
+        }
     }
 
     /// The copies refreshed ahead whose range touches `places` (in order,
@@ -14769,6 +15186,9 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Presents published, which the sender makes in order
+    /// ([`present_off_line`]).
+    published: u64,
     hwnd: HWND,
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
@@ -15016,6 +15436,10 @@ impl Meter {
             crate::shadow::back_line(frames);
             crate::wc::line(frames);
             fresh_open_line(frames);
+            let walked = ONE_WALKS.swap(0, Ordering::Relaxed) as f64 / frames;
+            if walked > 0.0 {
+                tracing::info!("lists gone through once for a submission's asking and its refreshes in front per frame (VICTORY_ONE_WALK=1): {walked:.1}");
+            }
             #[cfg(feature = "diagnostics")]
             split_line(frames);
             {
@@ -15404,6 +15828,12 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // The swap chain is this thread's from here: the presents published
+        // were made, and the back buffer moved past them ([`present_off_line`]).
+        wait_presented(p.published);
+        if PRESENT_TEARING_REFUSED.load(Ordering::Relaxed) {
+            p.presents_tearing = false;
+        }
         if planes.is_some() && p.composer.is_none() {
             let Some(made) = composer_for(self, format) else {
                 // Being made aside: the first plane alone meanwhile.
@@ -15646,9 +16076,24 @@ impl Host {
                 composed,
             );
             copy.close();
+            // Published, the sender also presents behind it
+            // ([`present_off_line`]); `VICTORY_PRESENT_SMOOTH` holds this
+            // thread first, as it held it before the Present.
+            let off_line = slot.is_some() && present_off_line();
+            if off_line {
+                crate::smooth::hold();
+            }
+            let mut handed = false;
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let flown = if off_line {
+                        let (flown, made) = self.own_flight(copy, Some((&p.swap_chain, p.presents_tearing)));
+                        handed = made;
+                        p.published += u64::from(made);
+                        flown
+                    } else {
+                        self.execute_own(copy)
+                    };
                     p.ahead[i].1 = flown;
                     if flown != 0 {
                         let place = (frame % 8) as usize;
@@ -15675,19 +16120,29 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            // Held to a fraction of the recent mean interval
-            // (`VICTORY_PRESENT_SMOOTH`). From ProjectLeonida/mandy bd06eb904
-            crate::smooth::hold();
-            let mut status =
-                p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
-            if status != windows::Win32::Foundation::S_OK && p.presents_tearing && status.is_err() {
-                // (trustno1 8fc22547: a white window on an RTX 5070.) The
-                // rest of the run presents at the next refresh.
-                tracing::warn!(?status, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
-                p.presents_tearing = false;
-                status = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            }
-            crate::smooth::presented();
+            let status = if handed {
+                // Made by the sender ([`present_off_line`]): the answer of
+                // the last present it made, one present late.
+                windows::core::HRESULT(PRESENT_STATUS.load(Ordering::Relaxed))
+            } else {
+                // Held to a fraction of the recent mean interval
+                // (`VICTORY_PRESENT_SMOOTH`), unless held above already.
+                // From ProjectLeonida/mandy bd06eb904
+                if !off_line {
+                    crate::smooth::hold();
+                }
+                let mut status =
+                    p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+                if status != windows::Win32::Foundation::S_OK && p.presents_tearing && status.is_err() {
+                    // (trustno1 8fc22547: a white window on an RTX 5070.) The
+                    // rest of the run presents at the next refresh.
+                    tracing::warn!(?status, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                    p.presents_tearing = false;
+                    status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                }
+                crate::smooth::presented();
+                status
+            };
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -15761,6 +16216,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                published: 0,
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
@@ -17313,6 +17769,11 @@ mod refresh_tests {
         if std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0") {
             assert_eq!(again, []);
             assert_eq!(written, [(2 * PAGE + 128, 2 * PAGE + 132), (2 * PAGE + 136, 2 * PAGE + 144)]);
+        } else if crate::shadow::take_blocks() {
+            // From ProjectLeonida/mandy b9bfae60d5: the page the landing took is not reported
+            // whole, it went up as the 4 KiB that differed (none); the title's writes are 4 KiB.
+            assert_eq!(again, []);
+            assert_eq!(written, [(2 * PAGE, 2 * PAGE + 4096)]);
         } else {
             assert_eq!(again, [(PAGE, 2 * PAGE)]);
             assert_eq!(written, [(2 * PAGE, 3 * PAGE)]);
@@ -17737,5 +18198,62 @@ mod compare_join_tests {
         let mut skewed = span(14, 2);
         skewed.skew = 0;
         assert!(!compare_joins(&last, &(1, 2, 64, skewed, 104, 1)));
+    }
+}
+
+#[cfg(test)]
+mod written_range_tests {
+    use super::{Batch, Deferred};
+
+    /// `VICTORY_WRITTEN_RANGE`: a title write recorded forgets the ranges
+    /// refreshed whose bytes it overlaps, in any copy, and keeps those that
+    /// only meet it at an end or lie elsewhere. After ZigZagBoi1/ScarlettPort
+    /// 77f518ff2b.
+    #[test]
+    fn a_recorded_write_forgets_only_the_refreshed_ranges_it_overlaps() {
+        let mut deferred = Deferred::default();
+        let base = 0x1000_0000usize;
+        let ranges = [
+            (1, base, 0x100),          // ends where the write begins
+            (1, base + 0x100, 0x10),   // inside the write
+            (2, base + 0x0f0, 0x20),   // across its start, another copy
+            (2, base + 0x1f0, 0x20),   // across its end
+            (3, base + 0x200, 0x100),  // begins where it ends
+            (3, base + 0x10000, 0x40), // far away
+            (4, base + 0x180, 0),      // empty: nothing to forget
+        ];
+        deferred.refreshed.extend(ranges);
+        // A write of [base + 0x100, base + 0x200).
+        deferred.forget_refreshed(&[(base + 0x100, base + 0x200)]);
+        let mut kept: Vec<_> = deferred.refreshed.iter().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [(1, base, 0x100), (3, base + 0x200, 0x100), (3, base + 0x10000, 0x40), (4, base + 0x180, 0)]);
+        // A write at another place the title shows its page too.
+        deferred.forget_refreshed(&[(base + 0x80, base + 0x90), (base + 0x10000, base + 0x20000)]);
+        let mut kept: Vec<_> = deferred.refreshed.iter().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [(3, base + 0x200, 0x100), (4, base + 0x180, 0)]);
+        // Nothing written: everything stays.
+        deferred.forget_refreshed(&[]);
+        assert_eq!(deferred.refreshed.len(), 2);
+    }
+
+    /// `VICTORY_WRITTEN_AT`: a write elsewhere leaves a pending fill pending;
+    /// a write over what it reads does it first (it holds the bytes of
+    /// before). From cxchhh/victory-gta6 872106959e.
+    #[test]
+    fn a_write_does_first_only_the_fills_that_read_its_bytes() {
+        let src = vec![1u8; 64];
+        let mut dst = vec![0u8; 16];
+        let s = src.as_ptr() as usize;
+        let mut batch = Batch::default();
+        batch.fills.push((dst.as_mut_ptr() as usize, s, 16));
+        batch.before_write_at(&[(s + 20, s + 24)]);
+        assert_eq!(batch.fills.len(), 1, "a write elsewhere leaves the fill pending");
+        batch.before_write_at(&[(s + 16, s + 32)]);
+        assert_eq!(batch.fills.len(), 1, "one that begins where the fill's bytes end too");
+        batch.before_write_at(&[(s + 8, s + 12)]);
+        assert!(batch.fills.is_empty(), "a write over what the fill reads does it first");
+        assert_eq!(dst, vec![1u8; 16]);
     }
 }

@@ -24,6 +24,10 @@ pub mod modules;
 pub mod rehydrate_prep;
 mod registry;
 pub mod runtime;
+// From eikkapine/victory-amd 803a301c47 (`VICTORY_SKIP_INTRO`).
+pub mod skip_intro;
+mod world;
+pub use world::world_entered;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

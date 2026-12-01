@@ -227,6 +227,33 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
     }
 }
 
+/// Whether copies at their place hand their buffers back to common
+/// (`VICTORY_PLACE_COMMON=0`: not, as before). A copy promotes its
+/// destination to COPY_DEST, a write state that holds to the end of the
+/// ExecuteCommandLists call, so a root view later in the list and the card
+/// compare list sent with the runs could not promote it again (D3D12 debug
+/// layer id 538). From TaynanGT/Vice-Tay 6ca29bc1b8 (Belobug#425,
+/// MamaLeVrai) = ProjectLeonida/mandy 71282aca79.
+fn back_to_common() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACE_COMMON").is_none_or(|v| v != "0"))
+}
+
+/// After a copy at its place: its destination back to common (see
+/// [`back_to_common`]), then [`wait_for_all`].
+///
+/// # Safety
+/// An open list; a live buffer the copy just wrote.
+unsafe fn dest_back_to_common(host: &Host, list: &ID3D12GraphicsCommandList, buffer: &ID3D12Resource) {
+    // SAFETY: the caller's.
+    unsafe {
+        if back_to_common() {
+            list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        wait_for_all(host, list);
+    }
+}
+
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
@@ -359,7 +386,16 @@ impl HostList {
                     };
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
-                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        if back_to_common() {
+                            // The host copy was promoted to a copy's source: back to
+                            // common, so it can be promoted to the destination below.
+                            self.list.ResourceBarrier(&[
+                                transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                transition(&from.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                            ]);
+                        } else {
+                            self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        }
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
@@ -373,7 +409,8 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, &self.list) };
+        // SAFETY: an open list; the buffer the copy just wrote.
+        unsafe { dest_back_to_common(host, &self.list, &to.buffer) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -385,7 +422,7 @@ impl HostList {
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
         }));
-        deferred.title_written();
+        deferred.title_written_at(dst, len);
         self.changed_something();
         true
     }

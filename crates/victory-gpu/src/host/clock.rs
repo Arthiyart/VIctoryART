@@ -158,7 +158,8 @@ pub(crate) fn submitting() -> bool {
 
 /// What a submission's askings and refreshes are made of, since the last
 /// line ([`asking_line`]).
-static ASKS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static ASKS: [AtomicU64; ASK_COUNTS] = [const { AtomicU64::new(0) }; ASK_COUNTS];
+const ASK_COUNTS: usize = 28;
 /// Kernel askings of the write watch on the submitting thread; their bytes;
 /// the 4 KiB pages they found written; their nanoseconds; those refused.
 const K_CALLS: usize = 0;
@@ -183,9 +184,47 @@ const R_SPANS: usize = 10;
 const R_NOTHING: usize = 11;
 const R_QUIET: usize = 12;
 const R_TEXTURES: usize = 13;
+/// The submission's one asking begun on a thread of its own
+/// (`VICTORY_ASK_FIRST`, `crate::watch::ask_first`): askings begun; the
+/// nanoseconds from begun to that thread starting it; its run; the
+/// submitting thread's waits for it (how many found it not made yet, their
+/// nanoseconds, and of those the nanoseconds from made to awake).
+const F_BEGUN: usize = 14;
+const F_QUEUED_NS: usize = 15;
+const F_RUN_NS: usize = 16;
+const F_WAITS: usize = 17;
+const F_WAIT_NS: usize = 18;
+const F_WAKE_NS: usize = 19;
+/// On that thread: nanoseconds waiting for other threads' askings, and its
+/// kernel askings and their nanoseconds (also in the other threads' counts).
+const A_HOLD_NS: usize = 20;
+const A_CALLS: usize = 21;
+const A_NS: usize = 22;
+/// The journal taken alone on the submitting and the asking threads: the
+/// takings that waited, their nanoseconds.
+const J_WAITS: usize = 23;
+const J_NS: usize = 24;
+/// Submissions' askings with nothing for the kernel, made without holding
+/// or noting anything (`VICTORY_ASK_EMPTY_FAST`).
+const E_SKIPPED: usize = 25;
 
 fn add(what: usize, n: u64) {
     ASKS[what].fetch_add(n, Ordering::Relaxed);
+}
+
+thread_local! {
+    /// Whether this thread makes the submissions' askings begun ahead
+    /// (`crate::watch::ask_first`'s thread).
+    static ASKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// This thread makes the submissions' askings begun ahead.
+pub(crate) fn mark_asker() {
+    ASKER.with(|a| a.set(true));
+}
+
+fn asker() -> bool {
+    ASKER.with(Cell::get)
 }
 
 /// A kernel asking of `bytes` took `ns`, found `pages` (of 4 KiB) written,
@@ -193,6 +232,10 @@ fn add(what: usize, n: u64) {
 pub(crate) fn kernel_asked(bytes: usize, pages: usize, ns: u64, refused: bool) {
     if !on() {
         return;
+    }
+    if asker() {
+        add(A_CALLS, 1);
+        add(A_NS, ns);
     }
     if submitting() {
         add(K_CALLS, 1);
@@ -210,6 +253,43 @@ pub(crate) fn kernel_asked(bytes: usize, pages: usize, ns: u64, refused: bool) {
 pub(crate) fn hold_waited(ns: u64) {
     if on() && submitting() {
         add(HOLD_NS, ns);
+    } else if on() && asker() {
+        add(A_HOLD_NS, ns);
+    }
+}
+
+/// The journal's lock, taken alone, was waited for `ns`.
+pub(crate) fn journal_waited(ns: u64) {
+    if on() && (submitting() || asker()) {
+        add(J_WAITS, 1);
+        add(J_NS, ns);
+    }
+}
+
+/// An asking begun ahead was started `queued` ns after it was begun and
+/// ran `run` ns.
+pub(crate) fn first_ran(queued: u64, run: u64) {
+    if on() {
+        add(F_BEGUN, 1);
+        add(F_QUEUED_NS, queued);
+        add(F_RUN_NS, run);
+    }
+}
+
+/// The submitting thread waited `ns` for an asking begun ahead that was not
+/// made yet, `wake` ns of it after it was made.
+pub(crate) fn first_waited(ns: u64, wake: u64) {
+    if on() {
+        add(F_WAITS, 1);
+        add(F_WAIT_NS, ns);
+        add(F_WAKE_NS, wake);
+    }
+}
+
+/// A submission's asking found nothing for the kernel and was skipped.
+pub(crate) fn asking_skipped() {
+    if on() {
+        add(E_SKIPPED, 1);
     }
 }
 
@@ -261,8 +341,8 @@ fn text(ms: &[f64], submissions: f64) -> String {
 }
 
 /// The text of [`asking_line`], from the counts per frame.
-fn asking_text(c: &[f64; 16]) -> String {
-    format!(
+fn asking_text(c: &[f64; ASK_COUNTS]) -> String {
+    let mut line = format!(
         "the asking and the refreshes per frame (VICTORY_SUBMIT_CLOCK): on the submitting thread {:.1} kernel askings of the write watch over {:.0} MB \
          ({:.0} pages of 4 KiB found written, {:.1} refused), {:.2} ms in the kernel, {:.2} ms waiting for other threads' askings, \
          {:.1} protection changes of view memory {:.2} ms; other threads {:.1} askings {:.2} ms; refreshes in front {:.0} spans and {:.1} textures, \
@@ -281,7 +361,28 @@ fn asking_text(c: &[f64; 16]) -> String {
         c[R_TEXTURES],
         c[R_NOTHING],
         c[R_QUIET],
-    )
+    );
+    if c[F_BEGUN] > 0.0 || c[F_WAITS] > 0.0 {
+        line += &format!(
+            "; the asking begun ahead (VICTORY_ASK_FIRST): {:.1} begun, {:.2} ms queued, {:.2} ms running ({:.2} of it waiting for other threads' askings, {:.1} kernel askings {:.2} ms), waited for {:.1} times {:.2} ms by the submitting thread ({:.2} ms of it waking after it was made)",
+            c[F_BEGUN],
+            c[F_QUEUED_NS] / 1e6,
+            c[F_RUN_NS] / 1e6,
+            c[A_HOLD_NS] / 1e6,
+            c[A_CALLS],
+            c[A_NS] / 1e6,
+            c[F_WAITS],
+            c[F_WAIT_NS] / 1e6,
+            c[F_WAKE_NS] / 1e6,
+        );
+    }
+    if c[J_WAITS] > 0.0 {
+        line += &format!("; the journal's lock taken alone waited for {:.1} times {:.2} ms", c[J_WAITS], c[J_NS] / 1e6);
+    }
+    if c[E_SKIPPED] > 0.0 {
+        line += &format!("; {:.1} askings with nothing for the kernel skipped (VICTORY_ASK_EMPTY_FAST)", c[E_SKIPPED]);
+    }
+    line
 }
 
 /// What the asking and the refreshes were made of, per frame over `frames`.
@@ -290,7 +391,7 @@ fn asking_line(frames: f64) -> Option<String> {
     if frames <= 0.0 || raw.iter().all(|&n| n == 0) {
         return None;
     }
-    let mut c = [0.0; 16];
+    let mut c = [0.0; ASK_COUNTS];
     for (c, n) in c.iter_mut().zip(raw) {
         *c = n as f64 / frames;
     }
@@ -340,7 +441,7 @@ mod tests {
 
     #[test]
     fn the_asking_line_says_what_was_counted() {
-        let mut c = [0.0; 16];
+        let mut c = [0.0; ASK_COUNTS];
         c[K_CALLS] = 12.0;
         c[K_BYTES] = 72e6;
         c[K_NS] = 2.5e6;
@@ -354,6 +455,23 @@ mod tests {
         assert!(line.contains("9.0 protection changes"), "{line}");
         assert!(line.contains("700 spans"), "{line}");
         assert!(line.contains("640 known to copy nothing, 300 answered by the quiet groups"), "{line}");
+        assert!(!line.contains("VICTORY_ASK_FIRST") && !line.contains("journal") && !line.contains("skipped"), "{line}");
+        c[F_BEGUN] = 40.0;
+        c[F_RUN_NS] = 6.5e6;
+        c[A_HOLD_NS] = 4.0e6;
+        c[F_WAITS] = 30.0;
+        c[F_WAIT_NS] = 6.0e6;
+        c[F_WAKE_NS] = 0.5e6;
+        c[J_WAITS] = 3.0;
+        c[J_NS] = 0.25e6;
+        c[E_SKIPPED] = 20.0;
+        let line = asking_text(&c);
+        assert!(line.contains("40.0 begun"), "{line}");
+        assert!(line.contains("6.50 ms running (4.00 of it waiting"), "{line}");
+        assert!(line.contains("waited for 30.0 times 6.00 ms"), "{line}");
+        assert!(line.contains("0.50 ms of it waking"), "{line}");
+        assert!(line.contains("waited for 3.0 times 0.25 ms"), "{line}");
+        assert!(line.contains("20.0 askings with nothing for the kernel skipped"), "{line}");
     }
 
     #[test]

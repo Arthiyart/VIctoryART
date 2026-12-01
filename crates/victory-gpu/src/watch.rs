@@ -528,6 +528,7 @@ fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
     let began = std::time::Instant::now();
     let j = waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()));
     port7_waited(P7_ALONE_WAITS, began);
+    crate::host::clock::journal_waited(began.elapsed().as_nanos() as u64);
     j
 }
 
@@ -1426,6 +1427,12 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     let mut spent = crate::timeline::span("asking: ahead");
     ask_once_end();
+    if empty_fast() && nothing_for_the_kernel(ranges) {
+        clear_unkept_ahead();
+        crate::host::clock::asking_skipped();
+        spent.end();
+        return;
+    }
     // Both parts under one hold of everything: a second hold waited for the
     // other threads' askings again (0.5 ms a time, run fills-ab3), and no
     // other asking comes between the two parts. (`hold_ranges`: one hold of
@@ -1474,6 +1481,63 @@ fn held_pages_within(ranges: &[(usize, usize)], gap: usize) -> Vec<(usize, usize
     out
 }
 
+/// Whether a submission's asking ([`ask_once`], [`ask_more`]) that has
+/// nothing for the kernel is skipped before it holds anything or takes the
+/// journal alone (`VICTORY_ASK_EMPTY_FAST=1`; off by default).
+///
+/// What it was: every submission's asking held everything
+/// ([`Asking::hold_all`]), so it first waited for every other thread's asking
+/// to end (of any memory, a guard's protection changes included), then took
+/// the journal alone two or three times, even when each of its ranges was
+/// view memory known by its bits ([`published`], [`refused_as_view`]) or
+/// memory its owner tells ([`owned`]): ranges both parts of the asking leave
+/// to [`writes`] untouched. The submit clock (`VICTORY_SUBMIT_CLOCK`) saw
+/// 7 ms a frame in "asking the write watch" with 0.05 ms of it in the
+/// kernel (14 askings over 1 MB a frame on the submitting thread).
+///
+/// What is the same: the same ranges are looked at with the same tests,
+/// only before the hold instead of under it (those bits are not kept by the
+/// hold either: a fault may clear one at any time, under it or not). When
+/// none is left, what the asking would end with is what it ends with: no
+/// asking standing, nothing held ahead, nothing noted; every range is left
+/// to [`writes`], which asks the kernel, or the guards, for it.
+fn empty_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_EMPTY_FAST"))
+}
+
+/// Whether neither part of an asking of `ranges` ([`ask_ahead_held`],
+/// [`ask_rest`]) would ask the kernel about anything: no range is left once
+/// those known by their bits, refused as views and told by their owner are
+/// left out; or one alone, which this thread's kernel refused (as
+/// [`kernel_written`] answers it, without a call).
+fn nothing_for_the_kernel(ranges: &[(usize, usize)]) -> bool {
+    let mut left = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !owned(first, last));
+    match (left.next(), left.next()) {
+        (None, _) => true,
+        // (`ask_ahead_held` leaves a piece alone to `ask_rest`, which asks
+        // the kernel about it unless refused.)
+        (Some(one), None) => keep_refusals() && refusals(|r| r.contains(&one)),
+        _ => false,
+    }
+}
+
+/// What an asking with nothing for the kernel ends with ([`ask_rest`]):
+/// nothing held ahead. (No asking stands: [`ask_once_end`] came first.)
+fn clear_unkept_ahead() {
+    if journal().ahead.ranges.is_empty() {
+        return;
+    }
+    let mut j = journal_mut();
+    if !j.kept {
+        j.ahead.clear();
+    }
+}
+
 /// What [`ask_once`] holds while it asks.
 enum Holding {
     #[allow(dead_code)]
@@ -1509,16 +1573,62 @@ pub(crate) fn first() -> bool {
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
-pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
+pub(crate) struct AskedFirst(std::sync::Arc<FirstDone>);
+
+/// When an asking begun by [`ask_first`] was made (`None`: not yet), and
+/// whether it is, read with no lock.
+pub(crate) struct FirstDone {
+    made: Mutex<Option<std::time::Instant>>,
+    told: Condvar,
+    is_made: std::sync::atomic::AtomicBool,
+}
+
+impl FirstDone {
+    fn new() -> FirstDone {
+        FirstDone { made: Mutex::new(None), told: Condvar::new(), is_made: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn set(&self) {
+        *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        self.is_made.store(true, std::sync::atomic::Ordering::Release);
+        self.told.notify_all();
+    }
+}
+
+/// Microseconds the submitting thread spins for an asking begun ahead
+/// before it sleeps ([`AskedFirst::wait`]; `VICTORY_ASK_FIRST_SPIN=<us>`, at
+/// most 2000; 0 or unset: it sleeps at once, as before). The submit clock
+/// tells how long the thread took to wake after the asking was made
+/// ("waking"): what spinning can save.
+fn first_spin() -> std::time::Duration {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_micros(
+        *US.get_or_init(|| std::env::var("VICTORY_ASK_FIRST_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(2000)),
+    )
+}
 
 impl AskedFirst {
     /// Until that asking is made (or has given up: [`ask_more`] finds out).
     pub(crate) fn wait(self) {
         let done = &*self.0;
-        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
-        while !*made {
-            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+        if done.is_made.load(std::sync::atomic::Ordering::Acquire) {
+            return;
         }
+        let began = std::time::Instant::now();
+        let spin = first_spin();
+        if !spin.is_zero() {
+            while began.elapsed() < spin && !done.is_made.load(std::sync::atomic::Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+        }
+        let mut made = done.made.lock().unwrap_or_else(|e| e.into_inner());
+        while made.is_none() {
+            made = done.told.wait(made).unwrap_or_else(|e| e.into_inner());
+        }
+        let now = std::time::Instant::now();
+        let wake = made.map_or(0, |at| now.saturating_duration_since(at).as_nanos() as u64);
+        drop(made);
+        crate::host::clock::first_waited(now.duration_since(began).as_nanos() as u64, wake);
     }
 }
 
@@ -1527,14 +1637,19 @@ impl AskedFirst {
 pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     type Job = Box<dyn FnOnce() + Send>;
     static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
-    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let done = std::sync::Arc::new(FirstDone::new());
     let told = done.clone();
+    let begun = std::time::Instant::now();
     let job: Job = Box::new(move || {
+        let started = std::time::Instant::now();
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
-        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        told.1.notify_all();
+        crate::host::clock::first_ran(
+            started.saturating_duration_since(begun).as_nanos() as u64,
+            started.elapsed().as_nanos() as u64,
+        );
+        told.set();
     });
     let thread = THREAD.get_or_init(|| {
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
@@ -1542,6 +1657,8 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
             .name("victory-ask".into())
             .spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-ask");
+                // (Its askings and waits told apart on the submit clock.)
+                crate::host::clock::mark_asker();
                 // (The submitting thread waits for it: above normal as that thread is, unless
                 // `VICTORY_HELPER_PRIORITY` says what our helpers run at.)
                 if std::env::var_os("VICTORY_HELPER_PRIORITY").is_none() {
@@ -1590,6 +1707,12 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
     };
     // (Outside the journal's lock: `published` has locks of its own.)
     if unheld.iter().all(|&(start, end)| published(start, end) || refused_as_view(start, end)) {
+        return false;
+    }
+    // (`ask_rest` asks the kernel only about what the asking ahead does not
+    // hold: with nothing of that for it, it would only set the same again.)
+    if empty_fast() && nothing_for_the_kernel(&unheld) {
+        crate::host::clock::asking_skipped();
         return false;
     }
     ask_rest(ranges, false);
@@ -7557,5 +7680,40 @@ mod quiet_tests {
         let mut shard = Shard::new();
         shard.note(page + 5, WHOLE, 2_000_000_000);
         assert!(quiet_most(page, page + 16).unwrap() >= 2_000_000_000);
+    }
+}
+
+#[cfg(test)]
+mod empty_fast_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::*;
+
+    /// [`nothing_for_the_kernel`] says so only where neither part of an
+    /// asking would call the kernel: no range left, or one alone that this
+    /// thread's kernel refused (answered without a call).
+    #[test]
+    fn only_an_asking_with_nothing_for_the_kernel_is_skipped() {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        assert!(nothing_for_the_kernel(&[]));
+        assert!(nothing_for_the_kernel(&[(0x1_0000, 0x1_0000)]), "empty ranges ask nothing");
+        // SAFETY: reservations of our own, freed at the end.
+        let watched =
+            unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        // SAFETY: as above.
+        let plain = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(watched != 0 && plain != 0);
+        assert!(!nothing_for_the_kernel(&[(watched, watched + PAGE)]), "one watched range is asked");
+        assert!(!nothing_for_the_kernel(&[(watched, watched + PAGE), (watched + 2 * PAGE, watched + 3 * PAGE)]));
+        // Refused by the kernel on this thread: then answered without a call.
+        let (first, last) = (plain / PAGE, plain / PAGE + 1);
+        assert!(kernel_written(first, last).is_none(), "not write-watched");
+        assert_eq!(nothing_for_the_kernel(&[(plain, plain + PAGE)]), keep_refusals());
+        // Two ranges go to the kernel together, refused alone or not.
+        assert!(!nothing_for_the_kernel(&[(plain, plain + PAGE), (watched, watched + PAGE)]));
+        // SAFETY: ours, nothing else uses them.
+        unsafe {
+            VirtualFree(watched as *mut _, 0, MEM_RELEASE);
+            VirtualFree(plain as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

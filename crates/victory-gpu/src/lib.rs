@@ -185,6 +185,12 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+
+/// Draws run on the host so far, for `victory_hle::world_entered` (the
+/// skip-intro switch tells the 3D world from startup screens by them).
+pub fn draws_run() -> u64 {
+    draw::drawn()
+}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

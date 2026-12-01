@@ -457,17 +457,23 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let writes = w.0 < w.1;
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
-        // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
+        // writes, behind what reads it. (Not a boxed iterator: an
+        // allocation for each of a frame's 2,800 fills. From
+        // Biskwit/VIctory-reloaded 0cbf553 (via bymsec/victory-rx580
+        // 6292efd7a7), plain code, the same levels.)
+        let mut behind_of = |k: usize| {
             let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+            if let Some((jr, jw)) = reads_writes(&does[j])
+                && at >= level
+                && (meet(jw, r) || meet(jw, w) || meet(jr, w))
+            {
                 level = at + 1;
             }
+        };
+        if writes {
+            (0..out.len()).for_each(&mut behind_of);
+        } else {
+            copies.iter().copied().for_each(&mut behind_of);
         }
         if writes {
             copies.push(out.len());
@@ -580,10 +586,13 @@ impl WriterIndex {
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
-    let mut does = Vec::new();
+    // (Thousands of steps: room for all of them at once. From
+    // Biskwit/VIctory-reloaded 0cbf553 (via bymsec/victory-rx580 6292efd7a7).)
+    let all = runs.iter().map(|l| l.deferred().copies.len()).sum();
+    let mut does = Vec::with_capacity(all);
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(all);
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
             does.push(match step {
@@ -640,13 +649,97 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, false)?;
     let (does, steps) = does_of(&written, runs);
     let mut behind = None;
-    if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
+    let chosen = plan(&does, stage(), true, &mut behind);
+    if chosen != Err(BEHIND_PLACED) {
+        // Not cut: kept for the submission's steps on the card ([`plan_of`]).
+        if plan_once() {
+            let kept = Planned {
+                lists: lists_of(runs),
+                written,
+                by_order: true,
+                does,
+                steps,
+                chosen,
+            };
+            *PLANNED.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept);
+        }
         return None;
     }
     let (placed, reader) = behind?;
     let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
     let cut = place(placed)? + 1;
     (place(reader)? >= cut).then_some(cut)
+}
+
+// From Biskwit/VIctory-reloaded 0cbf553 (via bymsec/victory-rx580
+// 6292efd7a7), GPL-3.0-or-later: the cut's plan of steps on the card kept.
+/// Whether the plan [`cut_for`] makes for a submission it does not cut is
+/// kept for that submission's steps on the card ([`Host::card_steps`]),
+/// which made it again moments later (opt-in with `VICTORY_PLAN_ONCE=1`, or
+/// its phase of `VICTORY_AB`; unset: made twice, as before). Upstream (Series
+/// S cell, profile land-c3a6-prof1) the two were 1.2 and 0.95 ms a frame of
+/// the submitting thread. Not measured here.
+///
+/// The same: the lists (by address, their steps' counts and their epochs,
+/// which every reset and change of a list's moves on: a list given back and
+/// recorded anew is not the same), what flights may write, and whether
+/// copies at their place keep their order. Nothing records into a
+/// submission's lists between the two, and the plan is made of nothing
+/// else; a plan that is not of the same is let go.
+fn plan_once() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PLAN_ONCE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLAN_ONCE"))
+}
+
+/// A plan of [`cut_for`]'s, kept ([`plan_once`]): what it was made of, and
+/// what [`does_of`] and [`plan`] found.
+struct Planned {
+    lists: Vec<(usize, usize, u64)>,
+    written: Vec<(usize, usize)>,
+    by_order: bool,
+    does: Vec<Does>,
+    steps: Vec<(usize, usize)>,
+    chosen: Result<Vec<(usize, u32)>, &'static str>,
+}
+
+impl Planned {
+    /// Whether it was made of what `runs` are now, with what flights may
+    /// write `written` and that order of copies at their place.
+    fn of_the_same(&self, written: &[(usize, usize)], runs: &[&HostList], by_order: bool) -> bool {
+        self.by_order == by_order && self.written == written && self.lists == lists_of(runs)
+    }
+}
+
+static PLANNED: Mutex<Option<Planned>> = Mutex::new(None);
+
+/// The lists of `runs` by address, with their steps' counts and epochs.
+fn lists_of(runs: &[&HostList]) -> Vec<(usize, usize, u64)> {
+    runs.iter()
+        .map(|l| (std::ptr::from_ref::<HostList>(l) as usize, l.deferred().copies.len(), l.epoch()))
+        .collect()
+}
+
+/// What [`does_of`] and [`plan`] say of `runs`: the plan [`cut_for`] kept if
+/// it is of the same ([`plan_once`]), else made now. The kept one is let go
+/// either way.
+type Plan = (Vec<Does>, Vec<(usize, usize)>, Result<Vec<(usize, u32)>, &'static str>);
+
+fn plan_of(written: &[(usize, usize)], runs: &[&HostList], by_order: bool) -> Plan {
+    let kept = PLANNED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(p) = kept
+        && plan_once()
+        && p.of_the_same(written, runs, by_order)
+    {
+        DONE[4].fetch_add(1, Ordering::Relaxed);
+        return (p.does, p.steps, p.chosen);
+    }
+    let (does, steps) = does_of(written, runs);
+    let chosen = plan(&does, stage(), by_order, &mut None);
+    (does, steps, chosen)
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
@@ -814,8 +907,9 @@ unsafe impl Send for Own {}
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
 /// Since the last frame-rate line: fills and copies done on the card, their
-/// bytes, and submissions that waited instead, refused by a check.
-static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// bytes, and submissions that waited instead, refused by a check; plans
+/// kept from [`cut_for`] and taken ([`plan_once`]).
+static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Since the last frame-rate line: copies into the buffer between (the spans
 /// of [`lay_out`]).
@@ -1187,8 +1281,8 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], later: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let (does, steps, chosen) = plan_of(written, runs, placed_order());
+        let chosen = chosen?;
         // Every fill of the submission, taken or not: one done on the CPU is
         // done now too, not after the wait ([`late`]).
         if late::on() && does.iter().any(|d| matches!(*d, Does::Fill { src, len, .. } if late::written(src, src + len))) {
@@ -1518,7 +1612,7 @@ pub(super) fn log(frames: f64) {
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB in {:.1} copies into the buffer between (VICTORY_CARD_STEPS_JOIN={}); {:.2} submissions refused          and waited",
+         copies, {:.1} KB in {:.1} copies into the buffer between (VICTORY_CARD_STEPS_JOIN={}); {:.2} submissions refused          and waited; {:.2} plans made for the cut taken again (VICTORY_PLAN_ONCE)",
         stage(),
         d[0],
         d[1],
@@ -1526,6 +1620,7 @@ pub(super) fn log(frames: f64) {
         READS.swap(0, Ordering::Relaxed) as f64 / frames,
         join_gap(),
         d[3],
+        d[4],
     );
     if late::on() {
         // (Index 3 counts in all, the others since the last line.)
@@ -2072,6 +2167,43 @@ mod tests {
         assert_eq!(holder(&active, start + 300, start + 364).err(), Some("a read-back or a value behind a flight is written there"));
         // Non-overlapping bytes in the same Shadow remain accessible.
         assert!(holder(&active, start + 1024, start + 1088).is_ok());
+    }
+
+    /// A plan the cut kept ([`plan_once`]) is of the same submission only:
+    /// not with other flights in the air, another order, other lists, a list
+    /// changed or a step more. From Biskwit/VIctory-reloaded 0cbf553 (via
+    /// bymsec/victory-rx580 6292efd7a7), on the match alone (the switch is
+    /// read once for the run).
+    #[test]
+    fn a_kept_plan_is_of_the_same_submission_only() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let (a, b) = (host.new_list().unwrap(), host.new_list().unwrap());
+        a.deferred().copies.push(Step::Copy(0x1000, 0x2000, 64));
+        b.deferred().copies.push(Step::Copy(0x3000, 0x1000, 64));
+        let written = vec![(0x2000, 0x2100)];
+        let kept = |runs: &[&HostList]| Planned {
+            lists: lists_of(runs),
+            written: written.clone(),
+            by_order: true,
+            does: Vec::new(),
+            steps: Vec::new(),
+            chosen: Err("kept"),
+        };
+        let p = kept(&[&a, &b]);
+        assert!(p.of_the_same(&written, &[&a, &b], true));
+        assert!(!p.of_the_same(&[(0x2000, 0x2200)], &[&a, &b], true), "other flights");
+        assert!(!p.of_the_same(&written, &[&a, &b], false), "another order");
+        assert!(!p.of_the_same(&written, &[&a], true), "other lists");
+        b.changed_something();
+        assert!(!p.of_the_same(&written, &[&a, &b], true), "a list changed (or reset)");
+        let p = kept(&[&a, &b]);
+        a.deferred().copies.push(Step::Copy(0x5000, 0x6000, 8));
+        assert!(!p.of_the_same(&written, &[&a, &b], true), "a step more");
+        // Made now (no plan kept, or the switch off), it is what the two make.
+        let (does, _) = does_of(&written, &[&a, &b]);
+        assert_eq!(plan_of(&written, &[&a, &b], true).2, plan(&does, stage(), true, &mut None));
     }
 
     /// Reads are all before writes, between two buffers and within one, and
