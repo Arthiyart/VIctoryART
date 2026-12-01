@@ -10,8 +10,10 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// Follows the largest source files the forks share (host.rs and the translator's lower.rs,
+// 800 KiB and 760 KiB in Dec 2026): splitting them here would break ports from the forks.
+// Game data is kept out by the other checks (allowlist, signatures, NUL bytes, encoded runs).
+const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
