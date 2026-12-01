@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod alive;
 #[cfg(windows)]
+pub mod bvh_barrier;
+#[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
 mod lightprobe;
@@ -145,6 +147,8 @@ mod texback;
 mod water;
 #[cfg(windows)]
 mod wc;
+#[cfg(windows)]
+mod wset;
 #[cfg(windows)]
 pub use wc::{title_memory_is_write_combined, title_memory_write_combined};
 

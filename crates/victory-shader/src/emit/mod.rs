@@ -100,7 +100,11 @@ mod helper_lane_tests;
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+#[cfg(all(test, windows))]
+mod lean_tests;
 mod lower;
+#[cfg(all(test, windows))]
+mod movrel_tests;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -141,7 +145,7 @@ pub use rayquery::{
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_CONSTANTS, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RT_COUNTS, RT_DEEP, RT_DEEPEST, RT_DEEP_TURNS, RT_ENDED, RT_HITS, RT_STARTED, RT_STOPPED, RT_TESTS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_CONSTANTS, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_STRUCTURE, SLOT_TABLE_STRIDES, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_STRUCTURE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_PIXEL_MASK, constants_raw, raw_views, set_raw_views, set_twin_bias, set_view_heap_limit, twin_bias, view_heap_limit,
 };
@@ -554,6 +558,47 @@ pub fn memory_waterfall() -> bool {
 pub fn rt_nan_keep() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     rt_translation() && *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NAN_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// Whether the loads by address of the programs that walk the title's
+/// structures share their looks in the directory of title memory
+/// (`lower.rs` `memory_near`): a load of a page an earlier load of the same
+/// walk step looked up goes through that look's copy and start, with no
+/// directory load and no missing-page test of its own
+/// (`VICTORY_MEMORY_NEAR=1`; unset: every load looks, as before). The same
+/// bytes are read either way. With the builder only, and not with
+/// [`memory_waterfall`]. Part of the translation: the shader cache keys on
+/// it when on. From fxceless/victory-fork f299fba1a0 (on by default there).
+pub fn memory_near() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    rt_translation() && *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_NEAR").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' stand-in for [`memory_near`] on this thread; it also takes
+    /// programs without a node test (`lower.rs` `memory_shares`).
+    pub(crate) static TEST_MEMORY_NEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The tests' stand-in for [`rt_count`] on this thread.
+    pub(crate) static TEST_RT_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the programs that walk the title's structures count their walks
+/// in the faults buffer past its page notes ([`RT_COUNTS`]: rays started,
+/// walks left with a hit, walks stopped short, node tests, walks left), one
+/// atomic add per wave and count (`VICTORY_RT_COUNT=1`; unset: no counting,
+/// as before). The host prints the counts per frame on its frame-rate line.
+/// To tell whether walks are cut short by `VICTORY_WALK_LIMIT` or the loop
+/// limit. With the builder only. Part of the translation: the shader cache
+/// keys on it when on. (After fxceless/victory-fork 2c53574811's
+/// `VICTORY_RT_NATIVE_COUNT`: atomic adds into the faults buffer.)
+pub fn rt_count() -> bool {
+    #[cfg(test)]
+    if TEST_RT_COUNT.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    rt_translation() && *ON.get_or_init(|| std::env::var_os("VICTORY_RT_COUNT").is_some_and(|v| v == "1"))
 }
 
 /// Whether the builder runs ([`rt_translation`]), for the switches of other

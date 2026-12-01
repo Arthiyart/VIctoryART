@@ -699,6 +699,7 @@ pub(crate) fn open_batch(
     list: &HostList,
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
+    lead: Lead,
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
@@ -723,7 +724,7 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    batch::record_lead(c, &list.list, (&dst, before), budget, sources, jobs, lead);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -769,7 +770,7 @@ pub(crate) static RUNS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// host copy's number and buffer) only. Replaces the list's compute root
 /// signature and pipeline (callers bind theirs after). `None` if the clamp
 /// is not available.
-pub(crate) fn open_run(list: &HostList, source: (u64, &ID3D12Resource)) -> Option<(batch::Table, ID3D12Resource)> {
+pub(crate) fn open_run(list: &HostList, source: (u64, &ID3D12Resource), lead: Lead) -> Option<(batch::Table, ID3D12Resource)> {
     let c = run_clamp()?;
     let budget = list.budget()?;
     // SAFETY: a live buffer.
@@ -778,7 +779,7 @@ pub(crate) fn open_run(list: &HostList, source: (u64, &ID3D12Resource)) -> Optio
     let (dst, base, before) = list.batch_place()?;
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record_groups(c, &list.list, (&dst, before), budget, [at; batch::SOURCES], jobs, 1);
+    batch::record_groups_lead(c, &list.list, (&dst, before), budget, [at; batch::SOURCES], jobs, 1, lead);
     RUNS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
@@ -790,6 +791,117 @@ pub(crate) fn open_run(list: &HostList, source: (u64, &ID3D12Resource)) -> Optio
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
+}
+
+/// What a run's or a batch's clamp pass waits for before it
+/// (`crate::draw`'s `State::pass_lead`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lead {
+    /// Every earlier shader write: an unordered access barrier on every
+    /// resource, as always before.
+    Every,
+    /// Nothing: a full wait was recorded since anything last wrote and
+    /// since the last clamp pass (`VICTORY_CLAMP_LEAD_QUIET`).
+    Nothing,
+    /// Enhanced barriers ([`enhanced_leads`]): earlier compute shaders'
+    /// unordered writes alone (only dispatches wrote since the last full
+    /// wait).
+    Compute,
+    /// Enhanced: earlier shaders of every stage (draws that write came
+    /// since, but no copy, clear or other write).
+    Shading,
+    /// Enhanced: all earlier work, every access.
+    Everything,
+}
+
+/// `VICTORY_CLAMP_ENHANCED=1` on a card with enhanced barriers: the wait
+/// before a run's or a batch's clamp pass is a global enhanced barrier of
+/// the kinds of work that may have written since the last full wait
+/// ([`Lead`]), not an unordered access barrier on every resource (which
+/// waits for every stage). The scratch buffer's state changes stay legacy
+/// transitions. Off by default; without enhanced barriers, as before.
+pub(crate) fn enhanced_leads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !crate::switch::on("VICTORY_CLAMP_ENHANCED") {
+            return false;
+        }
+        let supported = host().is_some_and(|h| {
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            // SAFETY: a feature structure of its size.
+            let known = unsafe {
+                h.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut o).cast(),
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+                )
+            };
+            known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+        });
+        if supported {
+            tracing::info!("clamp passes wait before them with enhanced barriers of what may have written (VICTORY_CLAMP_ENHANCED=1)");
+        } else {
+            tracing::warn!("VICTORY_CLAMP_ENHANCED=1: the card has no enhanced barriers; clamp passes wait as before");
+        }
+        supported
+    })
+}
+
+/// The global enhanced barrier of `lead` ([`Lead::Compute`],
+/// [`Lead::Shading`], [`Lead::Everything`]); `None` for the others.
+fn enhanced_lead(lead: Lead) -> Option<D3D12_GLOBAL_BARRIER> {
+    // What the pass does after it: reads the sources (shader resources)
+    // and reads and writes the budget (unordered access), in a compute
+    // shader.
+    let after = (
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    );
+    let (sync, access) = match lead {
+        Lead::Every | Lead::Nothing => return None,
+        Lead::Compute => (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        Lead::Shading => (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        // As `crate::host`'s wait for all (`place::wait_for_all`).
+        Lead::Everything => {
+            return Some(D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            });
+        }
+    };
+    Some(D3D12_GLOBAL_BARRIER { SyncBefore: sync, SyncAfter: after.0, AccessBefore: access, AccessAfter: after.1 })
+}
+
+/// Records the wait before a clamp pass, `lead`, and the scratch buffer's
+/// state change `dst`: one legacy call for [`Lead::Every`] (as before) and
+/// [`Lead::Nothing`], an enhanced global barrier then the change for the
+/// others (legacy, as [`Lead::Every`], if the list has no enhanced
+/// barriers).
+///
+/// # Safety
+/// An open list; `dst` a transition of a live buffer.
+pub(crate) unsafe fn lead_barriers(l: &ID3D12GraphicsCommandList, lead: Lead, dst: D3D12_RESOURCE_BARRIER) {
+    use windows::core::Interface;
+    // SAFETY: the caller's.
+    unsafe {
+        match lead {
+            Lead::Nothing => l.ResourceBarrier(&[dst]),
+            Lead::Every => l.ResourceBarrier(&[uav_barrier(), dst]),
+            _ => match (enhanced_lead(lead), l.cast::<ID3D12GraphicsCommandList7>()) {
+                (Some(global), Ok(l7)) => {
+                    l7.Barrier(&[D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+                    }]);
+                    l.ResourceBarrier(&[dst]);
+                }
+                _ => l.ResourceBarrier(&[uav_barrier(), dst]),
+            },
+        }
+    }
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -3794,6 +3906,85 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         assert_eq!(alone.1, run.1, "budget, mesh notes, refused, largest");
     }
 
+    /// A run's pass whose wait before it is left out after a full wait
+    /// (`VICTORY_CLAMP_LEAD_QUIET`), or is an enhanced barrier of compute,
+    /// all shaders or all work (`VICTORY_CLAMP_ENHANCED`, where WARP has
+    /// enhanced barriers), clamps and charges as with the wait on every
+    /// resource; a second pass right after the first (each after a full
+    /// wait) charges after it.
+    #[test]
+    fn warp_run_leads_clamp_as_the_full_wait_does() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let pass = make_with(&warp.device, batch::SOURCE, RUN_DEFINES).expect("the run clamp must compile on WARP");
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let enhanced = unsafe {
+            warp.device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o).cast(), size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32)
+                .is_ok()
+                && o.EnhancedBarriersSupported.as_bool()
+        };
+        let mut leads = vec![Lead::Every, Lead::Nothing];
+        if enhanced {
+            leads.extend([Lead::Compute, Lead::Shading, Lead::Everything]);
+        }
+        let jobs = 64u32;
+        let (_src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
+        for i in 0..jobs as usize {
+            // Mesh dispatches of 65,535 groups: 16 of them spend the budget.
+            for (w, word) in [65_535u32, 1, 1].iter().enumerate() {
+                // SAFETY: 64 records of 32 bytes in 64 KiB.
+                unsafe { src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(*word) };
+            }
+        }
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(64 << 10);
+        let dst = warp.default_uav(64 << 10);
+        let (_tables, tables_ptr, tables_gpu) = warp.shared_buffer(2 * batch::TABLE.next_multiple_of(256));
+        let mut seen = Vec::new();
+        for &lead in &leads {
+            // SAFETY: mapped buffers; nothing runs.
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                std::ptr::write_bytes(back_ptr, 0, 64 << 10);
+            }
+            let mut state = D3D12_RESOURCE_STATE_COMMON;
+            for half in 0..2u32 {
+                let at = u64::from(half) * batch::TABLE.next_multiple_of(256);
+                // SAFETY: an open list; a barrier that names no resource
+                // (the title's full wait the quiet lead relies on).
+                unsafe { warp.list.ResourceBarrier(&[uav_barrier()]) };
+                batch::record_groups_lead(&pass, &warp.list, (&dst, state), budget_gpu, [src_gpu; batch::SOURCES], tables_gpu + at, 1, lead);
+                // SAFETY: the mapped table; the list has not run.
+                let mut table = unsafe { batch::Table::new_run(tables_ptr.add(at as usize), half * batch::JOBS * batch::SLOT, [1, 0, 0, 0]) };
+                for i in 0..jobs / 2 {
+                    let job = half * jobs / 2 + i;
+                    assert!(table.place(1, u64::from(job) * 32, 10).is_some());
+                }
+                state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+            }
+            // SAFETY: an open list; the records are readable as arguments.
+            unsafe {
+                warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                warp.list.CopyBufferRegion(&back, 0, &dst, 0, u64::from(2 * batch::JOBS * batch::SLOT));
+                warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            warp.submit_and_wait();
+            // SAFETY: the list has run; mapped words.
+            let out: Vec<u32> = (0..2 * batch::JOBS as usize * 8).map(|k| unsafe { back_ptr.cast::<u32>().add(k).read_volatile() }).collect();
+            // SAFETY: as above.
+            let budget: Vec<u32> = (0..5).map(|k| unsafe { budget_ptr.cast::<u32>().add(k).read_volatile() }).collect();
+            seen.push((out, budget));
+        }
+        let every = &seen[0];
+        assert!(every.1[3] > 0, "the records run the budget out part of the way: {:?}", every.1);
+        for (lead, got) in leads.iter().zip(&seen).skip(1) {
+            assert_eq!(got, every, "{lead:?}");
+        }
+    }
+
     /// Two batches through a host list, twice (the second recording finds
     /// the scratch buffer as the first one's end left it): executions with
     /// nothing between them read what they asked for, of two source buffers,
@@ -3835,7 +4026,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             // More batches than one scratch buffer holds.
             for k in 0..12u32 {
                 let (mut table, scratch) =
-                    open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())]).unwrap();
+                    open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())], Lead::Every).unwrap();
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
@@ -3903,7 +4094,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             unsafe { std::ptr::write_bytes(hits_ptr, 0, 256) };
             let mut expected = 0;
             for k in 0..10u32 {
-                let (mut run, scratch) = open_run(&list, (1, &source)).unwrap();
+                let (mut run, scratch) = open_run(&list, (1, &source), Lead::Every).unwrap();
                 bind();
                 let mut ats = Vec::new();
                 for record in [k % 16, 3, 3, 15] {
@@ -3914,7 +4105,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     expected += record + 1;
                 }
                 // A batch after it; the run's places are still read after.
-                let (mut table, batch_scratch) = open_batch(&list, (1, &source), &[]).unwrap();
+                let (mut table, batch_scratch) = open_batch(&list, (1, &source), &[], Lead::Every).unwrap();
                 bind();
                 let at = table.place(1, 5 * 32, 2).unwrap();
                 // SAFETY: as above.

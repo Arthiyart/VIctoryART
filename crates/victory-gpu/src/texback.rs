@@ -216,8 +216,24 @@ impl Target {
     pub(crate) fn fresh(&self) -> bool { self.ticket.valid.load(Ordering::Acquire) }
 }
 
-/// A read-back buffer nothing holds.
-struct Spare(ID3D12Resource);
+/// A read-back buffer nothing holds, and where it stays mapped (0: not
+/// mapped; [`keep_mapped`]).
+struct Spare(ID3D12Resource, usize);
+
+/// Whether a read-back buffer stays mapped from its first landing on, in
+/// the pool too, and later landings read it there with no `Map`/`Unmap`
+/// (`VICTORY_READBACK_KEEP_MAPPED=1`; off by default, to be measured).
+///
+/// Each landing of a texture read-back mapped the buffer and unmapped it
+/// again. Should the CPU's mapping go with the last `Unmap`, each page read
+/// from it after the next `Map` comes back by a page fault, on the thread
+/// that lands. Kept mapped, a buffer costs no memory more: its pages are the
+/// buffer's either way (the working-set watch, `VICTORY_FAULT_COUNT=3`, says
+/// what faults at "read-back heaps").
+fn keep_mapped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_READBACK_KEEP_MAPPED"))
+}
 
 // SAFETY: a D3D12 buffer (free-threaded), touched by nobody while it is
 // spare.
@@ -257,10 +273,11 @@ fn pool_size(total: u64, on: bool) -> u64 {
 }
 
 /// A read-back buffer of at least `total` bytes, in COPY_DEST (where a
-/// read-back buffer always stays), and its pool size (0: not pooled).
+/// read-back buffer always stays), its pool size (0: not pooled), and where
+/// it stays mapped (0: not yet).
 /// Nothing needs clearing: [`land`] reads only the footprints the list's
 /// copies wrote.
-fn read_back_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
+fn read_back_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64, usize)> {
     let size = pool_size(total, pool_on());
     if size != 0 {
         let spare = {
@@ -271,15 +288,15 @@ fn read_back_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resou
             }
             taken
         };
-        if let Some(Spare(buffer)) = spare {
+        if let Some(Spare(buffer, mapped)) = spare {
             SPARE_STATS[0].fetch_add(1, Ordering::Relaxed);
-            return Some((buffer, size));
+            return Some((buffer, size, mapped));
         }
     }
     let made = if size != 0 { size } else { total };
     let buffer = host.read_back_buffer(made)?;
     SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
-    Some((buffer, size))
+    Some((buffer, size, 0))
 }
 
 /// The readback resources and the allocation the pixels belong to.
@@ -295,6 +312,8 @@ pub(crate) struct Back {
     ticket: Arc<Ticket>,
     /// [`Target`]'s snapshot of the range.
     before: Arc<Vec<u8>>,
+    /// Where the buffer stays mapped ([`keep_mapped`]; 0: not mapped).
+    mapped: std::sync::atomic::AtomicUsize,
 }
 
 /// A list keeps its copies back until it is reset, which is after its last
@@ -306,7 +325,7 @@ impl Drop for Back {
             let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
             if all.1 + self.pooled <= spare_most() {
                 all.1 += self.pooled;
-                all.0.entry(self.pooled).or_default().push(Spare(self.buffer.clone()));
+                all.0.entry(self.pooled).or_default().push(Spare(self.buffer.clone(), *self.mapped.get_mut()));
             }
         }
     }
@@ -315,6 +334,51 @@ impl Drop for Back {
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
+    }
+
+    /// The buffer mapped for reading; [`Back::unmap`] when done with it.
+    ///
+    /// # Safety
+    /// The list that writes the buffer has run.
+    unsafe fn map(&self) -> Option<*const u8> {
+        let keep = keep_mapped();
+        if keep {
+            let at = self.mapped.load(Ordering::Acquire);
+            if at != 0 {
+                return Some(at as *const u8);
+            }
+        }
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: our read-back buffer, subresource 0 of a buffer.
+        if unsafe { self.buffer.Map(0, None, Some(&mut mapped)) }.is_err() || mapped.is_null() {
+            return None;
+        }
+        if crate::wset::watching() {
+            // SAFETY: a live buffer.
+            let len = unsafe { self.buffer.GetDesc() }.Width;
+            crate::wset::heap_mapped(mapped.cast_const().cast(), len, crate::wset::Heap::ReadBack);
+        }
+        if keep {
+            // Another landing of the same buffer mapped it too: its mapping is
+            // the same address (the mapping counts), one `Map` stays.
+            if let Err(first) = self.mapped.compare_exchange(0, mapped as usize, Ordering::AcqRel, Ordering::Acquire) {
+                // SAFETY: mapped just above.
+                unsafe { self.buffer.Unmap(0, None) };
+                return Some(first as *const u8);
+            }
+        }
+        Some(mapped.cast_const().cast())
+    }
+
+    /// Done with what [`Back::map`] gave: unmapped unless it stays mapped.
+    ///
+    /// # Safety
+    /// After a [`Back::map`] that gave a mapping.
+    unsafe fn unmap(&self) {
+        if !keep_mapped() {
+            // SAFETY: mapped by the caller's `map`; nothing written.
+            unsafe { self.buffer.Unmap(0, None) };
+        }
     }
 }
 
@@ -355,7 +419,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let (buffer, pooled) = read_back_buffer(host, total)?;
+    let (buffer, pooled, mapped) = read_back_buffer(host, total)?;
     // Only the subresources written (vilocity ee93826c8).
     let subs = target.ticket.subs.load(Ordering::Relaxed);
     let mut read = 0u64;
@@ -392,6 +456,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         layout: target.layout,
         ticket: target.ticket,
         before: Arc::new(target.before),
+        mapped: std::sync::atomic::AtomicUsize::new(mapped),
     })
 }
 
@@ -479,18 +544,17 @@ pub(crate) fn land(back: &Back) {
     let writer = if asynchronous() { writer() } else { None };
     let Some(writer) = writer else {
         // As before: tiled from the mapped buffer, where it lands.
-        let mut mapped = std::ptr::null_mut();
+        let mut mapped = false;
         // SAFETY: our read-back buffer, written by the list that has run;
         // it holds every footprint to its pitched end ([`record`]).
         unsafe {
             write(&back.footprints, &back.rows, back.mips, &back.layout, &back.ticket, &back.before, || {
-                if back.buffer.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
-                    return None;
-                }
-                Some(std::slice::from_raw_parts(mapped.cast::<u8>().cast_const(), extent(&back.footprints, &back.rows)))
+                let at = back.map()?;
+                mapped = true;
+                Some(std::slice::from_raw_parts(at, extent(&back.footprints, &back.rows)))
             });
-            if !mapped.is_null() {
-                back.buffer.Unmap(0, None);
+            if mapped {
+                back.unmap();
             }
         }
         return;
@@ -500,15 +564,14 @@ pub(crate) fn land(back: &Back) {
         return;
     }
     let len = extent(&back.footprints, &back.rows);
-    let mut mapped = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run; `len`
     // ends with its last subresource, which it holds ([`record`]).
     let data = unsafe {
-        if back.buffer.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
+        let Some(at) = back.map() else {
             return;
-        }
-        let data = std::slice::from_raw_parts(mapped.cast::<u8>().cast_const(), len).to_vec();
-        back.buffer.Unmap(0, None);
+        };
+        let data = std::slice::from_raw_parts(at, len).to_vec();
+        back.unmap();
         data
     };
     writer.send(Landing {

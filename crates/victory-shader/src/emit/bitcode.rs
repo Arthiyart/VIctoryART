@@ -162,6 +162,9 @@ enum Op {
     AtomicRmw(Rmw, V, V),
     /// Pointer, expected, new; returns `{i32, i1}`.
     CmpXchg(V, V, V),
+    /// `alloca` of the type, with the element count (an `i32` constant): a
+    /// thread's own array (DXIL's indexable temporaries), in the entry block.
+    Alloca(Ty, V),
 }
 
 #[derive(Debug, Clone)]
@@ -389,6 +392,35 @@ impl Module {
         }
     }
 
+    /// `v` as a sum of integer additions: its terms that are not constants, in order, and the
+    /// sum of those that are (wrapping, as the additions are). None where `v` is no addition
+    /// or holds no constant term. Follows at most `depth` levels of additions.
+    pub fn sum_terms(&self, v: V, depth: u32) -> Option<(Vec<V>, i64)> {
+        fn walk(m: &Module, v: V, depth: u32, terms: &mut Vec<V>, k: &mut i64, found: &mut bool) {
+            if let Some(c) = m.int_value(v) {
+                *k = k.wrapping_add(c);
+                *found = true;
+                return;
+            }
+            if depth > 0
+                && let V::Inst(i) = v
+                && let Op::Bin(Bin::Add, a, b) = m.insts[i as usize].op
+            {
+                walk(m, a, depth - 1, terms, k, found);
+                walk(m, b, depth - 1, terms, k, found);
+                return;
+            }
+            terms.push(v);
+        }
+        let V::Inst(i) = v else { return None };
+        if !matches!(self.insts[i as usize].op, Op::Bin(Bin::Add, ..)) {
+            return None;
+        }
+        let (mut terms, mut k, mut found) = (Vec::new(), 0i64, false);
+        walk(self, v, depth, &mut terms, &mut k, &mut found);
+        (found && !terms.is_empty()).then_some((terms, k))
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
@@ -553,6 +585,13 @@ impl Module {
     pub fn store(&mut self, block: usize, ptr: V, value: V) {
         let void = self.void();
         self.push(block, void, Op::Store(ptr, value));
+    }
+    /// A thread's own `of` (an array of `i32`, indexed with [`Module::element`]):
+    /// `alloca`, placed by the caller in the entry block (block 0).
+    pub fn alloca(&mut self, block: usize, of: Ty) -> V {
+        let ptr = self.ptr(of);
+        let one = self.i32(1);
+        self.push(block, ptr, Op::Alloca(of, one))
     }
     pub fn atomic(&mut self, block: usize, op: Rmw, ptr: V, value: V) -> V {
         let ty = self.type_of(value);
@@ -952,6 +991,12 @@ impl Module {
                     Op::CmpXchg(p, c, n) => {
                         w.record(46, &[rel(*p), rel(*c), rel(*n), 0, 6, 1, 6, 0]);
                     }
+                    // [allocated type, count type, count (an absolute id),
+                    // log2 alignment + 1 | explicit type (bit 6)]: alignment 4.
+                    Op::Alloca(ty, n) => {
+                        let count_ty = u64::from(self.type_of(*n).0);
+                        w.record(19, &[u64::from(ty.0), count_ty, u64::from(abs(*n)), 3 | 1 << 6]);
+                    }
                 }
                 if !self.is_void(inst.ty) {
                     inst_id += 1;
@@ -989,7 +1034,7 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             f(*a);
             f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(*v),
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::Alloca(_, v) => f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             f(*a);
             f(*b);

@@ -233,6 +233,9 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
             grow,
         };
+        // `VICTORY_RT_COUNT=1`: the node test, and a walk begun or stopped
+        // short here, counted ([`Lower::rt_count_site`]).
+        self.rt_count_site(b, guard);
         let c = self.cur;
         if bvh_miss() {
             // From trustno1-coder/VIctory-NVIDIA 23cd9aa4c (after ac24e23ba's
@@ -320,7 +323,7 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, guard);
+                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, guard, Some(true));
                 Some(NodeAt::Memory {
                     handle,
                     byte,
@@ -528,7 +531,14 @@ impl<'a> Lower<'a> {
     /// is left for the host to fetch, for lanes that run).
     /// With the waterfall ([`Lower::waterfall_here`]) also the heap slot of
     /// the copy's view (From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip)).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V, Option<V>) {
+    ///
+    /// `near`: with [`Lower::memory_shares`] (`VICTORY_MEMORY_NEAR=1`) the
+    /// look of an earlier load of the node's page is taken where there is
+    /// one ([`Lower::memory_near`]); `Some(true)`: the code is in no branch
+    /// of the instruction's own, and the loads after it may take the node's
+    /// page from this look. `None`: a look of its own (the second half of a
+    /// node that ends a page). From fxceless/victory-fork f299fba1a0.
+    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>, near: Option<bool>) -> (V, V, V, Option<V>) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -552,6 +562,12 @@ impl<'a> Lower<'a> {
             let mapped = self.page_there.expect("memory says");
             let handle = self.memory_handle_at(slot, true);
             return (handle, byte, mapped, Some(slot));
+        }
+        if let Some(record) = near
+            && self.memory_shares()
+        {
+            let (handle, byte, mapped) = self.memory_near(low, high, (low, high), guard, record);
+            return (handle, byte, mapped, None);
         }
         let (handle, byte) = self.memory(low, high, guard, false);
         let mapped = self.page_there.expect("memory says");
@@ -650,7 +666,7 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the box/triangle
                 // branch: a node is 64 bytes on 64, so its first half lies in
                 // one 64 KiB page whatever its kind.
-                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, None);
+                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, None, Some(false));
                 NodeAt::Memory { handle, byte, low, high, mapped, slot }
             }
             (None, None) => unreachable!(),
@@ -790,7 +806,7 @@ impl<'a> Lower<'a> {
             NodeAt::Memory { low, high, .. } => {
                 let (low, high) = self.address_plus(low, high, 64);
                 // Every lane in this block runs the instruction.
-                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, None);
+                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, None, None);
                 NodeAt::Memory {
                     handle,
                     byte,

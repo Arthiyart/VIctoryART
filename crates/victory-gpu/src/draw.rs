@@ -678,6 +678,91 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     );
 }
 
+/// `VICTORY_CLAMP_LEAD_QUIET=1`: a run's or a batch's clamp pass
+/// ([`clamp_run`], [`batches`]) leaves out its wait for every shader write
+/// before it when one was recorded in the same recording of the host list
+/// (a title barrier) with nothing since that may write (a dispatch, a draw
+/// that writes, a copy, clear or memory write, anything that waits for
+/// other work) and no other clamp pass (each writes the list's budget,
+/// which the next pass reads). The scratch buffer's own state change stays.
+/// Off by default.
+pub(crate) fn clamp_lead_quiet() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_CLAMP_LEAD_QUIET");
+        if on {
+            tracing::info!("clamp passes leave out their wait before them when a full wait came since the last write and the last pass (VICTORY_CLAMP_LEAD_QUIET=1)");
+        }
+        on
+    })
+}
+
+/// `VICTORY_RUN_THROUGH_TEXTURE_BARRIERS=1`: a title barrier made only of
+/// transitions of textures with memory of their own (not placed in a heap,
+/// nor in memory the title maps itself, nor placed views; no buffer, no
+/// aliasing or unordered access barrier, and no wait for buffers added)
+/// waits for nothing the indirect arguments are in: a run of clamped
+/// records (or a lean clamp) stays open across it
+/// ([`State::synced_textures_only`]). Off by default.
+pub(crate) fn run_through_texture_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_RUN_THROUGH_TEXTURE_BARRIERS");
+        if on {
+            tracing::info!("runs of clamped records stay open across title barriers of textures alone (VICTORY_RUN_THROUGH_TEXTURE_BARRIERS=1)");
+        }
+        on
+    })
+}
+
+/// [`State::since_wait`]: a draw whose shaders write.
+const DREW: u8 = 1;
+/// [`State::since_wait`]: a copy, clear, resolve, memory write, a wait for
+/// other work, or a recording begun (what came before it is not known).
+const OTHER_WRITE: u8 = 2;
+
+/// The enhanced wait before a clamp pass for what may have written since
+/// the last full wait ([`State::since_wait`]): compute dispatches alone,
+/// shaders of every stage, or anything.
+fn lead_for(since_wait: u8) -> crate::indirect::Lead {
+    use crate::indirect::Lead;
+    if since_wait & OTHER_WRITE != 0 {
+        Lead::Everything
+    } else if since_wait & DREW != 0 {
+        Lead::Shading
+    } else {
+        Lead::Compute
+    }
+}
+
+/// Since the last frame line: clamp passes recorded with no wait before
+/// them ([`clamp_lead_quiet`]); title barriers of textures alone that left
+/// runs open ([`run_through_texture_barriers`]), and of them those that
+/// found a run (or a lean clamp) open; transitions back to common left out
+/// as lists closed (`crate::host`'s `VICTORY_CLOSE_NO_COMMON`); clamp passes
+/// whose wait before them was an enhanced barrier narrower than every
+/// shader write (`crate::indirect::enhanced_leads`); submissions split
+/// because they named a list twice (`VICTORY_CLOSE_NO_COMMON`).
+pub(crate) static CARD_CUTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// With the frame line: [`CARD_CUTS`] per frame over `frames`. Nothing
+/// while none of their switches is on.
+pub(crate) fn card_cut_line(frames: f64) {
+    let [quiet, through, kept, close, enhanced, split] = std::array::from_fn(|i| CARD_CUTS[i].swap(0, Ordering::Relaxed));
+    if !(clamp_lead_quiet() || run_through_texture_barriers() || crate::host::close_no_common() || crate::indirect::enhanced_leads()) {
+        return;
+    }
+    tracing::info!(
+        "card barriers saved per frame: {:.1} clamp passes with no wait before them (VICTORY_CLAMP_LEAD_QUIET), {:.1} title barriers of textures alone gone through ({:.1} with a run kept open; VICTORY_RUN_THROUGH_TEXTURE_BARRIERS), {:.1} transitions back to common left out at close ({:.2} submissions split for a list named twice; VICTORY_CLOSE_NO_COMMON), {:.1} clamp passes after a narrower enhanced wait (VICTORY_CLAMP_ENHANCED)",
+        quiet as f64 / frames,
+        through as f64 / frames,
+        kept as f64 / frames,
+        close as f64 / frames,
+        split as f64 / frames,
+        enhanced as f64 / frames,
+    );
+}
+
 /// Whether indirect executions of one record are clamped in batches
 /// (`crate::indirect::batch`; `VICTORY_INDIRECT_BATCH=0`: each on its own,
 /// or in windows ([`windows`])).
@@ -828,6 +913,17 @@ pub(crate) struct State {
     /// The run opened last ([`clamp_run`]): later in-place executions read
     /// their records from it while `lean_after` names its host list.
     run: Option<Run>,
+    /// The host list (its address) in which a wait for every shader write
+    /// was recorded with nothing since that may write (a shader, copy,
+    /// clear or memory write) and no clamp pass (they write the budget):
+    /// the next pass may leave out its own wait before it
+    /// ([`clamp_lead_quiet`]).
+    lead_clean: Option<usize>,
+    /// What may have written in this host list since the last full wait
+    /// other than compute dispatches ([`DREW`], [`OTHER_WRITE`]): the scope
+    /// of an enhanced wait before a clamp pass
+    /// ([`crate::indirect::enhanced_leads`]).
+    since_wait: u8,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -4581,11 +4677,17 @@ impl State {
         // own code between them is not a call the host sees: with no barrier
         // the host card may run two stages at once ([`builder_barrier`]). The
         // first dispatch after the builder's waits for it the same way.
+        // With `VICTORY_BVH_BARRIER=2` a builder dispatch keeps it only where
+        // it depends on one before it ([`crate::bvh_barrier`]).
         if builder_barrier() {
             static AFTER_BUILDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let builder = crate::pipeline::is_builder(self.pipeline as This);
             let key = std::ptr::from_ref(list) as usize;
             if builder || AFTER_BUILDER.load(Ordering::Relaxed) == key {
+                let wait = !builder || !crate::bvh_barrier::narrow() || {
+                    let (named, written) = self.builder_addresses(p);
+                    crate::bvh_barrier::wait(key, self.pipeline as usize, &named, &written)
+                };
                 let barrier = D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -4595,8 +4697,10 @@ impl State {
                         }),
                     },
                 };
-                // SAFETY: an open list; a barrier that names no resource.
-                unsafe { list.list.ResourceBarrier(&[barrier]) };
+                if wait {
+                    // SAFETY: an open list; a barrier that names no resource.
+                    unsafe { list.list.ResourceBarrier(&[barrier]) };
+                }
                 AFTER_BUILDER.store(if builder { key } else { 0 }, Ordering::Relaxed);
             }
         }
@@ -6074,6 +6178,7 @@ impl State {
     fn buffers_written(&mut self) {
         self.lean_after = None;
         self.quiet = false;
+        self.lead_clean = None;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -6086,15 +6191,18 @@ impl State {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
             self.lean_after = None;
+            self.dirty(DREW);
         }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().writes)) {
             self.quiet = false;
+            self.dirty(DREW);
         }
         if let Some(p) = p
             && p.stages.iter().any(|s| s.shader.probe.is_some())
         {
             self.lean_after = None;
             self.quiet = false;
+            self.dirty(OTHER_WRITE);
             self.light_probe(list, p, false);
         }
     }
@@ -6105,6 +6213,7 @@ impl State {
         self.batch = None;
         self.lean_after = None;
         self.quiet = false;
+        self.dirty(OTHER_WRITE);
     }
 
     /// Something was recorded that may write memory the card reads
@@ -6114,11 +6223,13 @@ impl State {
     pub(crate) fn lean_broken(&mut self) {
         self.lean_after = None;
         self.quiet = false;
+        self.dirty(OTHER_WRITE);
     }
 
     /// A copy, clear, resolve or memory write was recorded ([`quiet_waits`]).
     pub(crate) fn wrote(&mut self) {
         self.quiet = false;
+        self.dirty(OTHER_WRITE);
     }
 
     /// Whether a full wait of the title's recorded now in `list` has
@@ -6153,6 +6264,95 @@ impl State {
 
     /// [`HostList::first_use`] key of [`quiet_waits`].
     const QUIET_USE: usize = usize::MAX - 0x7b;
+
+    /// [`HostList::first_use`] key of [`clamp_lead_quiet`].
+    const LEAD_USE: usize = usize::MAX - 0x7c;
+
+    /// [`HostList::first_use`] key of [`State::since_wait`].
+    const SINCE_USE: usize = usize::MAX - 0x7d;
+
+    /// Something other than a compute dispatch that may write was recorded:
+    /// [`DREW`] or [`OTHER_WRITE`]. (A dispatch only clears `lead_clean`.)
+    fn dirty(&mut self, what: u8) {
+        self.lead_clean = None;
+        self.since_wait |= what;
+    }
+
+    /// A wait for every shader write (and every resource) was recorded in
+    /// `list` ([`clamp_lead_quiet`], [`crate::indirect::enhanced_leads`]).
+    pub(crate) fn full_wait_recorded(&mut self, list: &HostList) {
+        let _ = list.first_use(Self::LEAD_USE);
+        let _ = list.first_use(Self::SINCE_USE);
+        self.lead_clean = Some(std::ptr::from_ref(list) as usize);
+        self.since_wait = 0;
+    }
+
+    /// What a clamp pass recorded now in `list` waits for before it: nothing
+    /// ([`clamp_lead_quiet`]), only the kinds of work that may have written
+    /// since the last full wait (enhanced barriers,
+    /// [`crate::indirect::enhanced_leads`]), or every shader write (a
+    /// barrier on every resource, as before). Then
+    /// [`State::clamp_recorded`] once the pass is recorded.
+    fn pass_lead(&mut self, list: &HostList) -> crate::indirect::Lead {
+        use crate::indirect::Lead;
+        if self.lead_quiet(list) {
+            return Lead::Nothing;
+        }
+        if !crate::indirect::enhanced_leads() {
+            return Lead::Every;
+        }
+        // A new recording: what came before it in the call is not known.
+        if list.first_use(Self::SINCE_USE) {
+            self.since_wait = OTHER_WRITE;
+        }
+        lead_for(self.since_wait)
+    }
+
+    /// Whether the clamp pass recorded next in `list` may leave out its
+    /// wait before it ([`clamp_lead_quiet`]): a full wait was recorded in
+    /// this recording of the list, and nothing that may write, and no other
+    /// clamp, came since.
+    fn lead_quiet(&mut self, list: &HostList) -> bool {
+        if list.first_use(Self::LEAD_USE) {
+            self.lead_clean = None;
+        }
+        clamp_lead_quiet() && self.lead_clean == Some(std::ptr::from_ref(list) as usize)
+    }
+
+    /// A clamp pass was recorded (it writes the list's budget), having
+    /// waited before it for `lead`: the next one waits for it.
+    fn clamp_recorded(&mut self, lead: crate::indirect::Lead) {
+        use crate::indirect::Lead;
+        self.lead_clean = None;
+        match lead {
+            Lead::Nothing => {
+                CARD_CUTS[0].fetch_add(1, Ordering::Relaxed);
+            }
+            Lead::Every | Lead::Everything => self.since_wait = 0,
+            Lead::Shading => {
+                CARD_CUTS[4].fetch_add(1, Ordering::Relaxed);
+                self.since_wait &= !DREW;
+            }
+            Lead::Compute => {
+                CARD_CUTS[4].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// A title barrier that waits for nothing: transitions of textures of
+    /// their own memory alone ([`run_through_texture_barriers`]). What
+    /// [`State::synced`] does, but a run (or a lean clamp) stays open: no
+    /// write came since its pass (those end it themselves), and the
+    /// barrier makes nothing the arguments may be visible.
+    pub(crate) fn synced_textures_only(&mut self) {
+        if self.lean_after.is_some() {
+            CARD_CUTS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        CARD_CUTS[1].fetch_add(1, Ordering::Relaxed);
+        if self.batch.as_ref().is_some_and(|b| b.wrote) {
+            self.batch = None;
+        }
+    }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
@@ -6189,7 +6389,9 @@ impl State {
             return Some((b.scratch.clone(), at));
         }
         self.batch = None;
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let lead = self.pass_lead(list);
+        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), lead)?;
+        self.clamp_recorded(lead);
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -6231,7 +6433,9 @@ impl State {
         // What the pass cannot read is clamped alone, with no pass for nothing.
         crate::indirect::batch::words(kind)?;
         u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?.checked_add(32)?;
-        let (mut table, scratch) = crate::indirect::open_run(list, (id, &args.buffer))?;
+        let lead = self.pass_lead(list);
+        let (mut table, scratch) = crate::indirect::open_run(list, (id, &args.buffer), lead)?;
+        self.clamp_recorded(lead);
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind);
@@ -6477,6 +6681,10 @@ impl State {
                 } else {
                     crate::indirect::bound_lead(list, (&args.buffer, offset), count_arg, (kind, step, records), !lean)
                 };
+                // (It writes the list's budget: the next pass waits for it.)
+                if bounded.is_some() {
+                    self.lead_clean = None;
+                }
                 // Its full wait after it covers all recorded before; the
                 // execution and what comes after it may break that again.
                 self.lean_after = (clamp_lean() && alone && bounded.is_some()).then_some(list_key);
@@ -6588,9 +6796,67 @@ fn thread_dimensions() -> bool {
 /// Only builder dispatches (and the one after them) take it, so it is inert
 /// while the builder is off. From Whiplash-AMD 2026.11.30
 /// (whiplash-amd-source.zip).
+///
+/// `VICTORY_BVH_BARRIER=2`: a builder dispatch keeps its barrier only where
+/// it depends on a dispatch before it, by the builder's calls the
+/// interposer marks in the list and the addresses the dispatches name
+/// ([`crate::bvh_barrier`]); the dispatch after the builder's keeps its own.
 fn builder_barrier() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BARRIER").is_some_and(|v| v == "1"))
+    crate::bvh_barrier::mode() != 0
+}
+
+impl State {
+    /// The title addresses a dispatch of the structure builder names, as
+    /// [`State::memory_ready`] and `crate::memory::ready` read them: its
+    /// root views, and the addresses its root constants hold (a pair, low
+    /// dword then bits 32 to 39, or one in 256-byte units); and of them
+    /// those it may write: its root views of unordered access and the
+    /// constants' addresses (how the program uses those is not known).
+    /// For [`crate::bvh_barrier::wait`].
+    fn builder_addresses(&self, p: &crate::pipeline::host::HostPipeline) -> (Vec<u64>, Vec<u64>) {
+        let roots = self.roots_ref(true);
+        let mut written: Vec<u64> = p
+            .stages
+            .first()
+            .map(|s| s.translated())
+            .map(|t| {
+                t.used
+                    .iter()
+                    .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+                    .filter_map(|u| match roots.get(usize::from(u.slot)) {
+                        Some(&Root::View(address)) => Some(address),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut named = Vec::new();
+        for root in roots {
+            match root {
+                Root::View(address) => named.push(*address),
+                Root::Constants(values) => {
+                    for (i, &c) in values.iter().enumerate() {
+                        if let Some(&high) = values.get(i + 1)
+                            && (1..=0x1F).contains(&high)
+                            && c >= 0x1_0000
+                        {
+                            let at = u64::from(c) | u64::from(high) << 32;
+                            named.push(at);
+                            written.push(at);
+                        }
+                        if (0x0100_0000..0x2000_0000).contains(&c) {
+                            let at = u64::from(c) << 8;
+                            named.push(at);
+                            written.push(at);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        named.extend_from_slice(&written);
+        (named, written)
+    }
 }
 
 /// The groups of `size` threads that hold `threads`.
@@ -7501,5 +7767,68 @@ mod sample_mask_tests {
         state.set_sample_mask(0x0000_0000_0000_ffff);
         state.reset(std::ptr::null());
         assert_eq!(state.pixel_mask(), None, "a list's Reset returns the sample mask to all samples");
+    }
+}
+
+#[cfg(test)]
+mod card_cut_tests {
+    use super::*;
+    use crate::indirect::Lead;
+
+    /// The enhanced wait before a clamp pass covers what may have written
+    /// since the last full wait (`VICTORY_CLAMP_ENHANCED`).
+    #[test]
+    fn the_enhanced_lead_covers_what_wrote() {
+        assert_eq!(lead_for(0), Lead::Compute);
+        assert_eq!(lead_for(DREW), Lead::Shading);
+        assert_eq!(lead_for(OTHER_WRITE), Lead::Everything);
+        assert_eq!(lead_for(DREW | OTHER_WRITE), Lead::Everything);
+    }
+
+    /// Anything that may write, and every clamp pass, ends what lets the
+    /// next pass leave its wait out (`VICTORY_CLAMP_LEAD_QUIET`); only
+    /// dispatches leave the enhanced scope at compute.
+    #[test]
+    fn writes_and_clamps_end_a_quiet_lead() {
+        let key = 0x1234usize;
+        let mut s = State::default();
+        let clean = |s: &mut State| {
+            s.lead_clean = Some(key);
+            s.since_wait = 0;
+        };
+        clean(&mut s);
+        s.buffers_written();
+        assert_eq!((s.lead_clean, s.since_wait), (None, 0), "a dispatch: compute alone");
+        clean(&mut s);
+        s.dirty(DREW);
+        assert_eq!((s.lead_clean, s.since_wait), (None, DREW), "a draw that may write");
+        for write in [State::copied, State::lean_broken, State::wrote] {
+            clean(&mut s);
+            write(&mut s);
+            assert_eq!((s.lead_clean, s.since_wait), (None, OTHER_WRITE));
+        }
+        clean(&mut s);
+        s.clamp_recorded(Lead::Nothing);
+        assert_eq!(s.lead_clean, None, "a pass writes the budget the next one reads");
+        s.since_wait = DREW | OTHER_WRITE;
+        s.clamp_recorded(Lead::Shading);
+        assert_eq!(s.since_wait, OTHER_WRITE);
+        s.clamp_recorded(Lead::Everything);
+        assert_eq!(s.since_wait, 0);
+        s.since_wait = DREW;
+        s.clamp_recorded(Lead::Every);
+        assert_eq!(s.since_wait, 0, "a wait on every resource waits for all");
+    }
+
+    /// A barrier of textures alone keeps a run open; any other wait of the
+    /// title's ends it (`VICTORY_RUN_THROUGH_TEXTURE_BARRIERS`).
+    #[test]
+    fn texture_barriers_keep_a_run_open() {
+        let mut s = State::default();
+        s.lean_after = Some(1);
+        s.synced_textures_only();
+        assert_eq!(s.lean_after, Some(1));
+        s.synced();
+        assert_eq!(s.lean_after, None);
     }
 }

@@ -69,6 +69,12 @@ fn piece_len(size: u64) -> Option<u64> {
     (len <= MOST).then_some(len)
 }
 
+/// Whether a buffer of `size` bytes is placed in a block (when there is
+/// room: else it is its own), as [`buffer`] decides.
+pub(crate) fn places(size: u64) -> bool {
+    on() && piece_len(size).is_some()
+}
+
 /// How many empty blocks of each kind stay ([`room`]): none under the
 /// commit floor or when commit is critical, one on a small host, under the
 /// commit's low line or memory pressure, else [`KEPT`].
@@ -295,6 +301,7 @@ fn place(device: &ID3D12Device, small: &'static Small, size: u64, gone: fn(&'sta
     if !give_back_with(&buffer, small, piece, gone) {
         return None;
     }
+    crate::wset::heap_mapped(data.cast_const().cast(), piece.len, if kind == UPLOAD { crate::wset::Heap::Upload } else { crate::wset::Heap::Shared });
     small.held.fetch_add(piece.len, Ordering::Relaxed);
     let data = data.cast::<u8>();
     if again {

@@ -2325,3 +2325,264 @@ fn shadow_ray_programs_are_told_by_name() {
     assert!(!occlusion_program(b"..CS_CollisionRaytraced.."));
     assert!(!occlusion_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));
 }
+
+/// From fxceless/victory-fork f299fba1a0 (`VICTORY_MEMORY_NEAR=1`,
+/// `lower.rs` `memory_near`): loads by address that take the look in the
+/// directory of an earlier load of the same page read what each load alone
+/// reads, on the card, where the page a load names is that of the earlier
+/// look (the second load from one base) and where it is not (lanes whose
+/// load crosses into the next page, and a load from another base between
+/// them); and nothing is noted missing.
+#[test]
+fn loads_that_share_their_looks_in_the_directory_read_what_each_looks_for() {
+    const PAGE: u64 = 1 << 16;
+    const FIRST: u64 = 0x10;
+    // 64 bytes short of a page's end: lanes 0-15 in page 0x10, 16-63 in
+    // page 0x11, and the load at +4 of lane 15 in page 0x11 too.
+    let base = FIRST * PAGE + 0xFFC0;
+    let words: [u32; 26] = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0: 4 * t
+        0x4A04_0200, // v_add_nc_u32 v2, s0, v1
+        0x7E06_0201, // v_mov_b32 v3, s1
+        0xDC30_8000,
+        0x047D_0002, // global_load_dword v4, v[2:3], off
+        0x4A10_04FF,
+        0x0001_0000, // v_add_nc_u32 v8, 0x10000, v2
+        0x7E12_0201, // v_mov_b32 v9, s1
+        0xDC30_8000,
+        0x057D_0008, // global_load_dword v5, v[8:9], off
+        0xDC30_8004,
+        0x067D_0002, // global_load_dword v6, v[2:3], off offset:4
+        0xDC30_8008,
+        0x077D_0008, // global_load_dword v7, v[8:9], off offset:8
+        0x4A18_04FF,
+        0x0002_0040, // v_add_nc_u32 v12, 0x20040, v2: page 0x13 + 4 * t
+        0x7E1A_0201, // v_mov_b32 v13, s1
+        0xDC70_8000,
+        0x007D_040C, // global_store_dword v[12:13], v4, off
+        0xDC70_8100,
+        0x007D_050C, // global_store_dword v[12:13], v5, off offset:256
+        0xDC70_8200,
+        0x007D_060C, // global_store_dword v[12:13], v6, off offset:512
+        0xDC70_8300,
+        0x007D_070C, // global_store_dword v[12:13], v7, off offset:768
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: Vec::new(),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2 << 1, // s0, s1: 64-bit base address
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let lowered = |near: bool| {
+        super::TEST_RT.set(true);
+        super::TEST_MEMORY_NEAR.set(near);
+        let built = build_compute_shader(&native);
+        super::TEST_MEMORY_NEAR.set(false);
+        super::TEST_RT.set(false);
+        built.expect("lowers through the directory").0
+    };
+    let (plain, near) = (lowered(false), lowered(true));
+    assert_ne!(plain.dxil, near.dxil, "the loads lowered as before");
+    assert!(near.root_srvs.contains(&super::SLOT_MEMORY));
+
+    // Pages 0x10-0x12 are copy 1 (the loads'), page 0x13 copy 2 (the
+    // stores'). Each dword of copy 1 holds its own index.
+    let arena: Vec<u32> = (0..3 * PAGE as u32 / 4).map(|i| 0x5000_0000 + i).collect();
+    let at = |address: u64| 0x5000_0000 + (((address >> 16) - FIRST) * PAGE / 4 + (address & 0xFFFF) / 4) as u32;
+    let directory = make_directory(
+        FIRST as u32 + 5,
+        &[
+            (FIRST as u32, 1, 0, false),
+            (FIRST as u32 + 1, 1, PAGE as u32, false),
+            (FIRST as u32 + 2, 1, 2 * PAGE as u32, false),
+            (FIRST as u32 + 3, 2, 0, false),
+        ],
+    );
+    let mut expected = vec![0u32; 256];
+    for t in 0..64u64 {
+        let a = base + 4 * t;
+        for (k, address) in [a, a + PAGE, a + 4, a + PAGE + 8].into_iter().enumerate() {
+            expected[k * 64 + t as usize] = at(address);
+        }
+    }
+
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for warp in [false, true] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 device for warp={warp}; skipped");
+            continue;
+        };
+        for (label, shader) in [("each load looks", &plain), ("looks shared", &near)] {
+            let (root, pso) = host.compute_pipeline(shader).expect("pipeline");
+            let ud = user_data_constants(shader, [base as u32, (base >> 32) as u32, 0, 0], 0, 0, 0);
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud)),
+                            (1, Root::Uav(super::MEMORY_FAULTS)),
+                            (2, Root::DeviceSrv(directory.clone())),
+                        ],
+                        views: &[View::NullRawUav, View::RawUavData(&arena), View::RawUav(256)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .expect("dispatch");
+            for (n, (got, want)) in out[0].iter().zip(&expected).enumerate() {
+                assert_eq!(got, want, "warp={warp}, {label}: load {} of lane {}", n / 64, n % 64);
+            }
+            let faults = faulted_pages(&out[1]);
+            assert!(faults.is_empty(), "warp={warp}, {label}: unexpected faults {faults:#x?}");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
+
+/// The node test through the directory with loads that share their looks
+/// (`VICTORY_MEMORY_NEAR=1`, From fxceless/victory-fork f299fba1a0): lowers
+/// and validates, both forms.
+#[test]
+fn the_node_test_lowers_with_looks_shared() {
+    super::TEST_RT.set(true);
+    super::TEST_MEMORY_NEAR.set(true);
+    let built = [false, true].map(|wide| build(wide, WHOLE));
+    super::TEST_MEMORY_NEAR.set(false);
+    super::TEST_RT.set(false);
+    for (wide, b) in [false, true].into_iter().zip(built) {
+        let (shader, _) = b.unwrap_or_else(|e| panic!("wide={wide}: {e}"));
+        assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
+    }
+}
+
+/// The walk counter (`VICTORY_RT_COUNT=1`, `lower.rs` `rt_count_site`): a
+/// node test adds the lanes that run it to its count past the faults
+/// buffer's page notes, one add per wave; the test's results are as
+/// without it.
+///
+/// The same node test three times in a loop (a walk loop of the lowering's
+/// own: one around a node test): three node tests a lane, and one walk
+/// begun, in its first turn.
+#[test]
+fn the_walk_counter_counts_the_lanes_that_run_a_node_test() {
+    the_walk_counter_counts(false);
+    the_walk_counter_counts(true);
+}
+
+fn the_walk_counter_counts(looped: bool) {
+    let mut words = program(true, WHOLE);
+    if looped {
+        let enter = words.iter().position(|&w| w == 0xBE94_037E).expect("the exec save");
+        words.insert(enter, 0xBE9E_0380); // s_mov_b32 s30, 0
+        let leave = words.iter().position(|&w| w == 0xBEFE_0314).expect("the exec restore");
+        words.splice(
+            leave + 1..leave + 1,
+            [
+                0x801E_811E, // s_add_u32 s30, s30, 1
+                0xBF0A_831E, // s_cmp_lt_u32 s30, 3
+                0xBF85_FFF5, // s_cbranch_scc1 (back to the exec save)
+            ],
+        );
+    }
+    super::TEST_RT.set(true);
+    super::TEST_RT_COUNT.set(true);
+    let built = build_compute_shader(&native(&words));
+    super::TEST_RT_COUNT.set(false);
+    super::TEST_RT.set(false);
+    let (shader, _) = built.expect("lowers with the walk counter");
+    assert!(shader.root_uavs.contains(&super::SLOT_FAULTS));
+    let turns = if looped { 3 } else { 1 };
+
+    // A triangle at title address 0x10_0000 (page 0x10, copy 1).
+    let pointer = 0x2_0000u64;
+    let address = bvh::node_address(0, bvh::BOX_SORT, pointer);
+    assert_eq!(address, 0x10_0000);
+    let node = nodes::triangles(&[[5.0, 0.0, 2.0], [5.0, 2.0, -2.0], [5.0, -2.0, -2.0]], 9);
+    let mut arena = vec![0u32; 1 << 14];
+    arena[..node.len()].copy_from_slice(&node);
+    let directory = make_directory(0x12, &[(0x10, 1, 0, false)]);
+    let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 100.0);
+    let entries: Vec<(bool, u64, Ray)> = (0..THREADS).map(|t| (t % 3 != 0, pointer, ray)).collect();
+    let running = entries.iter().filter(|e| e.0).count() as u32;
+    let want = bvh::intersect(&node, bvh::kind(pointer), &ray, true);
+
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for warp in [false, true] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 device for warp={warp}; skipped");
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        let records = directory_records(&entries);
+        let ud = user_data_constants(&shader, [0; 4], 0, 2, 0);
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(ud)),
+                        (1, Root::Uav(super::MEMORY_FAULTS + super::RT_COUNTS)),
+                        (2, Root::DeviceSrv(directory.clone())),
+                    ],
+                    views: &[
+                        View::DeviceRawSrv(&records),
+                        View::RawUav(4 * THREADS),
+                        View::NullRawUav,
+                        View::RawUavData(&arena),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("dispatch");
+        for (t, got) in out[0].chunks_exact(4).enumerate() {
+            if entries[t].0 {
+                assert_eq!(got, want, "warp={warp}, lane {t}");
+            }
+        }
+        let faults = &out[1];
+        let counted = |k: u32| faults[(super::MEMORY_FAULTS + k) as usize];
+        assert_eq!(counted(super::RT_TESTS), turns * running, "warp={warp}, looped={looped}: node tests counted");
+        let begun = if looped { running } else { 0 };
+        assert_eq!(counted(super::RT_STARTED), begun, "warp={warp}, looped={looped}: walks begun");
+        // Far from the loop limit: none stopped short.
+        assert_eq!(counted(super::RT_STOPPED), 0, "warp={warp}, looped={looped}: walks stopped");
+        // The deepest walk: the loop's three turns; none near the deep turn.
+        let deepest = if looped { turns } else { 0 };
+        assert_eq!(counted(super::RT_DEEPEST), deepest, "warp={warp}, looped={looped}: deepest walk");
+        assert_eq!(counted(super::RT_DEEP), 0, "warp={warp}, looped={looped}: deep walks");
+        if !looped {
+            // No walk loop around the test: none left either.
+            for k in [super::RT_HITS, super::RT_ENDED] {
+                assert_eq!(counted(k), 0, "warp={warp}: count {k}");
+            }
+        }
+        assert!(faulted_pages(&faults[..super::MEMORY_FAULTS as usize]).is_empty(), "warp={warp}: faults");
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}

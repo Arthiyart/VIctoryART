@@ -509,7 +509,8 @@ mod tests {
 
     #[test]
     fn a_clock_puts_its_time_in_the_stages_it_went_through() {
-        // (Other tests do not submit: the counters are this test's.)
+        // Other tests that ran earlier on this thread may have timed a submission: start clean.
+        let _ = take(1.0);
         let mut clock = Clock::begin();
         if clock.outer.is_none() {
             return;

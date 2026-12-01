@@ -213,6 +213,13 @@ fn relative_end(reg: u8, vgprs: u16, window: Option<u16>) -> u16 {
     window.map_or(vgprs, |n| vgprs.min(u16::from(reg) + n))
 }
 
+/// How many VGPRs from `reg` an M0-relative access names in a program of
+/// `vgprs` VGPRs (with [`movrel_window`]): the registers its read or write
+/// lists hold from `reg` up.
+pub(crate) fn relative_span(reg: u8, vgprs: u16) -> u16 {
+    relative_end(reg, vgprs, movrel_window()).saturating_sub(u16::from(reg))
+}
+
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).

@@ -158,6 +158,7 @@ gave ideas only, re-implemented here.
 | [TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay), [rayane-creato1r/Vice-Tay](https://github.com/rayane-creato1r/Vice-Tay) | Placed view leak fix, copies at their place handed back to COMMON (6ca29bc1b8, Belobug#425 by MamaLeVrai), a page map's stale owner dropped (fddf8c795e by ahmetbagci) and others |
 | [cxchhh/victory-gta6](https://github.com/cxchhh/victory-gta6) | Lighting and descriptor fixes, only what reads a title write is flushed first (VICTORY_WRITTEN_AT, 872106959e) |
 | [fxceless/VIctory](https://github.com/fxceless/VIctory) | Fixes |
+| [fxceless/victory-fork](https://github.com/fxceless/victory-fork) | Ray-tracing node reads kept near their page (`VICTORY_MEMORY_NEAR`, f299fba1a0); only that change, not its tree |
 | [kyokyotosh/VIctory-6700XT](https://github.com/kyokyotosh/VIctory-6700XT) | RDNA2 memory limits, prelude pool (kyoto) |
 | [Biskwit/VIctory-reloaded](https://github.com/Biskwit/VIctory-reloaded) | Preludes and Present on the sender, the card-steps plan once, one walk per list (75daf09, a82c8c6, 0cbf553, 0217262), refresh stamps (9d4a6d25c1, 7ca8d60133), card copies looked up by address (18d69b1d59); by way of bymsec/victory-rx580 |
 | [ImTaneax/VIctory-RTX3050-4gb](https://github.com/ImTaneax/VIctory-RTX3050-4gb) | The landing thread tells the title at its first signal (VICTORY_RELAY_EACH, bd79bb1825) |

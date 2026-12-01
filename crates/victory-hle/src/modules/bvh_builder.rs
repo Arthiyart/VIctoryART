@@ -111,9 +111,11 @@ pub struct Interpose<'a> {
 
 /// Whether the title's imports go through ours: for the listening post
 /// (`VICTORY_DXR_TRACE`) or for the host's own structures
-/// (`VICTORY_DXR_NATIVE`). Neither by default.
+/// (`VICTORY_DXR_NATIVE`), or to mark its calls in their lists for the
+/// builder barriers (`VICTORY_BVH_BARRIER=2`, `victory_gpu::bvh_barrier`).
+/// None by default.
 fn interposed() -> bool {
-    traced() || dxr::native_on()
+    traced() || dxr::native_on() || victory_gpu::bvh_barrier::narrow()
 }
 
 /// Whether the listening post logs and counts (`VICTORY_DXR_TRACE`).
@@ -1041,8 +1043,11 @@ unsafe extern "system" fn build_batched(
         );
     }
     let since = Instant::now();
+    // `VICTORY_BVH_BARRIER=2`: the call marked in its list (`victory_gpu::bvh_barrier`).
+    victory_gpu::bvh_barrier::call(list, victory_gpu::bvh_barrier::Call::Build, true);
     // SAFETY: as above.
     unsafe { std::mem::transmute::<*const (), Build>(original(BUILD))(this, list, count, descs) };
+    victory_gpu::bvh_barrier::call(list, victory_gpu::bvh_barrier::Call::Build, false);
     took(since);
     // The host's builds of the same come after the console's in the list.
     if native {
@@ -1087,10 +1092,13 @@ unsafe extern "system" fn copy_structure(
         tracing::info!("dxr trace: copy call {call}: {what} {source:#x} -> {dest:#x}");
     }
     let since = Instant::now();
+    // `VICTORY_BVH_BARRIER=2`: the call marked in its list (`victory_gpu::bvh_barrier`).
+    victory_gpu::bvh_barrier::call(list, victory_gpu::bvh_barrier::Call::Copy, true);
     // SAFETY: as above.
     unsafe {
         std::mem::transmute::<*const (), Copy>(original(COPY))(this, list, dest, source, mode)
     };
+    victory_gpu::bvh_barrier::call(list, victory_gpu::bvh_barrier::Call::Copy, false);
     took(since);
     // The host copies its own structure the same way, after the console's.
     if dxr::native_on() {
@@ -1272,12 +1280,15 @@ unsafe extern "system" fn rehydrate_batched(
         }
     }
     let since = Instant::now();
+    // `VICTORY_BVH_BARRIER=2`: the call marked in its list (`victory_gpu::bvh_barrier`).
+    victory_gpu::bvh_barrier::call(list, victory_gpu::bvh_barrier::Call::Rehydrate, true);
     // SAFETY: as above.
     let code = unsafe {
         std::mem::transmute::<*const (), Rehydrate>(original(REHYDRATE))(
             this, list, count, descs, shipped,
         )
     };
+    victory_gpu::bvh_barrier::call(list, victory_gpu::bvh_barrier::Call::Rehydrate, false);
     took(since);
     // The host builds what the title's builder unpacked, from the geometries
     // the descriptions name, after it in the list; nothing if the builder

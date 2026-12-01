@@ -75,7 +75,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
+use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RT_COUNTS};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::host::HostHeap;
@@ -125,6 +125,59 @@ fn fault_sink() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::pipeline::ray_tracing::asked_on() && crate::toggled!("VICTORY_FAULT_SINK"))
 }
+
+/// Dwords of the faults buffer: the page notes, and past them the walk
+/// counts (`VICTORY_RT_COUNT=1`, [`RT_COUNTS`]), which page notes never
+/// reach.
+const FAULT_DWORDS: u32 = MEMORY_FAULTS + RT_COUNTS;
+
+/// `VICTORY_RT_COUNT=1`: the walk counts the shaders added since the
+/// frame-rate line last took them ([`rt_count_line`]), in the order of
+/// `victory_shader::emit::RT_STARTED` and the others.
+static RT_COUNTED: [std::sync::atomic::AtomicU64; RT_COUNTS as usize] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; RT_COUNTS as usize];
+
+/// `VICTORY_RT_COUNT=1`: the walk counts per frame since the last call
+/// (`frames` frames went by), a line of its own for the log; `None` without
+/// the switch. Rays started, node tests (the average depth of a walk: node
+/// tests a ray), the deepest walk since the last line, walks that reached
+/// [`victory_shader::emit::RT_DEEP_TURNS`] turns, walks stopped short at
+/// `VICTORY_WALK_LIMIT` or the loop limit, walks left and those with a hit
+/// (walks the recognizer reads).
+pub(crate) fn rt_count_line(frames: f64) -> Option<String> {
+    use std::sync::atomic::Ordering;
+    use victory_shader::emit::{RT_DEEP, RT_DEEPEST, RT_ENDED, RT_HITS, RT_STARTED, RT_STOPPED, RT_TESTS};
+    if !victory_shader::emit::rt_count() {
+        return None;
+    }
+    let take = |k: u32| RT_COUNTED[k as usize].swap(0, Ordering::Relaxed);
+    let counts: [u64; 6] = [RT_STARTED, RT_TESTS, RT_DEEP, RT_STOPPED, RT_ENDED, RT_HITS].map(take);
+    let deepest = take(RT_DEEPEST);
+    Some(rt_count_text(counts, deepest, frames, victory_shader::emit::walk_limit()))
+}
+
+/// The text of [`rt_count_line`]: `counts` are the totals of rays started,
+/// node tests, deep walks, walks stopped short, walks left and those with a
+/// hit over `frames` frames; `deepest` the most turns one walk made;
+/// `limit` the walk limit (0: the loop limit).
+fn rt_count_text(counts: [u64; 6], deepest: u64, frames: f64, limit: u32) -> String {
+    let per = |n: u64| n as f64 / frames.max(1.0);
+    let [started, tests, deep, stopped, ended, hits] = counts.map(per);
+    let limit = match limit {
+        0 => "the loop limit".to_owned(),
+        n => format!("VICTORY_WALK_LIMIT={n}"),
+    };
+    format!(
+        "ray walks per frame (VICTORY_RT_COUNT): {started:.0} rays started, {tests:.0} node tests, \
+         depth {:.1} node tests a ray on average, deepest walk {deepest} turns, \
+         {deep:.0} walks of {} turns or more, {stopped:.0} walks stopped short at {limit} ({:.3}% of rays), \
+         {ended:.0} recognized walks left, {hits:.0} with a hit",
+        tests / started.max(1.0),
+        victory_shader::emit::RT_DEEP_TURNS,
+        100.0 * stopped / started.max(1.0)
+    )
+}
+
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -384,6 +437,9 @@ struct Memory {
     faults: (ID3D12Resource, *mut u32, u64),
     /// Where shaders note faults once no more are taken ([`fault_sink`]).
     fault_sink: Option<(ID3D12Resource, u64)>,
+    /// `VICTORY_RT_COUNT=1`: the walk counts' running totals as last read
+    /// ([`Memory::take_rt_counts`]).
+    rt_seen: [u32; RT_COUNTS as usize],
     /// Copy `n` is `views[n - 1]`: the buffer of its view and its bytes.
     views: Vec<(ID3D12Resource, u64)>,
     /// Per view, its copy (None: a pool's, whose chunks are `chunks`).
@@ -593,10 +649,10 @@ impl Memory {
         // 59e7a0133).
         crate::watch::own(entries, bytes as usize);
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        let (faults, data) = host.shared_buffer(u64::from(FAULT_DWORDS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
+        unsafe { std::ptr::write_bytes(data, 0, FAULT_DWORDS as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
@@ -604,6 +660,7 @@ impl Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
             fault_sink: None,
+            rt_seen: [0; RT_COUNTS as usize],
             views: Vec::new(),
             slot_shadows: Vec::new(),
             pools: Vec::new(),
@@ -668,10 +725,10 @@ impl Memory {
         // Only with the once-only budget (`VICTORY_RT_FAULT_KEEP=0`): pages
         // recycled under a budget (the default) are taken from faults for
         // the whole run, so faults are always read.
-        if fault_sink() && !fault_recycle() && self.fault_held.len() >= FAULTS_ALL {
+        if fault_sink() && !fault_recycle() && !victory_shader::emit::rt_count() && self.fault_held.len() >= FAULTS_ALL {
             if self.fault_sink.is_none()
                 && let Some(host) = host()
-                && let Some(buffer) = host.uav_buffer(u64::from(MEMORY_FAULTS) * 4)
+                && let Some(buffer) = host.uav_buffer(u64::from(FAULT_DWORDS) * 4)
             {
                 crate::host::name(&buffer, || "title memory by address: faults nobody reads".into());
                 // SAFETY: a live buffer.
@@ -1285,6 +1342,39 @@ impl Memory {
         }
     }
 
+    /// `VICTORY_RT_COUNT=1`: what the walks counted since the last frame
+    /// (running totals the shaders add to and nobody clears: a total read
+    /// while the card adds is taken whole the next frame), added to
+    /// [`RT_COUNTED`] for the frame-rate line.
+    fn take_rt_counts(&mut self) {
+        if !victory_shader::emit::rt_count() {
+            return;
+        }
+        for (k, seen) in self.rt_seen.iter_mut().enumerate() {
+            // SAFETY: inside the faults' mapping ([`FAULT_DWORDS`]); the GPU
+            // may be adding to it.
+            let at = unsafe { self.faults.1.add(MEMORY_FAULTS as usize + k) };
+            if k == victory_shader::emit::RT_DEEPEST as usize {
+                // A maximum, not a running total: taken, and set back to 0
+                // (a raise the card makes in between may be lost: only a
+                // diagnostic).
+                // SAFETY: as above; the mapping is the host's to write too.
+                let most = unsafe {
+                    let most = at.read_volatile();
+                    at.write_volatile(0);
+                    most
+                };
+                RT_COUNTED[k].fetch_max(u64::from(most), std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            // SAFETY: as above.
+            let now = unsafe { at.read_volatile() };
+            let added = now.wrapping_sub(*seen);
+            *seen = now;
+            RT_COUNTED[k].fetch_add(u64::from(added), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
         // Shaders note them where nobody reads ([`fault_sink`]): no page is
@@ -1779,6 +1869,7 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
+        m.take_rt_counts();
         m.look_again();
         m.report();
         #[cfg(feature = "diagnostics")]
@@ -2305,6 +2396,21 @@ mod tests {
         title[41] = 8;
         assert_eq!(merge(&title, &mut ours, false), 1);
         assert_eq!(ours, title);
+    }
+
+    /// The walk counter's line: totals per frame, the average depth, the
+    /// deepest walk as it was taken (not per frame), and the limit named.
+    #[test]
+    fn the_walk_counter_line_gives_depths_per_frame() {
+        let line = super::rt_count_text([2000, 96_000, 10, 4, 1200, 300], 1024, 2.0, 1024);
+        assert!(line.starts_with("ray walks per frame (VICTORY_RT_COUNT): 1000 rays started, 48000 node tests"), "{line}");
+        assert!(line.contains("depth 48.0 node tests a ray on average"), "{line}");
+        assert!(line.contains("deepest walk 1024 turns"), "{line}");
+        assert!(line.contains("5 walks of 128 turns or more"), "{line}");
+        assert!(line.contains("2 walks stopped short at VICTORY_WALK_LIMIT=1024 (0.200% of rays)"), "{line}");
+        assert!(line.contains("600 recognized walks left, 150 with a hit"), "{line}");
+        let none = super::rt_count_text([0; 6], 0, 0.0, 0);
+        assert!(none.contains("0 rays started") && none.contains("the loop limit"), "{none}");
     }
 
     #[test]

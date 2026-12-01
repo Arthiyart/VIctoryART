@@ -30,6 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
+mod unreset;
+pub(crate) use unreset::line as unreset_line;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -1352,7 +1355,11 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         let mut granularity = 0;
         let started = std::time::Instant::now();
-        let keep = no_reset();
+        // Landed pages kept off the reset ([`unreset`]): a range with one
+        // of them is asked without the kernel's reset, and reset after.
+        let unreset_active = unreset::active();
+        let hot_here = unreset_active && unreset::any_in(first, last);
+        let keep = no_reset() || hot_here;
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -1383,8 +1390,17 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             }
             return None;
         }
-        if keep {
-            reset_found(&found[..count]);
+        if hot_here {
+            let (told, reset) = unreset::sift(first, last, &mut found[..count]);
+            reset_found(&reset);
+            count = told;
+        } else {
+            if keep {
+                reset_found(&found[..count]);
+            }
+            if unreset_active {
+                unreset::promote_reset(&found[..count]);
+            }
         }
         crate::host::clock::kernel_asked((last - first) * PAGE, count, started.elapsed().as_nanos() as u64, false);
         #[cfg(feature = "diagnostics")]
@@ -3775,6 +3791,10 @@ impl Guards {
 
     /// Whether `block` is left open for now: the title has just written it.
     fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
+        // Held open for being written frame after frame ([`hot_unguarded`]).
+        if hot_held(block) {
+            return true;
+        }
         if rest.is_zero() {
             return false;
         }
@@ -3792,11 +3812,20 @@ impl Guards {
     /// A write fault opened `block`.
     fn opened(&self, block: usize) {
         const MANY: usize = 1 << 13;
+        // (Before the lock of `opened`: the hot blocks' lock is taken alone.)
+        hot_faulted(block);
         let rest = rest();
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
         if opened.len() >= MANY {
             let keep = std::time::Duration::from_millis(50).max(hot_rest() + std::time::Duration::from_millis(50));
             opened.retain(|_, o| o.at.elapsed() < keep);
+            // With `VICTORY_GUARD_HOT` the blocks opened within its longest
+            // rest can be more than this: those of the last 50 ms are kept
+            // (clearing them all forgot every hot block, and every rest, at
+            // once). What is let go is only guarded again sooner.
+            if opened.len() >= MANY && keep > std::time::Duration::from_millis(50) {
+                opened.retain(|_, o| o.at.elapsed() < std::time::Duration::from_millis(50));
+            }
             if opened.len() >= MANY {
                 opened.clear();
             }
@@ -3813,6 +3842,224 @@ impl Guards {
         };
         opened.insert(block, Opened { at: now, hot });
     }
+}
+
+/// Whether blocks the title writes frame after frame are left open instead of
+/// being guarded again at each asking (`VICTORY_HOT_UNGUARDED=1`; off by
+/// default; A/B-able by that name in diagnostics builds): the frames in a row
+/// a block must fault in to be held open, and how many frames it is held.
+///
+/// Why: some 1,650 write faults a frame are our handler's, 1,190 guarded
+/// blocks opened, nearly all of them blocks a refresh had guarded again that
+/// same frame (the title writes them every frame): a protection change, a
+/// fault, and another protection change each, on the title's threads and the
+/// refreshing ones. A block faulted in `VICTORY_HOT_UNGUARDED_FRAMES` frames
+/// in a row (3 unless set; a frame may be skipped between two faults) is held
+/// open for `VICTORY_HOT_UNGUARDED_HOLD` frames (30 unless set). While held it
+/// is what a resting block is ([`rest`]): neither guarded nor clean, so every
+/// asking tells it as written and the refreshes compare its bytes with their
+/// copies' (`VICTORY_TAKE_ONE_PASS=1` compares in one pass), and nothing the
+/// title writes there can be missed. Its other views stay guarded but not
+/// clean ([`protect_alias`] leaves a resting block open), so they are told as
+/// written too.
+///
+/// When the hold is over, the next asking guards the block again (a probe):
+/// cold, it stays guarded; faulted again within two frames, it is held at once,
+/// twice as long each time (up to eight times).
+fn hot_unguarded() -> Option<(u32, u64)> {
+    #[cfg(test)]
+    {
+        let set = HOT_UNGUARDED_IN_TEST.get();
+        if set.0 != 0 {
+            return Some(set);
+        }
+    }
+    static SET: std::sync::OnceLock<(u32, u64)> = std::sync::OnceLock::new();
+    let set = || {
+        *SET.get_or_init(|| {
+            let read = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+            let frames = read("VICTORY_HOT_UNGUARDED_FRAMES").unwrap_or(3).clamp(1, 64) as u32;
+            let hold = read("VICTORY_HOT_UNGUARDED_HOLD").unwrap_or(30).clamp(1, 1000);
+            tracing::info!(frames, hold, "hot blocks left unguarded (VICTORY_HOT_UNGUARDED=1)");
+            (frames, hold)
+        })
+    };
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HOT_UNGUARDED") {
+        return on.then(set);
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ON.get_or_init(|| crate::switch::on("VICTORY_HOT_UNGUARDED")).then(set)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`hot_unguarded`], for what this thread does ((0, _): as set).
+    static HOT_UNGUARDED_IN_TEST: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// The frame [`hot_frame`] reads, for what this thread does.
+    static HOT_CLOCK_IN_TEST: std::cell::Cell<Option<&'static std::sync::atomic::AtomicU64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The frame the hot blocks count by.
+fn hot_frame() -> u64 {
+    #[cfg(test)]
+    if let Some(clock) = HOT_CLOCK_IN_TEST.get() {
+        return clock.load(std::sync::atomic::Ordering::Relaxed);
+    }
+    crate::frame::current()
+}
+
+/// What is known of a block that faulted lately ([`hot_unguarded`]).
+#[derive(Clone, Copy, Default)]
+struct HotBlock {
+    /// The frame of its last fault (or of the end of its hold).
+    last: u64,
+    /// The frames in a row it faulted in (0: none yet).
+    streak: u32,
+    /// Held open until this frame (0: not held).
+    until: u64,
+    /// Holds in a row (each twice as long as the one before, up to 8x).
+    holds: u8,
+    /// Its hold is over and it is guarded again: faulted soon, held again.
+    probing: bool,
+}
+
+/// The blocks that faulted lately, with [`hot_unguarded`]. A leaf lock: taken
+/// holding the guards (shared or alone) and claims, and nothing is taken
+/// holding it.
+static HOT_BLOCKS: Mutex<std::collections::HashMap<usize, HotBlock, std::hash::BuildHasherDefault<PageHash>>> =
+    Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()));
+
+/// The blocks held open now ([`hot_unguarded`]): a look at a bit, and the
+/// lock of [`HOT_BLOCKS`] only for those set.
+static HELD: Bits = Bits::new();
+
+/// Since the last line ([`hot_unguarded_line`]): guards left off a held block
+/// at an asking (each told as written instead); blocks held; blocks held again
+/// after a hold; holds over (guarded again). And the blocks held now.
+static HOT_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+const HU_SKIPPED: usize = 0;
+const HU_HELD: usize = 1;
+const HU_AGAIN: usize = 2;
+const HU_OVER: usize = 3;
+static HOT_HOLDING: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn hot_count(what: usize) {
+    HOT_COUNTS[what].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn hot_lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<usize, HotBlock, std::hash::BuildHasherDefault<PageHash>>> {
+    HOT_BLOCKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A write fault (or the title about to write) opened `block`
+/// ([`Guards::opened`]): held open if it faulted in enough frames in a row.
+fn hot_faulted(block: usize) {
+    let Some((frames, hold)) = hot_unguarded() else {
+        return;
+    };
+    let frame = hot_frame();
+    let mut hot = hot_lock();
+    if hot.len() >= 1 << 15 {
+        hot.retain(|_, h| h.until > frame || h.last + 2 >= frame);
+        if hot.len() >= 1 << 15 {
+            hot.retain(|_, h| h.until > frame);
+        }
+    }
+    let h = hot.entry(block).or_default();
+    if h.until > frame && HELD.any(block, block + 1) {
+        // Held, and guarded again some other way (another view's cover):
+        // it stays held, open from now on.
+        return;
+    }
+    let soon = h.streak != 0 && frame <= h.last + 2;
+    let again = h.probing && soon;
+    if again {
+        h.holds = (h.holds + 1).min(3);
+    } else if h.streak != 0 && frame == h.last {
+        // Counted for this frame already.
+        return;
+    } else if soon {
+        h.streak = h.streak.saturating_add(1);
+    } else {
+        h.streak = 1;
+        h.holds = 0;
+    }
+    h.probing = false;
+    h.last = frame;
+    if again || h.streak >= frames {
+        h.until = frame + (hold << h.holds);
+        hot_count(if again { HU_AGAIN } else { HU_HELD });
+        if HELD.set_was(block) == Some(false) {
+            HOT_HOLDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether `block` is held open now ([`hot_unguarded`]); one whose hold is
+/// over is let go, and guarded again by the caller.
+fn hot_held(block: usize) -> bool {
+    if !HELD.any(block, block + 1) || hot_unguarded().is_none() {
+        return false;
+    }
+    let frame = hot_frame();
+    let mut hot = hot_lock();
+    match hot.get_mut(&block) {
+        Some(h) if h.until > frame => {
+            hot_count(HU_SKIPPED);
+            return true;
+        }
+        Some(h) => {
+            h.until = 0;
+            h.probing = true;
+            h.last = frame;
+            hot_count(HU_OVER);
+        }
+        None => {}
+    }
+    if HELD.clear_was(block) {
+        HOT_HOLDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    false
+}
+
+/// The blocks of `[first, last)` are no longer what they were (unmapped,
+/// freed, remapped): none of them is held open.
+fn hot_forget(first: usize, last: usize) {
+    if !HELD.any(first, last) {
+        return;
+    }
+    let set: Vec<usize> = HELD.set_in(first, last).collect();
+    let mut hot = hot_lock();
+    for block in set {
+        hot.remove(&block);
+        if HELD.clear_was(block) {
+            HOT_HOLDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// The line of the hot blocks ([`hot_unguarded`]), per frame, beside the
+/// fault handler's counts.
+pub(crate) fn hot_unguarded_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let n: Vec<f64> = HOT_COUNTS.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    let Some((streak, hold)) = hot_unguarded() else {
+        return;
+    };
+    tracing::info!(
+        "hot blocks left unguarded (VICTORY_HOT_UNGUARDED=1) per frame: {:.0} guards left off at askings (each a write fault spared at most), \
+         {:.1} MB of them told as written instead (compared by the refreshes); {:.1} blocks held open, {:.1} held again after their hold, \
+         {:.1} holds over; {} blocks held now (after {streak} frames of faults in a row, for {hold} frames, up to 8x)",
+        n[HU_SKIPPED],
+        n[HU_SKIPPED] * BLOCK as f64 / 1e6,
+        n[HU_HELD],
+        n[HU_AGAIN],
+        n[HU_OVER],
+        HOT_HOLDING.load(std::sync::atomic::Ordering::Relaxed).max(0),
+    );
 }
 
 /// Read by many threads at once with renderer port #6 ([`port_guard`]), held
@@ -3932,6 +4179,7 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    unreset::landing(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -5441,6 +5689,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    hot_forget(range.start, range.end);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
@@ -5459,6 +5708,22 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     g
 }
 
+/// What the handler of [`install`] took since the start, in every build
+/// (read by `crate::wset::breakdown_line`, `VICTORY_FAULT_COUNT=2`): faults
+/// it looked at, guarded blocks a write opened, title writes stored for
+/// later (`crate::titlewrite`), faults of our own copies that failed them,
+/// guard pages set again.
+static HANDLER: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// [`HANDLER`]'s counts.
+pub(crate) fn handler_counts() -> [u64; 5] {
+    [0, 1, 2, 3, 4].map(|i| HANDLER[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn handled(what: usize) {
+    HANDLER[what].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 pub(crate) fn install() {
@@ -5471,6 +5736,8 @@ pub(crate) fn install() {
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         let _fault = crate::timeline::span("a fault looked at");
+        let entered = std::time::Instant::now();
+        handled(0);
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
@@ -5481,6 +5748,10 @@ pub(crate) fn install() {
         // SAFETY: as above.
         let context = unsafe { (*info).ContextRecord };
         let fail = move |exit: usize| {
+            handled(3);
+            // (By routine and kind, with the time taken: `crate::wset::breakdown_line`.)
+            let write = r.NumberParameters >= 2 && r.ExceptionInformation[0] == WRITE;
+            crate::safecopy::note_failed(exit, r.ExceptionCode, write, entered.elapsed().as_nanos() as u64);
             // SAFETY: the context the system passes, to go on from.
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
@@ -5494,6 +5765,7 @@ pub(crate) fn install() {
                     // A guard page of title memory fails the copy as the kernel's read would: the
                     // fault cleared its guard flag, so it is set again (or counted, if it cannot be).
                     if r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION {
+                        handled(4);
                         rearm_guard((r.NumberParameters >= 2).then(|| r.ExceptionInformation[1]));
                     }
                     fail(exit)
@@ -5515,6 +5787,7 @@ pub(crate) fn install() {
             // SAFETY: the context the system passes, to go on from.
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
+            handled(2);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // Another thread may have opened the block since this one faulted
@@ -5535,6 +5808,7 @@ pub(crate) fn install() {
             #[cfg(feature = "diagnostics")]
             let waited = _waited;
             if opened != 0 {
+                handled(1);
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 #[cfg(feature = "diagnostics")]
@@ -7196,6 +7470,112 @@ mod many_askers_tests {
     /// after a write are preceded by guards in one go ([`super::guard_ahead`])
     /// of the range asked about and another.
     fn writes_to_views_are_not_lost_with<const VIEWS: usize>(rest: u64, port: u8, batched: bool) {
+        writes_to_views_are_not_lost_all::<VIEWS>(rest, port, batched, false);
+    }
+
+    /// Hot blocks held open ([`super::hot_unguarded`]): held after two frames
+    /// of faults in a row, for four frames, while one thread moves the frames
+    /// on. One view and three, with port #6 and without, batched and not.
+    #[test]
+    fn no_write_is_lost_with_hot_blocks_unguarded() {
+        let skipped = || super::HOT_COUNTS[super::HU_SKIPPED].load(std::sync::atomic::Ordering::Relaxed);
+        let before = skipped();
+        writes_to_views_are_not_lost_all::<1>(0, 0, false, true);
+        writes_to_views_are_not_lost_all::<3>(0, 1, false, true);
+        writes_to_views_are_not_lost_all::<1>(50, 1, true, true);
+        writes_to_views_are_not_lost_all::<3>(0, 2, true, true);
+        assert!(skipped() > before, "no hot block was held open");
+    }
+
+    /// One block written and asked about frame after frame: held open after
+    /// two frames of faults (no longer guarded, told as written at every
+    /// asking, written or not), guarded again when its hold is over, and held
+    /// again at once when it faults then.
+    #[test]
+    fn a_hot_block_is_held_open_then_guarded_again() {
+        static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let frame = |f: u64| CLOCK.store(f, std::sync::atomic::Ordering::Relaxed);
+        super::REST_IN_TEST.set(std::time::Duration::ZERO);
+        super::HOT_UNGUARDED_IN_TEST.set((2, 3));
+        super::HOT_CLOCK_IN_TEST.set(Some(&CLOCK));
+        const PAGES: usize = 2;
+        // SAFETY: a view of a section of our own, which stays.
+        let at = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (PAGES * PAGE) as u32, std::ptr::null());
+            crate::title_memory_section(section as usize, (PAGES * PAGE) as u64, true);
+            let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGES * PAGE).Value as usize;
+            assert!(at != 0 && at.is_multiple_of(PAGE));
+            super::title_memory_remapped(at, PAGES * PAGE);
+            crate::title_memory_view(at, PAGES * PAGE, section as usize, 0);
+            at
+        };
+        let block = at / PAGE;
+        let guarded = || super::PROTECTED.any(block, block + 1);
+        let mut last = 0u64;
+        let mut ask = |wrote: bool| {
+            let (now, written) = writes(at, at + PAGE, true).expect("a view");
+            let number = written.iter().find(|w| w.0 == block).map_or(0, |w| w.1);
+            if wrote {
+                assert!(number > last, "a write is lost: {number} is not after {last}");
+            }
+            last = now;
+            number
+        };
+        // SAFETY (all writes): the view above.
+        let write = |v: u64| unsafe { (at as *mut u64).write_volatile(v) };
+        ask(false);
+        assert!(guarded(), "taken: guarded");
+        // Frames 1 and 2: faulted in each, held from the second.
+        frame(1);
+        write(1);
+        ask(true);
+        assert!(guarded(), "one frame of faults: guarded again");
+        frame(2);
+        write(2);
+        let before = ask(true);
+        assert!(!guarded(), "two frames of faults in a row: held open");
+        // Held (until frame 5): written without a fault, told at every asking.
+        for f in 3..5 {
+            frame(f);
+            write(f);
+            ask(true);
+            assert!(!guarded(), "frame {f}: still held");
+            let again = ask(false);
+            assert!(again > before, "a held block is told as written, written or not");
+        }
+        // Frame 5: the hold is over, the asking guards it again.
+        frame(5);
+        write(5);
+        ask(true);
+        assert!(guarded(), "the hold is over: guarded again");
+        // Faulted soon after: held again at once.
+        write(6);
+        ask(true);
+        assert!(!guarded(), "faulted right after its hold: held again");
+        // Cold: after its (longer) hold it stays guarded.
+        frame(20);
+        ask(false);
+        assert!(guarded(), "hold over: guarded");
+        frame(40);
+        ask(false);
+        assert!(guarded(), "cold: stays guarded");
+        write(7);
+        ask(true);
+        assert!(guarded(), "one fault of a cold block: guarded again, not held");
+        super::HOT_UNGUARDED_IN_TEST.set((0, 0));
+        super::HOT_CLOCK_IN_TEST.set(None);
+    }
+
+    /// [`writes_to_views_are_not_lost_with`], and with `hot` hot blocks held
+    /// open ([`super::hot_unguarded`]).
+    fn writes_to_views_are_not_lost_all<const VIEWS: usize>(rest: u64, port: u8, batched: bool, hot: bool) {
+        static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let set_hot = || {
+            if hot {
+                super::HOT_UNGUARDED_IN_TEST.set((2, 4));
+                super::HOT_CLOCK_IN_TEST.set(Some(&CLOCK));
+            }
+        };
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
         const THREADS: usize = 8;
@@ -7229,6 +7609,7 @@ mod many_askers_tests {
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
                     super::PORT_GUARD_IN_TEST.set(port == 1);
+                    set_hot();
                     let mut last = [0u64; VIEWS];
                     for round in 0..300usize {
                         let (page, asked) = (round * 5 % PAGES, round % VIEWS);
@@ -7261,13 +7642,18 @@ mod many_askers_tests {
                     super::REST_IN_TEST.set(rest);
                     super::PORT_GUARD_IN_TEST.set(port == 1 || port == 2 && t % 2 == 1);
                     super::HOT_IN_TEST.set(if rest.is_zero() { 0 } else { 20 });
+                    set_hot();
                     let mut last = [[0u64; PAGES]; VIEWS];
                     let mut seed = t as u64 * 7919 + 1;
                     let mut next = |n: usize| {
                         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                         (seed >> 33) as usize % n
                     };
-                    for _ in 0..500 {
+                    for round in 0..500 {
+                        if hot && t == 0 && round % 8 == 0 {
+                            // The next frame.
+                            CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let page = next(PAGES);
                         let from = page - next(page.min(3) + 1);
                         let to = page + 1 + next((PAGES - page).min(3));

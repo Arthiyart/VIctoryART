@@ -143,6 +143,11 @@ if not defined VICTORY_REFRESH_STAMPS set "VICTORY_REFRESH_STAMPS=1"
 rem The ~15 s startup video ends at its first frame; story videos play (eikka).
 rem VICTORY_SKIP_INTRO=0 shows it.
 if not defined VICTORY_SKIP_INTRO set "VICTORY_SKIP_INTRO=1"
+rem Card work (1 Dec A/B, card split): title memory goes up on the copy queue, and a
+rem list's close records no statistics copy but one frame in 32: our card work
+rem 9.9 -> 9.2 and 8.5 ms a frame, p95 frame 70 -> 62-67 ms with the copy queue.
+if not defined VICTORY_UP_QUEUE set "VICTORY_UP_QUEUE=1"
+if not defined VICTORY_LEAN_CLOSE set "VICTORY_LEAN_CLOSE=1"
 rem Stage 3: the title records the next frame while the card finishes this one.
 rem It used to stretch skinned meshes and cloth for a frame; three fixes close the
 rem paths that sent older bytes over what the card had just written:
@@ -212,7 +217,9 @@ if "%VICTORY_BVH_BUILDER%"=="1" (
   if not defined VICTORY_RT_NAN_KEEP set "VICTORY_RT_NAN_KEEP=1"
   if not defined VICTORY_BVH_GEOMETRY set "VICTORY_BVH_GEOMETRY=1"
   if not defined VICTORY_SLOT_COPY_LATE set "VICTORY_SLOT_COPY_LATE=1"
-  if not defined VICTORY_BVH_BARRIER set "VICTORY_BVH_BARRIER=1"
+  rem The builder's barrier only where its passes meet, node reads kept near: card -3 ms, 1 Dec.
+  if not defined VICTORY_BVH_BARRIER set "VICTORY_BVH_BARRIER=2"
+  if not defined VICTORY_MEMORY_NEAR set "VICTORY_MEMORY_NEAR=1"
   if not defined VICTORY_BVH_CLONE_BOUND set "VICTORY_BVH_CLONE_BOUND=1"
 )
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-x"

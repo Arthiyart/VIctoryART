@@ -1089,6 +1089,30 @@ pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
     any.then_some(there)
 }
 
+/// For each of `addresses`, whether a view of physical pages shows it, with
+/// one look at the views for all (`crate::wset`'s working-set watch).
+pub(crate) fn shown_each(addresses: &[usize]) -> Vec<bool> {
+    let v = views();
+    addresses.iter().map(|&at| v.views.range(..=at).next_back().is_some_and(|(&base, view)| base.saturating_add(view.0) > at)).collect()
+}
+
+/// For each of `addresses`, whether it lies in one of our own views of a
+/// whole section ([`beside`]), with one look at the views for all
+/// (`crate::wset`'s working-set watch).
+pub(crate) fn ours_each(addresses: &[usize]) -> Vec<bool> {
+    let v = views();
+    if v.whole.is_empty() {
+        return vec![false; addresses.len()];
+    }
+    let ours: BTreeMap<usize, usize> = v
+        .whole
+        .iter()
+        .filter(|&(_, &base)| base != 0)
+        .filter_map(|(section, &base)| v.sections.get(section).map(|&(bytes, _)| (base, bytes as usize)))
+        .collect();
+    addresses.iter().map(|&at| ours.range(..=at).next_back().is_some_and(|(&base, &bytes)| at < base.saturating_add(bytes))).collect()
+}
+
 /// What of `[at, at + len)` views of physical pages show, in order, pieces
 /// that touch as one: (address, bytes). Empty: nothing, or memory of another
 /// kind.

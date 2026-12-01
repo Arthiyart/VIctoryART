@@ -846,6 +846,9 @@ pub(crate) static PLAIN_BYTES: AtomicU64 = AtomicU64::new(0);
 struct PlainSide {
     data: usize,
     size: usize,
+    /// With [`sides_prefault`]: a bit per page of 4 KiB, set once the page
+    /// was given to the touching thread; empty without.
+    touched: Box<[AtomicU64]>,
 }
 
 impl PlainSide {
@@ -860,12 +863,129 @@ impl PlainSide {
             return None;
         }
         PLAIN_BYTES.fetch_add(size as u64, Ordering::Relaxed);
-        Some(PlainSide { data, size })
+        let touched = if sides_prefault() {
+            (0..size.div_ceil(KERNEL_PAGE).div_ceil(64)).map(|_| AtomicU64::new(0)).collect()
+        } else {
+            Box::default()
+        };
+        Some(PlainSide { data, size, touched })
     }
 
     fn data(&self) -> *mut u8 {
         self.data as *mut u8
     }
+
+    /// The pages of 4 KiB of `[off, off + len)` (offsets in the side), as a
+    /// range of page numbers, if any of them was not given to the touching
+    /// thread yet: then all of them are marked given.
+    fn take_untouched(&self, off: usize, len: usize) -> Option<(usize, usize)> {
+        if self.touched.is_empty() || len == 0 || off >= self.size {
+            return None;
+        }
+        let pages = (off / KERNEL_PAGE, (off + len).min(self.size).div_ceil(KERNEL_PAGE));
+        mark_pages(&self.touched, pages.0, pages.1).then_some(pages)
+    }
+
+    /// Writes the pages `first..end` once each, so that their first write
+    /// (a page of zeros the kernel makes on the spot) is taken here and not
+    /// by the refresh that copies into them. The write is a locked `or` of 0
+    /// into the page's first byte: it changes nothing, so a copy into the
+    /// page meanwhile keeps every byte it stores.
+    fn touch(&self, first: usize, end: usize) {
+        for page in first..end.min(self.size.div_ceil(KERNEL_PAGE)) {
+            let at = self.data + page * KERNEL_PAGE;
+            // SAFETY: a byte of our own committed read-write allocation,
+            // alive while the side is; an atomic read-modify-write that
+            // stores the byte it read.
+            unsafe { std::arch::asm!("lock or byte ptr [{at}], 0", at = in(reg) at, options(nostack, preserves_flags)) };
+        }
+    }
+}
+
+/// Sets the bits `first..end` of `bits`; whether any of them was not set.
+fn mark_pages(bits: &[AtomicU64], first: usize, end: usize) -> bool {
+    let end = end.min(bits.len() * 64);
+    let mut any = false;
+    let mut page = first;
+    while page < end {
+        let word = page / 64;
+        let to = end.min((word + 1) * 64);
+        let (lo, hi) = (page % 64, to - word * 64);
+        let mask = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
+        // (Loaded first: a range all marked, the usual case, stores nothing.)
+        if bits[word].load(Ordering::Relaxed) & mask != mask {
+            any |= bits[word].fetch_or(mask, Ordering::Relaxed) & mask != mask;
+        }
+        page = to;
+    }
+    any
+}
+
+/// Whether the pages of plain CPU sides ([`plain_sides`]) a refresh is about
+/// to copy into are written once by a thread of their own when the refresh
+/// is asked for, ahead of the submission that copies (`VICTORY_SIDES_PREFAULT=1`;
+/// off by default, to be measured).
+///
+/// A plain side is fresh memory: each page's first write is a fault in
+/// which the kernel finds a page and zeroes it, and with
+/// `VICTORY_FAULT_COUNT=2` 7.8% of the plain sides' pages were "not there
+/// yet", each to fault on the submitting thread (or the pool's) at its first
+/// copy. Only pages of ranges asked for are touched, which the refresh then
+/// writes or reads anyway, so the working set holds no page it would not
+/// have; the side's commit is the same. Pages are given to the thread once
+/// (a bit each); one trimmed out of the working set later faults as before.
+pub(crate) fn sides_prefault() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_SIDES_PREFAULT");
+        if on {
+            tracing::info!("VICTORY_SIDES_PREFAULT=1: pages of plain CPU sides are written once on a thread of their own ahead of their refreshes");
+        }
+        on
+    })
+}
+
+/// Of [`sides_prefault`], since the start: pages given to the thread, pages
+/// it wrote, its nanoseconds, pages left out because its queue was full.
+static PREFAULTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`PREFAULTS`]' counts.
+pub(crate) fn prefault_counts() -> [u64; 4] {
+    PREFAULTS.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
+
+/// Ranges of pages waiting for the touching thread; bounded, so that copies
+/// it holds go soon after they are let go.
+const PREFAULT_QUEUE: usize = 4096;
+
+/// Gives the pages `first..end` of `shadow`'s plain side to the touching
+/// thread (started at the first).
+fn prefault_send(shadow: &Arc<Shadow>, first: usize, end: usize) {
+    type Job = (Arc<Shadow>, usize, usize);
+    static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Job>>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(PREFAULT_QUEUE);
+        std::thread::Builder::new()
+            .name("victory sides prefault".into())
+            .spawn(move || {
+                for (shadow, first, end) in rx {
+                    let at = std::time::Instant::now();
+                    if let Some(plain) = shadow.card.as_ref().and_then(|c| c.plain.as_ref()) {
+                        plain.touch(first, end);
+                    }
+                    PREFAULTS[1].fetch_add((end - first) as u64, Ordering::Relaxed);
+                    PREFAULTS[2].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    let n = (end - first) as u64;
+    match queue.as_ref().map(|q| q.try_send((shadow.clone(), first, end))) {
+        Some(Ok(())) => PREFAULTS[0].fetch_add(n, Ordering::Relaxed),
+        // (Full, or no thread: those pages fault at their copy, as without.)
+        _ => PREFAULTS[3].fetch_add(n, Ordering::Relaxed),
+    };
 }
 
 impl Drop for PlainSide {
@@ -888,9 +1008,11 @@ fn cpu_side(size: u64, on_card: bool) -> Option<(Option<ID3D12Resource>, Option<
         && let Some(plain) = PlainSide::new(size)
     {
         let data = plain.data();
+        crate::wset::side_pending(data, crate::wset::Kind::Plain);
         return Some((None, Some(plain), data));
     }
     let (buffer, data) = host()?.shared_buffer(size)?;
+    crate::wset::side_pending(data, crate::wset::small_kind(size));
     Some((Some(buffer), None, data))
 }
 
@@ -4305,6 +4427,612 @@ unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize
     runs
 }
 
+/// Whether [`Shadow::take_landed`] and the card's path of [`Shadow::take`]
+/// (and [`Shadow::take_fused`]) compare title memory with the CPU's side
+/// and store what differs in one pass, 32 bytes at a time, straight from
+/// title memory ([`crate::safecopy::changed_words`]), instead of copying
+/// title memory into a buffer of the thread first, comparing that, and
+/// copying again what differs (`VICTORY_TAKE_ONE_PASS=1`; off by default,
+/// to be measured).
+///
+/// Why: the "refreshes ahead" moved ~74 MB a frame at an apparent
+/// 1.6-3.4 GB/s with `VICTORY_TAKE_BLOCKS=1`: each byte was read from
+/// title memory, written into the buffer, read again from it and from the
+/// CPU's side, and of 10-30% of the 4 KiB written once more. In one pass
+/// each byte is read once from each side, and only the records of 32 bytes
+/// that differ are stored. The same bytes end up in the CPU's side (the
+/// dwords of a record that do not differ are equal), and the same 4 KiB
+/// blocks and dword runs are noted. A page of title memory that cannot be
+/// read stops the pass: the rest of the range goes the old way from there
+/// ([`crate::host::copy_mapped`], zeros where nothing is).
+///
+/// Needs the copies made here ([`crate::safecopy::on`]) and AVX2; with the
+/// diagnostics' copy modes (`crate::copystat::mode`) it stays off.
+pub(crate) fn take_one_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        if crate::copystat::mode() != 0 {
+            return false;
+        }
+        crate::switch::on("VICTORY_TAKE_ONE_PASS") && std::arch::is_x86_feature_detected!("avx2") && crate::safecopy::on()
+    })
+}
+
+/// Whether the passes of [`take_one_pass`] (or the old ones it replaces)
+/// are counted for the frame-rate line: `VICTORY_TAKE_ONE_PASS` set, to 1
+/// or to 0 (the A/B's two sides).
+fn one_pass_counted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TAKE_ONE_PASS").is_some())
+}
+
+/// Since the last frame-rate line ([`one_pass_counted`]), of the ranges of
+/// copies in the card's memory compared with title memory by
+/// [`Shadow::take_landed`] (`[0]`) and by [`Shadow::take`] (`[1]`): bytes
+/// compared, bytes of the 4 KiB blocks (take_landed) or dword runs (take)
+/// found changed, bytes of the dwords found changed (one pass only), the
+/// blocks or runs, the faults that sent the rest of a range the old way,
+/// the nanoseconds of the passes (all threads), the calls.
+pub(crate) static ONE_PASS: [[AtomicU64; 7]; 2] = [const { [const { AtomicU64::new(0) }; 7] }; 2];
+
+/// What one call counted for [`ONE_PASS`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PassCount {
+    compared: u64,
+    changed: u64,
+    words: u64,
+    runs: u64,
+    faults: u64,
+}
+
+impl PassCount {
+    /// Added to [`ONE_PASS`]`[which]`, with the pass's time from `at`.
+    fn add(&self, which: usize, at: Option<std::time::Instant>) {
+        let row = &ONE_PASS[which];
+        for (i, n) in [self.compared, self.changed, self.words, self.runs, self.faults].into_iter().enumerate() {
+            if n != 0 {
+                row[i].fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        if let Some(at) = at {
+            row[5].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        row[6].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The frame-rate line of [`ONE_PASS`], over `frames` frames.
+pub(crate) fn one_pass_line(frames: f64) {
+    if !one_pass_counted() || frames <= 0.0 {
+        return;
+    }
+    let mut parts = Vec::new();
+    for (which, name) in [(0usize, "4 KiB blocks of pages held before (take_landed)"), (1, "dword runs (take)")] {
+        let c = [0, 1, 2, 3, 4, 5, 6].map(|i| ONE_PASS[which][i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if c[6] == 0.0 {
+            continue;
+        }
+        parts.push(format!(
+            "{name}: {:.1} MB compared, {:.1} MB found changed in {:.0} blocks or runs, {:.2} MB of changed dwords, {:.1} faults gone the old way, \
+             {:.2} ms of the passes on all threads ({:.2} GB/s) in {:.0} calls",
+            c[0] / 1e6,
+            c[1] / 1e6,
+            c[3],
+            c[2] / 1e6,
+            c[4],
+            c[5] / 1e6,
+            if c[5] > 0.0 { c[0] / c[5] } else { 0.0 },
+            c[6],
+        ));
+    }
+    if !parts.is_empty() {
+        tracing::info!(
+            "refreshes compared with the CPU's side per frame (VICTORY_TAKE_ONE_PASS is {}): {}",
+            if take_one_pass() { "on" } else { "off" },
+            parts.join("; ")
+        );
+    }
+}
+
+/// With `VICTORY_FAULT_COUNT=1` (off by default; `=2` adds the breakdown of
+/// [`crate::wset::breakdown_line`]), in every build: the
+/// process's page faults per frame since the last line, over `frames`
+/// frames (soft and hard alike, as `GetProcessMemoryInfo` counts them; the
+/// diagnostics' copies line has the same count). Whether the CPU's sides of
+/// copies, plain memory nothing locks, fault: Windows may page them out.
+pub(crate) fn fault_line(frames: f64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_FAULT_COUNT")) || frames <= 0.0 {
+        return;
+    }
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } == 0 {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = u64::from(c.PageFaultCount);
+    let last = LAST.swap(now, Ordering::Relaxed);
+    if last != 0 {
+        tracing::info!(
+            "page faults of the process per frame (VICTORY_FAULT_COUNT; soft and hard alike): {:.0}",
+            now.saturating_sub(last) as f64 / frames
+        );
+    }
+    // `VICTORY_FAULT_COUNT=2`: what they may be.
+    crate::wset::breakdown_line(frames);
+}
+
+/// What [`landed_by_title`] and [`landed_one_pass`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Landed {
+    /// Offsets of the copy (joined runs) whose 4 KiB differed and took
+    /// title memory's bytes.
+    dirty: Vec<(usize, usize)>,
+    /// Bytes of blocks found the same, and differing.
+    same: u64,
+    diff: u64,
+    /// For [`ONE_PASS`]: bytes of changed dwords (one pass only), faults.
+    words: u64,
+    faults: u64,
+}
+
+impl Landed {
+    /// The block at offsets `[lo, hi)` was looked at.
+    fn note(&mut self, lo: usize, hi: usize, differs: bool) {
+        if differs {
+            self.diff += (hi - lo) as u64;
+            match self.dirty.last_mut() {
+                Some((_, end)) if *end == lo => *end = hi,
+                _ => self.dirty.push((lo, hi)),
+            }
+        } else {
+            self.same += (hi - lo) as u64;
+        }
+    }
+}
+
+/// [`Shadow::take_landed`]'s look at title memory `[from, to)` (addresses)
+/// as it was: read into `title`, then compared a page of 4 KiB at a time
+/// with the CPU's side at `held` (the copy's offset `off`), and the pages
+/// that differ copied over it.
+///
+/// # Safety
+/// `held` is `to - from` bytes of ours that nothing else reads or writes
+/// meanwhile; `from` is title memory as [`crate::host::copy_mapped`]'s.
+unsafe fn landed_by_title(from: usize, to: usize, held: *mut u8, off: usize, title: &mut Vec<u8>, out: &mut Landed) {
+    title.resize(to - from, 0);
+    // (Pages that are not there read as zeros.)
+    crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+    let mut at = from;
+    while at < to {
+        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+        let title = &title[at - from..next - from];
+        // SAFETY: inside `held`, the caller's.
+        let held = unsafe { std::slice::from_raw_parts_mut(held.add(at - from), next - at) };
+        let differs = title != held;
+        if differs {
+            held.copy_from_slice(title);
+        }
+        out.note(off + at - from, off + next - from, differs);
+        at = next;
+    }
+}
+
+/// [`landed_by_title`] in one pass ([`take_one_pass`]): each page of 4 KiB
+/// compared with the CPU's side straight from title memory, the records of
+/// 32 bytes that differ stored, the tail under 32 bytes through a copy of
+/// its own. Where a page of title memory cannot be read, the rest of the
+/// 4 KiB from the record it stopped at goes as in [`landed_by_title`] (read
+/// with zeros where nothing is, compared, copied if it differs). The same
+/// bytes end up in `held` and the same blocks are noted.
+///
+/// # Safety
+/// As [`landed_by_title`]'s; [`crate::safecopy::on`] was asked and is true,
+/// and the processor has AVX2.
+unsafe fn landed_one_pass(from: usize, to: usize, held: *mut u8, off: usize, title: &mut Vec<u8>, out: &mut Landed) {
+    let mut read = 0usize;
+    let mut at = from;
+    while at < to {
+        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+        let n = next - at;
+        // SAFETY: inside `held`.
+        let here = unsafe { held.add(at - from) };
+        let records = n / 32;
+        let mut masks = [0u8; KERNEL_PAGE / 32];
+        // SAFETY: `here` holds `n` bytes, the caller's; `at` is title memory.
+        let left = if records > 0 { unsafe { crate::safecopy::changed_words(at as *const u8, here, records, &mut masks) } } else { 0 };
+        let done = (records - left) * 32;
+        read += done;
+        let mut differs = false;
+        for &m in &masks[..records - left] {
+            if m != 0 {
+                differs = true;
+                out.words += 4 * u64::from(m.count_ones());
+            }
+        }
+        let mut stopped = (left != 0).then_some(done);
+        let tail = n - records * 32;
+        if stopped.is_none() && tail > 0 {
+            let mut bytes = [0u8; 32];
+            // SAFETY: the tail of the page, title memory; ours is the array.
+            if unsafe { crate::safecopy::copy(bytes.as_mut_ptr(), (at + records * 32) as *const u8, tail) } {
+                read += tail;
+                // SAFETY: inside `held`.
+                let ours = unsafe { std::slice::from_raw_parts_mut(here.add(records * 32), tail) };
+                if ours != &bytes[..tail] {
+                    ours.copy_from_slice(&bytes[..tail]);
+                    differs = true;
+                    out.words += tail as u64;
+                }
+            } else {
+                stopped = Some(records * 32);
+            }
+        }
+        if let Some(k) = stopped {
+            // The old way from where it stopped.
+            out.faults += 1;
+            let m = n - k;
+            title.resize(title.len().max(m), 0);
+            let part = &mut title[..m];
+            crate::host::copy_mapped(part.as_mut_ptr(), (at + k) as *const u8, m, false);
+            // SAFETY: inside `held`.
+            let ours = unsafe { std::slice::from_raw_parts_mut(here.add(k), m) };
+            if ours != &*part {
+                ours.copy_from_slice(part);
+                differs = true;
+                out.words += m as u64;
+            }
+        }
+        out.note(off + at - from, off + next - from, differs);
+        at = next;
+    }
+    if read != 0 {
+        crate::host::refresh_split::read_direct(read);
+    }
+}
+
+/// Adds the dwords of `mask` (bit n: dword n) of the record at `at` to
+/// `runs`, joined with the last where they meet.
+fn push_mask_runs(runs: &mut Vec<(usize, usize)>, at: usize, mask: u8) {
+    let mut m = u32::from(mask);
+    while m != 0 {
+        let first = m.trailing_zeros();
+        let count = (m >> first).trailing_ones();
+        push_word_run(runs, at + 4 * first as usize, 4 * count as usize);
+        m &= !(((1u32 << count) - 1) << first);
+    }
+}
+
+/// Adds `(from, len)` to `runs`, joined with the last where they meet (as
+/// [`word_runs`] joins).
+fn push_word_run(runs: &mut Vec<(usize, usize)>, from: usize, len: usize) {
+    match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => runs.push((from, len)),
+    }
+}
+
+/// Whether [`words_one_pass`] can take `n` bytes of title memory at `at`:
+/// whole dwords, as [`word_runs`]' fast way.
+fn words_fit(at: usize, n: usize) -> bool {
+    at.is_multiple_of(4) && n.is_multiple_of(4)
+}
+
+/// [`word_runs`] of title memory at `at` against the CPU's side `held`, and
+/// the runs stored into `held`, in one pass ([`take_one_pass`]): records of
+/// 32 bytes compared straight from title memory, the tail through a copy of
+/// its own. Where a page of title memory cannot be read, the rest from the
+/// record it stopped at goes the old way: read into `title` (zeros where
+/// nothing is), [`word_runs`] of it, the runs copied. The runs, as
+/// (offset in `held`, bytes), are those [`word_runs`] of title memory read
+/// first gives, and `held` ends up as after copying them.
+///
+/// # Safety
+/// [`words_fit`]`(at, held.len())`; `held` is nobody else's meanwhile; `at`
+/// is title memory as [`crate::host::copy_mapped`]'s. [`crate::safecopy::on`]
+/// was asked and is true, and the processor has AVX2.
+unsafe fn words_one_pass(at: usize, held: &mut [u8], title: &mut Vec<u8>, count: &mut PassCount) -> Vec<(usize, usize)> {
+    let n = held.len();
+    let records = n / 32;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut stopped = None;
+    let mut read = 0usize;
+    let mut k = 0;
+    while k < records {
+        let c = (records - k).min(KERNEL_PAGE / 32);
+        let mut masks = [0u8; KERNEL_PAGE / 32];
+        // SAFETY: records `k..k + c` of `held`; title memory beside it.
+        let left = unsafe { crate::safecopy::changed_words((at + k * 32) as *const u8, held.as_mut_ptr().add(k * 32), c, &mut masks) };
+        for (r, &m) in masks[..c - left].iter().enumerate() {
+            if m != 0 {
+                count.words += 4 * u64::from(m.count_ones());
+                push_mask_runs(&mut runs, (k + r) * 32, m);
+            }
+        }
+        read += (c - left) * 32;
+        if left != 0 {
+            stopped = Some((k + c - left) * 32);
+            break;
+        }
+        k += c;
+    }
+    let tail = n - records * 32;
+    if stopped.is_none() && tail > 0 {
+        let i = records * 32;
+        let mut bytes = [0u8; 32];
+        // SAFETY: the tail, title memory; ours is the array.
+        if unsafe { crate::safecopy::copy(bytes.as_mut_ptr(), (at + i) as *const u8, tail) } {
+            read += tail;
+            for j in (0..tail).step_by(4) {
+                if held[i + j..i + j + 4] != bytes[j..j + 4] {
+                    held[i + j..i + j + 4].copy_from_slice(&bytes[j..j + 4]);
+                    count.words += 4;
+                    push_word_run(&mut runs, i + j, 4);
+                }
+            }
+        } else {
+            stopped = Some(i);
+        }
+    }
+    if let Some(b) = stopped {
+        count.faults += 1;
+        let m = n - b;
+        title.resize(title.len().max(m), 0);
+        let part = &mut title[..m];
+        // (Pages that are not there read as zeros.)
+        crate::host::copy_mapped(part.as_mut_ptr(), (at + b) as *const u8, m, false);
+        for (a, len) in word_runs(at + b, part, &held[b..]) {
+            held[b + a..b + a + len].copy_from_slice(&part[a..a + len]);
+            count.words += len as u64;
+            push_word_run(&mut runs, b + a, len);
+        }
+    }
+    if read != 0 {
+        crate::host::refresh_split::read_direct(read);
+    }
+    runs
+}
+
+#[cfg(test)]
+mod one_pass_tests {
+    use super::{KERNEL_PAGE, Landed, PAGE, PassCount, landed_by_title, landed_one_pass, word_runs, words_fit, words_one_pass};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    /// Title memory of our own.
+    struct Pages(*mut u8, usize);
+
+    impl Pages {
+        fn new(len: usize) -> Pages {
+            // SAFETY: plain allocation.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            Pages(at.cast(), len)
+        }
+        fn set(&self, bytes: &[u8]) {
+            assert_eq!(bytes.len(), self.1);
+            // SAFETY: inside the allocation.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.0, self.1) };
+        }
+        /// Page `n` of 4 KiB goes away.
+        fn drop_page(&self, n: usize) {
+            // SAFETY: a page of our allocation.
+            unsafe { VirtualFree(self.0.add(n * KERNEL_PAGE).cast(), KERNEL_PAGE, MEM_DECOMMIT) };
+        }
+        /// And comes back (zeros).
+        fn bring_page(&self, n: usize) {
+            // SAFETY: a page of our allocation.
+            unsafe { VirtualAlloc(self.0.add(n * KERNEL_PAGE).cast(), KERNEL_PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        }
+    }
+
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// The CPU's side, and title memory: the side with changes in about one
+    /// 4 KiB in `one_in`, dwords and single bytes, some at the blocks' ends.
+    fn sides(random: &mut Random, len: usize, one_in: usize) -> (Vec<u8>, Vec<u8>) {
+        let held: Vec<u8> = (0..len).map(|_| random.next() as u8).collect();
+        let mut title = held.clone();
+        for block in 0..len / KERNEL_PAGE {
+            if random.below(one_in) != 0 {
+                continue;
+            }
+            for _ in 0..1 + random.below(20) {
+                let i = block * KERNEL_PAGE + random.below(KERNEL_PAGE);
+                match random.below(4) {
+                    0 => title[i] ^= 1 + random.below(255) as u8,
+                    1 => {
+                        let i = i & !3;
+                        title[i..i + 4].copy_from_slice(&(random.next() as u32 | 1).to_le_bytes());
+                    }
+                    2 => title[block * KERNEL_PAGE + KERNEL_PAGE - 1 - random.below(40)] ^= 0x80,
+                    _ => title[block * KERNEL_PAGE + random.below(40)] ^= 0x40,
+                }
+            }
+        }
+        (held, title)
+    }
+
+    /// The one pass of [`super::Shadow::take_landed`] leaves the same bytes
+    /// and notes the same blocks as reading title memory first, for ranges
+    /// at any byte, of any length, and with a page of title memory away.
+    #[test]
+    fn a_landed_pass_in_one_is_the_pass_by_a_buffer() {
+        assert!(crate::safecopy::on());
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        const LEN: usize = 64 * KERNEL_PAGE;
+        let pages = Pages::new(LEN);
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let mut buffer = Vec::new();
+        for round in 0..300 {
+            let (held, title) = sides(&mut random, LEN, if round % 3 == 0 { 2 } else { 10 });
+            pages.set(&title);
+            let away = (round % 4 == 1).then(|| random.below(LEN / KERNEL_PAGE));
+            if let Some(n) = away {
+                pages.drop_page(n);
+            }
+            let from = random.below(LEN);
+            let to = match round % 5 {
+                0 => LEN,
+                1 => (from + random.below(64)).min(LEN),
+                _ => (from + random.below(PAGE + 3 * KERNEL_PAGE)).min(LEN),
+            };
+            let base = pages.0.addr();
+            let off = 12_345 + from;
+            let (mut old, mut new) = (held.clone(), held.clone());
+            let (mut a, mut b) = (Landed::default(), Landed::default());
+            // SAFETY: the two sides are ours; title memory is the allocation.
+            unsafe {
+                landed_by_title(base + from, base + to, old.as_mut_ptr().add(from), off, &mut buffer, &mut a);
+                landed_one_pass(base + from, base + to, new.as_mut_ptr().add(from), off, &mut buffer, &mut b);
+            }
+            assert!(old == new, "round {round}: {from}..{to}, page {away:?} away");
+            assert_eq!((&a.dirty, a.same, a.diff), (&b.dirty, b.same, b.diff), "round {round}: {from}..{to}, page {away:?} away");
+            assert_eq!(a.diff + a.same, (to - from) as u64);
+            if let Some(n) = away {
+                let page = n * KERNEL_PAGE..(n + 1) * KERNEL_PAGE;
+                if from < page.end && to > page.start {
+                    assert!(b.faults > 0, "round {round}");
+                    let (lo, hi) = (from.max(page.start), to.min(page.end));
+                    assert!(new[lo..hi].iter().all(|&x| x == 0), "round {round}: the page away reads as zeros");
+                }
+                pages.bring_page(n);
+            } else {
+                assert_eq!(b.faults, 0);
+                assert!(new[from..to] == title[from..to]);
+            }
+            // Taken: nothing more.
+            let mut again = Landed::default();
+            // SAFETY: as above.
+            unsafe { landed_one_pass(base + from, base + to, new.as_mut_ptr().add(from), off, &mut buffer, &mut again) };
+            if away.is_none() {
+                assert!(again.dirty.is_empty() && again.diff == 0);
+            }
+        }
+    }
+
+    /// The one pass of [`super::Shadow::take`] finds the runs [`word_runs`]
+    /// finds in title memory read first, and leaves the same bytes as
+    /// copying them, with a page of title memory away too.
+    #[test]
+    fn a_word_pass_in_one_is_the_pass_by_a_buffer() {
+        assert!(crate::safecopy::on());
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        const LEN: usize = 48 * KERNEL_PAGE;
+        let pages = Pages::new(LEN);
+        let mut random = Random(0x0123_4567_89AB_CDEF);
+        let mut buffer = Vec::new();
+        for round in 0..300 {
+            let (held, title) = sides(&mut random, LEN, if round % 3 == 0 { 1 } else { 8 });
+            pages.set(&title);
+            let away = (round % 4 == 1).then(|| random.below(LEN / KERNEL_PAGE));
+            if let Some(n) = away {
+                pages.drop_page(n);
+            }
+            let from = random.below(LEN) & !3;
+            let n = match round % 5 {
+                0 => PAGE - from % PAGE,
+                1 => random.below(64),
+                _ => random.below(PAGE),
+            } & !3;
+            let n = n.min(LEN - from);
+            assert!(words_fit(from, n));
+            let at = pages.0.addr() + from;
+            // As `Shadow::take` did: read first, the runs found, copied.
+            let mut old = held[from..from + n].to_vec();
+            let mut read = vec![0u8; n];
+            crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, n, false);
+            let expect = word_runs(at, &read, &old);
+            for &(a, len) in &expect {
+                old[a..a + len].copy_from_slice(&read[a..a + len]);
+            }
+            let mut new = held[from..from + n].to_vec();
+            let mut count = PassCount::default();
+            // SAFETY: as [`words_one_pass`] asks.
+            let runs = unsafe { words_one_pass(at, &mut new, &mut buffer, &mut count) };
+            assert_eq!(runs, expect, "round {round}: {from}+{n}, page {away:?} away");
+            assert!(old == new, "round {round}: {from}+{n}, page {away:?} away");
+            assert!(count.words >= runs.iter().map(|r| r.1 as u64).sum::<u64>());
+            if let Some(p) = away {
+                pages.bring_page(p);
+            } else {
+                assert_eq!(count.faults, 0);
+            }
+        }
+    }
+
+    /// What the two passes cost (ignored: a measurement): 64 MB of title
+    /// memory against a CPU's side with one 4 KiB in ten changed, in runs
+    /// of 64 KiB as `take_landed` gets them, on one thread.
+    #[test]
+    #[ignore]
+    fn one_pass_costs() {
+        assert!(crate::safecopy::on());
+        const LEN: usize = 64 << 20;
+        let pages = Pages::new(LEN);
+        let mut random = Random(42);
+        let (held, title) = sides(&mut random, LEN, 10);
+        pages.set(&title);
+        let base = pages.0.addr();
+        let mut side = held.clone();
+        let mut buffer = Vec::new();
+        for (name, one) in [("by a buffer", false), ("in one pass", true), ("by a buffer", false), ("in one pass", true)] {
+            let mut best = f64::MAX;
+            let mut out = Landed::default();
+            for _ in 0..5 {
+                side.copy_from_slice(&held);
+                out = Landed::default();
+                let t = std::time::Instant::now();
+                for from in (0..LEN).step_by(PAGE) {
+                    // SAFETY: ours, and the allocation.
+                    unsafe {
+                        let at = side.as_mut_ptr().add(from);
+                        if one {
+                            landed_one_pass(base + from, base + from + PAGE, at, from, &mut buffer, &mut out);
+                        } else {
+                            landed_by_title(base + from, base + from + PAGE, at, from, &mut buffer, &mut out);
+                        }
+                    }
+                }
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            assert!(side == title);
+            println!(
+                "landed {name}: 64 MB in {:.2} ms, {:.2} GB/s; {:.1} MB in changed blocks",
+                best * 1e3,
+                LEN as f64 / best / 1e9,
+                out.diff as f64 / 1e6
+            );
+        }
+    }
+}
+
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
@@ -4965,6 +5693,8 @@ pub(crate) fn skip_check_line(frames: f64) {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // (Unlocked and out of `crate::wset`'s notes before its side goes.)
+        crate::wset::side_gone(self.data);
         // (Out of the journal's index of stamps before its memory goes.)
         crate::watch::stamp_unregister(&self.stamp, self.start as usize, (self.start + self.len) as usize);
         if self.place.is_some() {
@@ -6096,6 +6826,13 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        if sides_prefault()
+            && address >= self.start
+            && let Some(plain) = self.card.as_ref().and_then(|c| c.plain.as_ref())
+            && let Some((first, end)) = plain.take_untouched((address - self.start) as usize, len as usize)
+        {
+            prefault_send(self, first, end);
+        }
         if crate::census::on() {
             crate::census::asked(self.census_kind(), address, len);
         }
@@ -6115,6 +6852,9 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        // (Noted, and locked with `VICTORY_LOCK_SIDES`, if its CPU side was
+        // just made for it: `crate::wset`.)
+        crate::wset::side_made(data, len, start);
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
@@ -8057,49 +8797,53 @@ impl Shadow {
         // From trustno1-coder/VIctory-NVIDIA f37bf0997: the pages that
         // differ, joined, told once after the bytes are in (as `take_fused`
         // tells the card's side), and the counters added once.
-        let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
-        let (mut echo_same, mut echo_diff) = (0u64, 0u64);
+        // With `VICTORY_TAKE_ONE_PASS=1`, compared and stored in one pass
+        // ([`landed_one_pass`]); the same blocks are noted either way.
+        let one = take_one_pass();
+        let counted = one_pass_counted().then(std::time::Instant::now);
+        let mut out = Landed::default();
+        let mut compared = 0u64;
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
                     self.copy(from, to);
                     continue;
                 }
-                title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
-                let mut at = from;
-                while at < to {
-                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let title = &title[at - from..next - from];
-                    // SAFETY: inside the mapping of the copy's CPU side, which
-                    // nothing else reads or writes there: no shader's range
-                    // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-                    if title == held {
-                        echo_same += (next - at) as u64;
+                compared += (to - from) as u64;
+                // SAFETY: inside the mapping of the copy's CPU side, which
+                // nothing else reads or writes there: no shader's range
+                // holds it, and the parts of a refresh lie apart. With
+                // `one`, the copies are made here and the processor has
+                // AVX2 ([`take_one_pass`]).
+                unsafe {
+                    let held = self.data.add(from - start);
+                    if one {
+                        landed_one_pass(from, to, held, from - start, title, &mut out);
                     } else {
-                        echo_diff += (next - at) as u64;
-                        held.copy_from_slice(title);
-                        let (lo, hi) = (at - start, next - start);
-                        match dirty_runs.last_mut() {
-                            Some((_, end)) if *end == lo => *end = hi,
-                            _ => dirty_runs.push((lo, hi)),
-                        }
+                        landed_by_title(from, to, held, from - start, title, &mut out);
                     }
-                    at = next;
                 }
             }
         });
-        if echo_same != 0 {
-            ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
+        if counted.is_some() {
+            let count = PassCount {
+                compared,
+                changed: out.diff,
+                words: out.words,
+                runs: out.dirty.len() as u64,
+                faults: out.faults,
+            };
+            count.add(0, counted);
         }
-        if echo_diff != 0 {
-            ECHO[1].fetch_add(echo_diff, Ordering::Relaxed);
+        if out.same != 0 {
+            ECHO[0].fetch_add(out.same, Ordering::Relaxed);
         }
-        if !dirty_runs.is_empty() {
-            self.changed_runs(dirty_runs.iter().copied());
-            self.card_changed_runs(dirty_runs.into_iter());
+        if out.diff != 0 {
+            ECHO[1].fetch_add(out.diff, Ordering::Relaxed);
+        }
+        if !out.dirty.is_empty() {
+            self.changed_runs(out.dirty.iter().copied());
+            self.card_changed_runs(out.dirty.into_iter());
         }
         to - from
     }
@@ -8132,8 +8876,11 @@ impl Shadow {
         if take_fused() {
             return self.take_fused(from, to, whole);
         }
-        TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
+        let one = take_one_pass() && !whole;
+        let counted = one_pass_counted().then(std::time::Instant::now);
+        let mut count = PassCount::default();
+        TITLE.with_borrow_mut(|scratch| {
+            scratch.resize(PAGE, 0);
             // What goes up, in the copy's offsets, in order and joined: told
             // to the card's side once for the range instead of a lock of its
             // dirty list per page; pages compared with AVX2 where it can be
@@ -8143,18 +8890,35 @@ impl Shadow {
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::noting(self.id, at - start, n).then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { word_runs(at, title, held) };
+                let runs = if one && was.is_none() && words_fit(at, n) {
+                    // SAFETY: as above; [`take_one_pass`] said the copies
+                    // are made here and the processor has AVX2.
+                    unsafe { words_one_pass(at, held, scratch, &mut count) }
+                } else {
+                    if scratch.len() < n {
+                        scratch.resize(n, 0);
+                    }
+                    let title = &mut scratch[..n];
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    let runs = if whole { vec![(0, n)] } else { word_runs(at, title, held) };
+                    for &(a, len) in &runs {
+                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                    }
+                    runs
+                };
+                if counted.is_some() {
+                    count.compared += n as u64;
+                    count.changed += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                    count.runs += runs.len() as u64;
+                }
                 for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
                     join_run(&mut sent, at - start + a, at - start + a + len);
                 }
@@ -8171,6 +8935,9 @@ impl Shadow {
             }
             self.card_changed_runs(sent.into_iter());
         });
+        if counted.is_some() {
+            count.add(1, counted);
+        }
         to - from
     }
 
@@ -8190,26 +8957,43 @@ impl Shadow {
         let start = self.start as usize;
         let mut card_runs: Vec<(usize, usize)> = Vec::new();
         let (mut total, mut same, mut sent, mut count) = (0u64, 0u64, 0u64, 0u64);
-        TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
+        let one = take_one_pass() && !whole;
+        let counted = one_pass_counted().then(std::time::Instant::now);
+        let mut passed = PassCount::default();
+        TITLE.with_borrow_mut(|scratch| {
+            scratch.resize(PAGE, 0);
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
                 // SAFETY: as in `take`: inside the mapping of the copy's CPU
                 // side, which nothing else writes there; the card copies
                 // from it, and the words of a block that do not differ are
                 // stored again with the value they hold.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole {
-                    held.copy_from_slice(title);
-                    vec![(0, n)]
+                let runs = if one && was.is_none() && words_fit(at, n) {
+                    // SAFETY: as above; [`take_one_pass`] said the copies
+                    // are made here and the processor has AVX2.
+                    unsafe { words_one_pass(at, held, scratch, &mut passed) }
                 } else {
-                    word_runs_put(at, title, held)
+                    if scratch.len() < n {
+                        scratch.resize(n, 0);
+                    }
+                    let title = &mut scratch[..n];
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    if whole {
+                        held.copy_from_slice(title);
+                        vec![(0, n)]
+                    } else {
+                        word_runs_put(at, title, held)
+                    }
                 };
+                if counted.is_some() {
+                    passed.compared += n as u64;
+                    passed.changed += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                    passed.runs += runs.len() as u64;
+                }
                 for &(a, len) in &runs {
                     self.changed(at - start + a, at - start + a + len);
                     card_runs.push((at - start + a, at - start + a + len));
@@ -8228,6 +9012,9 @@ impl Shadow {
         });
         // (After the bytes are in, as `card_changed` of each page was.)
         self.card_changed_runs(card_runs.into_iter());
+        if counted.is_some() {
+            passed.add(1, counted);
+        }
         SEND[0].fetch_add(total, Ordering::Relaxed);
         SEND[1].fetch_add(same, Ordering::Relaxed);
         SEND[2].fetch_add(sent, Ordering::Relaxed);
@@ -10415,6 +11202,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         });
     }
     let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    crate::wset::side_pending(data, crate::wset::small_kind(len.next_multiple_of(256)));
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -10790,5 +11578,47 @@ mod plain_tests {
         let n = unsafe { mem::VirtualQuery(at as _, &mut info, std::mem::size_of_val(&info)) };
         assert_ne!(n, 0);
         assert_eq!(info.State, mem::MEM_FREE);
+    }
+
+    /// Pages are marked once: a range says it had new pages only while one
+    /// of its bits was clear, across words and at their ends.
+    #[test]
+    fn pages_are_given_to_the_touching_thread_once() {
+        use std::sync::atomic::AtomicU64;
+        let bits: Vec<AtomicU64> = (0..3).map(|_| AtomicU64::new(0)).collect();
+        assert!(super::mark_pages(&bits, 60, 70));
+        assert!(!super::mark_pages(&bits, 60, 70));
+        assert!(!super::mark_pages(&bits, 62, 66));
+        assert!(super::mark_pages(&bits, 59, 61));
+        assert!(super::mark_pages(&bits, 0, 192));
+        assert!(!super::mark_pages(&bits, 0, 500));
+        assert!(bits.iter().all(|w| w.load(Ordering::Relaxed) == u64::MAX));
+        let bits: Vec<AtomicU64> = (0..2).map(|_| AtomicU64::new(0)).collect();
+        assert!(super::mark_pages(&bits, 64, 128));
+        assert_eq!(bits[0].load(Ordering::Relaxed), 0);
+        assert!(!super::mark_pages(&bits, 5, 5));
+    }
+
+    /// Touching a side's pages leaves every byte as it was and brings the
+    /// pages into the working set.
+    #[test]
+    fn touching_pages_changes_no_byte() {
+        const LEN: usize = 5 * 4096 + 100;
+        let mut side = PlainSide::new(LEN as u64).expect("plain memory");
+        side.touched = (0..1).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        // SAFETY: inside the allocation.
+        unsafe {
+            side.data().write(9);
+            side.data().add(2 * 4096).write(0xff);
+        }
+        assert_eq!(side.take_untouched(4096, 3 * 4096 + 1), Some((1, 5)));
+        assert_eq!(side.take_untouched(4096, 4096), None);
+        assert_eq!(side.take_untouched(LEN, 10), None);
+        side.touch(0, 99);
+        // SAFETY: the allocation, `LEN` bytes, nothing writing it now.
+        let bytes = unsafe { std::slice::from_raw_parts(side.data(), LEN) };
+        assert_eq!(bytes[0], 9);
+        assert_eq!(bytes[2 * 4096], 0xff);
+        assert!(bytes.iter().enumerate().all(|(i, &b)| b == 0 || i == 0 || i == 2 * 4096));
     }
 }

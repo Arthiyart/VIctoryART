@@ -1655,6 +1655,8 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    // `VICTORY_WORKING_SET_MB` and `VICTORY_LOCK_SIDES` (`crate::wset`), first.
+    crate::wset::start();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -1876,6 +1878,18 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// A submission that names a list twice is cut so that no call names it
+    /// twice (`VICTORY_CLOSE_NO_COMMON`); others are not cut.
+    #[test]
+    fn a_list_named_twice_goes_in_two_calls() {
+        assert!(super::cuts_for_twice::<u32>(&[]).is_empty());
+        assert!(super::cuts_for_twice(&[Some(1), Some(2), None, None, Some(3)]).is_empty());
+        assert_eq!(super::cuts_for_twice(&[Some(1), Some(2), Some(1)]), vec![2]);
+        assert_eq!(super::cuts_for_twice(&[Some(1), Some(1), Some(1)]), vec![1, 2]);
+        // (2 after the cut is in a call of its own already.)
+        assert_eq!(super::cuts_for_twice(&[Some(1), Some(2), Some(1), Some(2), Some(3), Some(2)]), vec![2, 5]);
+    }
+
     /// The console's PRESENT bit is the host's PRESENT (0); its other bits
     /// are the host's, and its compression hints are dropped.
     // From ReVIctory 7cb177af3
@@ -3423,6 +3437,59 @@ fn lean_close() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_LEAN_CLOSE"))
+}
+
+/// `VICTORY_CLOSE_NO_COMMON=1`: a list's own buffers of the clamps (its
+/// indirect scratch buffer, its batches' buffers, the card's copy of its
+/// budget) are not moved back to the common state as it closes. A buffer
+/// decays to common by itself when the `ExecuteCommandLists` call that ran
+/// the list is done, and only this list touches them until it is reset
+/// (after every submission of it ran). A list named twice in one call would
+/// find them as its first submission left them: such a call is cut in two
+/// ([`execute_lists`]). Off by default.
+pub(crate) fn close_no_common() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_CLOSE_NO_COMMON");
+        if on {
+            tracing::info!("lists leave their clamps' buffers to decay to common at the end of their submission (VICTORY_CLOSE_NO_COMMON=1)");
+        }
+        on
+    })
+}
+
+/// Where `lists` are cut into calls so that no call names a list twice
+/// ([`close_no_common`]): the indices each call after the first begins at.
+/// Lists that are `None` are never the same.
+fn cuts_for_twice<T: PartialEq>(lists: &[Option<T>]) -> Vec<usize> {
+    let mut cuts = Vec::new();
+    let mut from = 0;
+    for i in 0..lists.len() {
+        let Some(l) = &lists[i] else { continue };
+        if lists[from..i].iter().any(|o| o.as_ref() == Some(l)) {
+            cuts.push(i);
+            from = i;
+        }
+    }
+    cuts
+}
+
+/// `ExecuteCommandLists` of `lists`, in more than one call if a list is
+/// named twice and lists leave their buffers to decay ([`close_no_common`]).
+///
+/// # Safety
+/// As `ExecuteCommandLists`: closed lists.
+pub(crate) unsafe fn execute_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    let cuts = if close_no_common() { cuts_for_twice(lists) } else { Vec::new() };
+    if !cuts.is_empty() {
+        crate::draw::CARD_CUTS[5].fetch_add(1, Ordering::Relaxed);
+    }
+    let mut from = 0;
+    for to in cuts.into_iter().chain([lists.len()]) {
+        // SAFETY: the caller's.
+        unsafe { queue.ExecuteCommandLists(&lists[from..to]) };
+        from = to;
+    }
 }
 
 /// With [`lean_close`], the budget notes are copied out in one frame of so
@@ -7671,6 +7738,7 @@ fn late_line(frames: f64) {
     crate::resend::line(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
+    crate::watch::hot_unguarded_line(frames);
     crate::port_journal::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -7925,6 +7993,7 @@ fn read_backs(list: &HostList) {
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
+                crate::wset::heap_mapped(from, (row.next_multiple_of(256) * *rows) as u64, crate::wset::Heap::ReadBack);
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
                     if upcheck::on() {
@@ -10216,7 +10285,7 @@ impl Host {
         let signalled = unsafe {
             let mut from = 0;
             for to in cuts.into_iter().chain([h.lists.len()]) {
-                self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                execute_lists(&self.queue, &h.lists[from..to]);
                 from = to;
             }
             self.queue.Signal(&self.fence, h.fence)
@@ -11140,7 +11209,7 @@ impl Host {
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    execute_lists(&self.queue, &lists[from..to]);
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -11224,10 +11293,10 @@ impl Host {
                 // (A timing run's groups have the compare apart already.)
                 match compare_at.filter(|&at| at > 0 && group.len() == lists.len()) {
                     Some(at) => {
-                        self.queue.ExecuteCommandLists(&group[..at]);
-                        self.queue.ExecuteCommandLists(&group[at..]);
+                        execute_lists(&self.queue, &group[..at]);
+                        execute_lists(&self.queue, &group[at..]);
                     }
-                    None => self.queue.ExecuteCommandLists(group),
+                    None => execute_lists(&self.queue, group),
                 }
                 self.card_sent();
                 let waited = self
@@ -11748,11 +11817,18 @@ impl HostList {
         // the parts above timed apart.)
         self.prof_own(gpuprof::Own::Close);
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // `VICTORY_CLOSE_NO_COMMON=1`: they decay to common by themselves
+        // at the end of the call that runs the list.
+        let decay = close_no_common();
         if let Some((scratch, _)) = scratch {
-            self.indirect_common(&scratch);
+            if decay {
+                self.indirect_decays(&scratch);
+            } else {
+                self.indirect_common(&scratch);
+            }
         }
-        self.batches_common();
-        self.card_budget_out();
+        self.batches_common(decay);
+        self.card_budget_out(decay);
         // A list that picks views of a heap is given the pass's refreshes as
         // it is submitted ([`HostList::take_given`]), not here.
         if self.picks.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
@@ -13153,7 +13229,7 @@ impl HostList {
     /// Before the list closes, if this recording charged the card's copy
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
-    fn card_budget_out(&self) {
+    fn card_budget_out(&self, decay: bool) {
         if !self.deferred().budget_zeroed {
             return;
         }
@@ -13166,6 +13242,11 @@ impl HostList {
         // refused records): with `VICTORY_LEAN_CLOSE` copied one frame in
         // [`NOTES_EVERY`], the other lists only going back to common.
         if !notes_now(lean_close(), crate::frame::current()) {
+            // (`decay`: back to common by itself, [`close_no_common`].)
+            if decay {
+                crate::draw::CARD_CUTS[3].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             // SAFETY: an open list; the list's own buffer, left for
             // unordered access since its zeroing.
             unsafe {
@@ -13187,11 +13268,15 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+            if decay {
+                crate::draw::CARD_CUTS[3].fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.list.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
         }
     }
 
@@ -13245,10 +13330,16 @@ impl HostList {
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
-    /// back to the common state, where the next recording expects them.
-    fn batches_common(&self) {
+    /// back to the common state, where the next recording expects them (by
+    /// themselves at the end of the list's submission if `decay`,
+    /// [`close_no_common`]).
+    fn batches_common(&self, decay: bool) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        if decay {
+            crate::draw::CARD_CUTS[3].fetch_add(used as u64, Ordering::Relaxed);
+            return;
+        }
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
@@ -13266,6 +13357,17 @@ impl HostList {
     /// a bigger scratch buffer replaces it: one barrier per list (where
     /// there was one per indirect execution), and the list ends as it
     /// begins however it is submitted.
+    /// What [`HostList::indirect_common`] notes, with no barrier: the
+    /// buffer decays to common at the end of the list's submission
+    /// ([`close_no_common`]).
+    fn indirect_decays(&self, scratch: &ID3D12Resource) {
+        let mut deferred = self.deferred();
+        if deferred.indirect_readable == scratch.as_raw() as usize {
+            deferred.indirect_readable = 0;
+            crate::draw::CARD_CUTS[3].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn indirect_common(&self, scratch: &ID3D12Resource) {
         {
             let mut deferred = self.deferred();
@@ -15805,6 +15907,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // have written its first pages). (Counted once, here where the slow way
     // begins: from zortos293/XSEmu 88c006ea0b.)
     refresh_split::fell_back();
+    let _counted = FallbackTimer(std::time::Instant::now(), usize::from(title_dst));
     if title_dst && !ask_first && !crate::texture::committed(dst, len) {
         crate::watch::lost("a copy of the title's", dst as usize, len);
         return;
@@ -15820,6 +15923,30 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+}
+
+/// [`copy_mapped`]'s slow way after a failed copy, in every build (printed
+/// with `VICTORY_FAULT_COUNT=2`, `crate::wset::breakdown_line`): `[0..2]`
+/// copies that went it (reads of title memory into ours, writes into title
+/// memory), `[2..4]` their nanoseconds; `[4]` the questions to Windows
+/// (`VirtualQuery`) of [`read_sparse`] and `[5]` their nanoseconds.
+static FALLBACKS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// [`FALLBACKS`] since the start.
+pub(crate) fn fallback_counts() -> [u64; 6] {
+    FALLBACKS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Counts one slow way of [`copy_mapped`] (`.1`: 0 a read, 1 a write) and
+/// its time from `.0`, when dropped.
+struct FallbackTimer(std::time::Instant, usize);
+
+impl Drop for FallbackTimer {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        FALLBACKS[self.1].fetch_add(1, Relaxed);
+        FALLBACKS[2 + self.1].fetch_add(self.0.elapsed().as_nanos() as u64, Relaxed);
+    }
 }
 
 /// Copies `len` bytes from `src` (ours) into title memory at `dst` in one
@@ -15849,7 +15976,10 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let remaining = len - offset;
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let asked = std::time::Instant::now();
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
+        FALLBACKS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FALLBACKS[5].fetch_add(asked.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
         if size != size_of_val(&info) || n == 0 {
@@ -16171,6 +16301,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::alive::watch(b, size, who);
+            crate::wset::heap_mapped(data.cast_const().cast(), size, crate::wset::Heap::Upload);
         }
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
@@ -16679,7 +16810,7 @@ impl Meter {
                      dropped {dropped:.0} without a host pipeline ({making} being made) and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; {rawcuts}",
+                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; {rawcuts}{bvhbarriers}",
                     picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                     picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                     picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
@@ -16699,10 +16830,16 @@ impl Meter {
                     ),
                     // From ProjectLeonida/mandy a07610787 (`VICTORY_RAW_VIEW_CLAMP`).
                     rawcuts = crate::descriptor::host::raw_cuts_line(),
+                    // `VICTORY_BVH_BARRIER=2`: the builder barriers kept and left out.
+                    bvhbarriers = crate::bvh_barrier::line(frames),
                     making = crate::pipeline::making(),
                     placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                     objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
                 );
+                // `VICTORY_RT_COUNT=1`: the walk counter, a line of its own.
+                if let Some(line) = crate::memory::rt_count_line(frames) {
+                    tracing::info!("{line}");
+                }
                 {
                     // What the copies' memo of ranges taken whole saved
                     // (`crate::shadow::range_memo`). From
@@ -16728,6 +16865,11 @@ impl Meter {
                         );
                     }
                 }
+                // What the refreshes compared with the CPU's side, one pass
+                // or not (`VICTORY_TAKE_ONE_PASS` set to 1 or 0), and the
+                // process's page faults (`VICTORY_FAULT_COUNT=1`).
+                crate::shadow::one_pass_line(frames);
+                crate::shadow::fault_line(frames);
                 // In every build (the diagnostics' traffic line tells it there):
                 // what refreshes found to be a landing's echo and left
                 // (`VICTORY_LAND_ECHO`). The copy census and the frame line
@@ -17603,6 +17745,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::alive::watch(b, size, who);
+            crate::wset::heap_mapped(data.cast_const().cast(), size, crate::wset::Heap::Shared);
         }
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
@@ -17703,6 +17846,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::alive::watch_card(b, size, who);
+            crate::wset::heap_mapped(data.cast_const().cast(), size, crate::wset::Heap::Card);
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),

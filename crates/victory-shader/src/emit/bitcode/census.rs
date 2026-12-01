@@ -53,6 +53,12 @@ thread_local! {
     /// Under tests, the live `dx.op.barrier` modes of each module written on this thread.
     #[cfg(test)]
     static BARRIERS: RefCell<Vec<(usize, u64, Vec<u32>)>> = const { RefCell::new(Vec::new()) };
+    /// Under tests, the counts of each module written on this thread, counted or not.
+    #[cfg(test)]
+    static COUNTED: RefCell<Vec<(usize, u64, Census)>> = const { RefCell::new(Vec::new()) };
+    /// Under tests, counting on for this thread whatever `VICTORY_SHADER_CENSUS` says.
+    #[cfg(test)]
+    pub(crate) static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -63,6 +69,10 @@ fn fnv(bytes: &[u8]) -> u64 {
 
 /// Whether modules are counted (`VICTORY_SHADER_CENSUS` set).
 pub fn enabled() -> bool {
+    #[cfg(test)]
+    if TEST_ON.get() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_CENSUS").is_some())
 }
@@ -90,6 +100,14 @@ pub(crate) fn note(m: &Module, bitcode: &[u8]) {
         }
         b.push((bitcode.len(), fnv(bitcode), m.barrier_modes()));
     });
+    #[cfg(test)]
+    COUNTED.with(|l| {
+        let mut c = l.borrow_mut();
+        if c.len() >= 32 {
+            c.drain(..16);
+        }
+        c.push((bitcode.len(), fnv(bitcode), m.census()));
+    });
     if !enabled() {
         return;
     }
@@ -103,6 +121,20 @@ pub(crate) fn note(m: &Module, bitcode: &[u8]) {
 pub(crate) fn barrier_modes(dxil: &[u8]) -> Option<Vec<u32>> {
     let at = dxil.windows(4).position(|w| w == b"BC\xC0\xDE")?;
     BARRIERS.with(|l| {
+        l.borrow()
+            .iter()
+            .rev()
+            .find(|(len, hash, _)| dxil.get(at..at + *len).is_some_and(|b| fnv(b) == *hash))
+            .map(|w| w.2.clone())
+    })
+}
+
+/// The counts of the module whose bitcode the container `dxil` holds, written on this
+/// thread (under tests, whether or not `VICTORY_SHADER_CENSUS` is set).
+#[cfg(test)]
+pub(crate) fn counts_of(dxil: &[u8]) -> Option<Census> {
+    let at = dxil.windows(4).position(|w| w == b"BC\xC0\xDE")?;
+    COUNTED.with(|l| {
         l.borrow()
             .iter()
             .rev()
@@ -179,7 +211,7 @@ impl Module {
                     Op::Select(..) => k("select"),
                     Op::Extract(..) => k("extract"),
                     Op::Phi(_) => k("phi"),
-                    Op::Gep(..) => k("gep"),
+                    Op::Gep(..) | Op::Alloca(..) => k("gep"),
                     Op::Load(_) => k("lds_load"),
                     Op::Store(..) => k("lds_store"),
                     Op::AtomicRmw(..) | Op::CmpXchg(..) => k("atomic"),

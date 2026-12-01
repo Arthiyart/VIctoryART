@@ -99,8 +99,42 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
 /// (a title buffer the structure builder has not been given to write).
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
-/// Dwords of the [`SLOT_FAULTS`] buffer.
+/// Dwords of the [`SLOT_FAULTS`] buffer that take page notes.
 pub const MEMORY_FAULTS: u32 = 4096;
+/// `VICTORY_RT_COUNT=1` (`emit::rt_count`): dwords of the [`SLOT_FAULTS`]
+/// buffer past its [`MEMORY_FAULTS`] page notes (which never land there)
+/// that the ray walks count in, each a running total the host reads every
+/// frame: [`RT_STARTED`], [`RT_HITS`], [`RT_STOPPED`], [`RT_TESTS`],
+/// [`RT_ENDED`], [`RT_DEEP`]; and [`RT_DEEPEST`], a maximum. The host makes
+/// the buffer this much longer.
+pub const RT_COUNTS: u32 = 8;
+/// Rays that began a walk: lanes at a node test in the first turn of a walk
+/// loop that no other walk loop holds.
+pub const RT_STARTED: u32 = 0;
+/// Walks left with a hit: lanes that entered a recognized walk
+/// (`walk::recognize`) whose hit output differs from its miss value (the
+/// hit node from the constant it holds on a miss, else the extent from the
+/// one it entered with) where the walk's code leaves its region.
+pub const RT_HITS: u32 = 1;
+/// Walks stopped short: lanes at a node test of the turn `VICTORY_WALK_LIMIT`
+/// gives misses from on, or without the switch the last turn the loop limit
+/// lets the walk loop make.
+pub const RT_STOPPED: u32 = 2;
+/// Node tests made (lanes running an `image_bvh*_intersect_ray`).
+pub const RT_TESTS: u32 = 3;
+/// Lanes that entered a recognized walk, where its code leaves its region
+/// (the walks [`RT_HITS`] is out of).
+pub const RT_ENDED: u32 = 4;
+/// The deepest walk: the most turns of its walk loop a lane has reached
+/// at a node test (the loop's turn count plus one), an atomic unsigned max
+/// per wave rather than a running total. The host reads it and sets it back
+/// to 0 every frame.
+pub const RT_DEEPEST: u32 = 5;
+/// Deep walks: lanes at a node test in turn [`RT_DEEP_TURNS`] of their walk
+/// loop (walks that made at least that many turns), a running total.
+pub const RT_DEEP: u32 = 6;
+/// The turn from which a walk counts in [`RT_DEEP`].
+pub const RT_DEEP_TURNS: u32 = 128;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;

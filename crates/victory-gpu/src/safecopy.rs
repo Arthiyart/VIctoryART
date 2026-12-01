@@ -216,6 +216,45 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    ".globl victory_safe_changed_words",
+    ".globl victory_safe_changed_words_at",
+    ".globl victory_safe_changed_words_after",
+    ".globl victory_safe_changed_words_failed",
+    // rcx title memory, rdx what was last seen there, r8 records of 32
+    // bytes, r9 a byte per record (zeroed by the caller): as
+    // `victory_safe_changed`, but the byte of a record that differs gets the
+    // mask of its eight dwords that differ (bit n: dword n). rax: the
+    // records not done when a page of title memory could not be read (0:
+    // all done; those before it are).
+    "victory_safe_changed_words:",
+    "xor r10d, r10d",
+    "test r8, r8",
+    "jz 3f",
+    "2:",
+    "victory_safe_changed_words_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "victory_safe_changed_words_after:",
+    "vpcmpeqd ymm1, ymm0, ymmword ptr [rdx]",
+    "vmovmskps eax, ymm1",
+    "xor eax, 255",
+    "jz 4f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "mov byte ptr [r9 + r10], al",
+    "4:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "inc r10",
+    "cmp r10, r8",
+    "jb 2b",
+    "3:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    "victory_safe_changed_words_failed:",
+    "vzeroupper",
+    "mov rax, r8",
+    "sub rax, r10",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -235,6 +274,27 @@ unsafe extern "system" {
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
+    fn victory_safe_changed_words(title: *const u8, seen: *mut u8, records: usize, masks: *mut u8) -> usize;
+    fn victory_safe_changed_words_at();
+    fn victory_safe_changed_words_after();
+    fn victory_safe_changed_words_failed();
+}
+
+/// [`changed`] by dwords: each record of 32 bytes at `title` (`records` of
+/// them) is read once and compared with the one in `seen` dword by dword;
+/// where one differs the record goes over the one in `seen`, and its byte in
+/// `masks` gets the dwords that differed (bit n: dword n; the bytes of the
+/// others are left as they are, 0 from the caller). Returns the records not
+/// done because a page of title memory could not be read (0: all done):
+/// those before the first of them are done, the rest are as they were.
+///
+/// # Safety
+/// As [`changed`]'s, with `masks` holding at least `records` bytes.
+pub(crate) unsafe fn changed_words(title: *const u8, seen: *mut u8, records: usize, masks: &mut [u8]) -> usize {
+    assert!(masks.len() >= records);
+    // SAFETY: a fault reading title memory leaves through the failing exit
+    // ([`failing_exit`]); the rest is the caller's.
+    unsafe { victory_safe_changed_words(title, seen, records, masks.as_mut_ptr()) }
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -467,6 +527,55 @@ fn small_copy() -> usize {
     })
 }
 
+/// Our copies that failed, in every build (`VICTORY_FAULT_COUNT=2` prints
+/// them, `crate::wset::breakdown_line`): by routine ([`ROUTINES`]) and by what
+/// stopped them ([`KINDS`]), and the handler's nanoseconds on them (from the
+/// fault's entry into the handler to its failing exit).
+static FAILED: [[std::sync::atomic::AtomicU64; KINDS.len()]; ROUTINES.len()] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; KINDS.len()] }; ROUTINES.len()];
+static FAILED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The routines of [`failing_exit`], in [`FAILED`]'s order.
+pub(crate) const ROUTINES: [&str; 5] = ["copy", "put", "changed", "changed_words", "merge"];
+/// What stopped a copy: a read of memory that is not there or not readable,
+/// a write to memory that is not there or not writable (and not a block we
+/// guard, or one that could not be opened), a guard page (`PAGE_GUARD`:
+/// the title's, a stack's), anything else.
+pub(crate) const KINDS: [&str; 4] = ["read", "write", "guard page", "other"];
+
+/// For the fault handler: a fault of our copies leaves through `exit` (one
+/// of [`failing_exit`]'s), raised with `code` (`ExceptionCode`), `write`
+/// whether the access was a write, `ns` spent in the handler on it.
+pub(crate) fn note_failed(exit: usize, code: i32, write: bool, ns: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, STATUS_GUARD_PAGE_VIOLATION};
+    let routine = [
+        victory_safe_copy_failed as *const () as usize,
+        victory_safe_put_failed as *const () as usize,
+        victory_safe_changed_failed as *const () as usize,
+        victory_safe_changed_words_failed as *const () as usize,
+        victory_safe_merge_failed as *const () as usize,
+    ]
+    .iter()
+    .position(|&e| e == exit)
+    .unwrap_or(0);
+    let kind = if code == STATUS_GUARD_PAGE_VIOLATION as i32 {
+        2
+    } else if code == EXCEPTION_ACCESS_VIOLATION as i32 {
+        usize::from(write)
+    } else {
+        3
+    };
+    FAILED[routine][kind].fetch_add(1, Relaxed);
+    FAILED_NS.fetch_add(ns, Relaxed);
+}
+
+/// [`FAILED`]'s counts since the start, and the handler's nanoseconds on them.
+pub(crate) fn failed_counts() -> ([[u64; KINDS.len()]; ROUTINES.len()], u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (FAILED.each_ref().map(|r| r.each_ref().map(|n| n.load(Relaxed))), FAILED_NS.load(Relaxed))
+}
+
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
@@ -481,6 +590,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_changed_at as *const () as usize, victory_safe_changed_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_changed_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_changed_words_at as *const () as usize, victory_safe_changed_words_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_changed_words_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
@@ -579,6 +692,50 @@ mod tests {
         assert_eq!(found, [0]);
         assert_eq!(seen[..32], title[..32]);
         assert_ne!(seen[200 * 32..201 * 32], title[200 * 32..201 * 32]);
+    }
+
+    /// [`changed_words`]: the records that differ go over those last seen
+    /// with the mask of their dwords that differ; a page that is not there
+    /// stops it, with the records before it done and the count of the rest.
+    #[test]
+    fn changed_words_are_found_and_taken() {
+        assert!(on());
+        let pages = Pages::new(3 << 12);
+        pages.fill();
+        let records: usize = (3 << 12) / 32;
+        // SAFETY: inside the allocation.
+        let title = unsafe { std::slice::from_raw_parts(pages.0, pages.1) }.to_vec();
+        let mut seen = title.clone();
+        let mut expect = vec![0u8; records];
+        for (n, dword) in [(0usize, 0usize), (1, 7), (63, 3), (64, 0), (64, 5), (200, 2), (383, 7)] {
+            seen[n * 32 + dword * 4 + 1] ^= 0x11;
+            expect[n] |= 1 << dword;
+        }
+        let mut masks = vec![0u8; records];
+        // SAFETY: inside the allocation; `seen` and `masks` are ours.
+        assert_eq!(unsafe { changed_words(pages.0, seen.as_mut_ptr(), records, &mut masks) }, 0);
+        assert_eq!(masks, expect);
+        assert_eq!(seen, title);
+        masks.fill(0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { changed_words(pages.0, seen.as_mut_ptr(), records, &mut masks) }, 0);
+        assert!(masks.iter().all(|&m| m == 0));
+        for n in [0usize, 200] {
+            seen[n * 32] ^= 0x22;
+        }
+        // SAFETY: a page of our allocation.
+        unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
+        // SAFETY: as above; the page that is not there stops the call at
+        // record 128 (the first on it).
+        assert_eq!(unsafe { changed_words(pages.0, seen.as_mut_ptr(), records, &mut masks) }, records - 128);
+        assert_eq!(masks[0], 1);
+        assert!(masks[1..].iter().all(|&m| m == 0));
+        assert_eq!(seen[..32], title[..32]);
+        assert_ne!(seen[200 * 32..201 * 32], title[200 * 32..201 * 32]);
+        // A record across the page's start, from 16 bytes before it.
+        masks.fill(0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { changed_words(pages.0.add(4096 - 48), seen.as_mut_ptr(), 3, &mut masks) }, 2);
     }
 
     /// The dwords that changed are stored, and no byte of any other, at

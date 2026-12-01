@@ -185,7 +185,18 @@ fn build() -> [u8; 32] {
         // rorodev6/victory-nvidia-megafork 24a479d3 and 77e13a97, which name
         // them in the list above): here only when on, as the translator reads
         // them, so the translations cached without them keep their key.
-        for name in ["VICTORY_BVH_MISS", "VICTORY_NAN_SCRUB"] {
+        // Our leaner checks (LDS fence once, LDS bounds once, lean DPP,
+        // dynamic-only alignment) the same way: each acts only at `1`. So is
+        // `VICTORY_MOVREL_ARRAY=1` (relative VGPR moves through an array).
+        for name in [
+            "VICTORY_BVH_MISS",
+            "VICTORY_NAN_SCRUB",
+            "VICTORY_LDS_FENCE_ONCE",
+            "VICTORY_LDS_BOUNDS_ONCE",
+            "VICTORY_DPP_LEAN",
+            "VICTORY_ALIGN_DYNAMIC",
+            "VICTORY_MOVREL_ARRAY",
+        ] {
             if std::env::var_os(name).is_some_and(|v| v == "1") {
                 bytes.extend_from_slice(name.as_bytes());
                 bytes.extend_from_slice(b"=1");
@@ -251,6 +262,15 @@ fn build() -> [u8; 32] {
         }
         if victory_shader::emit::rt_nan_keep() {
             bytes.extend_from_slice(b"nan keep");
+        }
+        // From fxceless/victory-fork f299fba1a0: `VICTORY_MEMORY_NEAR=1`;
+        // and the walk counter, `VICTORY_RT_COUNT=1`. Each only when it acts.
+        if victory_shader::emit::memory_near() {
+            bytes.extend_from_slice(b"memory near");
+        }
+        if victory_shader::emit::rt_count() {
+            // "deep": the counter also takes the deepest walk and the deep ones.
+            bytes.extend_from_slice(b"walks counted deep");
         }
         bytes
     });

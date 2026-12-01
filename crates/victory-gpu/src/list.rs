@@ -1147,20 +1147,48 @@ fn uav_waits(this: This, host: &mut [Barrier], on_buffers: bool) -> (usize, bool
     (n, all)
 }
 
+/// Whether a title barrier call may wait for memory indirect arguments are
+/// in (`crate::draw::run_through_texture_barriers`): anything but
+/// transitions (kind 0) of resources `own_memory` says are textures of
+/// their own memory, or a wait for buffers asked (`needs_uav`). An empty
+/// call waits for nothing.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn waits_for_buffers(barriers: &[Barrier], needs_uav: bool, own_memory: impl Fn(&Barrier) -> bool) -> bool {
+    needs_uav || barriers.iter().any(|b| b.kind != 0 || b.first.is_null() || !own_memory(b))
+}
+
+/// Notes, for the clamp passes after it (`crate::draw`'s
+/// `VICTORY_CLAMP_LEAD_QUIET` and `VICTORY_CLAMP_ENHANCED`), that `host`,
+/// just recorded in the title list `this`, held an unordered access
+/// barrier on every resource.
+#[cfg(windows)]
+fn full_wait_noted(this: This, host: &[Barrier]) {
+    if (crate::draw::clamp_lead_quiet() || crate::indirect::enhanced_leads()) && host.iter().any(|b| b.kind == 2 && b.first.is_null()) {
+        with_state(this, |list, state| state.full_wait_recorded(list));
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
-        if count > 0 {
-            with_state(this, |_, state| state.synced());
-        }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let needs_uav = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         });
+        if count > 0 {
+            // `VICTORY_RUN_THROUGH_TEXTURE_BARRIERS=1`: transitions of
+            // textures of their own memory alone wait for nothing the
+            // arguments are in.
+            if crate::draw::run_through_texture_barriers() && !waits_for_buffers(barriers, needs_uav, |b| crate::resource::own_memory_texture(b.first)) {
+                with_state(this, |_, state| state.synced_textures_only());
+            } else {
+                with_state(this, |_, state| state.synced());
+            }
+        }
         let submit = |slice: &[Barrier]| {
             if slice.is_empty() {
                 return;
@@ -1195,6 +1223,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 n += 1;
             }
             submit(&stack[..n]);
+            full_wait_noted(this, &stack[..n]);
         } else {
             let mut host: Vec<Barrier> = barriers
                 .iter()
@@ -1206,6 +1235,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 host.push(UAV_BARRIER);
             }
             submit(&host);
+            full_wait_noted(this, &host);
         }
     }
     0
@@ -3352,6 +3382,25 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which title barrier calls may wait for memory indirect arguments are
+    /// in (`VICTORY_RUN_THROUGH_TEXTURE_BARRIERS`): only transitions of
+    /// textures of their own memory, with no wait for buffers, do not.
+    #[test]
+    fn only_transitions_of_own_textures_wait_for_nothing() {
+        let own = 0x1000usize as This;
+        let other = 0x2000usize as This;
+        let b = |kind: u32, first: This| Barrier { kind, flags: 0, first, second: 0, last: 0 };
+        let own_memory = |b: &Barrier| b.first == own;
+        assert!(!waits_for_buffers(&[], false, own_memory), "nothing waits for nothing");
+        assert!(!waits_for_buffers(&[b(0, own), b(0, own)], false, own_memory));
+        assert!(waits_for_buffers(&[b(0, own)], true, own_memory), "a wait for buffers asked");
+        assert!(waits_for_buffers(&[b(0, own), b(0, other)], false, own_memory), "a placed texture, a buffer or unknown");
+        assert!(waits_for_buffers(&[b(0, std::ptr::null())], false, own_memory), "no resource");
+        assert!(waits_for_buffers(&[b(0, own), b(1, own)], false, own_memory), "aliasing");
+        assert!(waits_for_buffers(&[b(2, own)], false, own_memory), "unordered access on a texture");
+        assert!(waits_for_buffers(&[b(2, std::ptr::null())], false, own_memory), "unordered access on everything");
+    }
 
     /// Which enhanced barriers keep the card-wide barrier
     /// (`VICTORY_BARRIER_FILTER`). From ITzNomadic/VIctory 976209a0c.

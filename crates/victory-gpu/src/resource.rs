@@ -4125,6 +4125,23 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// Whether `this` is a texture with memory of its own: made committed by
+/// the title, not placed in a heap, not in memory the title maps itself,
+/// and not a texture placed in title memory that views name without a
+/// resource ([`PLACED_TEXTURES`]). Its host copy is in a heap of textures
+/// alone or committed (`crate::pool`, `crate::tiles`): nothing a buffer's
+/// memory may be. (`crate::draw::run_through_texture_barriers`.)
+#[cfg(windows)]
+pub(crate) fn own_memory_texture(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    r.desc.dimension != BUFFER
+        && matches!(r.backing, Backing::Committed(_))
+        && !r.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

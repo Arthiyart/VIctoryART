@@ -37,6 +37,10 @@ mod packed_mask;
 mod query;
 /// Loops whose trip count the program fixes (From trustno1-coder/VIctory-NVIDIA 1d5362804a).
 mod trips;
+/// M0-relative VGPR moves through a thread's own array (`VICTORY_MOVREL_ARRAY=1`).
+mod movrel;
+#[cfg(test)]
+pub(super) use movrel::TEST_MOVREL_ARRAY;
 
 type Why = &'static str;
 
@@ -102,6 +106,9 @@ pub(crate) struct Parts<'a> {
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
+    /// A register of the relative moves' array had no value to store
+    /// (`movrel`): redo with the moves as selects.
+    NoArray,
     Fail(ShaderError),
 }
 
@@ -313,6 +320,186 @@ fn lds_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Our translator's leaner forms of four checks, each off unless its switch is `1`, for A/B
+/// runs. None changes what a program computes; each is part of the translation (the shader
+/// cache keys on them).
+///
+/// `VICTORY_LDS_FENCE_ONCE`: the wave64 LDS fence ([`Lower::wave_lds_fence`]) only before the
+/// first LDS read or atomic after an LDS write on each path ([`lds_fence_plan`]), not before
+/// every one.
+pub(super) fn lds_fence_once() -> bool {
+    lean_switch(&TEST_LDS_FENCE_ONCE, "VICTORY_LDS_FENCE_ONCE", &LDS_FENCE_ONCE)
+}
+
+/// `VICTORY_LDS_BOUNDS_ONCE`: a multi-dword LDS access under [`lds_bounds`] is checked once
+/// (its last dword inside the allocation) and its dwords addressed from one base, so that the
+/// host compiler can form `ds_read_b64`/`b128`/`read2`; a partly outside access takes the
+/// dword-by-dword form as before ([`Lower::lds_dwords_once`]). A constant address inside the
+/// allocation takes no check.
+pub(super) fn lds_bounds_once() -> bool {
+    lean_switch(&TEST_LDS_BOUNDS_ONCE, "VICTORY_LDS_BOUNDS_ONCE", &LDS_BOUNDS_ONCE)
+}
+
+/// `VICTORY_DPP_LEAN`: no ballot for a DPP source lane's EXEC bit ([`Lower::src_lane_active`])
+/// where every lane of the host wave runs the block (compute, whole waves, no guard), and in
+/// compute quad patterns (quad_perm, row_xmask 1-3) read through quad operations.
+pub(super) fn dpp_lean() -> bool {
+    lean_switch(&TEST_DPP_LEAN, "VICTORY_DPP_LEAN", &DPP_LEAN)
+}
+
+/// `VICTORY_ALIGN_DYNAMIC`: under [`vmem_align4`], an address `dynamic + k` is aligned as
+/// `((dynamic + (k & 3)) & !3) + (k & !3)` (`(dynamic & !3) + k` when `k` is a multiple of 4),
+/// the same value, so that the host compiler can fold the constant into the access's immediate
+/// offset ([`Lower::align4`]).
+pub(super) fn align_dynamic() -> bool {
+    lean_switch(&TEST_ALIGN_DYNAMIC, "VICTORY_ALIGN_DYNAMIC", &ALIGN_DYNAMIC)
+}
+
+static LDS_FENCE_ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static LDS_BOUNDS_ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static DPP_LEAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static ALIGN_DYNAMIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn lean_switch(
+    test: &'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>,
+    name: &str,
+    on: &std::sync::OnceLock<bool>,
+) -> bool {
+    if let Some(on) = test.get() {
+        return on;
+    }
+    *on.get_or_init(|| std::env::var_os(name).is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// Tests' choices for the four switches above, for their thread only.
+    pub(super) static TEST_LDS_FENCE_ONCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_LDS_BOUNDS_ONCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_DPP_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_ALIGN_DYNAMIC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// How an LDS access is checked under [`lds_bounds_once`] ([`Lower::lds_dwords_once`]): its
+/// dwords' indices from the first, in the instruction's order.
+enum LdsOnce {
+    /// A constant address inside the allocation: the first dword's index.
+    Constant { first: u32, dwords: Vec<u32> },
+    /// The first dword's index, and whether every dword is inside.
+    Checked { first: V, all: V, dwords: Vec<u32> },
+}
+
+/// The byte offsets of the dwords of LDS elements (byte offset, dwords), in order.
+fn lds_dword_offsets(elements: &[(u32, u32)]) -> Vec<u32> {
+    elements.iter().flat_map(|&(off, w)| (0..w).map(move |k| off + 4 * k)).collect()
+}
+
+/// An LDS instruction the wave64 fence goes before: a read or an atomic (not a write, not
+/// `ds_swizzle`, not a permute, which read no LDS). As [`Lower::inst`] tests it.
+fn lds_fenced(inst: &Inst) -> bool {
+    let name = inst.name();
+    matches!(inst.fields, Fields::Ds { .. })
+        && !(name.starts_with("ds_write") || name.starts_with("ds_swizzle") || name.contains("permute"))
+}
+
+/// An LDS instruction that writes LDS: a write or an atomic.
+fn lds_dirties(inst: &Inst) -> bool {
+    let name = inst.name();
+    matches!(inst.fields, Fields::Ds { .. })
+        && !(name.starts_with("ds_read") || name.starts_with("ds_swizzle") || name.contains("permute"))
+}
+
+/// `VICTORY_LDS_FENCE_ONCE`: the (IR block, instruction) of each LDS read or atomic that takes
+/// the wave64 fence: those an LDS write may precede since the wave's last fence. A flag, "an
+/// LDS write since the last fence", goes along the structured graph: set by a write or atomic,
+/// cleared by a fence or by an `s_barrier` (whose fences hold the group-shared one), joined by
+/// OR at every block (a loop header too, until it settles). In the region of a per-lane branch
+/// whose blocks write LDS, the host may run the region's blocks in any order for its lanes: a
+/// block there takes the fence before every read, as without the switch. Instructions inside a
+/// whole-wave section (`sections`, lowered without [`Lower::inst`]) fence nothing. None (every
+/// read fenced) where the graph is not followed (an indirect exit).
+fn lds_fence_plan(
+    p: &Program,
+    st: &Structured,
+    no_barrier: &HashSet<usize>,
+    sections: &HashMap<usize, HashMap<usize, super::wave::Section>>,
+) -> Option<HashSet<(usize, usize)>> {
+    let n = p.blocks.len();
+    if st.exits.len() != n {
+        return None;
+    }
+    let regions = lane_regions(st)?;
+    let mut always = vec![false; n];
+    for (_, region) in &regions {
+        let writes = (0..n).any(|b| region[b] && p.blocks[b].insts.iter().any(lds_dirties));
+        if writes {
+            for (b, a) in always.iter_mut().enumerate() {
+                *a |= region[b];
+            }
+        }
+    }
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, e) in st.exits.iter().enumerate() {
+        match *e {
+            LaneExit::Jump(t) => succ[b].push(t),
+            LaneExit::Branch { taken, not_taken, .. } => succ[b].extend([taken, not_taken]),
+            LaneExit::End => {}
+            LaneExit::Indirect => return None,
+        }
+    }
+    // One block from `dirty` on entry: the flag on exit, and the instructions fenced.
+    let transfer = |b: usize, mut dirty: bool, fenced: &mut Vec<usize>| -> bool {
+        let insts = &p.blocks[b].insts;
+        let mut skip_to = 0;
+        for (i, inst) in insts.iter().enumerate() {
+            if i < skip_to {
+                // (inside a whole-wave section: simulated, no fence emitted)
+                dirty |= lds_dirties(inst);
+                continue;
+            }
+            if let Some(end) = sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
+                skip_to = end;
+            }
+            if lds_fenced(inst) && (dirty || always[b]) {
+                fenced.push(i);
+                dirty = false;
+            }
+            if lds_dirties(inst) {
+                dirty = true;
+            }
+            if inst.name() == "s_barrier" && !no_barrier.contains(&b) {
+                dirty = false;
+            }
+        }
+        dirty
+    };
+    let (mut inn, mut out) = (vec![false; n], vec![None::<bool>; n]);
+    let mut work: Vec<usize> = (0..n).rev().collect();
+    let mut scratch = Vec::new();
+    while let Some(b) = work.pop() {
+        scratch.clear();
+        let o = transfer(b, inn[b], &mut scratch);
+        if out[b] == Some(o) {
+            continue;
+        }
+        out[b] = Some(o);
+        for &t in &succ[b] {
+            if o && !inn[t] {
+                inn[t] = true;
+                work.push(t);
+            } else if out[t].is_none() {
+                work.push(t);
+            }
+        }
+    }
+    let mut plan = HashSet::new();
+    for b in 0..n {
+        scratch.clear();
+        transfer(b, inn[b], &mut scratch);
+        plan.extend(scratch.iter().map(|&i| (b, i)));
+    }
+    Some(plan)
+}
+
 /// Whether `v_cmp_*_{i64,u64}` compare their operands dword by dword rather than as one i64
 /// (AMD's driver orders an i64 compare of operands sharing a dword wrong). On unless
 /// `VICTORY_I64_CMP_DWORDS=0`. Part of the translation: the shader cache keys on it.
@@ -345,9 +532,13 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
+    let mut array = movrel::movrel_array();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        let mut lower = Lower::new(parts, &bad);
+        lower.movrel_on = array;
+        match lower.run(counted) {
             Ok(l) => return Ok(l),
+            Err(Stop::NoArray) => array = false,
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
@@ -521,6 +712,17 @@ struct Lower<'a> {
     root_copy: Option<V>,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
+    /// The looks in the directory of title memory that loads of a program
+    /// that walks have made so far ([`Lower::memory_near`]), in the order
+    /// they were lowered. From fxceless/victory-fork f299fba1a0.
+    looks: Vec<Look>,
+    /// The IR blocks' immediate dominators, once asked for
+    /// ([`Lower::idoms`]). From fxceless/victory-fork f299fba1a0.
+    idom: Option<Vec<usize>>,
+    /// `VICTORY_RT_COUNT=1`: the walks of the program
+    /// ([`super::walk::recognize`]), for the walk counter
+    /// ([`Lower::rt_count_site`], [`Lower::rt_count_exit`]).
+    rt_walks: Option<Vec<RtWalk>>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
@@ -613,6 +815,13 @@ struct Lower<'a> {
     /// program in 64-lane host waves, or a group of one wave): a group-shared memory fence
     /// before each LDS read ([`force_wave64`]).
     wave_lds_fence: bool,
+    /// With `wave_lds_fence` and [`lds_fence_once`]: the LDS reads and atomics that take the
+    /// fence ([`lds_fence_plan`]); none: every one.
+    lds_fence_at: Option<HashSet<(usize, usize)>>,
+    /// Every lane of every host wave runs from the entry: a compute program in host waves of
+    /// the console's size, whole waves in its group, no lane left at the start (a count of
+    /// threads) ([`dpp_lean`]).
+    whole_waves: bool,
     /// A partial final group (`USER_DISPATCH_THREADS_X`) whose console waves are two host
     /// waves: the threads past the count stay for the exchange's group barriers, so they
     /// cannot leave at entry; this says which threads the console launched, and memory,
@@ -659,6 +868,58 @@ struct Lower<'a> {
     rays: Option<bool>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Relative VGPR moves may go through a thread's array ([`movrel`]).
+    movrel_on: bool,
+    /// That array, where the program's moves go through it.
+    movrel: Option<movrel::Array>,
+    /// A register of the array had no value to store: run again without it.
+    movrel_failed: bool,
+}
+
+/// One look in the directory of title memory ([`Lower::memory_near`]): what
+/// a later load of the same 64 KiB page needs in place of a look of its own.
+/// From fxceless/victory-fork f299fba1a0.
+#[derive(Clone, Copy)]
+struct Look {
+    /// The IR block whose code made it. (Its values are made at the top of
+    /// that block's code, in no branch of an instruction's own: they hold in
+    /// every block that one dominates.)
+    ir: usize,
+    /// The address registers' values the load named, before its offset.
+    base: (V, V),
+    /// The page's number (clamped: its entry in the directory).
+    page: V,
+    /// The heap slot of the copy's view and the page's first byte in it.
+    slot: V,
+    start: V,
+    /// Whether the page has a copy.
+    there: V,
+    /// The host block `slot` and `start` are made in (not in a branch of an
+    /// instruction's own), and the handle of the view at `slot` if that
+    /// block has one.
+    home: usize,
+    view: Option<V>,
+}
+
+/// A walk the recognizer finds, as the walk counter needs it
+/// ([`Lower::rt_count_exit`]).
+struct RtWalk {
+    /// Per IR block: inside the walk's region.
+    body: Vec<bool>,
+    /// EXEC at the region's entry (its low dword, and the high one in
+    /// wave64).
+    lanes: Option<(Value, Option<Value>)>,
+    /// How a lane's walk is told to have hit.
+    hit: Option<RtHit>,
+}
+
+/// How the walk counter tells a walk that hit ([`RtWalk`]).
+#[derive(Clone, Copy)]
+enum RtHit {
+    /// The hit node output is not the constant it holds on a miss.
+    Miss(Value, u32),
+    /// The extent output (t) is not the extent the walk entered with.
+    Extent(Value, Value),
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2740,6 +3001,9 @@ impl<'a> Lower<'a> {
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
+            looks: Vec::new(),
+            idom: None,
+            rt_walks: None,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
@@ -2812,6 +3076,8 @@ impl<'a> Lower<'a> {
             partial_active: None,
             wave_base: None,
             wave_lds_fence,
+            lds_fence_at: None,
+            whole_waves: false,
             flat: None,
             no_barrier,
             fence_only,
@@ -2847,6 +3113,9 @@ impl<'a> Lower<'a> {
             walks: HashMap::new(),
             rays: None,
             abort: None,
+            movrel_on: false,
+            movrel: None,
+            movrel_failed: false,
         }
     }
 
@@ -3503,8 +3772,10 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
                 // From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip): the
                 // loops that walk ray-tracing structures, for
-                // `VICTORY_WALK_LIMIT` (only then).
-                if super::walk_limit() > 0 {
+                // `VICTORY_WALK_LIMIT` (only then); and for the walk counter
+                // (`VICTORY_RT_COUNT=1`, [`Self::rt_count_site`]), which only
+                // reads them.
+                if super::walk_limit() > 0 || super::rt_count() {
                     let last = p.blocks[b]
                         .preds
                         .iter()
@@ -3525,6 +3796,16 @@ impl<'a> Lower<'a> {
         self.find_trips();
         self.cur = self.s.entry;
         self.find_sections();
+        if self.wave_lds_fence && lds_fence_once() {
+            self.lds_fence_at = lds_fence_plan(p, self.x.st, &self.no_barrier, &self.sections);
+        }
+        self.whole_waves = !counted
+            && self.x.native.stage == HwStage::Cs
+            && self.s.mesh.is_none()
+            && self.exchange.is_none()
+            && self.partial_active.is_none()
+            && self.s.wave_size == Some(self.wave())
+            && self.s.threads.is_some_and(|t| (t[0] * t[1] * t[2]).is_multiple_of(self.wave()));
         self.inputs()?;
         // From trustno1-coder/VIctory-NVIDIA 0938dd9b0.
         if self.s.pixel && PIXEL_MASK.get() {
@@ -3534,6 +3815,7 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
+        self.movrel_setup();
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
@@ -3569,6 +3851,7 @@ impl<'a> Lower<'a> {
                 if super::memory_clusters()
                     && let Some(next) = self.global_load_cluster(b, i)?
                 {
+                    self.movrel_note(b, i, next)?;
                     i = next;
                     continue;
                 }
@@ -3584,15 +3867,18 @@ impl<'a> Lower<'a> {
                         }
                         self.section_inst(b, j, i);
                     }
+                    self.movrel_note(b, i, end)?;
                     i = end;
                     continue;
                 }
+                self.movrel_note(b, i, i + 1)?;
                 i += 1;
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
             }
+            self.movrel_block_end(b)?;
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
@@ -4411,6 +4697,30 @@ impl<'a> Lower<'a> {
             return if k & 3 == 0 { byte } else { self.s.m.i32(k as u32 & !3) };
         }
         let mask = self.s.m.i32(!3);
+        // `VICTORY_ALIGN_DYNAMIC`: `dynamic + k` as `((dynamic + (k & 3)) & !3) +
+        // (k & !3)`, the same address (a multiple of 4 added after the mask
+        // changes no low bit), so the host can fold `k & !3` into the access's
+        // immediate offset.
+        if align_dynamic()
+            && let Some((terms, k)) = self.s.m.sum_terms(byte, 3)
+        {
+            let c = self.cur;
+            let mut dynamic = terms[0];
+            for &t in &terms[1..] {
+                dynamic = self.s.m.bin(c, Bin::Add, dynamic, t);
+            }
+            let (low, high) = (k as u32 & 3, k as u32 & !3);
+            if low != 0 {
+                let low = self.s.m.i32(low);
+                dynamic = self.s.m.bin(c, Bin::Add, dynamic, low);
+            }
+            let aligned = self.s.m.bin(c, Bin::And, dynamic, mask);
+            if high == 0 {
+                return aligned;
+            }
+            let high = self.s.m.i32(high);
+            return self.s.m.bin(c, Bin::Add, aligned, high);
+        }
         self.s.m.bin(self.cur, Bin::And, byte, mask)
     }
 
@@ -4446,9 +4756,17 @@ impl<'a> Lower<'a> {
     /// page starts in the copy ([`Lower::memory_byte`]), and whether the page
     /// has a copy ([`Lower::memory`] takes a view of it).
     pub(super) fn memory_lookup(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V, V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let page = self.memory_page(lo, hi);
+        self.memory_entry(page, guard, store)
+    }
+
+    /// The number of the 64 KiB page of the address `lo`, `hi`: its entry in
+    /// the directory, clamped ([`Lower::memory_lookup`]'s first part).
+    /// (Split out with fxceless/victory-fork f299fba1a0's memory_near.)
+    fn memory_page(&mut self, lo: V, hi: V) -> V {
+        use super::shader::MEMORY_PAGES;
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k16, k8) = (k(self, 16), k(self, 0xFF));
         let low = self.s.m.bin(c, Bin::LShr, lo, k16);
@@ -4462,6 +4780,17 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
         self.s.m.tag(page, Tag::Clamp);
+        page
+    }
+
+    /// The look in the directory for `page` ([`Lower::memory_page`]):
+    /// [`Lower::memory_lookup`]'s second part, the same four values. Goes on
+    /// in another block.
+    fn memory_entry(&mut self, page: V, guard: Option<V>, store: bool) -> (V, V, V, V) {
+        use super::shader::{MEMORY_FAULTS, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let c = self.cur;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
@@ -4572,8 +4901,254 @@ impl<'a> Lower<'a> {
     /// lanes may name other slots (a slot the wave shares, from
     /// `WaveReadLaneFirst`, is not). As [`Lower::memory_handle`] makes it.
     pub(super) fn memory_handle_at(&mut self, slot: V, nonuniform: bool) -> V {
+        let block = self.cur;
+        self.memory_handle_in(block, slot, nonuniform)
+    }
+
+    /// [`Lower::memory_handle_at`], made in host block `block`.
+    fn memory_handle_in(&mut self, block: usize, slot: V, nonuniform: bool) -> V {
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        self.s.heap_handle(self.cur, slot, false, nonuniform, (11 | 0x1000 | coherent, 0))
+        self.s.heap_handle(block, slot, false, nonuniform, (11 | 0x1000 | coherent, 0))
+    }
+
+    // From fxceless/victory-fork f299fba1a0 (GPL-3.0-or-later): loads of a
+    // ray walker share their looks in the directory of title memory
+    // (`VICTORY_MEMORY_NEAR`). Fitted to this tree: off unless set to 1, with
+    // the builder only, in programs with a node test only; the looks of
+    // `memory_lookup` split in `memory_page` and `memory_entry`; the load
+    // clusters (ReTerryDavis/ReVIctory 925ac0a32) take their one look this
+    // way too; not with the waterfall (`VICTORY_MEMORY_WATERFALL`).
+
+    /// Whether this program's loads by address share their looks in the
+    /// directory ([`Lower::memory_near`]): [`super::memory_near`], in a
+    /// program that walks the title's structures (it has a node test). Not
+    /// the structure builder's (it also stores, and is not what a frame's
+    /// time goes to), and not with the waterfall (its views are the wave's,
+    /// in loops of their own). From fxceless/victory-fork f299fba1a0.
+    pub(super) fn memory_shares(&mut self) -> bool {
+        if crate::spill::is_spilled(self.x.native) || self.waterfall_here() {
+            return false;
+        }
+        // (The tests' switch takes any program, a node test or not.)
+        #[cfg(test)]
+        if super::TEST_MEMORY_NEAR.get() {
+            return true;
+        }
+        super::memory_near() && self.traces_rays()
+    }
+
+    /// [`Lower::memory`] for a read of a program that walks the title's
+    /// structures, and whether the page has a copy; `base` is what names the
+    /// address before the instruction's offset (its address registers'
+    /// values, or the node's address).
+    ///
+    /// A read of the page an earlier read looked up takes that look's copy
+    /// and start: no load from the directory, no test for a missing page.
+    /// The walkers read a record with one instruction a dword or two (an
+    /// instance's matrix is eight loads from one register pair; the dwords
+    /// after a node's boxes come right behind its test), and every one was a
+    /// look of its own: a clamp, two dwords out of the 16 MB directory, the
+    /// test, a view picked from the heap by a per-lane index, then the read.
+    ///
+    /// Which earlier look ([`Lower::look_before`]): one whose code every lane
+    /// has run before this read (its block is this one or dominates it),
+    /// from this turn of the loop if the read is in one. The pages are
+    /// compared when the shader runs, so the choice only decides how often
+    /// the short way is taken, never what is read: the same page is the same
+    /// entry of the directory, which no shader writes. A page without a copy
+    /// takes the whole look, so its note is left as before, for the lanes
+    /// that run this read (`guard`).
+    ///
+    /// `record`: the code is in no branch of an instruction's own, so the
+    /// reads after it may take their page from this look. Goes on in another
+    /// block. From fxceless/victory-fork f299fba1a0.
+    pub(super) fn memory_near(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>, record: bool) -> (V, V, V) {
+        let page = self.memory_page(lo, hi);
+        let (slot, start, there) = match self.look_before(base) {
+            None => self.memory_slot_of(page, guard),
+            Some(earlier) => {
+                let look = self.looks[earlier];
+                let head = self.cur;
+                let same = self.s.m.cmp(head, pred::EQ, page, look.page);
+                let near = self.s.m.bin(head, Bin::And, same, look.there);
+                let (far, join) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(head, Term::CondBr(near, join, far));
+                self.cur = far;
+                let (slot, start, there) = self.memory_slot_of(page, guard);
+                let far_end = self.cur;
+                self.s.m.terminate(far_end, Term::Br(join));
+                self.cur = join;
+                self.memory_joined(join, (head, look.slot, look.start, look.there), (far_end, slot, start, there))
+            }
+        };
+        self.page_there = Some(there);
+        let view = self.memory_handle_at(slot, true);
+        let byte = self.memory_byte(lo, start);
+        if record {
+            self.looks.push(Look {
+                ir: self.cur_ir,
+                base,
+                page,
+                slot,
+                start,
+                there,
+                home: self.cur,
+                view: Some(view),
+            });
+        }
+        (view, byte, there)
+    }
+
+    /// The whole look for `page` ([`Lower::memory_entry`]) up to the heap
+    /// slot of the copy's view: the slot, the page's first byte in the view
+    /// and whether there is a copy. Goes on in another block.
+    fn memory_slot_of(&mut self, page: V, guard: Option<V>) -> (V, V, V) {
+        let (copy, base, start, there) = self.memory_entry(page, guard, false);
+        let slot = self.s.m.bin(self.cur, Bin::Add, base, copy);
+        (slot, start, there)
+    }
+
+    /// The slot, the start and "there is a copy" of a look at `join`, from
+    /// the earlier look's (coming from block `near.0`) and this read's own
+    /// (from `far.0`). From fxceless/victory-fork f299fba1a0.
+    fn memory_joined(&mut self, join: usize, near: (usize, V, V, V), far: (usize, V, V, V)) -> (V, V, V) {
+        let (i32t, i1t) = (self.s.t.i32, self.s.t.i1);
+        let mut joined = |ty, a: V, b: V| {
+            let phi = self.s.m.phi(join, ty);
+            self.s.m.set_phi(phi, vec![(a, near.0), (b, far.0)]);
+            phi
+        };
+        (joined(i32t, near.1, far.1), joined(i32t, near.2, far.2), joined(i1t, near.3, far.3))
+    }
+
+    /// The `n` dwords at the address `lo`, `hi` of title memory, for a
+    /// program whose loads share their looks ([`Lower::memory_shares`]); see
+    /// [`Lower::memory_near`]. Where the page is the one of an earlier look
+    /// the dwords are read through that look's view: no look, and for a
+    /// look that has its view's handle no view picked from the heap again.
+    /// The whole look and its read stand in a branch of their own for every
+    /// other page. Made at the top of an instruction's code: the look is
+    /// kept for the reads after it.
+    ///
+    /// The view of an earlier look that was itself joined of two (it has no
+    /// handle: one cannot be joined): for a read from the same address
+    /// registers it is made once where that look was joined, for all the
+    /// reads of the record; for any other read, in the short branch alone.
+    /// From fxceless/victory-fork f299fba1a0.
+    pub(super) fn memory_near_words(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>, n: u8) -> Vec<V> {
+        let Some(earlier) = self.look_before(base) else {
+            let (view, byte, _) = self.memory_near(lo, hi, base, guard, true);
+            return self.raw_load_words(view, byte, None, 0, u32::from(n), 4);
+        };
+        let page = self.memory_page(lo, hi);
+        let look = self.looks[earlier];
+        let head = self.cur;
+        let same = self.s.m.cmp(head, pred::EQ, page, look.page);
+        let near = self.s.m.bin(head, Bin::And, same, look.there);
+        let (short, far, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(near, short, far));
+        // The earlier look's page: its view, the same start.
+        self.cur = short;
+        let view = match look.view {
+            Some(view) => view,
+            None if look.base == base => {
+                let view = self.memory_handle_in(look.home, look.slot, true);
+                self.looks[earlier].view = Some(view);
+                view
+            }
+            None => self.memory_handle_in(short, look.slot, true),
+        };
+        let byte = self.memory_byte(lo, look.start);
+        let near_words = self.raw_load_words(view, byte, None, 0, u32::from(n), 4);
+        let short_end = self.cur;
+        self.s.m.terminate(short_end, Term::Br(join));
+        // Another page: a look of its own.
+        self.cur = far;
+        let (slot, start, there) = self.memory_slot_of(page, guard);
+        let view = self.memory_handle_at(slot, true);
+        let byte = self.memory_byte(lo, start);
+        let far_words = self.raw_load_words(view, byte, None, 0, u32::from(n), 4);
+        let far_end = self.cur;
+        self.s.m.terminate(far_end, Term::Br(join));
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        let words = near_words
+            .iter()
+            .zip(&far_words)
+            .map(|(&a, &b)| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(a, short_end), (b, far_end)]);
+                phi
+            })
+            .collect();
+        let (slot, start, there) =
+            self.memory_joined(join, (short_end, look.slot, look.start, look.there), (far_end, slot, start, there));
+        self.page_there = Some(there);
+        self.looks.push(Look {
+            ir: self.cur_ir,
+            base,
+            page,
+            slot,
+            start,
+            there,
+            home: join,
+            view: None,
+        });
+        words
+    }
+
+    /// Makes the IR blocks' immediate dominators ([`crate::ir::idoms`]) once,
+    /// in `idom`.
+    fn idoms(&mut self) {
+        if self.idom.is_none() {
+            let p = self.x.p;
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            self.idom = Some(crate::ir::idoms(&p.blocks, &order, &self.rpo));
+        }
+    }
+
+    /// Whether IR block `a` dominates IR block `b` (or is it).
+    fn dominates(&mut self, a: usize, mut b: usize) -> bool {
+        self.idoms();
+        let idom = self.idom.as_ref().expect("made above");
+        loop {
+            if a == b {
+                return true;
+            }
+            let up = idom.get(b).copied().unwrap_or(usize::MAX);
+            if up == b || up == usize::MAX {
+                return false;
+            }
+            b = up;
+        }
+    }
+
+    /// The earlier look (its place in `looks`) a read from `base` in the
+    /// block being lowered may take its page from ([`Lower::memory_near`]):
+    /// the first one from the same address registers (a record's dwords: its
+    /// view serves them all), else the latest. From fxceless/victory-fork
+    /// f299fba1a0.
+    fn look_before(&mut self, base: (V, V)) -> Option<usize> {
+        if self.looks.is_empty() {
+            return None;
+        }
+        let cur_ir = self.cur_ir;
+        self.idoms();
+        let idom = self.idom.as_ref().expect("made above");
+        // This block and those that dominate it, up to the header of the
+        // innermost loop around it: a look from before the loop is of
+        // another node.
+        let mut above = vec![cur_ir];
+        let mut d = cur_ir;
+        while !self.counters.contains_key(&d) && idom[d] != d && idom[d] != usize::MAX {
+            d = idom[d];
+            above.push(d);
+        }
+        let known = |l: &Look| above.contains(&l.ir);
+        self.looks
+            .iter()
+            .position(|l| known(l) && l.base == base)
+            .or_else(|| self.looks.iter().rposition(known))
     }
 
     /// Whether title memory by address goes through [`Self::memory_waterfall`]
@@ -4789,6 +5364,17 @@ impl<'a> Lower<'a> {
             return Ok(None);
         };
         let zero = self.s.m.i32(0);
+        // From fxceless/victory-fork f299fba1a0 (`VICTORY_MEMORY_NEAR=1`):
+        // the run's one look, before the guard (every lane looks, a fault is
+        // noted for the lanes that run): an earlier look of its page if one
+        // stands before it, and kept for the loads after the run.
+        let near = if self.memory_shares() {
+            let (lo, hi) = self.address_plus(lo_base, hi_base, min_off);
+            let (h, byte, _) = self.memory_near(lo, hi, (lo_base, hi_base), guard, true);
+            Some((h, byte))
+        } else {
+            None
+        };
         let gate = self.begin_guarded(guard);
         let (lo_min, hi_min) = self.address_plus(lo_base, hi_base, min_off);
         let span = (max_end - min_off) as u32;
@@ -4823,6 +5409,9 @@ impl<'a> Lower<'a> {
                 }
                 out
             };
+            if let Some((h, byte)) = near {
+                return loads(l, h, byte);
+            }
             // From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip): the
             // view the wave's, in a loop over the lanes' copies
             // (`VICTORY_MEMORY_WATERFALL=1`).
@@ -4906,8 +5495,8 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
             l.i32_of(v)
         };
-        let (lo, hi) = (word(self, 0)?, word(self, 1)?);
-        let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
+        let base = (word(self, 0)?, word(self, 1)?);
+        let (lo, hi) = self.address_plus(base.0, base.1, i32::from(*offset));
         let guard = self.memory_guard(b, i)?;
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
         let iu = self.s.m.undef(i32t);
@@ -4925,6 +5514,17 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            // From fxceless/victory-fork f299fba1a0 (`VICTORY_MEMORY_NEAR=1`):
+            // the look of an earlier load of the same page, else one of its
+            // own, kept for the loads after (every lane looks, as there; a
+            // fault is noted for the lanes that run).
+            if self.memory_shares() {
+                let words = self.memory_near_words(lo, hi, base, guard, n);
+                for (k, x) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
             // From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip):
             // `VICTORY_MEMORY_WATERFALL=1`. Only the lanes that run look in
             // the directory, as with the clusters.
@@ -6900,6 +7500,10 @@ impl<'a> Lower<'a> {
             };
             return Some(self.s.m.cmp(c, pred::NE, picked, zero));
         }
+        if guard.is_none() && !mesh_quad && self.every_lane_runs() {
+            // (`VICTORY_DPP_LEAN`: every lane of the wave is in EXEC here, so every source is)
+            return None;
+        }
         let bit = guard.unwrap_or_else(|| self.s.m.bool(true));
         let i32t = self.s.t.i32;
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
@@ -6923,6 +7527,25 @@ impl<'a> Lower<'a> {
             src
         };
         Some(self.lane_bit_of(c, ballot_lane, lo, hi))
+    }
+
+    /// `VICTORY_DPP_LEAN`: every lane of the host wave runs the current block with EXEC whole
+    /// (where no guard narrows it): a compute program of whole host waves of the console's size
+    /// ([`Lower::whole_waves`]), in a block no per-lane branch separates from the entry
+    /// ([`all_lane_blocks`]).
+    fn every_lane_runs(&self) -> bool {
+        dpp_lean()
+            && self.whole_waves
+            && all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+    }
+
+    /// The thread's lane in the host wave is its console lane: compute, not split into halves,
+    /// in host waves of the console's size.
+    fn lanes_are_hosts(&self) -> bool {
+        self.x.native.stage == HwStage::Cs
+            && self.s.mesh.is_none()
+            && self.exchange.is_none()
+            && self.s.wave_size == Some(self.wave())
     }
 
     /// The value an image store at `inst` writes to all four channels from
@@ -7277,6 +7900,16 @@ impl<'a> Lower<'a> {
                 return Err("an LDS read of bytes or halves");
             };
             let reg = dst_reg.ok_or("an LDS read result")?;
+            if let Some(n) = bound.filter(|_| lds_bounds_once()) {
+                let offs = lds_dword_offsets(&elements);
+                if let Some(once) = self.lds_dwords_once(a, &offs, n) {
+                    let xs = self.lds_read_once(a, &offs, once, n);
+                    for (k, x) in xs.into_iter().enumerate() {
+                        self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    }
+                    return Ok(());
+                }
+            }
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
@@ -7305,6 +7938,14 @@ impl<'a> Lower<'a> {
                 }
             }
             let at = self.begin_guarded(guard);
+            if let Some(n) = bound.filter(|_| lds_bounds_once()) {
+                let offs: Vec<u32> = stores.iter().map(|s| s.0).collect();
+                if let Some(once) = self.lds_dwords_once(a, &offs, n) {
+                    self.lds_write_once(a, &stores, once, n);
+                    self.end_guarded(at, &[]);
+                    return Ok(());
+                }
+            }
             for (off, x) in stores {
                 let (p, inside) = dword(self, off);
                 // (each dword dropped on its own where it lies outside)
@@ -7375,6 +8016,157 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, None);
         }
         Ok(())
+    }
+
+    /// [`lds_bounds_once`]: how an LDS access at byte address `a` to the dwords at byte offsets
+    /// `offs` (the instruction's, in order) is checked against the program's `n` dwords. None
+    /// where the dwords do not lie a whole number of dwords from the first one, or where the
+    /// furthest cannot be inside the allocation from any address (the dword-by-dword form then).
+    fn lds_dwords_once(&mut self, a: V, offs: &[u32], n: u32) -> Option<LdsOnce> {
+        let lo = *offs.iter().min()?;
+        if offs.iter().any(|&o| (o - lo) % 4 != 0) {
+            return None;
+        }
+        let dwords: Vec<u32> = offs.iter().map(|&o| (o - lo) / 4).collect();
+        let span = *dwords.iter().max()?;
+        if span >= n {
+            return None;
+        }
+        if let Some(k) = self.s.m.int_value(a) {
+            // A constant address: the first dword's index, each inside, or the checked form.
+            let first = (k as u32).wrapping_add(lo) >> 2;
+            return (first + span < n).then_some(LdsOnce::Constant { first, dwords });
+        }
+        let c = self.cur;
+        let at = if lo == 0 {
+            a
+        } else {
+            let lo = self.s.m.i32(lo);
+            self.s.m.bin(c, Bin::Add, a, lo)
+        };
+        let two = self.s.m.i32(2);
+        let first = self.s.m.bin(c, Bin::LShr, at, two);
+        // (`first` is below 2^30 and `span` below `n`: no wrap)
+        let last = if span == 0 {
+            first
+        } else {
+            let span = self.s.m.i32(span);
+            self.s.m.bin(c, Bin::Add, first, span)
+        };
+        let nn = self.s.m.i32(n);
+        let all = self.s.m.cmp(c, pred::IULT, last, nn);
+        Some(LdsOnce::Checked { first, all, dwords })
+    }
+
+    /// The LDS dword at index `first + d`.
+    fn lds_at(&mut self, first: V, d: u32) -> V {
+        let c = self.cur;
+        let index = if d == 0 {
+            first
+        } else {
+            let d = self.s.m.i32(d);
+            self.s.m.bin(c, Bin::Add, first, d)
+        };
+        let lds = self.s.lds();
+        self.s.m.element(c, lds, index)
+    }
+
+    /// The dword-by-dword form of an LDS access at `a + off`, checked against `n`: the dword's
+    /// pointer (index 0 where outside) and whether it is inside.
+    fn lds_dword_checked(&mut self, a: V, off: u32, n: u32) -> (V, V) {
+        let c = self.cur;
+        let o = self.s.m.i32(off);
+        let at = self.s.m.bin(c, Bin::Add, a, o);
+        let two = self.s.m.i32(2);
+        let index = self.s.m.bin(c, Bin::LShr, at, two);
+        let (nn, zero) = (self.s.m.i32(n), self.s.m.i32(0));
+        let inside = self.s.m.cmp(c, pred::IULT, index, nn);
+        let index = self.s.m.select(c, inside, index, zero);
+        let lds = self.s.lds();
+        (self.s.m.element(c, lds, index), inside)
+    }
+
+    /// The dwords an LDS read at `a` gives at offsets `offs`, as the dword-by-dword form gives
+    /// them (0 outside): loaded from one base, the first index where every dword is inside and
+    /// 0 elsewhere; a partly outside read takes them dword by dword in a branch of its own.
+    fn lds_read_once(&mut self, a: V, offs: &[u32], once: LdsOnce, n: u32) -> Vec<V> {
+        match once {
+            LdsOnce::Constant { first, dwords } => {
+                let first = self.s.m.i32(first);
+                dwords
+                    .iter()
+                    .map(|&d| {
+                        let p = self.lds_at(first, d);
+                        self.s.m.load(self.cur, p)
+                    })
+                    .collect()
+            }
+            LdsOnce::Checked { first, all, dwords } => {
+                let zero = self.s.m.i32(0);
+                let base = self.s.m.select(self.cur, all, first, zero);
+                let fast: Vec<V> = dwords
+                    .iter()
+                    .map(|&d| {
+                        let p = self.lds_at(base, d);
+                        self.s.m.load(self.cur, p)
+                    })
+                    .collect();
+                if offs.len() == 1 {
+                    // (one dword: outside wherever it is not inside)
+                    return vec![self.s.m.select(self.cur, all, fast[0], zero)];
+                }
+                let yes = self.s.m.bool(true);
+                let partly = self.s.m.bin(self.cur, Bin::Xor, all, yes);
+                let at = self.begin_guarded(Some(partly));
+                // (the join takes the fast dwords where every one is inside)
+                let slow: Vec<(V, V)> = offs
+                    .iter()
+                    .zip(fast)
+                    .map(|(&off, f)| {
+                        let (p, inside) = self.lds_dword_checked(a, off, n);
+                        let x = self.s.m.load(self.cur, p);
+                        (self.s.m.select(self.cur, inside, x, zero), f)
+                    })
+                    .collect();
+                self.end_guarded(at, &slow)
+            }
+        }
+    }
+
+    /// An LDS write at `a` of `stores` (byte offset, value), each dword dropped where it lies
+    /// outside as in the dword-by-dword form: from one base where every dword is inside; a
+    /// partly outside write takes the dword-by-dword form in a branch of its own.
+    fn lds_write_once(&mut self, a: V, stores: &[(u32, V)], once: LdsOnce, n: u32) {
+        match once {
+            LdsOnce::Constant { first, dwords } => {
+                let first = self.s.m.i32(first);
+                for (&d, &(_, x)) in dwords.iter().zip(stores) {
+                    let p = self.lds_at(first, d);
+                    self.s.m.store(self.cur, p, x);
+                }
+            }
+            LdsOnce::Checked { first, all, dwords } => {
+                let at = self.begin_guarded(Some(all));
+                for (&d, &(_, x)) in dwords.iter().zip(stores) {
+                    let p = self.lds_at(first, d);
+                    self.s.m.store(self.cur, p, x);
+                }
+                self.end_guarded(at, &[]);
+                if stores.len() == 1 {
+                    return;
+                }
+                let yes = self.s.m.bool(true);
+                let partly = self.s.m.bin(self.cur, Bin::Xor, all, yes);
+                let at = self.begin_guarded(Some(partly));
+                for &(off, x) in stores {
+                    let (p, inside) = self.lds_dword_checked(a, off, n);
+                    let one = self.begin_guarded(Some(inside));
+                    self.s.m.store(self.cur, p, x);
+                    self.end_guarded(one, &[]);
+                }
+                self.end_guarded(at, &[]);
+            }
+        }
     }
 
     /// `ds_max_f32` (`max`) or `ds_min_f32` on the LDS dword at `p` with
@@ -7505,10 +8297,8 @@ impl<'a> Lower<'a> {
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
         if self.wave_lds_fence
-            && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_write")
-                || name.starts_with("ds_swizzle")
-                || name.contains("permute"))
+            && lds_fenced(inst)
+            && self.lds_fence_at.as_ref().is_none_or(|at| at.contains(&(b, i)))
         {
             // What other lanes of the wave wrote is there before this read: a group-shared
             // memory fence alone (no group sync, so legal where lanes diverge).
@@ -10363,13 +11153,24 @@ impl<'a> Lower<'a> {
             (Some(in_b), Some(act)) => Some(self.s.m.bin(c, Bin::And, in_b, act)),
             (a, b) => a.or(b),
         };
+        // `VICTORY_DPP_LEAN`: a compute quad pattern by the host's quad operations, as exact as
+        // the wave read where the host lane is the console lane: its lanes are those of the
+        // lane's own group of four.
+        let lean_quad = match dpp {
+            Dpp::Row { ctrl, .. } if dpp_lean() && self.lanes_are_hosts() => match ctrl {
+                0..=0xFF => Some([0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8)),
+                0x161..=0x163 => Some([0u8, 1, 2, 3].map(|i| i ^ (ctrl & 3) as u8)),
+                _ => None,
+            },
+            _ => None,
+        };
         let mut r = if mesh_quad || pixel_dpp8 {
             let pattern = match dpp {
                 Dpp::Row { ctrl, .. } => Some(ctrl as u8),
                 Dpp::Lanes { .. } => None,
             };
             self.quad_pick(x, src, pattern)
-        } else if let Some(lanes) = quad_lanes {
+        } else if let Some(lanes) = quad_lanes.or(lean_quad) {
             self.quad_read(x, lanes)
         } else {
             let safe_src = match valid {
@@ -10581,6 +11382,9 @@ impl<'a> Lower<'a> {
                 // M0 indexes the source (movrels), the destination (movreld)
                 // or both, from the encoded register up to the program's
                 // VGPR count (the registers the instruction reads or writes).
+                if self.movrel_in_array() {
+                    return self.movrel_op(inst, guard);
+                }
                 let m0 = self.i32_of(inst.read(Reg::S(crate::ir::M0)).ok_or("M0")?)?;
                 let (
                     Some(&Operand::Vector { reg: sreg, .. }),
@@ -15276,6 +16080,9 @@ impl<'a> Lower<'a> {
                 Term::CondBr(ok, self.block[t].expect("reachable"), abort)
             }
             LaneExit::Jump(t) => {
+                // (`VICTORY_RT_COUNT=1`: a walk left here is counted first.)
+                self.rt_count_exit(b, None, t, None);
+                self.tail[b] = Some(self.cur);
                 self.enter_loop(b, t, self.cur);
                 Term::Br(self.block[t].expect("reachable"))
             }
@@ -15317,6 +16124,22 @@ impl<'a> Lower<'a> {
                 } else {
                     cond
                 };
+                // `VICTORY_RT_COUNT=1`: a walk left by this branch is counted
+                // here, in blocks of its own; the back edge's count and the
+                // phis of the blocks after come from the last of them.
+                let counted = self.cur;
+                self.rt_count_exit(b, Some(cond), taken, Some(not_taken));
+                if self.cur != counted {
+                    self.tail[b] = Some(self.cur);
+                    for to in [taken, not_taken] {
+                        if back(self, to)
+                            && let Some(last) = self.counters.get_mut(&to).and_then(|c| c.1.last_mut())
+                            && last.1 == counted
+                        {
+                            last.1 = self.cur;
+                        }
+                    }
+                }
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
                 let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
@@ -15486,6 +16309,244 @@ impl<'a> Lower<'a> {
             self.rays = Some(p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))));
         }
         self.rays == Some(true)
+    }
+
+    // The walk counter (`VICTORY_RT_COUNT=1`, [`super::rt_count`]): atomic
+    // adds into the faults buffer past its page notes, after
+    // fxceless/victory-fork 2c53574811's `VICTORY_RT_NATIVE_COUNT`; one add
+    // per wave and count here, of the wave's lanes counted, where theirs was
+    // one per thread.
+
+    /// Whether this program counts its walks: [`super::rt_count`], a compute
+    /// program with a node test.
+    fn rt_counting(&mut self) -> bool {
+        super::rt_count() && !self.s.pixel && self.s.mesh.is_none() && self.s.threads.is_some() && self.traces_rays()
+    }
+
+    /// Adds the number of this wave's threads for which `on` holds to the
+    /// count at dword [`super::shader::MEMORY_FAULTS`] + `k` of the faults
+    /// buffer: a ballot, and one atomic add by the wave's first lane (none
+    /// when no lane is counted). Goes on in another block.
+    fn rt_count_add(&mut self, k: u32, on: V) {
+        use super::shader::{MEMORY_FAULTS, SLOT_FAULTS};
+        let c = self.cur;
+        self.s.flags |= flags::WAVE_OPS;
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+        let mut n = self.s.m.i32(0);
+        for w in 0..4 {
+            let word = self.s.m.extract(c, ballot, w);
+            let bits = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[word]);
+            n = self.s.m.bin(c, Bin::Add, n, bits);
+        }
+        let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lane]);
+        let is_first = self.s.m.cmp(c, pred::EQ, lane, first);
+        let zero = self.s.m.i32(0);
+        let some = self.s.m.cmp(c, pred::NE, n, zero);
+        let go = self.s.m.bin(c, Bin::And, is_first, some);
+        let (add, after) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(go, add, after));
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        let (code, byte, undef) = (self.s.m.i32(0), self.s.m.i32(4 * (MEMORY_FAULTS + k)), self.s.m.undef(i32t));
+        self.s.op(add, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[faults, code, byte, undef, undef, n]);
+        self.s.m.terminate(add, Term::Br(after));
+        self.cur = after;
+    }
+
+    /// Raises the maximum at dword [`super::shader::MEMORY_FAULTS`] + `k` of
+    /// the faults buffer to `value` (an unsigned i32; a lane not counted
+    /// gives 0): the wave's maximum, and one atomic unsigned max by the
+    /// wave's first lane (none when the wave's maximum is 0). Goes on in
+    /// another block.
+    fn rt_count_max(&mut self, k: u32, value: V) {
+        use super::shader::{MEMORY_FAULTS, SLOT_FAULTS};
+        let c = self.cur;
+        self.s.flags |= flags::WAVE_OPS;
+        let i32t = self.s.t.i32;
+        let (kind, unsigned) = (self.s.m.i8(3), self.s.m.i8(1));
+        let most = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[value, kind, unsigned]);
+        let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lane]);
+        let is_first = self.s.m.cmp(c, pred::EQ, lane, first);
+        let zero = self.s.m.i32(0);
+        let some = self.s.m.cmp(c, pred::NE, most, zero);
+        let go = self.s.m.bin(c, Bin::And, is_first, some);
+        let (add, after) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(go, add, after));
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        // Atomic code 7: unsigned max.
+        let (code, byte, undef) = (self.s.m.i32(7), self.s.m.i32(4 * (MEMORY_FAULTS + k)), self.s.m.undef(i32t));
+        self.s.op(add, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[faults, code, byte, undef, undef, most]);
+        self.s.m.terminate(add, Term::Br(after));
+        self.cur = after;
+    }
+
+    /// The walk counter at a node test in native block `b` (`guard`: the
+    /// lanes that run it): a node test; a ray started at the first turn of
+    /// the innermost walk loop around it ([`Self::walks`]) when no other
+    /// walk loop holds that one (the top of a two-level walk, not each
+    /// instance's walk); a walk stopped short at the turn
+    /// `VICTORY_WALK_LIMIT` gives misses from on ([`Self::walk_over`]), or
+    /// without the switch at the last turn [`Self::loop_cap`] lets the loop
+    /// make. Goes on in another block.
+    pub(super) fn rt_count_site(&mut self, b: usize, guard: Option<V>) {
+        use super::shader::{RT_DEEP, RT_DEEPEST, RT_DEEP_TURNS, RT_STARTED, RT_STOPPED, RT_TESTS};
+        if !self.rt_counting() {
+            return;
+        }
+        let on = match guard {
+            Some(g) => g,
+            None => self.s.m.bool(true),
+        };
+        self.rt_count_add(RT_TESTS, on);
+        let Some(&at) = self.rpo.get(b) else {
+            return;
+        };
+        let Some((header, (lo, hi))) = self
+            .walks
+            .iter()
+            .filter(|&(_, &(lo, hi))| lo <= at && at <= hi)
+            .max_by_key(|&(_, &(lo, _))| lo)
+            .map(|(&h, &r)| (h, r))
+        else {
+            return;
+        };
+        let Some(&(count, _)) = self.counters.get(&header) else {
+            return;
+        };
+        let outermost = !self.walks.iter().any(|(&h, &(l, u))| h != header && l <= lo && hi <= u);
+        if outermost {
+            let c = self.cur;
+            let zero = self.s.m.i32(0);
+            let first = self.s.m.cmp(c, pred::EQ, count, zero);
+            self.s.m.tag(first, Tag::Counter);
+            let started = self.s.m.bin(c, Bin::And, on, first);
+            self.rt_count_add(RT_STARTED, started);
+        }
+        let limit = match super::walk_limit() {
+            0 => self.loop_cap(header).saturating_sub(1),
+            l => l,
+        };
+        let c = self.cur;
+        let k = self.s.m.i32(limit);
+        let last = self.s.m.cmp(c, pred::EQ, count, k);
+        self.s.m.tag(last, Tag::Counter);
+        let stopped = self.s.m.bin(c, Bin::And, on, last);
+        self.rt_count_add(RT_STOPPED, stopped);
+        // How deep the walk went: the turns made so far (the deepest walk),
+        // and the walks that reached turn RT_DEEP_TURNS.
+        let c = self.cur;
+        let one = self.s.m.i32(1);
+        let turns = self.s.m.bin(c, Bin::Add, count, one);
+        self.s.m.tag(turns, Tag::Counter);
+        let zero = self.s.m.i32(0);
+        let depth = self.s.m.select(c, on, turns, zero);
+        self.rt_count_max(RT_DEEPEST, depth);
+        let c = self.cur;
+        let deep_turn = self.s.m.i32(RT_DEEP_TURNS - 1);
+        let at_deep = self.s.m.cmp(c, pred::EQ, count, deep_turn);
+        self.s.m.tag(at_deep, Tag::Counter);
+        let deep = self.s.m.bin(c, Bin::And, on, at_deep);
+        self.rt_count_add(RT_DEEP, deep);
+    }
+
+    /// The walks the recognizer finds in the program
+    /// ([`super::walk::recognize`]), as the walk counter needs them; made
+    /// once.
+    fn rt_walks(&mut self) -> &[RtWalk] {
+        if self.rt_walks.is_none() {
+            let walks = super::walk::recognize(self.x.p, Some(self.x.st));
+            let made = walks
+                .iter()
+                .map(|w| {
+                    use super::walk::recognize::Role;
+                    let input = |role: &Role, reg: Reg| w.inputs.iter().find(|l| l.role.as_ref() == Some(role) && l.reg == reg).map(|l| l.value);
+                    let lanes = input(&Role::Lanes, Reg::S(EXEC)).map(|lo| (lo, input(&Role::Lanes, Reg::S(EXEC + 1))));
+                    let hit_node = w.outputs.iter().find_map(|l| match (&l.role, l.miss) {
+                        (Some(Role::HitNode), Some(m)) => Some(RtHit::Miss(l.value, m)),
+                        _ => None,
+                    });
+                    let extent = || {
+                        let t = w.outputs.iter().find(|l| l.role == Some(Role::T))?;
+                        let e = w.inputs.iter().find(|l| l.role == Some(Role::Extent))?;
+                        Some(RtHit::Extent(t.value, e.value))
+                    };
+                    RtWalk { body: w.body.clone(), lanes, hit: hit_node.or_else(extent) }
+                })
+                .collect();
+            self.rt_walks = Some(made);
+        }
+        self.rt_walks.as_deref().expect("made above")
+    }
+
+    /// The host value of IR value `v` where native block `b` ends, if it is
+    /// one there: made in a block that dominates `b` (or a program input).
+    fn rt_value(&mut self, v: Value, b: usize) -> Option<V> {
+        let known = self.x.p.inputs.iter().any(|i| i.1 == v);
+        if !known {
+            let d = self.def_block.get(&v).copied().or_else(|| self.phi_at.get(&v).map(|&(d, _)| d))?;
+            if !self.dominates(d, b) {
+                return None;
+            }
+        }
+        self.i32_of(v).ok()
+    }
+
+    /// The walk counter where native block `b` ends with a branch (`cond`
+    /// true to `taken`, false to `not_taken`) or a jump (`taken`, no
+    /// condition): for each recognized walk whose region this leaves, the
+    /// lanes that entered it ([`super::shader::RT_ENDED`]) and those of them
+    /// whose hit output is not its miss value ([`super::shader::RT_HITS`]).
+    /// A walk whose lanes or hit the recognizer does not name, or whose
+    /// values are not known here, is not counted. Goes on in another block.
+    fn rt_count_exit(&mut self, b: usize, cond: Option<V>, taken: usize, not_taken: Option<usize>) {
+        use super::shader::{RT_ENDED, RT_HITS};
+        if !self.rt_counting() {
+            return;
+        }
+        let n = self.rt_walks().len();
+        for w in 0..n {
+            let (inside, outside_taken, outside_not, lanes, hit) = {
+                let walk = &self.rt_walks()[w];
+                let at = |t: usize| walk.body.get(t).copied().unwrap_or(false);
+                (at(b), !at(taken), not_taken.map(|t| !at(t)), walk.lanes, walk.hit)
+            };
+            let (Some((lo, hi)), Some(hit), true) = (lanes, hit, inside) else {
+                continue;
+            };
+            let c = self.cur;
+            let leaving = match (cond, outside_not) {
+                (None, _) if outside_taken => self.s.m.bool(true),
+                (Some(_), Some(true)) if outside_taken => self.s.m.bool(true),
+                (Some(x), Some(false)) if outside_taken => x,
+                (Some(x), Some(true)) => {
+                    let (t, f) = (self.s.m.bool(true), self.s.m.bool(false));
+                    self.s.m.select(c, x, f, t)
+                }
+                _ => continue,
+            };
+            let lo = self.rt_value(lo, b);
+            let hi = match hi {
+                Some(h) => self.rt_value(h, b).map(Some),
+                None => Some(None),
+            };
+            let hit = match hit {
+                RtHit::Miss(v, m) => self.rt_value(v, b).map(|x| (x, self.s.m.i32(m))),
+                RtHit::Extent(t, e) => self.rt_value(t, b).zip(self.rt_value(e, b)),
+            };
+            let (Some(lo), Some(hi), Some((x, miss))) = (lo, hi, hit) else {
+                continue;
+            };
+            let c = self.cur;
+            let lane = self.lane_bit(c, lo, hi);
+            let entered = self.s.m.bin(c, Bin::And, leaving, lane);
+            let differs = self.s.m.cmp(c, pred::NE, x, miss);
+            let hits = self.s.m.bin(c, Bin::And, entered, differs);
+            self.rt_count_add(RT_ENDED, entered);
+            self.rt_count_add(RT_HITS, hits);
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

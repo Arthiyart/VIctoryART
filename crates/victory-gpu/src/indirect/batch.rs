@@ -14,7 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::{Clamp, Lead, lead_barriers};
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -294,6 +294,7 @@ impl Table {
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
+#[cfg(test)]
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
@@ -302,12 +303,41 @@ pub(super) fn record(
     sources: [u64; SOURCES],
     jobs: u64,
 ) {
-    record_groups(c, l, dst, budget, sources, jobs, JOBS.div_ceil(64));
+    record_lead(c, l, dst, budget, sources, jobs, Lead::Every);
+}
+
+/// [`record`], waiting before the pass for `lead` alone.
+pub(super) fn record_lead(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+    lead: Lead,
+) {
+    record_groups_lead(c, l, dst, budget, sources, jobs, JOBS.div_ceil(64), lead);
 }
 
 /// [`record`] in `groups` groups: a run's pass (`super::open_run`) is one
 /// group of [`JOBS`] threads.
+#[cfg(test)]
 pub(super) fn record_groups(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+    groups: u32,
+) {
+    record_groups_lead(c, l, dst, budget, sources, jobs, groups, Lead::Every);
+}
+
+/// [`record_groups`], waiting before the pass for `lead` alone
+/// ([`Lead`]): the scratch buffer's own state change is always there.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_groups_lead(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
@@ -315,6 +345,7 @@ pub(super) fn record_groups(
     sources: [u64; SOURCES],
     jobs: u64,
     groups: u32,
+    lead: Lead,
 ) {
     let after = transition(
         dst,
@@ -324,10 +355,7 @@ pub(super) fn record_groups(
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        lead_barriers(l, lead, transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
