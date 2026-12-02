@@ -2587,7 +2587,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let mut written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            let mut written = guard_parts(first * PAGE, last * PAGE);
             if written.is_none() && viewed {
                 // Not a view after all (other memory there now): forgotten as
                 // one, and the kernel asked as before.
@@ -4367,7 +4367,14 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
+#[cfg(test)]
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    guard_parts(start, end).map(|written| written.into_iter().map(|w| w.0).collect())
+}
+
+/// [`guard`], each block written with its parts written (a bit each 4 KiB;
+/// all of them but where fine faults know, [`guard_fine`]).
+fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -4391,10 +4398,10 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 }
 
 /// [`guard`] of the blocks `[first, last)`, known to be view memory: the
-/// blocks written. Its callers hold the range ([`Asking`], [`Askings`]).
+/// blocks written, with their parts written ([`guard_parts`]). Its callers hold the range ([`Asking`], [`Askings`]).
 // From readmet3xt-lab/foxhound dd8c48abb (`guard_locked` there; the guards'
 // lock is not handed through here: renderer port #6 takes it shared).
-fn guard_known(first: usize, last: usize) -> Vec<usize> {
+fn guard_known(first: usize, last: usize) -> Vec<(usize, u16)> {
     // The holes that an ordinary commit may have filled, with no word of the
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
@@ -4460,6 +4467,7 @@ fn guard_known(first: usize, last: usize) -> Vec<usize> {
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
+    let mut told: Vec<(usize, u16)> = Vec::with_capacity(written.len());
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
@@ -4472,7 +4480,8 @@ fn guard_known(first: usize, last: usize) -> Vec<usize> {
             g = guards_timed();
         }
         // Told as written by this, and read by the caller after.
-        if BESIDE.take(block) {
+        let beside = BESIDE.take(block);
+        if beside {
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
         if g.protected.contains(block) {
@@ -4483,15 +4492,34 @@ fn guard_known(first: usize, last: usize) -> Vec<usize> {
                 protect(&g, from, to);
             }
             if g.clean.contains(block) {
+                told.push((block, WHOLE));
                 continue;
             }
+            // Open in parts by fine faults ([`guard_fine`]) and just written:
+            // left so, told in those parts, as an open block rests.
+            if fine_open(block) && g.rests(block, rest) {
+                fine_count(FC_RESTED, 1);
+                told.push((block, fine_take_resting(block, beside)));
+                continue;
+            }
+            if !fine_close(block) {
+                // (Cannot be made read-only whole: open whole, as by a write.)
+                unguard(&g, &[block]);
+                told.push((block, WHOLE));
+                continue;
+            }
+            told.push((block, fine_take(block, beside)));
             if cover(&g, block, block + 1, None) {
                 g.clean.insert(block);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+            told.push((block, WHOLE));
             run = Some((run.map_or(block, |r| r.0), block + 1));
-        } else if let Some((from, to)) = run.take() {
-            protect(&g, from, to);
+        } else {
+            told.push((block, WHOLE));
+            if let Some((from, to)) = run.take() {
+                protect(&g, from, to);
+            }
         }
     }
     if let Some((from, to)) = run {
@@ -4500,7 +4528,17 @@ fn guard_known(first: usize, last: usize) -> Vec<usize> {
     drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
-    written
+    fine_told(&told);
+    told
+}
+
+/// Counts what an asking of view memory told written ([`guard_fine_line`]).
+fn fine_told(told: &[(usize, u16)]) {
+    if told.is_empty() {
+        return;
+    }
+    fine_count(FC_BLOCKS, told.len() as u64);
+    fine_count(FC_PARTS, told.iter().map(|t| u64::from(t.1.count_ones())).sum());
 }
 
 /// Whether a submission guards the view memory its lists refresh in one go
@@ -4566,7 +4604,7 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
     }
     let blocks = merged(pieces);
     let _held = Askings::hold(blocks.clone());
-    let mut written = Vec::new();
+    let mut written: Vec<(usize, u16)> = Vec::new();
     for &(first, last) in &blocks {
         written.extend(guard_known(first, last));
     }
@@ -4577,19 +4615,19 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
     // held for writing; the ranges are held too).
     if port_journal() {
         let j = journal();
-        let mut held = j.notes.hold(shards_of_pages(written.iter().copied()), true);
+        let mut held = j.notes.hold(shards_of_pages(written.iter().map(|w| w.0)), true);
         let now = next_asking();
-        for &page in &written {
-            held.note(page, WHOLE, now);
+        for &(page, parts) in &written {
+            held.note(page, parts, now);
         }
     } else {
         let mut j = journal_mut();
         let now = next_asking();
-        for &page in &written {
-            j.notes.note(page, WHOLE, now);
+        for &(page, parts) in &written {
+            j.notes.note(page, parts, now);
         }
     }
-    publish(&written);
+    publish(&written.iter().map(|w| w.0).collect::<Vec<_>>());
 }
 
 /// The rest of [`guard`] with renderer port #6: the lock shared, and a
@@ -4598,7 +4636,7 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
 /// never in between; a block whose claim another holds (a fault, a cover of
 /// another range's) is left as it is, written: told so now, and looked at
 /// again at the next asking.
-fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
+fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<(usize, u16)> {
     if !came.is_empty() {
         // (Changes no block's protection: the sets of what is where.)
         let mut g = guards_timed();
@@ -4618,6 +4656,7 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
+    let mut told: Vec<(usize, u16)> = Vec::with_capacity(written.len());
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
@@ -4626,7 +4665,8 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
             run = None;
         }
         // Told as written by this, and read by the caller after.
-        if BESIDE.take(block) {
+        let beside = BESIDE.take(block);
+        if beside {
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
         if g.protected.contains(block) {
@@ -4634,17 +4674,45 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
                 protect_claimed(&g, from, to);
             }
             if g.clean.contains(block) {
+                told.push((block, WHOLE));
                 continue;
             }
             // (No other claim is held here.)
             let mut claims = Claims::wait_for(&[block]);
-            if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
+            if !g.protected.contains(block) {
+                // Opened whole meanwhile (its parts went with that).
+                told.push((block, WHOLE));
+                continue;
+            }
+            if g.clean.contains(block) {
+                // Made clean meanwhile by another asking, after telling it.
+                told.push((block, WHOLE));
+                continue;
+            }
+            // Open in parts by fine faults ([`guard_fine`]) and just
+            // written: left so, told in those parts (as in `guard_known`).
+            if fine_open(block) && g.rests(block, rest) {
+                fine_count(FC_RESTED, 1);
+                told.push((block, fine_take_resting(block, beside)));
+                continue;
+            }
+            if !fine_close(block) {
+                // (Cannot be made read-only whole: open whole, as by a write.)
+                unguard(&g, &[block]);
+                told.push((block, WHOLE));
+                continue;
+            }
+            told.push((block, fine_take(block, beside)));
+            if cover(&g, block, block + 1, Some(&mut claims)) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
-            run = Some((run.map_or(block, |r| r.0), block + 1));
-        } else if let Some((from, to)) = run.take() {
-            protect_claimed(&g, from, to);
+        } else {
+            told.push((block, WHOLE));
+            if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+                run = Some((run.map_or(block, |r| r.0), block + 1));
+            } else if let Some((from, to)) = run.take() {
+                protect_claimed(&g, from, to);
+            }
         }
     }
     if let Some((from, to)) = run {
@@ -4653,7 +4721,8 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
     drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
-    written
+    fine_told(&told);
+    told
 }
 
 /// [`protect`] of `[from, to)` with the lock shared: of the blocks whose
@@ -4780,6 +4849,7 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
         if !covered {
             all = false;
             g.clean.remove(block);
+            fine_unknown(block);
         }
     }
     all
@@ -4802,7 +4872,9 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     }
     g.aliased.insert(block);
     if g.protected.contains(block) {
-        return true;
+        // Open in parts by a fine fault: read-only whole first, or a write
+        // there would not be seen at the view made clean.
+        return fine_close(block);
     }
     if g.left_alone(block) || g.rests(block, rest()) {
         return false;
@@ -4944,6 +5016,7 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
                 if one {
                     // Before the first can be written.
                     g.clean.remove(other);
+                    fine_unknown(other);
                     PUBLISHED.clear(other);
                     continue;
                 }
@@ -4972,6 +5045,8 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         g.clean.remove(block);
         PUBLISHED.clear(block);
     }
+    // Open whole: what the fine faults knew of them stands no more.
+    fine_forget(blocks.iter().copied());
     for &block in blocks {
         let mut old = 0;
         // SAFETY: a block we made read-only.
@@ -4990,6 +5065,342 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     if !blocks.is_empty() {
         tally(8, started.elapsed().as_nanos() as u64);
     }
+}
+
+/// Whether a write fault opens only the 4 KiB of a guarded block it wrote,
+/// and the block is told as written in the parts so opened
+/// (`VICTORY_GUARD_FINE=1`; off by default, to be measured).
+///
+/// Why: a fault opened the whole 64 KiB block, and the next asking told all
+/// of it as written: 67 MB a frame copied into host copies so, of which a
+/// sample of 4 KiB chunks found 91% unchanged (`VICTORY_VOLUME=1`). Comparing
+/// before copying (`VICTORY_TAKE_ONE_PASS=1`) still reads every byte of both
+/// sides; only knowing what was written reads less.
+///
+/// How: the first fault in a clean block opens the 4 KiB it hit and leaves
+/// the block guarded ([`PROTECTED`], `Guards::protected`), not clean, with
+/// the part noted ([`FINE`]). A write to another part faults again and opens
+/// that one too, until [`fine_most`] parts are open: the next opens the block
+/// whole, as before. The asking that tells the block written tells the parts
+/// noted, makes it read-only whole again and clean ([`guard_known`]). Every
+/// view of the page gets the part noted (bytes written at one address are
+/// written at all), and one that is guarded again while another view of its
+/// page is open in parts has that one made read-only whole first
+/// ([`protect_alias`]). Whatever else opens a block, or takes its cleanness,
+/// makes its parts unknown: it is told whole ([`fine_forget`],
+/// [`fine_unknown`]). A block left open in parts while it rests ([`rest`])
+/// is told in its open parts at each asking.
+///
+/// With renderer port #6 the same, under the guards' lock shared: a fault
+/// holds the claims of its block and of the page's other views
+/// ([`open_fine`]), an asking the claim of the block it tells and makes
+/// clean ([`guard_shared`]), and of the other views it makes read-only
+/// ([`protect_alias`]); [`FINE`] has a lock of its own.
+pub(crate) fn guard_fine() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FINE_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GUARD_FINE"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`guard_fine`], for the faults of this thread (None: as set).
+    pub(crate) static FINE_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Parts of a block a fine fault opens at most: the fault for one more opens
+/// it whole (`VICTORY_GUARD_FINE_MOST=<1..16>`, 6 unless set). Each part
+/// opened is one more fault on the title's thread (a few microseconds), each
+/// part not told written is 4 KiB less read and written by a refresh.
+fn fine_most() -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_GUARD_FINE_MOST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6).clamp(1, 16))
+}
+
+/// What fine faults ([`guard_fine`]) know of a guarded block.
+#[derive(Clone, Copy, Default)]
+struct Fine {
+    /// The parts written since the block was last clean (a bit each 4 KiB),
+    /// when `exact`; else nothing is known of which.
+    written: u16,
+    exact: bool,
+    /// The parts read-write at this address while the block is guarded.
+    open: u16,
+}
+
+/// [`Fine`] by block. A block's is changed with the guards' lock held alone,
+/// or (renderer port #6) shared with the block's claim held; this lock only
+/// keeps the map whole, and is held for a few lookups at a time.
+static FINE: Mutex<std::collections::HashMap<usize, Fine, std::hash::BuildHasherDefault<PageHash>>> =
+    Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()));
+
+/// Whether [`FINE`] ever held anything: until then none of it is looked at.
+static FINE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn fine_lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<usize, Fine, std::hash::BuildHasherDefault<PageHash>>> {
+    FINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn fine_used() -> bool {
+    FINE_ANY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts of the guards' tellings, since the last line ([`guard_fine_line`]):
+/// blocks told written by an asking of view memory, their 4 KiB parts told,
+/// fine faults (a part opened), blocks opened whole for having had their
+/// share of parts, blocks told in parts while they rest, blocks made
+/// read-only whole again after being open in parts.
+static FINE_COUNTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+const FC_BLOCKS: usize = 0;
+const FC_PARTS: usize = 1;
+const FC_FAULTS: usize = 2;
+const FC_WHOLE: usize = 3;
+const FC_RESTED: usize = 4;
+const FC_CLOSED: usize = 5;
+
+fn fine_count(what: usize, n: u64) {
+    FINE_COUNTS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The guards' tellings over `frames` frames (`crate::volume`'s lines): what
+/// they told written as 64 KiB blocks and as the parts told, and the faults.
+pub(crate) fn guard_fine_line(frames: u64) -> String {
+    let take = |what: usize| FINE_COUNTS[what].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let [blocks, parts, faults, whole, rested, closed] = [0, 1, 2, 3, 4, 5].map(take);
+    let f = frames.max(1) as f64;
+    format!(
+        "volume guards (VICTORY_GUARD_FINE={}) per frame: told written {:.1} MB as blocks ({:.0}), {:.1} MB as parts told ({:.0}); \
+         part faults {:.0}, opened whole at {} parts {:.1}, told open while resting {:.1}, read-only whole again {:.1}",
+        u8::from(guard_fine()),
+        (blocks * BLOCK as u64) as f64 / 1e6 / f,
+        blocks as f64 / f,
+        (parts * KERNEL_PAGE as u64) as f64 / 1e6 / f,
+        parts as f64 / f,
+        faults as f64 / f,
+        fine_most() + 1,
+        whole as f64 / f,
+        rested as f64 / f,
+        closed as f64 / f,
+    )
+}
+
+/// The blocks are open whole, or nothing of ours any more: what fine faults
+/// knew of them goes.
+fn fine_forget(blocks: impl IntoIterator<Item = usize>) {
+    if !fine_used() {
+        return;
+    }
+    let mut fine = fine_lock();
+    if fine.is_empty() {
+        return;
+    }
+    for block in blocks {
+        fine.remove(&block);
+    }
+}
+
+/// `block` is not clean for another reason than a fine fault (a write we do
+/// not see the parts of): which parts are written is not known.
+fn fine_unknown(block: usize) {
+    if !fine_used() {
+        return;
+    }
+    let mut fine = fine_lock();
+    if let Some(e) = fine.get_mut(&block) {
+        e.exact = false;
+        e.written = 0;
+        if e.open == 0 {
+            fine.remove(&block);
+        }
+    }
+}
+
+/// Whether guarded `block` is open in some parts.
+fn fine_open(block: usize) -> bool {
+    fine_used() && fine_lock().get(&block).is_some_and(|e| e.open != 0)
+}
+
+/// Makes guarded `block` read-only whole again if it is open in parts; what
+/// was written stays noted. Whether it is read-only whole now.
+fn fine_close(block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    if !fine_used() {
+        return true;
+    }
+    let mut fine = fine_lock();
+    let Some(e) = fine.get_mut(&block) else {
+        return true;
+    };
+    if e.open == 0 {
+        return true;
+    }
+    let mut old = 0;
+    let started = std::time::Instant::now();
+    // SAFETY: title view memory we guard; only its protection changes.
+    let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+    crate::host::clock::protected(started.elapsed().as_nanos() as u64);
+    if done {
+        e.open = 0;
+        fine_count(FC_CLOSED, 1);
+    }
+    done
+}
+
+/// What an asking tells of guarded `block`, written, read-only whole (or
+/// open whole) from now on: its parts written, all of them if not known
+/// (or if bytes were put in beside its guard, `beside`). Forgets them.
+fn fine_take(block: usize, beside: bool) -> u16 {
+    if !fine_used() {
+        return WHOLE;
+    }
+    let mut fine = fine_lock();
+    match fine.get(&block).copied() {
+        Some(e) if e.open == 0 => {
+            fine.remove(&block);
+            if e.exact && !beside { e.written } else { WHOLE }
+        }
+        Some(e) => {
+            // Still open in parts (made read-only whole could not be): told
+            // whole, and whole while that lasts.
+            fine.insert(block, Fine { written: 0, exact: false, open: e.open });
+            WHOLE
+        }
+        None => WHOLE,
+    }
+}
+
+/// [`fine_take`] of a block left open in parts while it rests: told in the
+/// parts written, and from now on its open parts count as written (a write
+/// there is not seen).
+fn fine_take_resting(block: usize, beside: bool) -> u16 {
+    let mut fine = fine_lock();
+    let Some(e) = fine.get_mut(&block) else {
+        return WHOLE;
+    };
+    let told = if e.exact && !beside { e.written | e.open } else { WHOLE };
+    e.exact &= !beside;
+    e.written = e.open;
+    told
+}
+
+/// A write fault of the title's at `at` with [`guard_fine`] on: the 4 KiB it
+/// hit opened, the block left guarded and not clean, the part noted at every
+/// view of the page. As [`open_faulted`] answers: 1 when `at` is writable
+/// now (or another thread opened it), 0 when the block is not guarded. None:
+/// nothing done, the block is to be opened whole ([`fine_most`], or the
+/// part's protection could not be changed).
+///
+/// With renderer port #6, as [`open_faulted`] does: the guards' lock shared,
+/// the claims of the block and of its page's other views held, in order,
+/// while their states change.
+fn open_fine(at: usize) -> Option<(usize, std::time::Duration)> {
+    let block = at / BLOCK;
+    let began = std::time::Instant::now();
+    let views_of = |g: &Guards| -> Vec<usize> {
+        let mut views: Vec<usize> = if g.aliased.contains(block) {
+            crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect()
+        } else {
+            Vec::new()
+        };
+        views.push(block);
+        views.sort_unstable();
+        views.dedup();
+        views
+    };
+    if !port_guard() {
+        let g = guards();
+        let waited = began.elapsed();
+        if !g.protected.contains(block) {
+            return Some((0, waited));
+        }
+        let views = views_of(&g);
+        return open_fine_held(&g, at, &views).map(|opened| (opened, waited));
+    }
+    let g = guards_shared();
+    let waited = began.elapsed();
+    port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
+    let mut views: Vec<usize> = vec![block];
+    loop {
+        let _claims = Claims::wait_for(&views);
+        if !g.protected.contains(block) {
+            return Some((0, waited));
+        }
+        // (The views as the table has them now; a view mapped after this
+        // opens what is guarded of the page, holding the lock alone.)
+        let now = views_of(&g);
+        if now.iter().any(|b| views.binary_search(b).is_err()) {
+            // Their claims too, in order: again.
+            views = now;
+            continue;
+        }
+        let done = open_fine_held(&g, at, &now);
+        if done == Some(1) {
+            port6_count(P6_FAULTS, 1);
+        }
+        return done.map(|opened| (opened, waited));
+    }
+}
+
+/// [`open_fine`] with the guards held (alone, or shared with the claims of
+/// `views` held): `views`, the blocks of the page's views, `at`'s among them,
+/// in order. `at`'s block is guarded.
+fn open_fine_held(g: &Guards, at: usize, views: &[usize]) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let block = at / BLOCK;
+    let part = at % BLOCK / KERNEL_PAGE;
+    let bit = 1u16 << part;
+    let mut fine = fine_lock();
+    let open = fine.get(&block).map_or(0, |e| e.open);
+    if open & bit != 0 {
+        // Another thread's fault opened it meanwhile.
+        return Some(1);
+    }
+    if (open | bit).count_ones() > fine_most() {
+        fine_count(FC_WHOLE, 1);
+        return None;
+    }
+    FINE_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
+    let first = g.clean.contains(block);
+    // All of it before the part can be written: the bytes are written at
+    // every view of the page.
+    for &v in views {
+        if g.protected.contains(v) && g.clean.contains(v) {
+            let e = fine.entry(v).or_default();
+            e.written = bit;
+            e.exact = true;
+        } else if let Some(e) = fine.get_mut(&v)
+            && e.exact
+        {
+            e.written |= bit;
+        }
+        g.clean.remove(v);
+        PUBLISHED.clear(v);
+    }
+    let mut old = 0;
+    let page = block * BLOCK + part * KERNEL_PAGE;
+    let started = std::time::Instant::now();
+    // SAFETY: a page of a block we made read-only; only its protection changes.
+    let done = unsafe { VirtualProtect(page as *const _, KERNEL_PAGE, PAGE_READWRITE, &mut old) } != 0;
+    crate::host::clock::protected(started.elapsed().as_nanos() as u64);
+    if done && !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+        // Not what we left there: as it was, and the block opened whole.
+        // SAFETY: as above.
+        unsafe { VirtualProtect(page as *const _, KERNEL_PAGE, old, &mut old) };
+        return None;
+    }
+    if !done {
+        return None;
+    }
+    fine.entry(block).or_default().open |= bit;
+    drop(fine);
+    fine_count(FC_FAULTS, 1);
+    if first {
+        g.opened(block);
+    }
+    Some(1)
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -5184,6 +5595,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     // all of them told as written before the first is writable.)
     for &other in &others {
         g.clean.remove(other / BLOCK);
+        fine_unknown(other / BLOCK);
         PUBLISHED.clear(other / BLOCK);
     }
     open(&g, at, at.saturating_add(len));
@@ -5588,6 +6000,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         }
     }
     let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    fine_forget(blocks.iter().copied());
     for block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
@@ -5804,7 +6217,12 @@ pub(crate) fn install() {
             let began = std::time::Instant::now();
             // (Let go again before the next look: the runtime wants the
             // guards to end a change.)
-            let (opened, _waited) = open_faulted(at);
+            // (With `VICTORY_GUARD_FINE=1` a title's write opens the 4 KiB it
+            // hit; our own copies open the block whole.)
+            let (opened, _waited) = match (ours.is_none() && guard_fine()).then(|| open_fine(at)).flatten() {
+                Some(done) => done,
+                None => open_faulted(at),
+            };
             #[cfg(feature = "diagnostics")]
             let waited = _waited;
             if opened != 0 {
@@ -6911,6 +7329,136 @@ mod tests {
         drop_views(section, &[one, two], BLOCK);
     }
 
+    /// `VICTORY_GUARD_FINE=1`: a write opens the 4 KiB it hits; the asking
+    /// tells the parts written, at every view of the page, and guards the
+    /// block whole again. Past its share of parts a block is opened whole,
+    /// and told whole.
+    #[test]
+    fn fine_faults_tell_the_parts_written() {
+        const PART: usize = BLOCK / 16;
+        FINE_IN_TEST.set(Some(true));
+        REST_IN_TEST.set(std::time::Duration::ZERO);
+        let (section, one, two) = two_views(BLOCK);
+        let p = |v: usize| v / PAGE;
+        let faults = || FINE_COUNTS[FC_FAULTS].load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(p(one), WHOLE)]));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(vec![(p(two), WHOLE)]));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(Vec::new()));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(Vec::new()));
+        let before = faults();
+        // SAFETY (all writes): views of ours, opened by the handler.
+        unsafe { ((one + 3 * PART + 8) as *mut u8).write(1) };
+        assert!(faults() > before, "a fine fault");
+        assert!(writable(one + 3 * PART), "the part written is open");
+        assert!(!writable(one) && !writable(one + 4 * PART) && !writable(two + 3 * PART), "and nothing else");
+        assert!(!published(one, one + BLOCK) && !published(two, two + BLOCK));
+        unsafe { ((one + 3 * PART + 16) as *mut u8).write(1) };
+        unsafe { ((one + 9 * PART) as *mut u8).write(1) };
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(p(one), 1 << 3 | 1 << 9)]));
+        assert!(!writable(one + 3 * PART) && !writable(one + 9 * PART), "read-only whole again");
+        assert_eq!(guard_parts(two, two + BLOCK), Some(vec![(p(two), 1 << 3 | 1 << 9)]), "told at the other view");
+        assert_eq!(guard_parts(one, one + BLOCK), Some(Vec::new()));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(Vec::new()));
+        // Through the other view: told at both, whichever asks first; the
+        // view asked second was open in parts and is read-only again first.
+        unsafe { ((two + 15 * PART + 8) as *mut u8).write(2) };
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(p(one), 1 << 15)]));
+        assert!(!writable(two + 15 * PART), "read-only whole for the view made clean");
+        unsafe { ((two + 15 * PART + 8) as *mut u8).write(3) };
+        assert_eq!(guard_parts(two, two + BLOCK), Some(vec![(p(two), 1 << 15)]));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(p(one), 1 << 15)]));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(Vec::new()));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(Vec::new()));
+        // Its share of parts and one more: opened whole, told whole.
+        for k in 0..=fine_most() as usize {
+            unsafe { ((one + k * PART) as *mut u8).write(4) };
+        }
+        assert!(writable(one + 15 * PART), "opened whole");
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(p(one), WHOLE)]));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(vec![(p(two), WHOLE)]));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(Vec::new()));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(Vec::new()));
+        // Our own write (the kernel's, a landing's) opens it whole: whole.
+        unsafe { ((one + 5 * PART) as *mut u8).write(5) };
+        writing(one + 6 * PART, 8);
+        unsafe { ((one + 6 * PART) as *mut u8).write(5) };
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(p(one), WHOLE)]));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(vec![(p(two), WHOLE)]));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(Vec::new()));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(Vec::new()));
+        FINE_IN_TEST.set(None);
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// [`fine_faults_tell_the_parts_written`] with renderer port #6.
+    #[test]
+    fn fine_faults_tell_the_parts_written_with_port_6() {
+        const PART: usize = BLOCK / 16;
+        FINE_IN_TEST.set(Some(true));
+        PORT_GUARD_IN_TEST.set(true);
+        REST_IN_TEST.set(std::time::Duration::ZERO);
+        let (section, one, two) = two_views(BLOCK);
+        let p = |v: usize| v / PAGE;
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(p(one), WHOLE)]));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(vec![(p(two), WHOLE)]));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(Vec::new()));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(Vec::new()));
+        // SAFETY (all writes): views of ours, opened by the handler.
+        unsafe { ((one + 3 * PART + 8) as *mut u8).write(1) };
+        assert!(writable(one + 3 * PART) && !writable(one) && !writable(two + 3 * PART), "only the part written is open");
+        unsafe { ((one + 9 * PART) as *mut u8).write(1) };
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(p(one), 1 << 3 | 1 << 9)]));
+        assert!(!writable(one + 3 * PART), "read-only whole again");
+        assert_eq!(guard_parts(two, two + BLOCK), Some(vec![(p(two), 1 << 3 | 1 << 9)]), "told at the other view");
+        unsafe { ((two + 15 * PART + 8) as *mut u8).write(2) };
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(p(one), 1 << 15)]));
+        assert!(!writable(two + 15 * PART), "read-only whole for the view made clean");
+        assert_eq!(guard_parts(two, two + BLOCK), Some(vec![(p(two), 1 << 15)]));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(Vec::new()));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(Vec::new()));
+        for k in 0..=fine_most() as usize {
+            unsafe { ((one + k * PART) as *mut u8).write(4) };
+        }
+        assert!(writable(one + 15 * PART), "opened whole");
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(p(one), WHOLE)]));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(vec![(p(two), WHOLE)]));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(Vec::new()));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(Vec::new()));
+        PORT_GUARD_IN_TEST.set(false);
+        FINE_IN_TEST.set(None);
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// A block open in parts that rests stays so: told in its open parts at
+    /// every asking (a write there is not seen), and in a part written since;
+    /// guarded whole again after its rest.
+    #[test]
+    fn a_block_open_in_parts_rests_told_in_its_open_parts() {
+        const PART: usize = BLOCK / 16;
+        FINE_IN_TEST.set(Some(true));
+        REST_IN_TEST.set(std::time::Duration::ZERO);
+        let (section, one, two) = two_views(BLOCK);
+        let page = one / PAGE;
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(page, WHOLE)]));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(Vec::new()));
+        REST_IN_TEST.set(std::time::Duration::from_secs(3600));
+        // SAFETY (all writes): a view of ours, opened by the handler.
+        unsafe { ((one + 2 * PART) as *mut u8).write(1) };
+        for _ in 0..3 {
+            assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(page, 1 << 2)]));
+            assert!(writable(one + 2 * PART) && !writable(one + 5 * PART), "left open in its part");
+            assert!(!published(one, one + BLOCK));
+        }
+        unsafe { ((one + 5 * PART) as *mut u8).write(1) };
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(page, 1 << 2 | 1 << 5)]));
+        REST_IN_TEST.set(std::time::Duration::ZERO);
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(page, 1 << 2 | 1 << 5)]));
+        assert!(!writable(one + 2 * PART) && !writable(one + 5 * PART), "guarded whole after its rest");
+        assert_eq!(guard_parts(one, one + BLOCK), Some(Vec::new()));
+        FINE_IN_TEST.set(None);
+        drop_views(section, &[one, two], BLOCK);
+    }
+
     /// What is put in beside a guard is told at every view, once, and the
     /// block stays read-only; until it has had its share.
     #[test]
@@ -7566,9 +8114,49 @@ mod many_askers_tests {
         super::HOT_CLOCK_IN_TEST.set(None);
     }
 
+    /// Fine faults ([`super::guard_fine`]): writes to any 4 KiB of a block,
+    /// each told in its part. One view and three, resting and not, batched
+    /// and not, hot blocks held open or not. (Without port #6, which fine
+    /// faults are not made with.)
+    #[test]
+    fn no_write_is_lost_with_fine_faults() {
+        let faults = || super::FINE_COUNTS[super::FC_FAULTS].load(std::sync::atomic::Ordering::Relaxed);
+        let before = faults();
+        writes_to_views_are_not_lost_fine::<1>(0, 0, false, false, true);
+        writes_to_views_are_not_lost_fine::<3>(0, 0, false, false, true);
+        writes_to_views_are_not_lost_fine::<1>(50, 0, false, false, true);
+        writes_to_views_are_not_lost_fine::<3>(50, 0, true, false, true);
+        writes_to_views_are_not_lost_fine::<3>(0, 0, true, true, true);
+        assert!(faults() > before, "no fine fault");
+    }
+
+    /// [`no_write_is_lost_with_fine_faults`] with renderer port #6: faults
+    /// and askings under the shared lock, in all threads and in every other
+    /// one (the switch changes in an A/B run); resting, batched, hot.
+    #[test]
+    fn no_write_is_lost_with_fine_faults_and_port_6() {
+        let faults = || super::FINE_COUNTS[super::FC_FAULTS].load(std::sync::atomic::Ordering::Relaxed);
+        let before = faults();
+        writes_to_views_are_not_lost_fine::<1>(0, 1, false, false, true);
+        writes_to_views_are_not_lost_fine::<3>(0, 1, false, false, true);
+        writes_to_views_are_not_lost_fine::<3>(0, 2, false, false, true);
+        writes_to_views_are_not_lost_fine::<1>(50, 1, true, false, true);
+        writes_to_views_are_not_lost_fine::<3>(50, 2, true, false, true);
+        writes_to_views_are_not_lost_fine::<3>(0, 1, true, true, true);
+        assert!(faults() > before, "no fine fault");
+    }
+
     /// [`writes_to_views_are_not_lost_with`], and with `hot` hot blocks held
     /// open ([`super::hot_unguarded`]).
     fn writes_to_views_are_not_lost_all<const VIEWS: usize>(rest: u64, port: u8, batched: bool, hot: bool) {
+        writes_to_views_are_not_lost_fine::<VIEWS>(rest, port, batched, hot, false);
+    }
+
+    /// [`writes_to_views_are_not_lost_all`], and with `fine` the title's
+    /// writes go to any 4 KiB of a block, opened by fine faults
+    /// ([`super::guard_fine`]), and the part written must be among those the
+    /// journal tells written since the last asking.
+    fn writes_to_views_are_not_lost_fine<const VIEWS: usize>(rest: u64, port: u8, batched: bool, hot: bool, fine: bool) {
         static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let set_hot = || {
             if hot {
@@ -7609,6 +8197,7 @@ mod many_askers_tests {
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
                     super::PORT_GUARD_IN_TEST.set(port == 1);
+                    super::FINE_IN_TEST.set(Some(fine));
                     set_hot();
                     let mut last = [0u64; VIEWS];
                     for round in 0..300usize {
@@ -7642,6 +8231,7 @@ mod many_askers_tests {
                     super::REST_IN_TEST.set(rest);
                     super::PORT_GUARD_IN_TEST.set(port == 1 || port == 2 && t % 2 == 1);
                     super::HOT_IN_TEST.set(if rest.is_zero() { 0 } else { 20 });
+                    super::FINE_IN_TEST.set(Some(fine));
                     set_hot();
                     let mut last = [[0u64; PAGES]; VIEWS];
                     let mut seed = t as u64 * 7919 + 1;
@@ -7662,10 +8252,19 @@ mod many_askers_tests {
                         #[allow(unused_assignments)]
                         let mut how = 0;
                         let (at, last) = (all[asked], &mut last[asked]);
+                        #[allow(unused_assignments)]
+                        let mut part = 0usize;
+                        // The part written must be told written since the
+                        // last asking (`fine`).
+                        let told = |since: u64, part: usize| {
+                            !fine || super::parts_written(&[(at / PAGE + page, since)])[0] >> part & 1 != 0
+                        };
                         if next(4) != 0 {
                             // As in the test above, or after a word of ours,
                             // or past the guard.
-                            let word = through + page * PAGE + t * 8;
+                            // (With `fine`, in any part of the block.)
+                            part = if fine { next(16) } else { 0 };
+                            let word = through + page * PAGE + part * 4096 + t * 8;
                             // SAFETY (both): as above.
                             // (Waited for: other tests hold changes of mapping.)
                             // (Some as a copy of the title's, or a store of it, does.)
@@ -7678,6 +8277,7 @@ mod many_askers_tests {
                                 let (now, written) = writes(at + from * PAGE, at + to * PAGE, true).expect("a view");
                                 let number = written.iter().find(|w| w.0 == at / PAGE + page).map_or(0, |w| w.1);
                                 assert!(number > last[page], "page {page}, beside: {number} is not after {}", last[page]);
+                                assert!(told(last[page], part), "page {page}, beside: part {part} not told");
                                 for l in &mut last[from..to] {
                                     *l = now;
                                 }
@@ -7731,6 +8331,12 @@ mod many_askers_tests {
                             through / PAGE + page,
                             at / PAGE + page,
                             last[page]
+                        );
+                        assert!(
+                            told(last[page], part),
+                            "{VIEWS} views, page {page}, through {:x} ({how}), asked at {:x}: part {part} not told",
+                            through / PAGE + page,
+                            at / PAGE + page,
                         );
                         for l in &mut last[from..to] {
                             *l = now;

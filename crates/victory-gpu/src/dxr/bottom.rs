@@ -76,6 +76,7 @@ fn resolve(host: &HostList, address: u64, len: u64) -> Result<u64, Refused> {
     {
         add(C::ByAddress, 1);
     }
+    copy.used_as(crate::volume::BVH);
     copy.refresh(host, address, len);
     Ok(copy.gpu(address))
 }

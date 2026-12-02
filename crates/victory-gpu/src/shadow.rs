@@ -6935,6 +6935,14 @@ impl Shadow {
         }
     }
 
+    /// `crate::volume`: of what a landing looked at, `blocks` blocks of 32
+    /// bytes were new to the copy's CPU side.
+    fn volume_new(&self, blocks: u64) {
+        if crate::volume::on() {
+            self.volume().new_to_copy(blocks * 32);
+        }
+    }
+
     /// `crate::volume`: a refresh is about to copy `runs` (title addresses,
     /// whether the copy held them); `unwatched`: memory nobody watches.
     /// Who wrote each byte is split here (the landings' page notes are
@@ -9542,6 +9550,9 @@ impl Shadow {
         }
         // The card's side and its "before" take the result.
         self.card_changed(at, at + n);
+        if written > 0 {
+            crate::land::note_merged(self, start + at, n);
+        }
         written
     }
 
@@ -9613,8 +9624,11 @@ impl Shadow {
             return 0;
         }
         let put = put_changed(start + at, &was, title);
+        // (Noted without the CPU side's lock: noting takes the copy's.)
+        drop(_side);
         if put > 0 {
             self.check_gpu_ro_merge(start + at, n, "card_merge_relay");
+            crate::land::note_merged(self, start + at, n);
         }
         put
     }
@@ -9733,8 +9747,10 @@ impl Shadow {
                 // SAFETY: as below.
                 unsafe { std::slice::from_raw_parts(self.data.add(lo), hi - lo) }.to_vec()
             });
+            let new_before = notes.new_blocks;
             let merged =
                 unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
+            self.volume_new(notes.new_blocks - new_before);
             if let Some(before) = before {
                 // SAFETY: the caller's.
                 let now = unsafe { std::slice::from_raw_parts(now as *const u8, hi - lo) };
@@ -9757,9 +9773,11 @@ impl Shadow {
     /// as [`Shadow::land_card`]. The copy is read once and never written.
     /// Returns the bytes put into title memory.
     pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
+        let new_before = notes.new_blocks;
         let put = self.land_back_counted(at, n, notes);
         if self.card.is_none() {
             self.volume_landed(n, put as usize);
+            self.volume_new(notes.new_blocks - new_before);
         }
         put
     }
@@ -9998,6 +10016,32 @@ mod land_title_tests {
         // SAFETY: as above.
         assert!(!unsafe { holds_after_landing(block / PAGE, 0, now, block, block + PAGE, copy.as_ptr()) });
         assert!(!unsafe { holds_after_landing(block / PAGE, now, now, block, block + PAGE, copy.as_ptr()) });
+    }
+
+    /// `VICTORY_LAND_TAKEN_SHARED`: two copies land in one block, asked about
+    /// once. A copy that holds what the other landed is noted; one that does
+    /// not (it holds older bytes where the other wrote) is not, and its next
+    /// refresh takes the block. A copy that ends before the other's pages is
+    /// noted whatever lies there.
+    #[test]
+    fn two_copies_landing_in_one_block_are_each_checked() {
+        let block = watched();
+        let (mut a, taken_a) = take(block);
+        let (mut b, taken_b) = take(block);
+        // Both land; `a` is given what `b` wrote too (an alias of the same
+        // bytes), `b` is not given what `a` wrote.
+        put(block + 0x100, 0x11);
+        a[0x100] = 0x11;
+        b[0x100] = 0x11;
+        put(block + 0x3100, 0x22);
+        a[0x3100] = 0x22;
+        let now = landed_title(block / PAGE).expect("watched");
+        // SAFETY (all): the copies hold the block, or its first `half`.
+        assert!(unsafe { holds_after_landing(block / PAGE, taken_a, now, block, block + PAGE, a.as_ptr()) });
+        assert!(!unsafe { holds_after_landing(block / PAGE, taken_b, now, block, block + PAGE, b.as_ptr()) });
+        // `b` as a copy of the first 12 KiB only: the page it lacks is not its.
+        let half = 0x3000;
+        assert!(unsafe { holds_after_landing(block / PAGE, taken_b, now, block, block + half, b.as_ptr()) });
     }
 }
 

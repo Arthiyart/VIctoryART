@@ -1486,6 +1486,7 @@ impl Memory {
                 && !self.pages.contains_key(&page)
                 && let Some(shadow) = self.slot_shadows.get(k).cloned().flatten()
             {
+                shadow.used_as(crate::volume::ADDR);
                 shadow.refresh(list, at, n);
                 shadow.shader_writes(list, at, n, 1);
                 self.stats.back += 1;
@@ -1509,15 +1510,18 @@ impl Memory {
         let skip = cold_skip();
         if !skip || land || self.frame <= self.directory_dirty_frame.saturating_add(DIRTY_WINDOW) {
             let (start, len) = self.directory.1.span();
+            self.directory.1.used_as(crate::volume::ADDR);
             self.directory.1.refresh(list, start, len);
         }
         for shadow in self.slot_shadows.iter().flatten() {
             let (start, len) = shadow.span();
+            shadow.used_as(crate::volume::ADDR);
             shadow.refresh(list, start, len);
         }
         for chunk in &self.chunks {
             if !skip || (land && chunk.free_pages > 0) || self.frame <= chunk.dirty_frame.saturating_add(DIRTY_WINDOW) {
                 let (start, len) = chunk.shadow.span();
+                chunk.shadow.used_as(crate::volume::ADDR);
                 chunk.shadow.refresh(list, start, len);
             }
         }

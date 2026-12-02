@@ -153,6 +153,11 @@ rem 6.6 ms a frame on the submitting thread; our own landings marked as held by 
 rem so they are not sent back up. Frame 59.8 -> 52.7 and 55.0 ms in A/B runs.
 if not defined VICTORY_PRESENT_SMOOTH set "VICTORY_PRESENT_SMOOTH=0"
 if not defined VICTORY_LAND_TAKEN_TITLE set "VICTORY_LAND_TAKEN_TITLE=1"
+rem Refreshes, 2 Dec VICTORY_VOLUME runs: a title write opens only its 4 KiB page of a guarded
+rem 64 KiB view block, and blocks landed by several copies are checked per copy: refreshes
+rem 74.9 -> 56.1 MB a frame, frame 57.3 -> 54.7 ms.
+if not defined VICTORY_GUARD_FINE set "VICTORY_GUARD_FINE=1"
+if not defined VICTORY_LAND_TAKEN_SHARED set "VICTORY_LAND_TAKEN_SHARED=1"
 rem Stage 3: the title records the next frame while the card finishes this one.
 rem It used to stretch skinned meshes and cloth for a frame; three fixes close the
 rem paths that sent older bytes over what the card had just written:

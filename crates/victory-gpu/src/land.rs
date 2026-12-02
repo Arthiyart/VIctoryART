@@ -193,6 +193,31 @@ pub(crate) fn log(frames: f64) {
             d[6] / 1000.0,
         );
     }
+    let sh: Vec<f64> = SHARED.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if taken_title() && sh[0] > 0.0 {
+        tracing::info!(
+            "blocks landed in through the title's address by several copies per frame: {:.1}; with VICTORY_LAND_TAKEN_SHARED={} \
+             {:.1} of their copies asked about, {:.1} noted as up to date with them (the rest, and every such block without the \
+             switch, taken again by each copy's next refresh)",
+            sh[0],
+            u8::from(taken_shared()),
+            sh[1],
+            sh[2],
+        );
+    }
+    let m: Vec<f64> = MERGED.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if taken_merge() && m[0] > 0.0 {
+        tracing::info!(
+            "blocks merged into title memory outside the landing's threads per frame (VICTORY_LAND_TAKEN_MERGE=1): {:.1} asked about, \
+             {:.1} held by the copy, which takes them no more (the refreshes after leave {:.1} MB alone), {:.1} not held, {:.1} not \
+             memory the kernel watches",
+            m[0],
+            m[1],
+            m[1] * BLOCK as f64 / (1 << 20) as f64,
+            m[2],
+            m[3],
+        );
+    }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;
@@ -616,6 +641,9 @@ pub(crate) struct Notes {
     /// one's end, and the copy it was landed through (null: not to be noted).
     /// Only with [`taken_title`].
     direct: Vec<(usize, usize, *const crate::shadow::Shadow)>,
+    /// Blocks of 32 bytes the pieces held that were new to the copy's CPU
+    /// side, counted up by every piece (for `crate::volume`).
+    pub(crate) new_blocks: u64,
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
@@ -672,6 +700,71 @@ fn taken_title() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_LAND_TAKEN_TITLE"))
 }
 
+/// Whether a block landed in through the title's own address by pieces of
+/// several copies is noted for each of them as [`taken_title`] notes a block
+/// of one copy (`VICTORY_LAND_TAKEN_SHARED=1`; off by default, to be
+/// measured). Without it such a block is left to every copy's next refresh.
+///
+/// Why it may be: the kernel is asked about the block once, after all its
+/// pieces are in (all pieces of a block are in one job, [`jobs`]), and each
+/// copy is noted only if it passes the same check of its own bytes
+/// ([`crate::shadow::holds_after_landing`]): every 4 KiB written since that
+/// copy last took the block, whoever wrote it (another copy's landing too),
+/// is the same in title memory and in that copy's CPU side. A copy that
+/// does not hold another copy's bytes there is not noted, and its next
+/// refresh takes the block as before.
+fn taken_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LAND_TAKEN_SHARED"))
+}
+
+/// Since the last frame-rate line, for [`taken_shared`]: blocks landed in
+/// through several copies, the copies asked about in them, and those noted
+/// as up to date.
+static SHARED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether what the merges of the other ways of landing put into title
+/// memory through its own address is noted as [`taken_title`] notes a
+/// piece (`VICTORY_LAND_TAKEN_MERGE=1`; off by default): the merge of a
+/// submission's fetched pieces on the submitting thread
+/// (`crate::shadow::Shadow::card_merge`, the stages before the relay) and
+/// the relay's merge piece by piece with `VICTORY_LAND=0`
+/// (`crate::shadow::Shadow::card_merge_relay`). Without it the kernel takes
+/// those writes for the title's, and the next refresh of the copy looks at
+/// the pages again (a round trip: written on the card, landed, sent back).
+/// The same check of the copy's bytes decides ([`note_merged`]).
+pub(crate) fn taken_merge() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LAND_TAKEN_MERGE"))
+}
+
+/// Since the last frame-rate line, for [`taken_merge`]: blocks asked about,
+/// those the copy was noted as up to date with, those it was not, and those
+/// not in memory the kernel watches.
+static MERGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`taken_merge`]: a merge put bytes of `copy` into title memory
+/// `[title, title + len)` through the title's own address, and they are in.
+/// Each 64 KiB block of it is asked about at once and the copy noted as up to
+/// date with it if it holds title memory's bytes there
+/// ([`crate::shadow::Shadow::landed_title`]); the caller holds no lock of
+/// the copy's.
+pub(crate) fn note_merged(copy: &crate::shadow::Shadow, title: usize, len: usize) {
+    if !taken_merge() || len == 0 {
+        return;
+    }
+    let noting = std::time::Instant::now();
+    for block in title / BLOCK..=(title + len - 1) / BLOCK {
+        MERGED[0].fetch_add(1, Ordering::Relaxed);
+        let Some(now) = crate::watch::landed_title(block) else {
+            MERGED[3].fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        MERGED[if copy.landed_title(block, now) { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+    }
+    spent(stat::NOTES, noting);
+}
+
 /// Since the last frame-rate line, for [`taken_title`]: pieces put through
 /// the title's address with a new byte, and their bytes; blocks of them
 /// asked about, those the copy was noted as up to date with, those it was
@@ -719,10 +812,19 @@ impl Notes {
         TITLE[1].fetch_add(direct.iter().map(|d| d.1 as u64).sum(), Ordering::Relaxed);
         // (In block order already, but for pieces of several copies.)
         direct.sort_by_key(|d| d.0);
+        let mut copies: Vec<*const crate::shadow::Shadow> = Vec::new();
         for group in direct.chunk_by(|a, b| a.0 == b.0) {
             let copy = group[0].2;
-            if copy.is_null() || group.iter().any(|d| d.2 != copy) {
+            // (A piece not to be noted: none of the block's copies is.)
+            if group.iter().any(|d| d.2.is_null()) {
                 continue;
+            }
+            let several = group.iter().any(|d| d.2 != copy);
+            if several {
+                SHARED[0].fetch_add(1, Ordering::Relaxed);
+                if !taken_shared() {
+                    continue;
+                }
             }
             let block = group[0].0;
             TITLE[2].fetch_add(1, Ordering::Relaxed);
@@ -730,9 +832,20 @@ impl Notes {
                 TITLE[5].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
-            // SAFETY: the job holds its copies until this is done.
-            let copy = unsafe { &*copy };
-            TITLE[if copy.landed_title(block, now) { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
+            copies.clear();
+            copies.extend(group.iter().map(|d| d.2));
+            copies.sort_unstable();
+            copies.dedup();
+            for &copy in &copies {
+                // SAFETY: the job holds its copies until this is done.
+                let copy = unsafe { &*copy };
+                let held = copy.landed_title(block, now);
+                TITLE[if held { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
+                if several {
+                    SHARED[1].fetch_add(1, Ordering::Relaxed);
+                    SHARED[2].fetch_add(u64::from(held), Ordering::Relaxed);
+                }
+            }
         }
         TITLE[6].fetch_add(noting.elapsed().as_micros() as u64, Ordering::Relaxed);
         spent(stat::NOTES, noting);
@@ -872,6 +985,7 @@ unsafe fn piece_at(
         let through = if missing == 0 { copy } else { std::ptr::null() };
         notes.landed.push((title / BLOCK, through));
     }
+    notes.new_blocks += blocks;
     count(stat::NEW_PIECES, u64::from(new_pages > 0));
     count(stat::PAGES, pages);
     count(stat::NEW_PAGES, new_pages);

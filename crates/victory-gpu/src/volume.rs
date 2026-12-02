@@ -7,7 +7,8 @@
 //! and size, where it is (census kind), the title's memory class at its
 //! start, whether the title committed it in a default heap, how draws used
 //! it (vertex, index, constant, views, indirect arguments; shaders declared
-//! to write it), MB and ranges a frame, in how many of the frames it was
+//! to write it; read as a structure builder's input, copied on the card,
+//! brought up for shaders that read memory by address), MB and ranges a frame, in how many of the frames it was
 //! refreshed, what share of its size goes each frame, who wrote what was
 //! copied (pages the copy never held, pages our landings wrote, pages the
 //! write watch or the guards said the title wrote, memory nobody watches),
@@ -15,7 +16,8 @@
 //! bytes copied held another value than the copy had (a few chunks of
 //! [`CHUNK`] bytes, compared before and after). Then totals by kind and by
 //! size, the share of the first 5 and 25 copies; landings by copy (bytes
-//! fetched from the card, bytes put into title memory); texture uploads
+//! fetched from the card, those not as the copy's CPU side held them, bytes
+//! put into title memory); texture uploads
 //! (bytes of title memory detiled) with their shape.
 //!
 //! Lines begin with `volume`. Per copy a set of counters of its own, made
@@ -55,7 +57,16 @@ pub(crate) const ARGS: u32 = 1 << 5;
 pub(crate) const HEAP: u32 = 1 << 6;
 /// Shaders were declared to write it.
 pub(crate) const WRITTEN: u32 = 1 << 7;
-const USE_NAMES: [&str; 8] = ["vtx", "idx", "cbv", "srv", "uav", "args", "heap", "shader-written"];
+/// Read by the ray-tracing structure builder as a geometry's input
+/// (`crate::dxr::bottom`).
+pub(crate) const BVH: u32 = 1 << 8;
+/// A source or destination of a copy on the card (the title's buffer
+/// copies done there: `crate::host::place`, `crate::host::card_steps`).
+pub(crate) const COPY: u32 = 1 << 9;
+/// Brought up for shaders that read title memory by address
+/// (`crate::memory`: a numbered copy, an arena, the directory).
+pub(crate) const ADDR: u32 = 1 << 10;
+const USE_NAMES: [&str; 11] = ["vtx", "idx", "cbv", "srv", "uav", "args", "heap", "shader-written", "bvh-input", "copy", "by-address"];
 
 /// Where a copy is: `crate::census`'s kinds, in its order.
 const KIND_NAMES: [&str; 6] = ["in place", "BAR window", "card window", "card buffer", "PC window", "PC buffer"];
@@ -87,7 +98,10 @@ const L_FETCHED: usize = S_IDLE + 1;
 const L_WRITTEN: usize = L_FETCHED + 1;
 const L_PIECES: usize = L_WRITTEN + 1;
 const L_FRAMES: usize = L_PIECES + 1;
-const COUNTERS: usize = L_FRAMES + 1;
+/// Of the bytes a landing looked at, those in blocks of 32 bytes where the
+/// card's bytes were not what the copy's CPU side held (`crate::land`).
+const L_NEW: usize = L_FRAMES + 1;
+const COUNTERS: usize = L_NEW + 1;
 
 /// Frames presented since the start (each frame's number).
 static FRAME: AtomicU64 = AtomicU64::new(1);
@@ -202,6 +216,15 @@ impl Entry {
         self.c[L_WRITTEN].fetch_add(written, Relaxed);
         self.c[L_PIECES].fetch_add(1, Relaxed);
         once_a_frame(&self.last_land, &self.c[L_FRAMES]);
+    }
+
+    /// Of what a landing looked at, `bytes` (in blocks of 32) were new to
+    /// the copy's CPU side: the rest the card held as the copy did, though
+    /// its compare flagged the piece.
+    pub(crate) fn new_to_copy(&self, bytes: u64) {
+        if bytes != 0 {
+            self.c[L_NEW].fetch_add(bytes, Relaxed);
+        }
     }
 }
 
@@ -383,6 +406,9 @@ pub(crate) fn line() {
     for line in report(&take_rows(), &take_textures(), frames) {
         tracing::info!("{line}");
     }
+    // What the guards of view memory told written, as blocks and as parts
+    // (`VICTORY_GUARD_FINE`).
+    tracing::info!("{}", crate::watch::guard_fine_line(frames));
 }
 
 fn mb(bytes: u64, frames: f64) -> f64 {
@@ -532,11 +558,14 @@ pub(crate) fn report(rows: &[Row], textures: &[TexRow], frames: u64) -> Vec<Stri
     let fetched: u64 = landed.iter().map(|r| r.c[L_FETCHED]).sum();
     let written: u64 = landed.iter().map(|r| r.c[L_WRITTEN]).sum();
     let pieces: u64 = landed.iter().map(|r| r.c[L_PIECES]).sum();
+    let new: u64 = landed.iter().map(|r| r.c[L_NEW]).sum();
     let ltop = |k: usize| landed.iter().take(k).map(|r| r.c[L_FETCHED]).sum::<u64>();
     out.push(format!(
-        "volume landings: {:.1} MB/frame of the card's writes looked at, {:.1} MB/frame put into title memory, {:.0} pieces/frame, \
-         {} copies; the top 5 {:.0}% of the bytes looked at (whether the title reads them after is not known)",
+        "volume landings: {:.1} MB/frame of the card's writes looked at, {:.1} MB/frame new to the copy's CPU side (blocks of 32 \
+         bytes), {:.1} MB/frame put into title memory, {:.0} pieces/frame, {} copies; the top 5 {:.0}% of the bytes looked at \
+         (whether the title reads them after is not known)",
         mb(fetched, f),
+        mb(new, f),
         mb(written, f),
         pieces as f64 / f,
         landed.len(),
@@ -545,12 +574,13 @@ pub(crate) fn report(rows: &[Row], textures: &[TexRow], frames: u64) -> Vec<Stri
     for (i, r) in landed.iter().take(TOP_LANDINGS).enumerate() {
         let c = &r.c;
         out.push(format!(
-            "volume landing {:>2}: {} uses {}: looked at {:.2} MB/frame, put {:.2} MB/frame, {:.1} pieces/frame, in {}/{n} frames; \
-             refreshed {:.2} MB/frame",
+            "volume landing {:>2}: {} uses {}: looked at {:.2} MB/frame, new to the copy {:.2}, put {:.2} MB/frame, {:.1} \
+             pieces/frame, in {}/{n} frames; refreshed {:.2} MB/frame",
             i + 1,
             desc_text(&r.desc),
             uses_text(r.uses),
             mb(c[L_FETCHED], f),
+            mb(c[L_NEW], f),
             mb(c[L_WRITTEN], f),
             c[L_PIECES] as f64 / f,
             c[L_FRAMES].min(n),
@@ -656,14 +686,17 @@ mod tests {
         a.c[L_WRITTEN] = 1_000_000;
         a.c[L_PIECES] = 8;
         a.c[L_FRAMES] = 2;
+        a.c[L_NEW] = 2_000_000;
         let tex = TexRow { memory: 0x3000_0000, shape: [1920, 1080, 0x1a, 1], bytes: 8_000_000, uploads: 4, frames: 2, last: 0 };
         let lines = report(&[a], &[tex], 2);
         let text = lines.join("\n");
         assert!(lines[0].contains("compared 0.02 MB of it: 25% of the bytes changed, 75% of the 4 KiB chunks"), "{text}");
         assert!(lines[2].contains("default-heap uses vtx,uav,shader-written") && lines[2].contains("changed 25%, idle chunks 75%"), "{text}");
         assert!(lines[2].contains("landed back 0.50 MB/frame") && lines[2].contains("95% of its size a frame"), "{text}");
-        assert!(lines[3].starts_with("volume landings: 2.0 MB/frame of the card's writes looked at, 0.5 MB/frame put"), "{text}");
+        assert!(lines[3].starts_with("volume landings: 2.0 MB/frame of the card's writes looked at, 1.0 MB/frame new to the copy"), "{text}");
+        assert!(lines[3].contains("0.5 MB/frame put"), "{text}");
         assert!(lines[4].starts_with("volume landing  1: #7 0x20000000+1M card buffer wc") && lines[4].contains("refreshed 1.00 MB/frame"), "{text}");
+        assert!(lines[4].contains("looked at 2.00 MB/frame, new to the copy 1.00, put 0.50 MB/frame"), "{text}");
         assert!(lines[5].starts_with("volume textures: 4.0 MB/frame"), "{text}");
         assert!(lines[6].starts_with("volume texture  1: 0x30000000 1920x1080 format 0x1a 1 levels: 4.00 MB/frame, 2.00 reads/frame, in 2/2 frames"), "{text}");
     }
@@ -695,9 +728,14 @@ mod tests {
         e.landed(10, 5);
         e.landed(10, 0);
         assert_eq!((e.c[L_FETCHED].load(Relaxed), e.c[L_PIECES].load(Relaxed), e.c[L_FRAMES].load(Relaxed)), (20, 2, 1));
+        e.new_to_copy(0);
+        e.new_to_copy(64);
+        assert_eq!(e.c[L_NEW].load(Relaxed), 64);
         e.used(VERTEX);
         e.used(INDEX);
         assert_eq!(uses_text(e.uses.load(Relaxed)), "vtx,idx");
+        e.used(BVH | COPY | ADDR);
+        assert_eq!(uses_text(e.uses.load(Relaxed)), "vtx,idx,bvh-input,copy,by-address");
         // Gone from the registry once only it holds the counters.
         let id = e.desc.id;
         drop(e);

@@ -1437,6 +1437,7 @@ impl Host {
             }
         }
         for (shadow, from, to) in spans.into_values() {
+            shadow.used_as(crate::volume::COPY);
             shadow.refresh(&own.list, from as u64, (to - from) as u64);
         }
         let mut copied = Vec::new();
