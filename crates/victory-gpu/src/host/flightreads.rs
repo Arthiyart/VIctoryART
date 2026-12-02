@@ -48,8 +48,9 @@
 //! before (the order the title's own fences give; `=2` holds those too).
 //!
 //! Cheap where it has nothing to do: off with one frame unfinished and no
-//! lead or early release (no flight of an earlier frame is ever in the air
-//! then), and a look at an empty list when the card has run the frame before.
+//! lead or early release (`VICTORY_FRAMES_IN_FLIGHT_CLEAN`,
+//! `VICTORY_FRAMES_IN_FLIGHT_RANGES`; no flight of an earlier frame is ever
+//! in the air then), and a look at an empty list when the card has run the frame before.
 
 use std::collections::VecDeque;
 use std::sync::RwLock;
@@ -77,7 +78,8 @@ pub(crate) fn on() -> bool {
             super::late_free_present()
                 && !(super::flight_limit::limit() == Some(1)
                     && super::flight_limit::lead() == 0
-                    && !super::flight_limit::clean())
+                    && !super::flight_limit::clean()
+                    && !super::frame_ranges::on())
         }
     }
 }
@@ -221,6 +223,34 @@ pub(crate) fn hold(fence: u64, bytes: usize) {
     STATS[0].fetch_add(1, Ordering::Relaxed);
     STATS[1].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+/// Since the last frame-rate line, of refreshes of windows in card memory
+/// the CPU maps that found flights' reads under them: those that read the
+/// window to compare, the bytes they read, their microseconds (the reads
+/// and the compare); those that took the parts as changed unread, and
+/// their bytes. Memory the CPU reads over the bus, uncached: 1.6 ms for 16
+/// KiB the plain way here.
+pub(crate) static MAPPED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A refresh of a window in card memory the CPU maps found flights' reads
+/// over `bytes` of it: compared (since `at`) or taken as changed unread.
+pub(crate) fn mapped_looked(compared: bool, bytes: usize, at: Option<std::time::Instant>) {
+    if compared {
+        MAPPED[0].fetch_add(1, Ordering::Relaxed);
+        MAPPED[1].fetch_add(bytes as u64, Ordering::Relaxed);
+        MAPPED[2].fetch_add(at.map_or(0, |at| at.elapsed().as_micros() as u64), Ordering::Relaxed);
+    } else {
+        MAPPED[3].fetch_add(1, Ordering::Relaxed);
+        MAPPED[4].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+/// For the frame-rate line, per frame: [`MAPPED`]'s compares, KB, ms, parts
+/// unread, KB.
+pub(crate) fn mapped_per_frame(frames: f64) -> [f64; 5] {
+    let s = MAPPED.each_ref().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames);
+    [s[0], s[1] / 1024.0, s[2] / 1000.0, s[3], s[4] / 1024.0]
 }
 
 /// For the frame-rate line: holds, ms, KB, given up, per frame.

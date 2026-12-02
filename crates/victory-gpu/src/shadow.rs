@@ -1522,6 +1522,168 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     made
 }
 
+/// The shortest copy of title memory into a copy's side ([`Shadow::copy`],
+/// not a window in card memory the CPU maps, already written past the
+/// caches) made with streaming stores ([`crate::host::copy_mapped_streamed`]):
+/// `usize::MAX` (none) unless `VICTORY_REFRESH_STREAM=1`; then
+/// `VICTORY_REFRESH_STREAM_LEAST_KB` KiB, 4 unless set. Off by default, to be
+/// measured: the same bytes go in either way.
+///
+/// Why: the refreshes moved some 50 MB a frame at 2.3 GB/s a thread on the
+/// pool, 0.9 on one thread (the split, run s-ask), into sides the CPU does
+/// not read again soon (the card's side gets them through the sends, a
+/// tenth of them). A plain store first reads each destination line it does
+/// not hold; a streaming one does not. Measured by a copy bench (i7-14700F,
+/// DDR5, cold ranges): 214 KB 11.8 -> 16.8 GB/s on a P-core, 4.9 -> 7.7 on
+/// an E-core; 59 KB 11.4 -> 16.3; 3 KB 8.1 -> 10.5. What it may cost: a
+/// later read of those bytes (the sends, a landing's compare) comes from
+/// memory instead of the caches.
+fn refresh_stream_least() -> usize {
+    static LEAST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| {
+        if !crate::switch::on("VICTORY_REFRESH_STREAM") {
+            return usize::MAX;
+        }
+        let kb = std::env::var("VICTORY_REFRESH_STREAM_LEAST_KB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4);
+        tracing::info!(kb, "VICTORY_REFRESH_STREAM=1: refreshes write copies' sides with streaming stores from {kb} KiB");
+        (kb << 10).max(1)
+    })
+}
+
+/// Bytes of a window in card memory the CPU maps ([`window_mapped_for`]) that
+/// a refresh compares at most with title memory before it stores, where a
+/// flight of an earlier frame still reads them ([`Shadow::hold_for_flight_reads`]);
+/// past that the part is taken as changed (and the refresh waits for the
+/// flight). `VICTORY_FLIGHT_READS_BAR_KB`, 16 unless set; `0`: never read.
+///
+/// Why it is a knob: such memory is read over the bus, uncached. On this
+/// PC (RX 9070 XT, resizable BAR) a compare
+/// of 16 KiB there took 1.6 ms (4 KiB 0.42 ms) the plain way, 0.32 ms with
+/// the streaming loads of [`mapped_differs`]; a wait for the flight may cost
+/// less than reading.
+fn mapped_compared_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_FLIGHT_READS_BAR_KB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(16) << 10
+    })
+}
+
+/// Whether [`Shadow::hold_for_flight_reads`] reads a window in card memory the
+/// CPU maps with streaming loads ([`mapped_differs`]; on unless
+/// `VICTORY_MAPPED_STREAM_READS=0`: the plain compare, as before). The same
+/// answer either way; only the time differs (5x less over the bus here, 80x
+/// in write-combined memory of the PC, measured by a copy bench).
+fn mapped_reads_streamed() -> bool {
+    crate::toggled!("VICTORY_MAPPED_STREAM_READS")
+}
+
+/// Whether the `title.len()` bytes at `ours` (memory the CPU maps write-combined
+/// or uncached, as card memory behind the BAR) differ from `title`, read a
+/// line of 64 bytes at a time with streaming loads (`movntdqa`), which fetch
+/// the whole line in one transfer where plain loads of such memory make one
+/// each, and stopping at the first line that differs.
+///
+/// # Safety
+/// The bytes at `ours` are mapped and readable; so are the 64-byte lines
+/// around them (always true: a line lies in one page of 4 KiB). Nothing may
+/// hold a Rust reference that writes them meanwhile.
+unsafe fn mapped_differs(ours: *const u8, title: &[u8]) -> bool {
+    let len = title.len();
+    if len == 0 {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the caller's, and the processor has AVX2.
+        return unsafe { mapped_differs_avx2(ours, title) };
+    }
+    // SAFETY: the caller's.
+    title != unsafe { std::slice::from_raw_parts(ours, len) }
+}
+
+/// # Safety
+/// [`mapped_differs`]'s, and AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mapped_differs_avx2(ours: *const u8, title: &[u8]) -> bool {
+    use std::arch::x86_64::*;
+    let (at, len) = (ours as usize, title.len());
+    // (Stores of this thread to the memory still in its write-combining
+    // buffers are let out first, as a plain load would see them.)
+    _mm_mfence();
+    let mut line = at & !63;
+    let end = at + len;
+    let mut buf = [0u8; 64];
+    while line < end {
+        // SAFETY: a line holding bytes of the range: mapped (see above),
+        // 32-byte aligned halves.
+        let (lo, hi) = unsafe { (_mm256_stream_load_si256(line as *const __m256i), _mm256_stream_load_si256((line + 32) as *const __m256i)) };
+        let (a, b) = (line.max(at), (line + 64).min(end));
+        if a == line && b == line + 64 {
+            // A whole line: compared as two halves.
+            // SAFETY: `[line - at, line - at + 64)` lies in `title`.
+            let differ = unsafe {
+                let t = title.as_ptr().add(line - at);
+                let x = _mm256_cmpeq_epi8(lo, _mm256_loadu_si256(t.cast()));
+                let y = _mm256_cmpeq_epi8(hi, _mm256_loadu_si256(t.add(32).cast()));
+                _mm256_movemask_epi8(_mm256_and_si256(x, y)) != -1
+            };
+            if differ {
+                return true;
+            }
+        } else {
+            // SAFETY: a local array of 64 bytes.
+            unsafe {
+                _mm256_storeu_si256(buf.as_mut_ptr().cast(), lo);
+                _mm256_storeu_si256(buf.as_mut_ptr().add(32).cast(), hi);
+            }
+            if buf[a - line..b - line] != title[a - at..b - at] {
+                return true;
+            }
+        }
+        line += 64;
+    }
+    false
+}
+
+#[cfg(test)]
+mod mapped_differs_tests {
+    use super::mapped_differs;
+
+    #[test]
+    fn streamed_compares_answer_as_plain_ones() {
+        // Every alignment of start and end around 64-byte lines, equal and
+        // with one byte changed at each place (first, last, inside).
+        // (Room of a line before and after: whole lines are read.)
+        let mut all = vec![0u8; (1 << 14) + 192];
+        let skip = 64 + (64 - all.as_ptr() as usize % 64) % 64;
+        let ours = &mut all[skip..skip + (1 << 14)];
+        for (i, b) in ours.iter_mut().enumerate() {
+            *b = (i * 131 + 17) as u8;
+        }
+        let ours = &*ours;
+        for start in [0usize, 1, 3, 31, 32, 33, 63, 64, 65, 100, 4095, 4096] {
+            for len in [0usize, 1, 2, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200, 1000, 4096, 4100] {
+                if start + len > ours.len() {
+                    continue;
+                }
+                let mut title = ours[start..start + len].to_vec();
+                // SAFETY: inside `ours`; the lines around it lie in `all`.
+                assert!(!unsafe { mapped_differs(ours.as_ptr().add(start), &title) }, "{start} {len}");
+                for k in [0, len / 2, len.saturating_sub(1)] {
+                    if k >= len {
+                        continue;
+                    }
+                    title[k] ^= 0x40;
+                    // SAFETY: as above.
+                    assert!(unsafe { mapped_differs(ours.as_ptr().add(start), &title) }, "{start} {len} {k}");
+                    title[k] ^= 0x40;
+                }
+            }
+        }
+    }
+}
+
 /// Whether windows outside buffers have two sides too, so that submissions
 /// in the air read the bytes they were prepared with (`VICTORY_WINDOWS_OWN=1`;
 /// off by default: it takes the windows' bytes again, 3.3 GB in capture
@@ -6741,29 +6903,42 @@ impl Shadow {
     /// holds, waits until the card has run the last such flight
     /// ([`crate::host::flightreads`]).
     fn hold_for_flight_reads(&self, from: usize, to: usize) {
-        /// Bytes compared at most in memory the CPU maps from the card
-        /// (slow to read); past that, a part read is taken as changed.
-        const MAPPED_COMPARED: usize = 16 << 10;
         let hits = crate::host::flightreads::under(self.id, from, to);
         if hits.is_empty() {
             return;
         }
         let start = self.start as usize;
-        let compare = !self.mapped || hits.iter().map(|h| h.1 - h.0).sum::<usize>() <= MAPPED_COMPARED;
+        let looked = hits.iter().map(|h| h.1 - h.0).sum::<usize>();
+        // Bytes compared at most in memory the CPU maps from the card (slow
+        // to read); past that, a part read is taken as changed.
+        let compare = !self.mapped || looked <= mapped_compared_most();
+        let timed = (self.mapped && compare).then(std::time::Instant::now);
         let (mut last, mut bytes) = (0, 0);
         let mut title = Vec::new();
         for (a, b, fence) in hits {
             let changed = !compare || {
                 title.resize(b - a, 0);
-                // SAFETY: inside the copy's mapping; only read.
-                let ours = unsafe { std::slice::from_raw_parts(self.data.add(a - start).cast_const(), b - a) };
                 // (A part not there is copied as zeros: taken as changed.)
-                !(crate::host::read_into(a as *const u8, &mut title) && title[..] == ours[..])
+                !crate::host::read_into(a as *const u8, &mut title) || {
+                    // SAFETY: inside the copy's mapping; only read.
+                    let ours = unsafe { self.data.add(a - start).cast_const() };
+                    if self.mapped && mapped_reads_streamed() {
+                        // SAFETY: as above; the lines around the part lie in
+                        // the mapping (`mapped_differs`).
+                        unsafe { mapped_differs(ours, &title) }
+                    } else {
+                        // SAFETY: as above.
+                        title[..] != *unsafe { std::slice::from_raw_parts(ours, b - a) }
+                    }
+                }
             };
             if changed {
                 last = last.max(fence);
                 bytes += b - a;
             }
+        }
+        if self.mapped {
+            crate::host::flightreads::mapped_looked(compare, looked, timed);
         }
         if last > 0 {
             crate::host::flightreads::hold(last, bytes);
@@ -9239,6 +9414,8 @@ impl Shadow {
                 crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+        } else if !self.mapped && to - from >= refresh_stream_least() {
+            crate::host::copy_mapped_streamed(at, from as *const u8, to - from);
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }

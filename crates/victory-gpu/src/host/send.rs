@@ -96,6 +96,90 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// With [`run_pass`]: runs of whole words, a group each, from a table of
+/// jobs (offset in the copy, offset in the memory, words, nothing) in the
+/// memory itself, `at` bytes in.
+pub(super) const RUNS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer Part : register(b0) { uint at; uint count; };
+ByteAddressBuffer memory : register(t0);
+RWByteAddressBuffer card : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
+    if (group.x >= count) return;
+    uint3 job = memory.Load3(at + group.x * 16u);
+    uint quads = job.z >> 2u;
+    [loop]
+    for (uint q = thread; q < quads; q += 64u) {
+        card.Store4(job.x + q * 16u, memory.Load4(job.y + q * 16u));
+    }
+    [loop]
+    for (uint w = quads * 4u + thread; w < job.z; w += 64u) {
+        card.Store(job.x + w * 4u, memory.Load(job.y + w * 4u));
+    }
+}
+"#;
+
+/// Whether a submission's runs of whole words of at most [`RUN_PASS_MOST`]
+/// bytes go up by one pass a copy ([`RUNS`]) instead of a copy command
+/// each (`VICTORY_SEND_RUN_PASS=1`; off by default).
+///
+/// In the open world a frame sends some 900 runs (13 MB) as copy commands
+/// on the drawing queue, ahead of the lists of each submission: with the
+/// copy queue on (`VICTORY_UP_QUEUE=1`) they copy from our buffer in the
+/// card's memory to the copies, a few KB each, every one a command the
+/// card takes one after another (the GPU split's "preludes+gaps", 2.3 to
+/// 3.3 ms a frame). With the switch the runs of a copy are one dispatch, a
+/// group a run. The same bytes go to the same places, in the same order
+/// against everything else: the copy commands left (runs not of whole
+/// words, or longer) come first, then this pass, a wait, then the pairs.
+/// A run of whole words only: a byte beside it in a word may be the card's.
+/// Used only where the submission's memory is one part (it is unless a
+/// submission sends more than `VICTORY_SEND_MB`).
+fn run_pass_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_SEND_RUN_PASS");
+        if on {
+            tracing::info!("runs of whole words a submission sends up go by one pass a copy, not a copy command each (VICTORY_SEND_RUN_PASS=1)");
+        }
+        on
+    })
+}
+
+/// The longest run [`run_pass_on`] takes: longer ones stay copy commands,
+/// which move them faster than a group does.
+const RUN_PASS_MOST: usize = 64 << 10;
+
+/// Whether the run of `n` bytes at offset `a` of a copy goes by the pass.
+fn by_run_pass(a: usize, n: usize) -> bool {
+    run_pass_on() && a.is_multiple_of(4) && n.is_multiple_of(4) && n <= RUN_PASS_MOST && u32::try_from(a + n).is_ok()
+}
+
+/// Since the last frame line: runs that went by the pass, their bytes, and
+/// the dispatches ([`run_pass_on`]).
+static RUN_PASS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// With the frame line: [`RUN_PASS`] per frame over `frames`, while the
+/// switch is on.
+pub(super) fn run_pass_line(frames: f64) {
+    let [runs, bytes, dispatches] = std::array::from_fn(|i| RUN_PASS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if !run_pass_on() {
+        return;
+    }
+    tracing::info!(
+        "runs sent up by one pass a copy per frame (VICTORY_SEND_RUN_PASS): {runs:.0} runs, {:.2} MB, in {dispatches:.1} dispatches (each a copy command before)",
+        bytes / (1 << 20) as f64
+    );
+}
+
+/// The pass of [`RUNS`].
+fn runs_pass(host: &Host) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| make_pass(host, RUNS, "victory: runs sent to the card")).as_ref()
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -421,6 +505,10 @@ struct Copy {
     pairs: (usize, u64, u32),
     /// Triples of [`HELD`]: part, offset, how many.
     held: (usize, u64, u32),
+    /// The jobs of [`RUNS`] ([`run_pass_on`]): part, offset, how many; and
+    /// which of `runs` they are (the others go as copy commands).
+    pass: (usize, u64, u32),
+    in_pass: Vec<bool>,
 }
 
 /// Whether the long copies of [`take`] run on the kept threads while the
@@ -601,6 +689,11 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         if let Some(t) = triples.get(runs.len()).filter(|t| t.1 > 0) {
             sizes.push(t.1 as u64 * 12);
         }
+        // The jobs of the runs that go by the pass ([`run_pass_on`]).
+        let jobs = these.iter().filter(|&&(a, n)| by_run_pass(a, n)).count();
+        if jobs > 0 {
+            sizes.push(jobs as u64 * 16);
+        }
         runs.push(these);
         words.push(w);
     }
@@ -631,7 +724,22 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
             None => (0, 0, 0),
         };
-        copies.push(Copy { runs, pairs, held });
+        // (Only with the memory in one part, which the pass reads as one
+        // buffer; the room laid out for the jobs is then left unused.)
+        let one_part = used.len() == 1;
+        let mut in_pass: Vec<bool> =
+            runs.iter().map(|&(a, _, from, n)| one_part && by_run_pass(a, n) && u32::try_from(from + n as u64).is_ok()).collect();
+        let mut pass = if these.iter().any(|&(a, n)| by_run_pass(a, n)) {
+            let (p, at) = placed.next().unwrap_or_default();
+            (p, at, in_pass.iter().filter(|&&b| b).count() as u32)
+        } else {
+            (0, 0, 0)
+        };
+        if u32::try_from(pass.1 + u64::from(pass.2) * 16).is_err() {
+            in_pass.iter_mut().for_each(|b| *b = false);
+            pass.2 = 0;
+        }
+        copies.push(Copy { runs, pairs, held, pass, in_pass });
     }
     let mut parts = Vec::with_capacity(used.len());
     for &bytes in &used {
@@ -655,6 +763,19 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                     std::ptr::copy_nonoverlapping(page.as_ptr(), to, page.len());
                     to = to.add(page.len());
                 }
+            }
+        }
+    }
+    // The pass's jobs ([`RUNS`]): offset in the copy, offset in the memory,
+    // words.
+    for copy in copies.iter().filter(|c| c.pass.2 > 0) {
+        let mut to = (memory.0[copy.pass.0].data + copy.pass.1 as usize) as *mut [u32; 4];
+        for (&(a, _, from, n), _) in copy.runs.iter().zip(&copy.in_pass).filter(|(_, by)| **by) {
+            // SAFETY: the room laid out for this copy's jobs, 16 bytes each,
+            // on 16 bytes, in the memory; the offsets fit (`in_pass`).
+            unsafe {
+                to.write([a as u32, from as u32, (n / 4) as u32, 0]);
+                to = to.add(1);
             }
         }
     }
@@ -767,14 +888,24 @@ impl Own {
         // arena pool ([`Shadow::card_offset`]) are one buffer, which takes
         // its transitions once: what each needs, joined, per buffer.
         let mut buffers: Vec<(*mut std::ffi::c_void, &ID3D12Resource, bool, bool, bool)> = Vec::new();
+        // The runs that go by the pass ([`run_pass_on`]): with the memory
+        // in one part, into a copy that lies on 4 bytes of its buffer.
+        let runs_pass = runs_pass(host).filter(|_| self.memory.0.len() == 1);
+        let passed = |shadow: &Shadow, copy: &Copy| runs_pass.is_some() && copy.pass.2 > 0 && shadow.card_offset().is_multiple_of(4);
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             let at = shadow.card_offset();
-            for &(a, part, from, n) in &copy.runs {
+            let by_pass = passed(shadow, copy);
+            let mut copy_commands = false;
+            for (&(a, part, from, n), &in_pass) in copy.runs.iter().zip(&copy.in_pass) {
+                if by_pass && in_pass {
+                    continue;
+                }
+                copy_commands = true;
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, at + a as u64, source(part), from, n as u64) };
             }
-            let copied = looked(shadow) || !copy.runs.is_empty();
-            let stored = copy.pairs.2 > 0 || copy.held.2 > 0;
+            let copied = looked(shadow) || copy_commands;
+            let stored = copy.pairs.2 > 0 || copy.held.2 > 0 || by_pass;
             let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some()) && (!copy.runs.is_empty() || stored);
             let raw = shadow.buffer.as_raw();
             match buffers.iter_mut().find(|b| b.0 == raw) {
@@ -801,6 +932,42 @@ impl Own {
         unsafe {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
+            }
+            // The runs by the pass, after the copy commands (the barrier
+            // above orders them) and before the pairs (a wait between, in
+            // case a pair is a word of a run: the pairs were always last).
+            if let Some(pass) = runs_pass
+                && dirty.iter().zip(&self.copies).any(|((s, _), c)| passed(s, c))
+            {
+                list.SetComputeRootSignature(&pass.root);
+                list.SetPipelineState(&pass.pso);
+                list.SetComputeRootShaderResourceView(1, source(0).GetGPUVirtualAddress());
+                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|((s, _), c)| passed(s, c)) {
+                    let (_, at, jobs) = copy.pass;
+                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress() + shadow.card_offset());
+                    const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                    let mut done = 0;
+                    while done < jobs {
+                        let n = (jobs - done).min(MOST);
+                        let constants = [at as u32 + done * 16, n];
+                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                        list.Dispatch(n, 1, 1);
+                        done += n;
+                        RUN_PASS[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    let (runs, bytes) = copy
+                        .runs
+                        .iter()
+                        .zip(&copy.in_pass)
+                        .filter(|(_, by)| **by)
+                        .fold((0u64, 0u64), |(r, b), (run, _)| (r + 1, b + run.3 as u64));
+                    RUN_PASS[0].fetch_add(runs, Ordering::Relaxed);
+                    RUN_PASS[1].fetch_add(bytes, Ordering::Relaxed);
+                }
+                if self.copies.iter().any(|c| c.pairs.2 > 0 || c.held.2 > 0) {
+                    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                    list.ResourceBarrier(&[barrier]);
+                }
             }
             if let Some(pass) = pass(host)
                 && self.copies.iter().any(|c| c.pairs.2 > 0)

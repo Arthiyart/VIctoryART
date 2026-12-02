@@ -186,6 +186,28 @@ impl Pending {
         None
     }
 
+    /// [`Self::wait_through_why`] without the frame count: only the room
+    /// (submissions and bytes held), for a submission the frame limit let go
+    /// before the frame before landed (`VICTORY_FRAMES_IN_FLIGHT_RANGES`).
+    pub(super) fn room_why(&self, submissions: usize) -> Option<(u64, Why)> {
+        self.room_why_floor(submissions, min_bytes())
+    }
+
+    fn room_why_floor(&self, submissions: usize, floor: u64) -> Option<(u64, Why)> {
+        if self.submissions.len() >= submissions {
+            return self.submissions.front().map(|&(number, _)| (number, Why::Submissions));
+        }
+        if self.bytes >= self.max_bytes_with(floor) {
+            return self.submissions.front().map(|&(number, _)| (number, Why::Bytes));
+        }
+        None
+    }
+
+    /// The frames whose presents are sent and not landed.
+    pub(super) fn unfinished(&self) -> usize {
+        self.frames.len()
+    }
+
     /// The most bytes held before the oldest submission is waited for.
     pub(super) fn max_bytes(&self) -> u64 {
         self.max_bytes_with(min_bytes())
@@ -383,4 +405,37 @@ fn the_byte_cap_follows_the_cards_headroom() {
     // Used past the budget: the floor.
     pending.presented(3, Some([100 * MIB, 200 * MIB, 0, 0]));
     assert_eq!(pending.max_bytes(), 32 * MIB);
+}
+
+#[test]
+fn the_room_alone_is_waited_for_once_the_frame_is_let_go() {
+    let mut pending = Pending::default();
+    pending.submitted(1, MIB);
+    pending.presented(1, None);
+    // The frame holds the next one; the room alone does not.
+    assert_eq!(pending.wait_through_lead_floor(1, 256, 0, DEFAULT_MIN_BYTES), Some((1, Why::Frames)));
+    assert_eq!(pending.room_why_floor(256, DEFAULT_MIN_BYTES), None);
+    // The caps still hold.
+    assert_eq!(pending.room_why_floor(1, DEFAULT_MIN_BYTES), Some((1, Why::Submissions)));
+    pending.submitted(2, 300 * MIB);
+    assert_eq!(pending.room_why_floor(256, DEFAULT_MIN_BYTES), Some((1, Why::Bytes)));
+    pending.retire(2);
+    assert_eq!(pending.room_why_floor(1, DEFAULT_MIN_BYTES), None);
+}
+
+#[test]
+fn a_frame_let_go_early_counts_as_unfinished_until_it_lands() {
+    let mut pending = Pending::default();
+    pending.submitted(1, MIB);
+    pending.presented(1, None);
+    // Frame 2 let go before frame 1 landed, and presented.
+    pending.submitted(2, MIB);
+    pending.presented(2, None);
+    // The next frame's wait is for frame 1, an older one than the frame
+    // before: the frame limit by ranges leaves it as it was.
+    assert_eq!(pending.unfinished(), 2);
+    assert_eq!(pending.wait_through_lead_floor(1, 256, 0, DEFAULT_MIN_BYTES), Some((1, Why::Frames)));
+    pending.retire(1);
+    assert_eq!(pending.unfinished(), 1);
+    assert_eq!(pending.wait_through_lead_floor(1, 256, 0, DEFAULT_MIN_BYTES), Some((2, Why::Frames)));
 }

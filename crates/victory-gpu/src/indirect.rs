@@ -1211,6 +1211,56 @@ void main() {
         }
     }
 
+    /// The pass that sends a submission's runs of whole words up
+    /// (`crate::host`'s `VICTORY_SEND_RUN_PASS`), on the software adapter:
+    /// each job's words land at its offset, quads and the words after them,
+    /// on 16 bytes or only 4; nothing else is written.
+    #[test]
+    fn warp_send_runs_pass_copies_whole_words() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let runs = compile_cs(&warp.device, crate::host::SEND_RUNS).expect("the runs pass must compile on WARP");
+        const SIZE: usize = 64 << 10;
+        let (_memory, memory_ptr, memory_gpu) = warp.shared_buffer(SIZE as u64);
+        let (_card, card_ptr, card_gpu) = warp.shared_buffer(SIZE as u64);
+        // (offset in the card's, offset in the memory, words)
+        let jobs: [[u32; 3]; 4] = [[8, 4096, 5], [1000, 8192, 300], [40_004, 12_292, 7], [50_000, 20_000, 1]];
+        // SAFETY: inside both mappings, which the card does not use yet.
+        unsafe {
+            for i in 0..SIZE {
+                memory_ptr.add(i).write((i * 7 + i / 255) as u8);
+                card_ptr.add(i).write(0xEE);
+            }
+            for (j, job) in jobs.iter().enumerate() {
+                memory_ptr.cast::<[u32; 4]>().add(j).write([job[0], job[1], job[2], 0]);
+            }
+        }
+        // SAFETY: our open list, live buffers, the pass's own root signature.
+        unsafe {
+            warp.list.SetComputeRootSignature(&runs.root);
+            warp.list.SetPipelineState(&runs.pso);
+            let constants = [0u32, jobs.len() as u32];
+            warp.list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+            warp.list.SetComputeRootShaderResourceView(1, memory_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(2, card_gpu);
+            // One group too many: past the count, it writes nothing.
+            warp.list.Dispatch(jobs.len() as u32 + 1, 1, 1);
+        }
+        warp.submit_and_wait();
+        // SAFETY: inside the mappings, which the card has written.
+        let (memory, card) = unsafe {
+            (std::slice::from_raw_parts(memory_ptr.cast_const(), SIZE), std::slice::from_raw_parts(card_ptr.cast_const(), SIZE))
+        };
+        let mut expected = vec![0xEEu8; SIZE];
+        for &[to, from, words] in &jobs {
+            let (to, from, n) = (to as usize, from as usize, words as usize * 4);
+            expected[to..to + n].copy_from_slice(&memory[from..from + n]);
+        }
+        let first_wrong = card.iter().zip(&expected).position(|(a, b)| a != b);
+        assert_eq!(first_wrong, None, "the card's bytes are the runs' and nothing else");
+    }
+
     /// The compare of copies in the card's memory (`crate::host`), on the
     /// software adapter. Told 1 it flags the pieces whose bytes are not
     /// what was hashed last and leaves the hashes: a piece a shader changed

@@ -766,6 +766,7 @@ pub(crate) fn sync_line(frames: f64) {
     crate::draw::card_cut_line(frames);
     crate::lockstat::line(frames);
     batch_free_line(frames);
+    host::view_cache_line(frames);
     // (From ProjectLeonida/mandy 1bb188cf5: and those kept with a bias.)
     let [twins, moved, lost, biased] = [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {

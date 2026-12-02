@@ -165,6 +165,7 @@ pub(crate) fn spent(which: usize, from: std::time::Instant) -> std::time::Instan
 /// For the frame-rate line: where landing went, per frame.
 pub(crate) fn log(frames: f64) {
     crate::watch::unreset_line(frames);
+    crate::watch::seal_line(frames);
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if t[0] > 0.0 {
         tracing::info!(
@@ -754,9 +755,17 @@ pub(crate) fn note_merged(copy: &crate::shadow::Shadow, title: usize, len: usize
         return;
     }
     let noting = std::time::Instant::now();
-    for block in title / BLOCK..=(title + len - 1) / BLOCK {
+    let _landing = crate::host::clock::Landing::begin();
+    let blocks: Vec<usize> = (title / BLOCK..=(title + len - 1) / BLOCK).collect();
+    // (`VICTORY_LAND_ASK_RUNS`: the blocks, neighbours all, in one asking.)
+    let mut asked = crate::watch::land_ask_runs().then(|| crate::watch::landed_title_runs(&blocks).into_iter());
+    for block in blocks {
         MERGED[0].fetch_add(1, Ordering::Relaxed);
-        let Some(now) = crate::watch::landed_title(block) else {
+        let now = match &mut asked {
+            Some(asked) => asked.next().flatten(),
+            None => crate::watch::landed_title(block),
+        };
+        let Some(now) = now else {
             MERGED[3].fetch_add(1, Ordering::Relaxed);
             continue;
         };
@@ -807,11 +816,23 @@ impl Notes {
     /// address, once their bytes are in.
     fn flush_direct(&mut self) {
         let noting = std::time::Instant::now();
+        let _landing = crate::host::clock::Landing::begin();
         let mut direct = std::mem::take(&mut self.direct);
         TITLE[0].fetch_add(direct.len() as u64, Ordering::Relaxed);
         TITLE[1].fetch_add(direct.iter().map(|d| d.1 as u64).sum(), Ordering::Relaxed);
         // (In block order already, but for pieces of several copies.)
         direct.sort_by_key(|d| d.0);
+        // `VICTORY_LAND_ASK_RUNS`: the blocks to be asked about, as below,
+        // asked first, neighbours together; then each noted as below.
+        let mut asked: Option<std::collections::HashMap<usize, Option<u64>>> = crate::watch::land_ask_runs().then(|| {
+            let blocks: Vec<usize> = direct
+                .chunk_by(|a, b| a.0 == b.0)
+                .filter(|group| !group.iter().any(|d| d.2.is_null()) && (taken_shared() || !group.iter().any(|d| d.2 != group[0].2)))
+                .map(|group| group[0].0)
+                .collect();
+            let nows = crate::watch::landed_title_runs(&blocks);
+            blocks.into_iter().zip(nows).collect()
+        });
         let mut copies: Vec<*const crate::shadow::Shadow> = Vec::new();
         for group in direct.chunk_by(|a, b| a.0 == b.0) {
             let copy = group[0].2;
@@ -828,7 +849,11 @@ impl Notes {
             }
             let block = group[0].0;
             TITLE[2].fetch_add(1, Ordering::Relaxed);
-            let Some(now) = crate::watch::landed_title(block) else {
+            let now = match &mut asked {
+                Some(asked) => asked.remove(&block).flatten(),
+                None => crate::watch::landed_title(block),
+            };
+            let Some(now) = now else {
                 TITLE[5].fetch_add(1, Ordering::Relaxed);
                 continue;
             };

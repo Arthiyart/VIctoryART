@@ -442,6 +442,19 @@ impl Module {
         }
     }
 
+    /// Whether two floats are one value: the same, or bitcasts of the same
+    /// value (each read of a register as a float is a bitcast of its own).
+    pub(crate) fn same_float(&self, a: V, b: V) -> bool {
+        let source = |v: V| match v {
+            V::Inst(i) => match self.insts.get(i as usize)?.op {
+                Op::Cast(Cast::Bitcast, x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        };
+        a == b || matches!((source(a), source(b)), (Some(x), Some(y)) if x == y)
+    }
+
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {

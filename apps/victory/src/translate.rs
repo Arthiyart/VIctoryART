@@ -749,6 +749,20 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
         line.push_str(&format!("\t{name}={n}"));
     }
+    // (`VICTORY_CENSUS_DETAIL`: the finer kinds after them.)
+    for (name, n) in &census.detail {
+        line.push_str(&format!("\t{name}={n}"));
+    }
+    // (and the console program's instructions by name)
+    if !census.detail.is_empty() {
+        let mut names: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+        for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+            *names.entry(inst.name()).or_default() += 1;
+        }
+        for (name, n) in names {
+            line.push_str(&format!("\top:{name}={n}"));
+        }
+    }
     line.push('\n');
     let _ = lock(out).write_all(line.as_bytes());
 }

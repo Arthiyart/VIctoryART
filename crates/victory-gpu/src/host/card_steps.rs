@@ -222,6 +222,19 @@ pub(super) struct Writer {
     copy: bool,
 }
 
+impl Writer {
+    /// The title memory it writes (from, to).
+    pub(super) fn span(&self) -> (usize, usize) {
+        (self.from, self.to)
+    }
+
+    /// The host copy whose shaders wrote it, where the bytes stand until
+    /// they land (not the destination of a copy done here, nor none).
+    pub(super) fn shader_copy(&self) -> Option<&Arc<Shadow>> {
+        self.shadow.as_ref().filter(|_| !self.copy)
+    }
+}
+
 /// What `items` of the line write.
 pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     let mut out = Vec::new();
@@ -1210,7 +1223,8 @@ impl Taken {
         self.copied.is_empty()
     }
 
-    fn copied(&self) -> impl Iterator<Item = Writer> {
+    /// The destinations in title memory of its copies done on the card.
+    pub(super) fn copied(&self) -> impl Iterator<Item = Writer> {
         self.copied.iter().map(|(shadow, from, to)| Writer {
             shadow: Some(shadow.clone()),
             from: *from,

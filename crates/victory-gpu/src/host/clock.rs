@@ -190,7 +190,7 @@ pub(crate) fn submitting() -> bool {
 /// What a submission's askings and refreshes are made of, since the last
 /// line ([`asking_line`]).
 static ASKS: [AtomicU64; ASK_COUNTS] = [const { AtomicU64::new(0) }; ASK_COUNTS];
-const ASK_COUNTS: usize = 28;
+const ASK_COUNTS: usize = 50;
 /// Kernel askings of the write watch on the submitting thread; their bytes;
 /// the 4 KiB pages they found written; their nanoseconds; those refused.
 const K_CALLS: usize = 0;
@@ -238,6 +238,105 @@ const J_NS: usize = 24;
 /// Submissions' askings with nothing for the kernel, made without holding
 /// or noting anything (`VICTORY_ASK_EMPTY_FAST`).
 const E_SKIPPED: usize = 25;
+/// The asking begun ahead's kernel askings: their bytes, and the 4 KiB pages
+/// they found written (what its time goes to: the walk or the resets).
+const A_BYTES: usize = 26;
+const A_PAGES: usize = 27;
+/// After it was waited for, on the submitting thread: askings made again
+/// whole (flights were waited for or settled meanwhile) and their
+/// nanoseconds; askings for more (ranges it did not hold) and theirs.
+const F_AGAIN: usize = 28;
+const F_AGAIN_NS: usize = 29;
+const F_MORE: usize = 30;
+const F_MORE_NS: usize = 31;
+/// The askings begun before the lock (`VICTORY_ASK_PRE`,
+/// `crate::watch::ask_pre`): begun, of them stopped short by the
+/// submission's own, their nanoseconds; their kernel askings, nanoseconds,
+/// bytes and 4 KiB pages found written.
+const PR_BEGUN: usize = 32;
+const PR_CUT: usize = 33;
+const PR_RUN_NS: usize = 34;
+const PR_CALLS: usize = 35;
+const PR_NS: usize = 36;
+const PR_BYTES: usize = 37;
+const PR_PAGES: usize = 38;
+/// The landings' kernel askings (`crate::land`'s notes of blocks put through
+/// the title's own address, [`Landing`]): askings, nanoseconds, bytes, 4 KiB
+/// pages found written.
+const L_CALLS: usize = 39;
+const L_NS: usize = 40;
+const L_BYTES: usize = 41;
+const L_PAGES: usize = 42;
+/// Kernel askings begun while one of the other side was in the kernel: the
+/// asking thread's (submissions' and before the lock) while a landing's
+/// was, their nanoseconds and bytes; the landings' while the asking
+/// thread's was, their nanoseconds.
+const OA_CALLS: usize = 43;
+const OA_NS: usize = 44;
+const OA_BYTES: usize = 45;
+const OL_CALLS: usize = 46;
+const OL_NS: usize = 47;
+
+/// Kernel askings in the kernel now: the asking thread's, the landings'.
+static IN_KERNEL: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
+/// Which side a kernel asking of this thread is on, for [`IN_KERNEL`].
+fn side() -> Option<usize> {
+    if LANDING.with(Cell::get) {
+        Some(1)
+    } else if asker() {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// A kernel asking begins on this thread: its side, and whether one of the
+/// other side is in the kernel now. Ended with [`kernel_left`].
+pub(crate) fn kernel_entered() -> (Option<usize>, bool) {
+    if !on() {
+        return (None, false);
+    }
+    let Some(side) = side() else {
+        return (None, false);
+    };
+    IN_KERNEL[side].fetch_add(1, Ordering::AcqRel);
+    (Some(side), IN_KERNEL[1 - side].load(Ordering::Acquire) > 0)
+}
+
+/// The kernel asking [`kernel_entered`] told of ended after `ns`, over `bytes`.
+pub(crate) fn kernel_left(entered: (Option<usize>, bool), bytes: usize, ns: u64) {
+    let (Some(side), other) = entered else {
+        return;
+    };
+    IN_KERNEL[side].fetch_sub(1, Ordering::AcqRel);
+    if !other {
+        return;
+    }
+    if side == 0 {
+        add(OA_CALLS, 1);
+        add(OA_NS, ns);
+        add(OA_BYTES, bytes as u64);
+    } else {
+        add(OL_CALLS, 1);
+        add(OL_NS, ns);
+    }
+}
+
+/// While it lives, this thread's kernel askings are a landing's.
+pub(crate) struct Landing(bool);
+
+impl Landing {
+    pub(crate) fn begin() -> Landing {
+        Landing(LANDING.with(|l| l.replace(true)))
+    }
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        LANDING.with(|l| l.set(self.0));
+    }
+}
 
 fn add(what: usize, n: u64) {
     ASKS[what].fetch_add(n, Ordering::Relaxed);
@@ -247,6 +346,35 @@ thread_local! {
     /// Whether this thread makes the submissions' askings begun ahead
     /// (`crate::watch::ask_first`'s thread).
     static ASKER: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread makes an asking begun before the lock now
+    /// (`crate::watch::ask_pre`): its kernel askings are counted apart.
+    static PRE: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread notes a landing's blocks now ([`Landing`]).
+    static LANDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// This thread begins (`true`) or ends an asking begun before the lock.
+pub(crate) fn pre_asking(on: bool) {
+    PRE.with(|p| p.set(on));
+}
+
+/// An asking begun before the lock ran `ns`; `cut`: stopped short by the
+/// submission's own asking.
+pub(crate) fn pre_ran(ns: u64, cut: bool) {
+    if on() {
+        add(PR_BEGUN, 1);
+        add(PR_CUT, u64::from(cut));
+        add(PR_RUN_NS, ns);
+    }
+}
+
+/// After the asking begun ahead was waited for: made again whole (`again`)
+/// or asked for more, in `ns`.
+pub(crate) fn first_after(again: bool, ns: u64) {
+    if on() {
+        add(if again { F_AGAIN } else { F_MORE }, 1);
+        add(if again { F_AGAIN_NS } else { F_MORE_NS }, ns);
+    }
 }
 
 /// This thread makes the submissions' askings begun ahead.
@@ -264,9 +392,22 @@ pub(crate) fn kernel_asked(bytes: usize, pages: usize, ns: u64, refused: bool) {
     if !on() {
         return;
     }
-    if asker() {
+    if LANDING.with(Cell::get) {
+        add(L_CALLS, 1);
+        add(L_NS, ns);
+        add(L_BYTES, bytes as u64);
+        add(L_PAGES, pages as u64);
+    }
+    if PRE.with(Cell::get) {
+        add(PR_CALLS, 1);
+        add(PR_NS, ns);
+        add(PR_BYTES, bytes as u64);
+        add(PR_PAGES, pages as u64);
+    } else if asker() {
         add(A_CALLS, 1);
         add(A_NS, ns);
+        add(A_BYTES, bytes as u64);
+        add(A_PAGES, pages as u64);
     }
     if submitting() {
         add(K_CALLS, 1);
@@ -395,16 +536,49 @@ fn asking_text(c: &[f64; ASK_COUNTS]) -> String {
     );
     if c[F_BEGUN] > 0.0 || c[F_WAITS] > 0.0 {
         line += &format!(
-            "; the asking begun ahead (VICTORY_ASK_FIRST): {:.1} begun, {:.2} ms queued, {:.2} ms running ({:.2} of it waiting for other threads' askings, {:.1} kernel askings {:.2} ms), waited for {:.1} times {:.2} ms by the submitting thread ({:.2} ms of it waking after it was made)",
+            "; the asking begun ahead (VICTORY_ASK_FIRST): {:.1} begun, {:.2} ms queued, {:.2} ms running ({:.2} of it waiting for other threads' askings, {:.1} kernel askings {:.2} ms over {:.0} MB, {:.0} pages of 4 KiB found written), waited for {:.1} times {:.2} ms by the submitting thread ({:.2} ms of it waking after it was made); after it {:.1} made again whole {:.2} ms, {:.1} asked for more {:.2} ms",
             c[F_BEGUN],
             c[F_QUEUED_NS] / 1e6,
             c[F_RUN_NS] / 1e6,
             c[A_HOLD_NS] / 1e6,
             c[A_CALLS],
             c[A_NS] / 1e6,
+            c[A_BYTES] / 1e6,
+            c[A_PAGES],
             c[F_WAITS],
             c[F_WAIT_NS] / 1e6,
             c[F_WAKE_NS] / 1e6,
+            c[F_AGAIN],
+            c[F_AGAIN_NS] / 1e6,
+            c[F_MORE],
+            c[F_MORE_NS] / 1e6,
+        );
+    }
+    if c[PR_BEGUN] > 0.0 {
+        line += &format!(
+            "; asked before the lock (VICTORY_ASK_PRE): {:.1} begun, {:.1} stopped short, {:.2} ms running, {:.1} kernel askings {:.2} ms over {:.0} MB, {:.0} pages of 4 KiB found written",
+            c[PR_BEGUN],
+            c[PR_CUT],
+            c[PR_RUN_NS] / 1e6,
+            c[PR_CALLS],
+            c[PR_NS] / 1e6,
+            c[PR_BYTES] / 1e6,
+            c[PR_PAGES],
+        );
+    }
+    if c[L_CALLS] > 0.0 || c[OA_CALLS] > 0.0 {
+        line += &format!(
+            "; the landings' kernel askings {:.1} {:.2} ms over {:.1} MB, {:.0} pages of 4 KiB found written (VICTORY_LAND_ASK_RUNS={}); begun with the other side in the kernel: the asking thread's {:.1} ({:.2} ms over {:.0} MB), the landings' {:.1} ({:.2} ms)",
+            c[L_CALLS],
+            c[L_NS] / 1e6,
+            c[L_BYTES] / 1e6,
+            c[L_PAGES],
+            u8::from(crate::watch::land_ask_runs()),
+            c[OA_CALLS],
+            c[OA_NS] / 1e6,
+            c[OA_BYTES] / 1e6,
+            c[OL_CALLS],
+            c[OL_NS] / 1e6,
         );
     }
     if c[J_WAITS] > 0.0 {
@@ -438,8 +612,16 @@ pub(super) fn line(frames: f64) {
     if let Some(asking) = asking_line(frames) {
         tracing::info!("{asking}");
     }
+    // What `VICTORY_REFRESH_SPANS` asks instead of the copies' spans.
+    super::sub_spans::line(frames);
+    // What "copies in the card's memory" is made of.
+    super::card_split::line(frames);
     // The refreshes' stages split (`VICTORY_REFRESH_SPLIT`).
     super::refresh_split::line(frames, taken.as_ref().map(|(ms, _)| (ms[AHEAD], ms[LAST])));
+    // The lists' steps by kind (`VICTORY_STEPS_SPLIT`), the guarding beside
+    // (`VICTORY_GUARD_BESIDE`).
+    super::steps_split::line(frames);
+    super::beside::line(frames);
     tracing::info!("{}", crate::join::line(frames));
 }
 
@@ -506,6 +688,52 @@ mod tests {
         assert!(line.contains("0.50 ms of it waking"), "{line}");
         assert!(line.contains("waited for 3.0 times 0.25 ms"), "{line}");
         assert!(line.contains("20.0 askings with nothing for the kernel skipped"), "{line}");
+        assert!(!line.contains("VICTORY_ASK_PRE"), "{line}");
+        c[A_BYTES] = 900e6;
+        c[A_PAGES] = 2500.0;
+        c[F_AGAIN] = 1.5;
+        c[F_AGAIN_NS] = 0.75e6;
+        c[F_MORE] = 4.0;
+        c[F_MORE_NS] = 0.5e6;
+        c[PR_BEGUN] = 22.0;
+        c[PR_CUT] = 3.0;
+        c[PR_RUN_NS] = 7.25e6;
+        c[PR_CALLS] = 600.0;
+        c[PR_NS] = 6.5e6;
+        c[PR_BYTES] = 1200e6;
+        c[PR_PAGES] = 2000.0;
+        let line = asking_text(&c);
+        assert!(line.contains("over 900 MB, 2500 pages of 4 KiB found written)"), "{line}");
+        assert!(line.contains("after it 1.5 made again whole 0.75 ms, 4.0 asked for more 0.50 ms"), "{line}");
+        assert!(line.contains("(VICTORY_ASK_PRE): 22.0 begun, 3.0 stopped short, 7.25 ms running, 600.0 kernel askings 6.50 ms over 1200 MB, 2000 pages"), "{line}");
+        assert!(!line.contains("the landings'"), "{line}");
+        c[L_CALLS] = 600.0;
+        c[L_NS] = 6.0e6;
+        c[L_BYTES] = 39.3e6;
+        c[L_PAGES] = 5000.0;
+        c[OA_CALLS] = 120.0;
+        c[OA_NS] = 2.5e6;
+        c[OA_BYTES] = 1500e6;
+        c[OL_CALLS] = 90.0;
+        c[OL_NS] = 1.25e6;
+        let line = asking_text(&c);
+        assert!(line.contains("the landings' kernel askings 600.0 6.00 ms over 39.3 MB, 5000 pages"), "{line}");
+        assert!(line.contains("the asking thread's 120.0 (2.50 ms over 1500 MB), the landings' 90.0 (1.25 ms)"), "{line}");
+    }
+
+    #[test]
+    fn kernel_askings_of_both_sides_are_told_apart() {
+        if !on() {
+            return;
+        }
+        // Not on either side: nothing counted.
+        assert_eq!(kernel_entered(), (None, false));
+        let landing = Landing::begin();
+        let entered = kernel_entered();
+        assert_eq!(entered, (Some(1), IN_KERNEL[0].load(Ordering::Acquire) > 0));
+        kernel_left(entered, 4096, 10);
+        drop(landing);
+        assert_eq!(kernel_entered(), (None, false));
     }
 
     #[test]

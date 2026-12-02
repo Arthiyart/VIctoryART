@@ -9,7 +9,7 @@ use super::{Cast, Module, Op, Tag, Term, V};
 use std::cell::RefCell;
 
 /// The kinds, in the order of [`Census::counts`].
-pub const KINDS: [&str; 26] = [
+pub const KINDS: [&str; 31] = [
     "total",
     "arith",
     "math_call",
@@ -36,12 +36,33 @@ pub const KINDS: [&str; 26] = [
     "clamp",
     "loop_counter",
     "blocks",
+    // Patterns the translation adds (counted where they stand, not per run):
+    // loads from the directory of title memory, waterfall loops the
+    // translation makes, handles taken from the heap with a per-lane index
+    // (the host compiler loops over the lanes' descriptors for each), loop
+    // back edges, and the instructions inside loops.
+    "directory",
+    "waterfall",
+    "nonuniform_handle",
+    "back_edge",
+    "loop_insts",
 ];
 
 /// Instruction counts of one written module, by [`KINDS`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Census {
     pub counts: [u32; KINDS.len()],
+    /// With `VICTORY_CENSUS_DETAIL` set too: counts of finer kinds, by name
+    /// (`call:<dx.op name>#<opcode>`, `sel:<what makes the condition>`,
+    /// `bin:<operation>`, `cast:<cast>`, and `legacy:<form>`: the legacy
+    /// products the lowering wrote, by form, as written before the clean-up).
+    pub detail: std::collections::BTreeMap<String, u32>,
+}
+
+/// Whether the finer kinds are counted (`VICTORY_CENSUS_DETAIL` set).
+fn detail_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CENSUS_DETAIL").is_some())
 }
 
 thread_local! {
@@ -191,6 +212,8 @@ impl Module {
             }
         }
         let mut c = Census::default();
+        let (in_loop, back_edges) = self.loop_blocks(&seen);
+        c.counts[k("back_edge")] = back_edges;
         for (b, blk) in self.blocks.iter().enumerate() {
             if !seen[b] {
                 continue;
@@ -215,19 +238,139 @@ impl Module {
                     Op::Load(_) => k("lds_load"),
                     Op::Store(..) => k("lds_store"),
                     Op::AtomicRmw(..) | Op::CmpXchg(..) => k("atomic"),
-                    Op::Call(f, _) => call_kind[*f as usize],
+                    Op::Call(f, args) => {
+                        if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                            && args.get(3).is_some_and(|&a| self.int_value(a).is_some_and(|n| n != 0))
+                        {
+                            c.counts[k("nonuniform_handle")] += 1;
+                        }
+                        call_kind[*f as usize]
+                    }
                 };
+                if in_loop[b] {
+                    c.counts[k("loop_insts")] += 1;
+                }
                 c.counts[at] += 1;
+                if detail_enabled() {
+                    let key = self.detail_key(i);
+                    if in_loop[b] {
+                        *c.detail.entry(format!("loop.{key}")).or_default() += 1;
+                    }
+                    *c.detail.entry(key).or_default() += 1;
+                }
                 match self.tags.get(&i) {
                     Some(Tag::Guard) => c.counts[k("guard_select")] += 1,
                     Some(Tag::Clamp) => c.counts[k("clamp")] += 1,
                     Some(Tag::Counter) => c.counts[k("loop_counter")] += 1,
+                    Some(Tag::Directory) => c.counts[k("directory")] += 1,
+                    Some(Tag::Waterfall) => c.counts[k("waterfall")] += 1,
                     None => {}
                 }
                 let _ = V::Inst(i);
             }
         }
+        // The legacy products by the form written (`VICTORY_CENSUS_DETAIL`):
+        // how many kept the exact zero test, and how many became plain.
+        #[cfg(test)]
+        let forms = detail_enabled() || TEST_ON.get();
+        #[cfg(not(test))]
+        let forms = detail_enabled();
+        if forms {
+            for (form, n) in &self.legacy {
+                *c.detail.entry(format!("legacy:{form}")).or_default() += n;
+            }
+        }
         c
+    }
+
+    /// The finer kind of instruction `i` ([`Census::detail`]).
+    fn detail_key(&self, i: u32) -> String {
+        let call = |f: u32, args: &[V]| {
+            let name = self.funcs[f as usize].name.strip_prefix("dx.op.").unwrap_or(&self.funcs[f as usize].name);
+            match args.first().and_then(|&a| self.int_value(a)) {
+                Some(op) => format!("{name}#{op}"),
+                None => name.to_owned(),
+            }
+        };
+        let cond = |v: V| match v {
+            V::Inst(j) => match &self.insts[j as usize].op {
+                Op::Cmp(p, ..) => format!("cmp{p}"),
+                Op::Call(f, args) => call(*f, args),
+                Op::Bin(b, ..) => format!("{b:?}"),
+                Op::Phi(_) => "phi".to_owned(),
+                Op::Select(..) => "select".to_owned(),
+                Op::Extract(..) => "extract".to_owned(),
+                _ => "other".to_owned(),
+            },
+            V::Const(_) => "const".to_owned(),
+            _ => "arg".to_owned(),
+        };
+        match &self.insts[i as usize].op {
+            Op::Call(f, args) => format!("call:{}", call(*f, args)),
+            Op::Select(c, ..) => format!("sel:{}", cond(*c)),
+            Op::Bin(b, ..) => format!("bin:{b:?}"),
+            Op::Cmp(p, ..) => format!("cmp:{p}"),
+            Op::Cast(k, _) => format!("cast:{k:?}"),
+            Op::Phi(_) => "phi".to_owned(),
+            Op::Extract(..) => "extract".to_owned(),
+            _ => "other".to_owned(),
+        }
+    }
+
+    /// Which reached blocks lie in a loop (the natural loop of a back edge a
+    /// depth-first walk from the entry finds), and how many back edges.
+    fn loop_blocks(&self, seen: &[bool]) -> (Vec<bool>, u32) {
+        let n = self.blocks.len();
+        let mut in_loop = vec![false; n];
+        if n == 0 {
+            return (in_loop, 0);
+        }
+        // 0 not reached yet, 1 on the walk's path, 2 done.
+        let mut state = vec![0u8; n];
+        let mut back = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        state[0] = 1;
+        while let Some(top) = stack.last_mut() {
+            let (b, next) = *top;
+            let succ = super::successors(self.blocks[b].term);
+            if next < succ.len() {
+                top.1 += 1;
+                let s = succ[next];
+                match state[s] {
+                    0 => {
+                        state[s] = 1;
+                        stack.push((s, 0));
+                    }
+                    1 => back.push((b, s)),
+                    _ => {}
+                }
+            } else {
+                state[b] = 2;
+                stack.pop();
+            }
+        }
+        let mut preds = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| seen[b]) {
+            for &s in super::successors(self.blocks[b].term).iter() {
+                preds[s].push(b);
+            }
+        }
+        for &(latch, head) in &back {
+            let mut body = vec![false; n];
+            body[head] = true;
+            let mut work = vec![latch];
+            while let Some(b) = work.pop() {
+                if body[b] {
+                    continue;
+                }
+                body[b] = true;
+                work.extend(preds[b].iter().copied().filter(|&p| !body[p]));
+            }
+            for (l, x) in in_loop.iter_mut().zip(body) {
+                *l |= x;
+            }
+        }
+        (in_loop, back.len() as u32)
     }
 
     #[cfg(test)]

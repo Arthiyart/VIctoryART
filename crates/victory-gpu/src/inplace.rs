@@ -798,6 +798,13 @@ pub(crate) enum From {
 
 /// Opens a heap on memory the process has.
 pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<ID3D12Heap> {
+    // While the heap stands no protection there may change: what is sealed
+    // there is opened first, and sealed no more (`VICTORY_ASK_SEAL`).
+    match &from {
+        From::Region(at) => crate::watch::seal_exclude(*at, 0),
+        From::Part(at, bytes) => crate::watch::seal_exclude(*at, *bytes),
+        From::Section(_) => {}
+    }
     // SAFETY: the calls take an address or a handle and check both
     // themselves; a refusal is an error code.
     unsafe {
@@ -972,6 +979,29 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
         }
     }
     out
+}
+
+/// The 64 KiB pages at other addresses that show a page of `[start, end)`,
+/// however many views show it (unlike [`shown_elsewhere`]), added to `out`
+/// as (address, end). For the frame limit by ranges
+/// (`VICTORY_FRAMES_IN_FLIGHT_RANGES`): a landing through one of them writes
+/// what is read through another.
+pub(crate) fn alias_spans(start: usize, end: usize, out: &mut Vec<(usize, usize)>) {
+    let v = views();
+    if start >= end || v.pages_twice == 0 {
+        return;
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            if let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64))
+                && shown.len() >= 2
+            {
+                out.extend(shown.iter().filter(|&&at| at != page).map(|&at| (at, at + K64)));
+            }
+        }
+    }
 }
 
 /// Whether one of the 64 KiB pages of `[start, end)` is one

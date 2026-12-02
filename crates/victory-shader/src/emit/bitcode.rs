@@ -23,6 +23,10 @@ pub(crate) enum Tag {
     Clamp,
     /// The iteration counter and limit test the translation adds to a loop.
     Counter,
+    /// A load of an entry of the directory of title memory (a look by address).
+    Directory,
+    /// The first-lane read that heads a waterfall loop the translation adds.
+    Waterfall,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -233,6 +237,9 @@ pub(crate) struct Module {
     /// divisor's reciprocal (LLVM's `arcp` fast-math flag): see
     /// [`Module::fdiv_arcp`].
     arcp: HashSet<u32>,
+    /// The forms the lowering wrote the legacy products in (`mul:plain`,
+    /// `mad:one_test`, ...), counted by [`census`] (`legacy:<form>`) only.
+    legacy: std::collections::BTreeMap<&'static str, u32>,
 }
 
 impl Module {
@@ -473,6 +480,13 @@ impl Module {
 
     /// Notes what instruction `v` is for (see [`Tag`]); only when modules
     /// are counted.
+    /// Counts one legacy product written in `form` (for [`census`]).
+    pub fn note_legacy(&mut self, form: &'static str) {
+        if census::enabled() {
+            *self.legacy.entry(form).or_default() += 1;
+        }
+    }
+
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
             && census::enabled()

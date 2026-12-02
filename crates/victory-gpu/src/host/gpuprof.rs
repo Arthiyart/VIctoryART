@@ -55,20 +55,30 @@ fn parse_every(v: Option<&str>) -> u64 {
     v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
 }
 
-/// The profile's stamps are made: for the profile, or for the coarse split
-/// of every frame (`VICTORY_GPU_SPLIT`, [`super::gpusplit`]).
+/// The profile's stamps are made: for the profile, for the coarse split
+/// of every frame (`VICTORY_GPU_SPLIT`, [`super::gpusplit`]), or for the
+/// shader cost table (`VICTORY_SHADER_COST`, [`super::shadercost`]).
 #[inline]
 pub(crate) fn on() -> bool {
-    every() != 0 || super::gpusplit::on()
+    every() != 0 || super::gpusplit::on() || super::shadercost::on()
+}
+
+/// One frame in N is timed: every frame with the split, else the shader
+/// cost's N, else the profile's (0: none).
+fn sample_every() -> u64 {
+    if super::gpusplit::on() {
+        1
+    } else if super::shadercost::on() {
+        super::shadercost::every()
+    } else {
+        every()
+    }
 }
 
 /// Whether what is recorded now is timed (the frame being presented next
 /// is one of the one in N; with the split, every frame).
 fn sampled_now() -> bool {
-    if super::gpusplit::on() {
-        return true;
-    }
-    let n = every();
+    let n = sample_every();
     n != 0 && crate::frame::current().is_multiple_of(n)
 }
 
@@ -462,8 +472,9 @@ fn make_dev(host: &Host) -> windows::core::Result<Dev> {
         tracing::info!(
             every = every(),
             split = super::gpusplit::level(),
+            shader_cost = super::shadercost::every(),
             frequency,
-            "GPU profile on (VICTORY_GPU_PROFILE / VICTORY_GPU_SPLIT): host lists stamped per group, brackets around our own lists"
+            "GPU profile on (VICTORY_GPU_PROFILE / VICTORY_GPU_SPLIT / VICTORY_SHADER_COST): host lists stamped per group, brackets around our own lists"
         );
         Ok(Dev {
             heap,
@@ -578,7 +589,9 @@ impl ListProf {
         if !self.live() {
             return;
         }
-        if super::gpusplit::on() {
+        // (The shader cost needs a group per pipeline: the split then sums
+        // the groups by their pipelines' categories.)
+        if super::gpusplit::on() && !super::shadercost::on() {
             self.title_split(list, key, compute, name, identity, op);
             return;
         }
@@ -990,22 +1003,48 @@ pub(crate) fn line(frames: f64) {
     let Some(host) = super::host() else { return };
     // SAFETY: a plain query of our fence.
     let completed = unsafe { host.fence.GetCompletedValue() };
-    let (agg, labels) = {
+    let (agg, labels, keys) = {
         let mut guard = state();
         let Some(s) = guard.as_mut() else { return };
         harvest(s, dev, completed);
-        (std::mem::take(&mut s.agg), s.labels.clone())
+        // The shader cost sums by the pipelines' keys (their shaders).
+        let keys: HashMap<u32, String> =
+            if super::shadercost::on() { s.by_name.iter().map(|(k, &id)| (id, k.clone())).collect() } else { HashMap::new() };
+        (std::mem::take(&mut s.agg), s.labels.clone(), keys)
     };
     if super::gpusplit::on() {
         let span = super::gpusplit::take_span(agg.seg_first, agg.seg_last);
         for line in super::gpusplit::report(&split_input(&agg, &labels), span, dev.ticks_per_ms, frames) {
             tracing::info!("{line}");
         }
-        return;
+    } else if every() != 0 {
+        for line in report(&agg, &labels, dev.ticks_per_ms, sample_every() as f64 / frames, sample_every()) {
+            tracing::info!("{line}");
+        }
     }
-    for line in report(&agg, &labels, dev.ticks_per_ms, every() as f64 / frames, every()) {
-        tracing::info!("{line}");
+    if super::shadercost::on() {
+        let (rows, ours) = cost_rows(&agg, &keys);
+        let busy = agg.segs.iter().sum();
+        super::shadercost::add(&rows, ours, busy, frames, frames / sample_every() as f64, dev.ticks_per_ms);
     }
+}
+
+/// The shader cost's sums from what was read: the title pipelines' groups
+/// by their keys, and the ticks of every other group.
+fn cost_rows(agg: &Agg, keys: &HashMap<u32, String>) -> (Vec<(String, super::shadercost::Sum)>, u64) {
+    let ours_groups = OWNS.len() + super::gpusplit::TITLE_PARTS.len();
+    let mut ours = 0;
+    let mut rows = Vec::with_capacity(agg.entries.len());
+    for (&id, e) in &agg.entries {
+        match keys.get(&id) {
+            Some(key) if id as usize >= ours_groups => rows.push((
+                key.clone(),
+                super::shadercost::Sum { ticks: e.ticks, runs: e.groups, draws: e.draws, dispatches: e.dispatches, indirect: e.indirect },
+            )),
+            _ => ours += e.ticks,
+        }
+    }
+    (rows, ours)
 }
 
 /// The split's sums from what was read: each group's ticks to its part
@@ -1241,6 +1280,24 @@ mod tests {
         assert!(lines[3].contains("gbuffer"), "{}", lines[3]);
         assert!(lines[4].contains("preludes"), "{}", lines[4]);
         assert_eq!(lines.len(), 2 + 5);
+    }
+
+    #[test]
+    fn the_shader_cost_gets_title_pipelines_by_key_and_the_rest_apart() {
+        let title = (OWNS.len() + super::super::gpusplit::TITLE_PARTS.len()) as u32;
+        let mut a = Agg::default();
+        a.add_list(&[1, 6, 26, 33, 41], &[mark(0, 0, 0), mark(title, 0, 3), mark(title + 1, 2, 0), mark(title, 0, 1)]);
+        let mut keys = HashMap::new();
+        keys.insert(title, "[compute c1]".to_owned());
+        keys.insert(title + 1, "[vertex v1, pixel p1]".to_owned());
+        let (mut rows, ours) = cost_rows(&a, &keys);
+        rows.sort_by(|x, y| x.0.cmp(&y.0));
+        assert_eq!(ours, 5);
+        assert_eq!(rows[0].0, "[compute c1]");
+        assert_eq!(rows[0].1, super::super::shadercost::Sum { ticks: 28, runs: 2, draws: 0, dispatches: 4, indirect: 0 });
+        assert_eq!(rows[1].1.ticks, 7);
+        assert_eq!(rows[1].1.draws, 2);
+        assert_eq!(rows.len(), 2);
     }
 
     #[test]

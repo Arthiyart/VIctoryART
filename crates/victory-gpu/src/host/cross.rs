@@ -66,7 +66,7 @@ pub(super) struct Cross {
 }
 
 /// The most bytes copied so per submission.
-const MOST: usize = 32 << 20;
+pub(super) const MOST: usize = 32 << 20;
 
 /// Since the last frame-rate line: ranges copied, their bytes; ranges left
 /// by why (see [`why_not`]).
@@ -92,22 +92,119 @@ pub(super) fn why_not(reader: &Shadow, writer: &Shadow, from: usize, to: usize) 
     }
 }
 
+/// Whether [`find`] looks the flights' writes up in an index ([`Writes`])
+/// instead of walking all of them for each refresh that touches one
+/// (`VICTORY_CROSS_INDEX=0`: the walk, as before). The same ranges come out
+/// in the same order (`index_finds_what_the_walk_finds`): with frames in
+/// flight the line holds every flight's declared writes, and the walk was
+/// refreshes times writes on the submitting thread, in "copies in the
+/// card's memory".
+pub(super) fn index_on() -> bool {
+    crate::toggled!("VICTORY_CROSS_INDEX")
+}
+
+/// The flights' write ranges `[a, b)`, sorted by `a`, with the largest `b`
+/// of every node of a tree over them: what overlaps a range is found
+/// without looking at the writes that end before it.
+struct Writes {
+    /// Index into the writes, by start.
+    order: Vec<u32>,
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+    /// Largest end under each node; leaves at `leaves..`, padding ends 0.
+    most: Vec<usize>,
+    leaves: usize,
+}
+
+impl Writes {
+    fn new(ranges: impl ExactSizeIterator<Item = (usize, usize)>) -> Writes {
+        let ranges: Vec<(usize, usize)> = ranges.collect();
+        let mut order: Vec<u32> = (0..ranges.len() as u32).collect();
+        order.sort_unstable_by_key(|&i| ranges[i as usize].0);
+        let starts: Vec<usize> = order.iter().map(|&i| ranges[i as usize].0).collect();
+        let ends: Vec<usize> = order.iter().map(|&i| ranges[i as usize].1).collect();
+        let leaves = ends.len().next_power_of_two().max(1);
+        let mut most = vec![0usize; 2 * leaves];
+        most[leaves..leaves + ends.len()].copy_from_slice(&ends);
+        for k in (1..leaves).rev() {
+            most[k] = most[2 * k].max(most[2 * k + 1]);
+        }
+        Writes { order, starts, ends, most, leaves }
+    }
+
+    /// Onto `out` (cleared), ascending: the writes with `a < to && from < b`.
+    /// Returns how many nodes were looked at.
+    fn overlapping(&self, from: usize, to: usize, out: &mut Vec<usize>, stack: &mut Vec<(usize, usize, usize)>) -> u64 {
+        out.clear();
+        let below = self.starts.partition_point(|&a| a < to);
+        if below == 0 {
+            return 0;
+        }
+        let mut looked = 0;
+        stack.clear();
+        stack.push((1, 0, self.leaves));
+        while let Some((node, lo, hi)) = stack.pop() {
+            looked += 1;
+            if lo >= below || self.most[node] <= from {
+                continue;
+            }
+            if hi - lo == 1 {
+                if self.ends[lo] > from {
+                    out.push(self.order[lo] as usize);
+                }
+                continue;
+            }
+            let mid = (lo + hi) / 2;
+            stack.push((2 * node + 1, mid, hi));
+            stack.push((2 * node, lo, mid));
+        }
+        out.sort_unstable();
+        looked
+    }
+}
+
 /// The ranges `runs` refresh that flights in the air write through another
 /// copy, in the flights' order (a later flight's bytes go in last), each once.
 pub(super) fn find(runs: &[&HostList]) -> Vec<Cross> {
-    let mut writes: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
+    let indexed = index_on();
+    // The flights' writers (one per flight and copy) and their ranges.
+    let mut writers: Vec<Arc<Shadow>> = Vec::new();
+    let mut writes: Vec<(usize, usize, usize)> = Vec::new();
     let mut all = Vec::new();
-    for item in &line().line {
-        if let Late::Run(flight) = item {
-            for (shadow, ranges) in &flight.back {
-                writes.extend(ranges.iter().map(|&(a, b)| (shadow.clone(), a, b)));
-                join_ranges(&mut all, ranges.iter().copied());
+    let locking = std::time::Instant::now();
+    {
+        let line = line();
+        card_split::count(card_split::CROSS_LOCK_NS, locking.elapsed().as_nanos() as u64);
+        for item in &line.line {
+            if let Late::Run(flight) = item {
+                for (shadow, ranges) in &flight.back {
+                    if ranges.is_empty() {
+                        continue;
+                    }
+                    writers.push(shadow.clone());
+                    let w = writers.len() - 1;
+                    writes.extend(ranges.iter().map(|&(a, b)| (w, a, b)));
+                    if indexed {
+                        all.extend(ranges.iter().copied());
+                    } else {
+                        join_ranges(&mut all, ranges.iter().copied());
+                    }
+                }
             }
         }
     }
+    if indexed {
+        // (Joined once: the same ranges as joined flight by flight.)
+        let raw = std::mem::take(&mut all);
+        join_ranges(&mut all, raw);
+    }
+    card_split::count(card_split::CROSS_WRITES, writes.len() as u64);
     if writes.is_empty() {
         return Vec::new();
     }
+    let index = indexed.then(|| Writes::new(writes.iter().map(|&(_, a, b)| (a, b))));
+    let (mut hits, mut stack) = (Vec::new(), Vec::new());
+    let (mut steps, mut touching, mut tested) = (0u64, 0u64, 0u64);
     // Per writer's range, the readers' ranges over it.
     let mut found: Vec<(usize, Arc<Shadow>, usize, usize)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -116,20 +213,24 @@ pub(super) fn find(runs: &[&HostList]) -> Vec<Cross> {
             let Step::Refresh(reader, at, len) = step else {
                 continue;
             };
+            steps += 1;
             let (from, to) = (*at, *at + *len);
             if !touches(&all, from, to) {
                 continue;
             }
-            for (i, (writer, a, b)) in writes.iter().enumerate() {
-                if !(*a < to && from < *b) || Arc::ptr_eq(writer, reader) {
-                    continue;
+            touching += 1;
+            let mut pair = |i: usize| {
+                let (w, a, b) = writes[i];
+                let writer = &writers[w];
+                if !(a < to && from < b) || Arc::ptr_eq(writer, reader) {
+                    return;
                 }
                 let (rs, rn) = reader.span();
                 let (ws, wn) = writer.span();
-                let lo = (*a).max(from).max(rs as usize).max(ws as usize);
-                let hi = (*b).min(to).min((rs + rn) as usize).min((ws + wn) as usize);
+                let lo = a.max(from).max(rs as usize).max(ws as usize);
+                let hi = b.min(to).min((rs + rn) as usize).min((ws + wn) as usize);
                 if lo >= hi || !seen.insert((Arc::as_ptr(reader) as usize, i, lo, hi)) {
-                    continue;
+                    return;
                 }
                 match why_not(reader, writer, lo, hi) {
                     0 => found.push((i, reader.clone(), lo, hi)),
@@ -137,9 +238,23 @@ pub(super) fn find(runs: &[&HostList]) -> Vec<Cross> {
                         STATS[1 + why].fetch_add(1, Ordering::Relaxed);
                     }
                 }
+            };
+            // (Indexed: the same writes, ascending, as the walk keeps.)
+            match &index {
+                Some(index) => {
+                    tested += index.overlapping(from, to, &mut hits, &mut stack);
+                    hits.iter().for_each(|&i| pair(i));
+                }
+                None => {
+                    tested += writes.len() as u64;
+                    (0..writes.len()).for_each(pair);
+                }
             }
         }
     }
+    card_split::count(card_split::CROSS_STEPS, steps);
+    card_split::count(card_split::CROSS_TOUCHING, touching);
+    card_split::count(card_split::CROSS_TESTED, tested);
     found.sort_by_key(|f| f.0);
     let mut bytes = 0;
     let mut out = Vec::with_capacity(found.len());
@@ -149,7 +264,7 @@ pub(super) fn find(runs: &[&HostList]) -> Vec<Cross> {
             STATS[7].fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        out.push(Cross { reader, writer: writes[i].0.clone(), from, to });
+        out.push(Cross { reader, writer: writers[writes[i].0].clone(), from, to });
     }
     out
 }
@@ -194,4 +309,77 @@ pub(super) fn log(frames: f64) {
         s[6],
         s[7],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Writes;
+
+    /// What [`super::find`] walked: the writes overlapping `[from, to)`,
+    /// ascending.
+    fn walk(writes: &[(usize, usize)], from: usize, to: usize) -> Vec<usize> {
+        (0..writes.len()).filter(|&i| writes[i].0 < to && from < writes[i].1).collect()
+    }
+
+    /// A small generator, the same every run.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % n.max(1)
+        }
+    }
+
+    #[test]
+    fn index_finds_what_the_walk_finds() {
+        let mut rng = Rng(7);
+        for round in 0..200 {
+            let n = rng.next(300);
+            let space = 1 + rng.next(1 << 20);
+            let writes: Vec<(usize, usize)> = (0..n)
+                .map(|_| {
+                    let a = rng.next(space);
+                    // Some long (a heap's views), some empty, some short.
+                    let len = match rng.next(10) {
+                        0 => rng.next(space),
+                        1 => 0,
+                        _ => rng.next(4096),
+                    };
+                    (a, a + len)
+                })
+                .collect();
+            let index = Writes::new(writes.iter().copied());
+            let (mut out, mut stack) = (Vec::new(), Vec::new());
+            for _ in 0..100 {
+                let from = rng.next(space + 4096);
+                let to = from + rng.next(if round % 2 == 0 { 256 } else { space });
+                index.overlapping(from, to, &mut out, &mut stack);
+                assert_eq!(out, walk(&writes, from, to), "round {round}: [{from}, {to}) over {writes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn index_of_nothing_and_of_one() {
+        let (mut out, mut stack) = (vec![9], Vec::new());
+        Writes::new(std::iter::empty()).overlapping(0, usize::MAX, &mut out, &mut stack);
+        assert!(out.is_empty());
+        let one = Writes::new([(10, 20)].into_iter());
+        for (from, to, hit) in [(0, 10, false), (0, 11, true), (19, 30, true), (20, 30, false), (12, 12, true), (15, 16, true)] {
+            one.overlapping(from, to, &mut out, &mut stack);
+            assert_eq!(out == [0], hit, "[{from}, {to})");
+        }
+    }
+
+    #[test]
+    fn index_skips_the_writes_that_end_before() {
+        // Sorted, short, far apart: a short range looks at a few nodes, not
+        // at every write.
+        let writes: Vec<(usize, usize)> = (0..4096).map(|i| (i * 1000, i * 1000 + 100)).collect();
+        let index = Writes::new(writes.iter().copied());
+        let (mut out, mut stack) = (Vec::new(), Vec::new());
+        let looked = index.overlapping(2_000_050, 2_000_060, &mut out, &mut stack);
+        assert_eq!(out, [2000]);
+        assert!(looked < 64, "{looked} nodes looked at");
+    }
 }

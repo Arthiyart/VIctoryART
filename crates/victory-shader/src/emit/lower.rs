@@ -304,6 +304,48 @@ thread_local! {
     pub(super) static TEST_LEGACY_MAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`null_view_size`], for its thread only.
     pub(super) static TEST_NULL_VIEW_SIZE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`mul_legacy_mode`], for its thread only.
+    pub(super) static TEST_MUL_LEGACY: std::cell::Cell<Option<MulLegacy>> = const { std::cell::Cell::new(None) };
+}
+
+/// How the legacy products (`v_mul_legacy_f32`, `v_mac_legacy_f32`, `v_mad_legacy_f32`: 0
+/// times anything is 0) are written (`VICTORY_MUL_LEGACY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MulLegacy {
+    /// As the console computes them (unset, or `exact`).
+    Exact,
+    /// `safe` (or `guarded-safe`): every zero factor still gives a +0 product (0 times an
+    /// infinity or NaN too), but a product of two factors that may each be zero,
+    /// infinite or NaN is +0 wherever it is NaN (one comparison instead of two: a NaN
+    /// factor times a non-zero one gives +0, not NaN), and the legacy multiply-add's
+    /// addend is not flushed when subnormal (a difference below 2^-126).
+    Safe,
+    /// `plain`: the host's plain product and multiply-add, no zero test and no flush.
+    /// Not exact: 0 times an infinity or NaN gives NaN (and a subnormal factor times an
+    /// infinity gives an infinity), as on the PC (black pixels in the title's colour
+    /// passes, see `Lower::legacy_mad`). For measuring the cost only.
+    Plain,
+}
+
+/// `VICTORY_MUL_LEGACY`'s value; [`MulLegacy::Exact`] when unset or unreadable. Pure, for
+/// testing.
+pub(super) fn parse_mul_legacy(value: Option<&str>) -> MulLegacy {
+    match value.map(str::trim) {
+        Some("plain") => MulLegacy::Plain,
+        Some("safe" | "guarded-safe") => MulLegacy::Safe,
+        _ => MulLegacy::Exact,
+    }
+}
+
+/// [`MulLegacy`] from `VICTORY_MUL_LEGACY`. Part of the shader cache key when not
+/// [`MulLegacy::Exact`].
+pub fn mul_legacy_mode() -> MulLegacy {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MUL_LEGACY.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<MulLegacy> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_mul_legacy(std::env::var("VICTORY_MUL_LEGACY").ok().as_deref()))
 }
 
 /// The largest value [`hdr_clamp`] lets a colour be: R11G11B10_FLOAT's largest, the smallest
@@ -4803,6 +4845,7 @@ impl<'a> Lower<'a> {
             139,
             &[directory, at, iu, both, align],
         );
+        self.s.m.tag(entry, Tag::Directory);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);
@@ -4964,23 +5007,7 @@ impl<'a> Lower<'a> {
     /// block. From fxceless/victory-fork f299fba1a0.
     pub(super) fn memory_near(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>, record: bool) -> (V, V, V) {
         let page = self.memory_page(lo, hi);
-        let (slot, start, there) = match self.look_before(base) {
-            None => self.memory_slot_of(page, guard),
-            Some(earlier) => {
-                let look = self.looks[earlier];
-                let head = self.cur;
-                let same = self.s.m.cmp(head, pred::EQ, page, look.page);
-                let near = self.s.m.bin(head, Bin::And, same, look.there);
-                let (far, join) = (self.s.m.new_block(), self.s.m.new_block());
-                self.s.m.terminate(head, Term::CondBr(near, join, far));
-                self.cur = far;
-                let (slot, start, there) = self.memory_slot_of(page, guard);
-                let far_end = self.cur;
-                self.s.m.terminate(far_end, Term::Br(join));
-                self.cur = join;
-                self.memory_joined(join, (head, look.slot, look.start, look.there), (far_end, slot, start, there))
-            }
-        };
+        let (slot, start, there) = self.near_look(page, base, guard);
         self.page_there = Some(there);
         let view = self.memory_handle_at(slot, true);
         let byte = self.memory_byte(lo, start);
@@ -4997,6 +5024,62 @@ impl<'a> Lower<'a> {
             });
         }
         (view, byte, there)
+    }
+
+    /// Whether loads by address share their looks in the directory with the
+    /// waterfall ([`super::memory_near_waterfall`]): [`Lower::memory_near_slot`]
+    /// gives their slots. Not the structure builder's.
+    pub(super) fn waterfall_shares(&self) -> bool {
+        self.waterfall_here() && super::memory_near_waterfall() && !crate::spill::is_spilled(self.x.native)
+    }
+
+    /// [`Lower::memory_near`] up to the heap slot of the copy's view, for the
+    /// waterfall ([`Lower::waterfall_shares`]): the slot, the byte in the
+    /// view and whether the page has a copy. The look is kept (`record`) for
+    /// the reads after it, without a view (the waterfall takes its own).
+    /// Made where every lane runs it, as [`Lower::memory_near`] is. Goes on
+    /// in another block.
+    pub(super) fn memory_near_slot(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>, record: bool) -> (V, V, V) {
+        let page = self.memory_page(lo, hi);
+        let (slot, start, there) = self.near_look(page, base, guard);
+        self.page_there = Some(there);
+        let byte = self.memory_byte(lo, start);
+        if record {
+            self.looks.push(Look {
+                ir: self.cur_ir,
+                base,
+                page,
+                slot,
+                start,
+                there,
+                home: self.cur,
+                view: None,
+            });
+        }
+        (slot, byte, there)
+    }
+
+    /// The slot, start and "there is a copy" of `page`: an earlier look's
+    /// ([`Lower::look_before`]) where its page is this one and has a copy,
+    /// else a look of its own in a branch. Goes on in another block.
+    fn near_look(&mut self, page: V, base: (V, V), guard: Option<V>) -> (V, V, V) {
+        match self.look_before(base) {
+            None => self.memory_slot_of(page, guard),
+            Some(earlier) => {
+                let look = self.looks[earlier];
+                let head = self.cur;
+                let same = self.s.m.cmp(head, pred::EQ, page, look.page);
+                let near = self.s.m.bin(head, Bin::And, same, look.there);
+                let (far, join) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(head, Term::CondBr(near, join, far));
+                self.cur = far;
+                let (slot, start, there) = self.memory_slot_of(page, guard);
+                let far_end = self.cur;
+                self.s.m.terminate(far_end, Term::Br(join));
+                self.cur = join;
+                self.memory_joined(join, (head, look.slot, look.start, look.there), (far_end, slot, start, there))
+            }
+        }
     }
 
     /// The whole look for `page` ([`Lower::memory_entry`]) up to the heap
@@ -5180,6 +5263,7 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::WAVE_OPS;
         let i32t = self.s.t.i32;
         let first = self.s.op(header, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[slot]);
+        self.s.m.tag(first, Tag::Waterfall);
         let mine = self.s.m.cmp(header, pred::EQ, slot, first);
         self.s.m.terminate(header, Term::CondBr(mine, inner, latch));
         self.cur = inner;
@@ -5375,6 +5459,15 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        // `VICTORY_MEMORY_NEAR_WATERFALL=1`: the run's one look shared the
+        // same way, before the guard; its waterfall stays inside it.
+        let shared = if self.waterfall_shares() {
+            let (lo, hi) = self.address_plus(lo_base, hi_base, min_off);
+            let (slot, byte, _) = self.memory_near_slot(lo, hi, (lo_base, hi_base), guard, true);
+            Some((slot, byte))
+        } else {
+            None
+        };
         let gate = self.begin_guarded(guard);
         let (lo_min, hi_min) = self.address_plus(lo_base, hi_base, min_off);
         let span = (max_end - min_off) as u32;
@@ -5416,7 +5509,10 @@ impl<'a> Lower<'a> {
             // view the wave's, in a loop over the lanes' copies
             // (`VICTORY_MEMORY_WATERFALL=1`).
             if l.waterfall_here() {
-                let (slot, byte) = l.memory_slot(lo_min, hi_min, None, false);
+                let (slot, byte) = match shared {
+                    Some(shared) => shared,
+                    None => l.memory_slot(lo_min, hi_min, None, false),
+                };
                 return l.memory_waterfall(slot, |l, h| loads(l, h, byte));
             }
             let (h, byte) = l.memory(lo_min, hi_min, None, false);
@@ -5530,8 +5626,17 @@ impl<'a> Lower<'a> {
             // the directory, as with the clusters.
             if self.waterfall_here() {
                 let zero = self.s.m.i32(0);
+                // `VICTORY_MEMORY_NEAR_WATERFALL=1`: the look, shared, before
+                // the guard (every lane looks; a fault is noted for the lanes
+                // that run); the waterfall still only for the lanes that run.
+                let shared = self
+                    .waterfall_shares()
+                    .then(|| self.memory_near_slot(lo, hi, base, guard, true));
                 let gate = self.begin_guarded(guard);
-                let (slot, byte) = self.memory_slot(lo, hi, None, false);
+                let (slot, byte) = match shared {
+                    Some((slot, byte, _)) => (slot, byte),
+                    None => self.memory_slot(lo, hi, None, false),
+                };
                 let words = self.memory_waterfall(slot, |l, h| l.raw_load_words(h, byte, None, 0, u32::from(n), 4));
                 let pairs: Vec<(V, V)> = words.into_iter().map(|w| (w, zero)).collect();
                 let words = self.end_guarded(gate, &pairs);
@@ -6384,7 +6489,7 @@ impl<'a> Lower<'a> {
     fn legacy_zero_test(&mut self, (a, b): (V, V), (ka, kb): (V, V), nonzero: fn(f32) -> bool) -> Option<V> {
         let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
         let constant = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(nonzero);
-        if a == b || fa && fb || constant(self, a) || constant(self, b) {
+        if self.s.m.same_float(a, b) || fa && fb || constant(self, a) || constant(self, b) {
             return None;
         }
         Some(match (fa, fb) {
@@ -6397,35 +6502,88 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// `0 × anything = 0`, as in D3D9.
+    /// `0 × anything = 0`, as in D3D9. A constant zero factor gives +0 with no
+    /// product; on any host, a value times itself is its plain square (a zero's
+    /// square is +0) and a finite non-zero constant factor leaves one comparison,
+    /// of the other factor. `VICTORY_MUL_LEGACY=plain`: the plain product
+    /// ([`mul_legacy_mode`]).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        if mul_legacy_mode() == MulLegacy::Plain {
+            self.s.m.note_legacy("mul:forced_plain");
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        let zero = self.s.m.f32(0);
+        let (ka, kb) = (self.s.m.float_k(a), self.s.m.float_k(b));
+        if ka == Some(0.0) || kb == Some(0.0) {
+            self.s.m.note_legacy("mul:zero");
+            return zero;
+        }
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
-            let zero = self.s.m.f32(0);
             let Some(asked) = self.legacy_zero_test((a, b), (a, b), |k| k != 0.0 && k.is_finite()) else {
+                self.s.m.note_legacy("mul:plain");
                 return m;
             };
+            let one = asked == a || asked == b;
+            if !one && mul_legacy_mode() == MulLegacy::Safe {
+                return self.nan_product_zero(m);
+            }
+            self.s.m.note_legacy(if one { "mul:one_test" } else { "mul:two_tests" });
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             return self.s.m.select(c, z, zero, m);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let zero = self.s.m.f32(0);
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        // Exact to the sign of a zero: x * x is +0 for either zero, and an
+        // infinity or NaN for one.
+        if self.s.m.same_float(a, b) {
+            self.s.m.note_legacy("mul:plain");
+            return m;
+        }
+        let finite = |k: Option<f32>| k.is_some_and(f32::is_finite);
+        let z = if finite(ka) || finite(kb) {
+            // (Not zero, from above: only the other factor can be.)
+            self.s.m.note_legacy("mul:one_test");
+            let other = if finite(ka) { b } else { a };
+            self.s.m.cmp(c, pred::OEQ, other, zero)
+        } else if mul_legacy_mode() == MulLegacy::Safe {
+            return self.nan_product_zero(m);
+        } else {
+            self.s.m.note_legacy("mul:two_tests");
+            let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+            let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+            self.s.m.bin(c, Bin::Or, az, bz)
+        };
         self.s.m.select(c, z, zero, m)
+    }
+
+    /// `VICTORY_MUL_LEGACY=safe`, for a legacy product `m` of two factors either of
+    /// which may be zero, infinite or NaN: +0 where `m` is NaN (one comparison of `m`
+    /// with itself instead of two of the factors). Where a factor is 0 and the other
+    /// infinite or NaN this is the console's +0; it differs only where a factor is NaN
+    /// and the other not zero (+0, not NaN).
+    fn nan_product_zero(&mut self, m: V) -> V {
+        let c = self.cur;
+        self.s.m.note_legacy("mul:nan_zero");
+        let zero = self.s.m.f32(0);
+        let number = self.s.m.cmp(c, pred::OEQ, m, m);
+        self.s.m.select(c, number, m, zero)
     }
 
     /// `x` with a subnormal made a zero of the same sign, as the console's legacy
     /// multiply-add reads its sources. (A subnormal times a tiny value is 0 by the
     /// zero-factor rule there; on the PC it was a subnormal times infinity = infinity,
     /// a black pixel after the title's colour passes.) From tshadofr/Leila aa1c8154b.
+    /// A constant is flushed here, with no instruction.
     fn flush_subnormal(&mut self, x: V) -> V {
         let c = self.cur;
+        let smallest_normal = f32::from_bits(0x0080_0000);
+        if let Some(k) = self.s.m.float_k(x) {
+            return if k.abs() < smallest_normal { self.s.m.f32(k.to_bits() & 0x8000_0000) } else { x };
+        }
         let magnitude = self.unary(6, x);
         // The smallest normal f32, 2^-126.
-        let smallest = self.s.m.f32(0x0080_0000);
+        let smallest = self.s.m.f32(smallest_normal.to_bits());
         let tiny = self.s.m.cmp(c, pred::OLT, magnitude, smallest);
         let zero = self.s.m.f32(0);
         // x * 0 is a zero with x's sign for every finite x.
@@ -6438,31 +6596,61 @@ impl<'a> Lower<'a> {
     /// factor is a zero, whatever the other is ([`legacy_mad`]). From tshadofr/Leila
     /// aa1c8154b (its patch 0011).
     ///
-    /// On RDNA ([`super::rdna::LEGACY`]) the factors are compared with 0 only
-    /// where the legacy product can differ from the host's, as
-    /// [`Lower::legacy_mul`] does (a zero may have the other sign); a
-    /// normal finite constant factor is never 0 once flushed. From
-    /// ProjectLeonida/mandy 3c2bfd429.
+    /// The RDNA one-test form: from ProjectLeonida/mandy 3c2bfd429.
+    ///
+    /// The factors are not flushed: a factor flushes to a zero exactly where its
+    /// magnitude is below 2^-126, and there the product is +0 whatever the other is, so
+    /// one test of both magnitudes stands for the two flushes and the two zero tests,
+    /// and where it fails the factors are their flushed selves. Bit for bit the same on
+    /// every host. On RDNA ([`super::rdna::LEGACY`]) the test is one comparison of the
+    /// smaller magnitude (the host's minimum gives the other operand for a NaN, as
+    /// [`Lower::legacy_mul`] counts on), and a value times itself needs none (a zero
+    /// may have the other sign there). A normal finite constant factor leaves the test
+    /// of the other one. `VICTORY_MUL_LEGACY` ([`mul_legacy_mode`]): `safe` leaves the
+    /// addend unflushed, `plain` is the host's multiply-add alone.
     fn legacy_mad(&mut self, a: V, b: V, addend: V) -> V {
-        let read = (a, b);
-        let (a, b, addend) = (self.flush_subnormal(a), self.flush_subnormal(b), self.flush_subnormal(addend));
-        let fused = self.fmad(a, b, addend);
         let c = self.cur;
+        let mode = mul_legacy_mode();
+        if mode == MulLegacy::Plain {
+            self.s.m.note_legacy("mad:forced_plain");
+            return self.fmad(a, b, addend);
+        }
+        let addend = if mode == MulLegacy::Safe { addend } else { self.flush_subnormal(addend) };
+        let smallest_normal = f32::from_bits(0x0080_0000);
+        let (ka, kb) = (self.s.m.float_k(a), self.s.m.float_k(b));
+        let rdna = host_rdna() & super::rdna::LEGACY != 0;
+        if rdna && ka.is_none() && self.s.m.same_float(a, b) {
+            self.s.m.note_legacy("mad:plain");
+            return self.fmad(a, b, addend);
+        }
         let zero = self.s.m.f32(0);
         // +0 + addend: a zero addend's sign comes out as an addition makes it.
         let plain = self.s.m.bin(c, Bin::Add, zero, addend);
-        if host_rdna() & super::rdna::LEGACY != 0 {
-            let normal = |k: f32| k.abs() >= f32::from_bits(0x0080_0000) && k.is_finite();
-            let Some(asked) = self.legacy_zero_test(read, (a, b), normal) else {
-                return fused;
-            };
-            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-            return self.s.m.select(c, z, plain, fused);
+        if ka.is_some_and(|k| k.abs() < smallest_normal) || kb.is_some_and(|k| k.abs() < smallest_normal) {
+            self.s.m.note_legacy("mad:zero");
+            return plain;
         }
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let either = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, either, plain, fused)
+        let fused = self.fmad(a, b, addend);
+        let smallest = self.s.m.f32(smallest_normal.to_bits());
+        let normal = |k: Option<f32>| k.is_some_and(f32::is_finite);
+        let tiny = if normal(ka) || normal(kb) {
+            self.s.m.note_legacy("mad:one_test");
+            let other = if normal(ka) { b } else { a };
+            let size = self.unary(6, other);
+            self.s.m.cmp(c, pred::OLT, size, smallest)
+        } else if rdna {
+            self.s.m.note_legacy("mad:two_tests");
+            let (sa, sb) = (self.unary(6, a), self.unary(6, b));
+            let least = self.binary(36, sa, sb);
+            self.s.m.cmp(c, pred::OLT, least, smallest)
+        } else {
+            self.s.m.note_legacy("mad:two_tests");
+            let (sa, sb) = (self.unary(6, a), self.unary(6, b));
+            let at = self.s.m.cmp(c, pred::OLT, sa, smallest);
+            let bt = self.s.m.cmp(c, pred::OLT, sb, smallest);
+            self.s.m.bin(c, Bin::Or, at, bt)
+        };
+        self.s.m.select(c, tiny, plain, fused)
     }
 
     // ---- lane booleans ----

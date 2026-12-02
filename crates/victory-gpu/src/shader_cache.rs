@@ -268,6 +268,18 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::memory_near() {
             bytes.extend_from_slice(b"memory near");
         }
+        // Looks shared with the waterfall (`VICTORY_MEMORY_NEAR_WATERFALL=1`),
+        // only when it acts.
+        if victory_shader::emit::memory_near_waterfall() {
+            bytes.extend_from_slice(b"memory near waterfall");
+        }
+        // Legacy products written plain or with the addend unflushed
+        // (`VICTORY_MUL_LEGACY=plain|safe`), only when it acts.
+        match victory_shader::emit::mul_legacy_mode() {
+            victory_shader::emit::MulLegacy::Exact => {}
+            victory_shader::emit::MulLegacy::Safe => bytes.extend_from_slice(b"mul legacy safe"),
+            victory_shader::emit::MulLegacy::Plain => bytes.extend_from_slice(b"mul legacy plain"),
+        }
         if victory_shader::emit::rt_count() {
             // "deep": the counter also takes the deepest walk and the deep ones.
             bytes.extend_from_slice(b"walks counted deep");
@@ -327,6 +339,30 @@ fn programs(container: &[u8]) -> Vec<victory_shader::NativeProgram> {
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
+}
+
+/// Where the cache keeps the translation of `container` (plain, or with
+/// `masked` the sample-mask one), with this run's settings; `None` without
+/// a cache. The entry is our encoding of [`HostShader`] (its DXIL inside,
+/// not alone). For the shader cost table (`crate::host::shadercost`).
+pub(crate) fn entry_path(container: &[u8], masked: bool) -> Option<PathBuf> {
+    struct Key;
+    impl Converter for Key {
+        fn id(&self) -> &'static str {
+            // As [`Translate`].
+            "shader.dxil"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+            anyhow::bail!("only keys")
+        }
+    }
+    let cache = CACHE.get()?;
+    let build = if masked { masked_key(build()) } else { build_for(&programs(container)) };
+    let input = [&build[..], container].concat();
+    Some(cache.path_for(&victory_pipeline::CacheKey::new(&Key, &input)))
 }
 
 /// Puts the translation of `container` into the cache before any title asks

@@ -2447,7 +2447,10 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
             got.push(all);
         }
-        assert_ne!(written[0], written[1], "{name}: written alike");
+        // (A square is the plain product on every host.)
+        if name != "mul_legacy by itself" {
+            assert_ne!(written[0], written[1], "{name}: written alike");
+        }
         for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
             let (x, y) = (f32::from_bits(was), f32::from_bits(is));
             let same = was == is || x.is_nan() && y.is_nan() || !exact && x == 0.0 && y == 0.0;
@@ -2495,7 +2498,10 @@ fn rdna_mad_legacy_gives_what_every_host_gives() {
             run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
             got.push(all);
         }
-        assert_ne!(written[0], written[1], "{name}: written alike");
+        // (A constant factor is written alike on every host: one test of the other.)
+        if name != "mad_legacy by a constant" {
+            assert_ne!(written[0], written[1], "{name}: written alike");
+        }
         for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
             let (x, y) = (f32::from_bits(was), f32::from_bits(is));
             let same = was == is || x.is_nan() && y.is_nan() || x == 0.0 && y == 0.0;
@@ -2800,4 +2806,210 @@ fn rcp_as_an_arcp_division_validates_and_stays_within_one_ulp() {
             assert!(ulps <= 1, "{backend} case {i}: 1/{x} = {got}, want {want} ({ulps} ULP)");
         }
     });
+}
+
+/// The console's legacy product and multiply-add, as the reference for the forms
+/// written for them: a factor of 0 gives +0 whatever the other is; the multiply-add
+/// reads its sources with subnormals flushed (`VICTORY_LEGACY_MAD`).
+fn legacy_reference(mad: bool, a: f32, b: f32, c: f32) -> f32 {
+    legacy_reference_with(mad, a, b, c, f32::mul_add)
+}
+
+/// [`legacy_reference`] with the host's multiply-add `fmad` (DXIL's FMad may be fused
+/// or not: WARP rounds the product first).
+fn legacy_reference_with(mad: bool, a: f32, b: f32, c: f32, fmad: fn(f32, f32, f32) -> f32) -> f32 {
+    let flush = |x: f32| if x.abs() < f32::MIN_POSITIVE { 0.0f32.copysign(x) } else { x };
+    if !mad {
+        return if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+    }
+    let (a, b, c) = (flush(a), flush(b), flush(c));
+    if a == 0.0 || b == 0.0 { 0.0 + c } else { fmad(a, b, c) }
+}
+
+/// Whether `got` is what [`legacy_reference`] gives, with a fused or a separate
+/// multiply-add, NaN for NaN.
+fn legacy_matches(mad: bool, v: [f32; 3], got: f32) -> bool {
+    [legacy_reference(mad, v[0], v[1], v[2]), legacy_reference_with(mad, v[0], v[1], v[2], |a, b, c| a * b + c)]
+        .iter()
+        .any(|want| got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan())
+}
+
+/// Inputs for the legacy products: zeros, numbers whose products are exact (so a fused
+/// and a separate multiply-add agree), subnormals, a factor that makes a subnormal's
+/// product a normal number, infinities and NaN. `subnormals: false` leaves them out (the
+/// legacy product does not flush, and a host may).
+fn legacy_cases(subnormals: bool) -> Vec<[u32; 4]> {
+    let tiny = f32::from_bits(1);
+    let mut numbers = vec![0.0f32, -0.0, 1.0, -1.5, 0.25, 3.0, 2f32.powi(100), f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    if subnormals {
+        numbers.extend([tiny, -tiny, f32::from_bits(0x0040_0000)]);
+    }
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    cases
+}
+
+/// The legacy products' bodies: name, words, whether a multiply-add, and the factors
+/// and addend as read from `v1..v3` (`None`: the constant given).
+#[allow(clippy::type_complexity)]
+fn legacy_bodies() -> Vec<(&'static str, Vec<u32>, bool, [Result<usize, f32>; 3])> {
+    const ZERO: u16 = 128;
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    // v_mov_b32 v0, v3: the accumulator of v_mac_legacy_f32.
+    let mac = |x: u16, y: u16| [vec![vop1(0x001, 0, vgpr(3))], vop3(0x106, 0, x, y, 0).to_vec()].concat();
+    vec![
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), false, [Ok(0), Ok(1), Ok(2)]),
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), false, [Ok(0), Ok(0), Ok(2)]),
+        ("mul_legacy by -1", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), false, [Ok(0), Err(-1.0), Ok(2)]),
+        ("mul_legacy by 0", vop3(0x107, 0, ZERO, b, 0).to_vec(), false, [Err(0.0), Ok(1), Ok(2)]),
+        ("mac_legacy", mac(a, b), true, [Ok(0), Ok(1), Ok(2)]),
+        ("mac_legacy by itself", mac(b, b), true, [Ok(1), Ok(1), Ok(2)]),
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), true, [Ok(0), Ok(1), Ok(2)]),
+        ("mad_legacy by itself", vop3(0x140, 0, a, a, c).to_vec(), true, [Ok(0), Ok(0), Ok(2)]),
+        ("mad_legacy by -1", vop3(0x140, 0, MINUS_ONE, b, c).to_vec(), true, [Err(-1.0), Ok(1), Ok(2)]),
+        ("mad_legacy by 0", vop3(0x140, 0, a, ZERO, c).to_vec(), true, [Ok(0), Err(0.0), Ok(2)]),
+        ("mad_legacy plus 1", vop3(0x140, 0, a, b, ONE).to_vec(), true, [Ok(0), Ok(1), Err(1.0)]),
+    ]
+}
+
+/// The legacy products' forms (`Lower::legacy_mul`, `Lower::legacy_mad`: the factors
+/// tested once instead of flushed, constant factors and squares) give what the console
+/// gives, bit for bit on any host, and on an RDNA card with [`super::rdna::LEGACY`] but
+/// for the sign of a zero.
+#[test]
+fn legacy_products_give_what_the_console_gives() {
+    let legacy_mad = lower::TEST_LEGACY_MAD.replace(Some(true));
+    let rdna = rdna_card();
+    for (name, body, mad, read) in legacy_bodies() {
+        let cases = legacy_cases(mad);
+        for bits in [0, super::rdna::LEGACY] {
+            if bits != 0 && !rdna {
+                continue;
+            }
+            lower::TEST_RDNA.set(Some(bits));
+            let shader = build_valu_cs(&body);
+            lower::TEST_RDNA.set(None);
+            let devices: &[(&str, bool)] = if bits == 0 { &[("hardware", false), ("warp", true)] } else { &[("hardware", false)] };
+            run_cases_on(&shader, &cases, devices, |backend, _, case, got| {
+                let v = read.map(|r| r.map_or_else(|k| k, |i| f32::from_bits(case[i])));
+                let want = legacy_reference(mad, v[0], v[1], v[2]);
+                let got = f32::from_bits(got);
+                // (A zero of either sign where the product is +0 and the addend a
+                // zero or subnormal: the host's compiler may take +0 + x as x.)
+                let zero_sum = mad && got == 0.0 && want == 0.0 && v[2].abs() < f32::MIN_POSITIVE;
+                let same = legacy_matches(mad, v, got) || (bits != 0 || zero_sum) && got == 0.0 && want == 0.0;
+                assert!(same, "{backend} {name} (rdna {bits}) of {v:?}: {got} ({:#x}), want {want} ({:#x})", got.to_bits(), want.to_bits());
+            });
+        }
+    }
+    lower::TEST_LEGACY_MAD.set(legacy_mad);
+}
+
+/// `VICTORY_MUL_LEGACY=plain`: the host's product and multiply-add (0 times an infinity is
+/// NaN); `safe`: what the exact forms give but for a subnormal addend, by less than 2^-126.
+#[test]
+fn legacy_products_plain_and_safe() {
+    let legacy_mad = lower::TEST_LEGACY_MAD.replace(Some(true));
+    let build = |mode, body: &[u32]| {
+        lower::TEST_MUL_LEGACY.set(Some(mode));
+        let s = build_valu_cs(body);
+        lower::TEST_MUL_LEGACY.set(None);
+        s
+    };
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let inf = f32::INFINITY;
+    for (name, body, mad) in [("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), false), ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), true)] {
+        let exact = build(lower::MulLegacy::Exact, &body);
+        let plain = build(lower::MulLegacy::Plain, &body);
+        assert_ne!(exact.dxil, plain.dxil, "{name}: plain written as exact");
+        let cases = [[0f32.to_bits(), inf.to_bits(), 1f32.to_bits(), 0], [3f32.to_bits(), 0.25f32.to_bits(), 1f32.to_bits(), 0]];
+        run_cases(&plain, &cases, |backend, i, _, got| {
+            let got = f32::from_bits(got);
+            match (i, mad) {
+                (0, _) => assert!(got.is_nan(), "{backend} {name} plain of 0 and inf: {got}"),
+                (_, false) => assert_eq!(got, 0.75, "{backend} {name} plain"),
+                _ => assert_eq!(got, 1.75, "{backend} {name} plain"),
+            }
+        });
+        let safe = build(lower::MulLegacy::Safe, &body);
+        assert_ne!(exact.dxil, safe.dxil, "{name}: safe written as exact");
+        let cases = legacy_cases(mad);
+        run_cases(&safe, &cases, |backend, _, case, got| {
+            let v = case.map(f32::from_bits);
+            let want = legacy_reference(mad, v[0], v[1], v[2]);
+            let got = f32::from_bits(got);
+            // The product: +0 for a NaN factor and a non-zero other.
+            let nan_zero = !mad && got.to_bits() == 0 && want.is_nan() && v[..2].iter().any(|x| x.is_nan());
+            let near = legacy_matches(mad, [v[0], v[1], v[2]], got)
+                || nan_zero
+                || got == 0.0 && want == 0.0
+                || mad && (got - want).abs() < f32::MIN_POSITIVE;
+            assert!(near, "{backend} {name} safe of {v:?}: {got}, want {want}");
+        });
+    }
+    lower::TEST_LEGACY_MAD.set(legacy_mad);
+}
+
+/// The census counts the legacy products by the form written (`legacy:<form>`), and the
+/// constant factors, squares and the one test of the multiply-add take fewer host
+/// instructions than the general form.
+#[test]
+fn legacy_products_counted_by_form() {
+    use super::census;
+    let legacy_mad = lower::TEST_LEGACY_MAD.replace(Some(true));
+    let was_census = census::TEST_ON.replace(true);
+    let count = |bits: u32, mode, body: &[u32]| {
+        lower::TEST_RDNA.set(Some(bits));
+        lower::TEST_MUL_LEGACY.set(Some(mode));
+        let s = build_valu_cs(body);
+        lower::TEST_MUL_LEGACY.set(None);
+        lower::TEST_RDNA.set(None);
+        census::counts_of(&s.dxil).expect("counted")
+    };
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let rdna = super::rdna::LEGACY;
+    let exact = lower::MulLegacy::Exact;
+    let cases: [(u32, lower::MulLegacy, Vec<u32>, &str); 11] = [
+        (rdna, exact, vop3(0x107, 0, a, b, 0).to_vec(), "mul:two_tests"),
+        (rdna, lower::MulLegacy::Safe, vop3(0x107, 0, a, b, 0).to_vec(), "mul:nan_zero"),
+        (0, lower::MulLegacy::Safe, vop3(0x107, 0, a, b, 0).to_vec(), "mul:nan_zero"),
+        (rdna, exact, vop3(0x107, 0, a, a, 0).to_vec(), "mul:plain"),
+        (0, exact, vop3(0x107, 0, a, 243, 0).to_vec(), "mul:one_test"),
+        (0, exact, vop3(0x107, 0, a, 128, 0).to_vec(), "mul:zero"),
+        (rdna, lower::MulLegacy::Plain, vop3(0x107, 0, a, b, 0).to_vec(), "mul:forced_plain"),
+        (rdna, exact, vop3(0x140, 0, a, b, c).to_vec(), "mad:two_tests"),
+        (rdna, exact, vop3(0x140, 0, a, a, c).to_vec(), "mad:plain"),
+        (rdna, exact, vop3(0x140, 0, a, 243, c).to_vec(), "mad:one_test"),
+        (rdna, lower::MulLegacy::Plain, vop3(0x140, 0, a, b, c).to_vec(), "mad:forced_plain"),
+    ];
+    let total = |c: &census::Census| c.counts[0];
+    let general_mad = count(rdna, exact, &vop3(0x140, 0, a, b, c));
+    for (bits, mode, body, form) in cases {
+        let got = count(bits, mode, &body);
+        let key = format!("legacy:{form}");
+        assert_eq!(got.detail.get(&key), Some(&1), "{form}: {:?}", got.detail);
+        if form.starts_with("mad:") && form != "mad:two_tests" {
+            assert!(total(&got) < total(&general_mad), "{form}: {} instructions, the general form {}", total(&got), total(&general_mad));
+        }
+    }
+    census::TEST_ON.set(was_census);
+    lower::TEST_LEGACY_MAD.set(legacy_mad);
+}
+
+#[test]
+fn mul_legacy_switch_reads_its_modes() {
+    use lower::{MulLegacy, parse_mul_legacy};
+    assert_eq!(parse_mul_legacy(None), MulLegacy::Exact);
+    assert_eq!(parse_mul_legacy(Some("exact")), MulLegacy::Exact);
+    assert_eq!(parse_mul_legacy(Some("nonsense")), MulLegacy::Exact);
+    assert_eq!(parse_mul_legacy(Some(" plain ")), MulLegacy::Plain);
+    assert_eq!(parse_mul_legacy(Some("safe")), MulLegacy::Safe);
+    assert_eq!(parse_mul_legacy(Some("guarded-safe")), MulLegacy::Safe);
 }

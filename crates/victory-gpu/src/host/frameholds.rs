@@ -179,10 +179,14 @@ pub(crate) fn hold_frame(path: usize, k: u64) {
 }
 
 /// Whether frames may overlap on the card at all: the present sent ahead,
-/// and not one frame unfinished with nothing let go before it lands.
+/// and not one frame unfinished with nothing let go before it lands (the
+/// frame limit by ranges lets frames go early too).
 fn overlap() -> bool {
     super::late_free_present()
-        && !(super::flight_limit::limit() == Some(1) && super::flight_limit::lead() == 0 && !super::flight_limit::clean())
+        && !(super::flight_limit::limit() == Some(1)
+            && super::flight_limit::lead() == 0
+            && !super::flight_limit::clean()
+            && !super::frame_ranges::on())
 }
 
 /// A switch's level: 0 off; `default` unset; else its number (at most 2).
@@ -286,13 +290,23 @@ pub(crate) fn safe_frame_clock() -> u8 {
     *L.get_or_init(|| level_of("VICTORY_SAFE_FRAME_CLOCK", 0))
 }
 
-/// The title's frame-origin wait ends ([`FRAME_CLOCK`]).
+/// The title's frame-origin wait ends ([`FRAME_CLOCK`]). With the frame
+/// limit by ranges (`VICTORY_FRAMES_IN_FLIGHT_RANGES`) as `1` at least: one
+/// frame unfinished gave it (frame N + 1's first submission waited for
+/// frame N to land before the title could begin frame N + 2), a frame let go
+/// early does not, and the title's buffers for frame N + 2 are frame N's.
 pub(crate) fn frame_begins() {
-    match safe_frame_clock() {
+    match frame_clock_level(safe_frame_clock(), super::frame_ranges::on()) {
         0 => {}
         1 => hold(FRAME_CLOCK, Behind::OneFrame),
         _ => hold(FRAME_CLOCK, Behind::EarlierFrames),
     }
+}
+
+/// The level of [`frame_begins`]' wait: `asked`, at least 1 with the frame
+/// limit by ranges (`ranges`).
+fn frame_clock_level(asked: u8, ranges: bool) -> u8 {
+    if ranges { asked.max(1) } else { asked }
 }
 
 /// Submission numbers of the presents sent whose frames the landing has not
@@ -303,14 +317,30 @@ static LAST_PRESENT: AtomicU64 = AtomicU64::new(0);
 /// Frames whose card writes the landing has read: the value of [`land_fence`].
 static READ_FRAMES: AtomicU64 = AtomicU64::new(0);
 
-/// `VICTORY_SAFE_LAND_READ`: 0 (unset), 1 or 2; 0 without the relay's
-/// fetches on their own queue (a fetch behind the queue's wait would never
-/// run).
+/// `VICTORY_SAFE_LAND_READ`: 0 (unset), 1 or 2, and at least 1 with the
+/// frame limit by ranges (`VICTORY_FRAMES_IN_FLIGHT_RANGES`: one frame
+/// unfinished kept the next frame's lists off the card until the landing was
+/// done, a frame let go early does not); 0 without the relay's fetches on
+/// their own queue (a fetch behind the queue's wait would never run).
 pub(crate) fn safe_land_read() -> u8 {
     static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let l = *L.get_or_init(|| level_of("VICTORY_SAFE_LAND_READ", 0));
     let fetches_apart = super::relay_copy() && super::RELAY_FETCH_ON_COPY.load(Ordering::Acquire);
-    if l > 0 && super::relay() && fetches_apart { l } else { 0 }
+    land_read_level(l, super::frame_ranges::on(), super::relay() && fetches_apart)
+}
+
+/// [`safe_land_read`] of the switch's `asked`, with the frame limit by
+/// ranges (`ranges`), where the queue may wait (`apart`).
+fn land_read_level(asked: u8, ranges: bool, apart: bool) -> u8 {
+    let l = if ranges { asked.max(1) } else { asked };
+    if apart { l } else { 0 }
+}
+
+/// Whether the next frame's lists wait on the queue for the landing's reads
+/// of the frames before ([`safe_land_read`]): the frame limit by ranges lets
+/// a frame go early only then.
+pub(crate) fn land_read_queued() -> bool {
+    safe_land_read() > 0
 }
 
 /// A fence of ours that counts the frames the landing has read
@@ -442,5 +472,25 @@ mod tests {
         // (Names no other test or the launcher sets.)
         assert_eq!(level_of("VICTORY_TEST_FRAMEHOLDS_UNSET", 1), 1);
         assert_eq!(level_of("VICTORY_TEST_FRAMEHOLDS_UNSET", 0), 0);
+    }
+
+    #[test]
+    fn frames_let_go_early_wait_on_the_queue_for_the_landings_reads() {
+        // Off unless asked, or with the frame limit by ranges.
+        assert_eq!(land_read_level(0, false, true), 0);
+        assert_eq!(land_read_level(0, true, true), 1);
+        assert_eq!(land_read_level(2, true, true), 2);
+        assert_eq!(land_read_level(2, false, true), 2);
+        // Never without the fetches on a queue of their own.
+        assert_eq!(land_read_level(0, true, false), 0);
+        assert_eq!(land_read_level(2, true, false), 0);
+    }
+
+    #[test]
+    fn frames_let_go_early_hold_the_title_two_frames_behind() {
+        assert_eq!(frame_clock_level(0, false), 0);
+        assert_eq!(frame_clock_level(0, true), 1);
+        assert_eq!(frame_clock_level(2, true), 2);
+        assert_eq!(frame_clock_level(1, false), 1);
     }
 }

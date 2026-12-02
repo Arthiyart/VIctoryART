@@ -138,7 +138,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave, with_pixel_mask};
+pub use lower::{
+    MulLegacy, host_settings, mul_legacy_mode, set_host_max_wave, set_host_rdna, set_thread_max_wave, with_pixel_mask,
+};
 pub use rayquery::{
     COMMITTED_NOTHING, COMMITTED_TRIANGLE_HIT, PROBE_GROUP, PROBE_HIT_DWORDS, PROBE_HITS, PROBE_RAY_DWORDS, PROBE_RAYS,
     PROBE_STRUCTURE, ray_query_probe,
@@ -558,6 +560,23 @@ pub fn memory_waterfall() -> bool {
 pub fn rt_nan_keep() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     rt_translation() && *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NAN_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// Whether, with [`memory_waterfall`], loads of title memory by address share
+/// their looks in the directory as [`memory_near`] makes them share
+/// (`VICTORY_MEMORY_NEAR_WATERFALL=1`; unset: every load looks, as before): a
+/// load of the page an earlier look of the same block (or of one that
+/// dominates it, within the same turn of a loop) looked up takes that look's
+/// copy and start, with no directory load and no missing-page test of its
+/// own, then runs its waterfall over that copy's slot as before. Every lane
+/// looks (a missing page is noted for the lanes that run). In every program
+/// but the structure builder's, not only in those that walk the structures.
+/// The same bytes either way. With the builder only (the waterfall needs
+/// it). Part of the translation: the shader cache keys on it when on.
+pub fn memory_near_waterfall() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    memory_waterfall()
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_NEAR_WATERFALL").is_some_and(|v| v == "1"))
 }
 
 /// Whether the loads by address of the programs that walk the title's

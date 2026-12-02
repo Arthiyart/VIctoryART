@@ -676,6 +676,7 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
         by.len(),
         top.join("; ")
     );
+    run_open_line(frames);
 }
 
 /// `VICTORY_CLAMP_LEAD_QUIET=1`: a run's or a batch's clamp pass
@@ -713,6 +714,83 @@ pub(crate) fn run_through_texture_barriers() -> bool {
         }
         on
     })
+}
+
+/// `VICTORY_RUN_THROUGH_QUIET_SYNCS=1`: a title barrier or pipeline sync
+/// recorded while a run of clamped records (or a lean clamp) is open, with
+/// nothing that writes recorded since its pass (no dispatch, no draw that
+/// writes buffers or textures, no copy, clear, resolve or memory write:
+/// each of those ends the run or marks it), leaves the run open. Off by
+/// default.
+///
+/// The pass waited for every shader write before it, so the records it
+/// clamped are what the memory holds then. Until something writes again in
+/// the list, a barrier has no earlier write to make visible: the records
+/// an execution after it would read are the ones the pass clamped. A wait
+/// for a memory value cuts the list (a new host list: a new run), and
+/// other queues and the CPU are ordered with this one only between lists.
+/// What [`run_through_texture_barriers`] does for barriers of textures
+/// alone, for any barrier that comes when nothing wrote. Each run kept
+/// open is a clamp pass less (a wait for every shader write, a dispatch,
+/// and the scratch buffer's change, about 10 microseconds of the card's
+/// each in the open world: 2.4 ms a frame for 237 passes, run w2-base).
+pub(crate) fn run_through_quiet_syncs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_RUN_THROUGH_QUIET_SYNCS");
+        if on {
+            tracing::info!("runs of clamped records stay open across title barriers and syncs when nothing wrote since their pass (VICTORY_RUN_THROUGH_QUIET_SYNCS=1)");
+        }
+        on
+    })
+}
+
+/// Why a run's pass was opened ([`RUN_OPENED`]): the first in its host
+/// list, or what ended the run before it.
+const RUN_FRESH: u8 = 0;
+/// A compute dispatch (it may write the arguments).
+const RUN_DISPATCH: u8 = 1;
+/// A draw whose shaders store to buffers (or a light probe).
+const RUN_STORE: u8 = 2;
+/// A buffer copy, or anything else that may write memory or wait for
+/// other work.
+const RUN_COPY: u8 = 3;
+/// A title barrier or pipeline sync after something wrote.
+const RUN_SYNC: u8 = 4;
+/// A title barrier or pipeline sync with nothing written since the pass:
+/// what [`run_through_quiet_syncs`] keeps the run open across.
+const RUN_SYNC_QUIET: u8 = 5;
+/// A clamp alone or a batch's draw in between.
+const RUN_ALONE: u8 = 6;
+/// The run's table was full, or the record is in another copy.
+const RUN_OTHER: u8 = 7;
+
+/// Since the last frame line: run passes by why they were opened
+/// ([`RUN_FRESH`] ...), and title barriers and syncs a run stayed open
+/// across ([`run_through_quiet_syncs`]).
+static RUN_OPENED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static RUN_THROUGH_SYNCS: AtomicU64 = AtomicU64::new(0);
+
+/// With the frame line: [`RUN_OPENED`] per frame over `frames`.
+fn run_open_line(frames: f64) {
+    let n: [f64; 8] = std::array::from_fn(|i| RUN_OPENED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let kept = RUN_THROUGH_SYNCS.swap(0, Ordering::Relaxed) as f64 / frames;
+    if n.iter().sum::<f64>() + kept == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "clamp run passes opened per frame, by what ended the run before: {:.1} first in their host list, {:.1} a dispatch, {:.1} a draw that stores to buffers, {:.1} a copy or other write or wait, {:.1} a title barrier or sync after a write, {:.1} a title barrier or sync with nothing written since the pass, {:.1} a clamp alone or batch between, {:.1} a full table or another copy; {:.1} title barriers or syncs a run stayed open across (VICTORY_RUN_THROUGH_QUIET_SYNCS: {})",
+        n[0],
+        n[1],
+        n[2],
+        n[3],
+        n[4],
+        n[5],
+        n[6],
+        n[7],
+        kept,
+        if run_through_quiet_syncs() { "on" } else { "off" },
+    );
 }
 
 /// [`State::since_wait`]: a draw whose shaders write.
@@ -910,6 +988,13 @@ pub(crate) struct State {
     /// clamped alone with nothing that may write buffers recorded since its
     /// clamp's full wait ([`clamp_lean`]); `None` once something may have.
     lean_after: Option<usize>,
+    /// Why `lean_after` was last cleared ([`RUN_OPENED`]'s reasons).
+    lean_why: u8,
+    /// Something that writes (a draw that writes, a copy, clear, resolve or
+    /// memory write) was recorded since the last run pass or lean clamp:
+    /// a title barrier after it may make writes visible
+    /// ([`run_through_quiet_syncs`]).
+    pass_wrote: bool,
     /// The run opened last ([`clamp_run`]): later in-place executions read
     /// their records from it while `lean_after` names its host list.
     run: Option<Run>,
@@ -6205,7 +6290,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
-        self.lean_after = None;
+        self.end_lean(RUN_DISPATCH);
         self.quiet = false;
         self.lead_clean = None;
         match &mut self.batch {
@@ -6219,7 +6304,7 @@ impl State {
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
-            self.lean_after = None;
+            self.end_lean(RUN_STORE);
             self.dirty(DREW);
         }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().writes)) {
@@ -6229,7 +6314,7 @@ impl State {
         if let Some(p) = p
             && p.stages.iter().any(|s| s.shader.probe.is_some())
         {
-            self.lean_after = None;
+            self.end_lean(RUN_STORE);
             self.quiet = false;
             self.dirty(OTHER_WRITE);
             self.light_probe(list, p, false);
@@ -6240,7 +6325,7 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
-        self.lean_after = None;
+        self.end_lean(RUN_COPY);
         self.quiet = false;
         self.dirty(OTHER_WRITE);
     }
@@ -6250,7 +6335,7 @@ impl State {
     /// clamp waits before it ([`clamp_lean`]). (Counted as a write for
     /// [`quiet_waits`] too.)
     pub(crate) fn lean_broken(&mut self) {
-        self.lean_after = None;
+        self.end_lean(RUN_COPY);
         self.quiet = false;
         self.dirty(OTHER_WRITE);
     }
@@ -6305,6 +6390,22 @@ impl State {
     fn dirty(&mut self, what: u8) {
         self.lead_clean = None;
         self.since_wait |= what;
+        self.pass_wrote = true;
+    }
+
+    /// Nothing clamped before may be read from here on (`lean_after` is
+    /// cleared), for `why` ([`RUN_OPENED`]'s reasons, kept for the next run
+    /// pass if a run or lean clamp was open).
+    fn end_lean(&mut self, why: u8) {
+        if self.lean_after.take().is_some() {
+            self.lean_why = why;
+        }
+    }
+
+    /// A run's pass or a lean clamp was recorded, and `lean_after` set: no
+    /// write since it yet ([`run_through_quiet_syncs`]).
+    fn lean_begun(&mut self) {
+        self.pass_wrote = false;
     }
 
     /// A wait for every shader write (and every resource) was recorded in
@@ -6384,8 +6485,15 @@ impl State {
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
+    /// With [`run_through_quiet_syncs`], an open run stays open if nothing
+    /// wrote since its pass.
     pub(crate) fn synced(&mut self) {
-        self.lean_after = None;
+        let quiet = self.lean_after.is_some() && !self.pass_wrote;
+        if quiet && run_through_quiet_syncs() {
+            RUN_THROUGH_SYNCS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.end_lean(if quiet { RUN_SYNC_QUIET } else { RUN_SYNC });
+        }
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }
@@ -6407,9 +6515,13 @@ impl State {
         if list.first_use(BATCH_USE) {
             self.batch = None;
         }
-        // A draw after dispatches waits for them.
+        // A draw after dispatches waits for them. (As a title wait did,
+        // whatever `run_through_quiet_syncs` says: a batch pass may follow.)
         if kind != DISPATCH {
-            self.synced();
+            self.end_lean(RUN_ALONE);
+            if self.batch.as_ref().is_some_and(|b| b.wrote) {
+                self.batch = None;
+            }
         }
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
@@ -6458,6 +6570,16 @@ impl State {
             crate::indirect::RUNS[1].fetch_add(1, Ordering::Relaxed);
             return Some((run.scratch.clone(), at));
         }
+        // Why a pass is needed (counted once it is recorded).
+        let why = if fresh {
+            RUN_FRESH
+        } else if self.lean_after != Some(list_key) {
+            self.lean_why
+        } else if self.run.as_ref().is_none_or(|r| r.list != list_key) {
+            RUN_ALONE
+        } else {
+            RUN_OTHER
+        };
         self.run = None;
         // What the pass cannot read is clamped alone, with no pass for nothing.
         crate::indirect::batch::words(kind)?;
@@ -6468,9 +6590,11 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind);
+        RUN_OPENED[usize::from(why)].fetch_add(1, Ordering::Relaxed);
         // The pass waited for every shader write before it: what it reads
         // stays the title's until something may write again.
         self.lean_after = Some(list_key);
+        self.lean_begun();
         self.run = Some(Run { table, scratch: scratch.clone(), list: list_key, copy: id });
         at.map(|at| (scratch, at))
     }
@@ -6717,7 +6841,13 @@ impl State {
                 }
                 // Its full wait after it covers all recorded before; the
                 // execution and what comes after it may break that again.
-                self.lean_after = (clamp_lean() && alone && bounded.is_some()).then_some(list_key);
+                let lean_now = (clamp_lean() && alone && bounded.is_some()).then_some(list_key);
+                if lean_now.is_some() {
+                    self.lean_after = lean_now;
+                    self.lean_begun();
+                } else {
+                    self.end_lean(RUN_ALONE);
+                }
                 let Some(bounded) = bounded else {
                     self.window = None;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -7865,5 +7995,34 @@ mod card_cut_tests {
         assert_eq!(s.lean_after, Some(1));
         s.synced();
         assert_eq!(s.lean_after, None);
+    }
+
+    /// What ends a run is kept for the next pass's count, and a title wait
+    /// with nothing written since the pass is told apart from one after a
+    /// write (`VICTORY_RUN_THROUGH_QUIET_SYNCS`, off in tests).
+    #[test]
+    fn a_run_end_keeps_its_reason() {
+        let open = |s: &mut State| {
+            s.lean_after = Some(1);
+            s.lean_begun();
+        };
+        let mut s = State::default();
+        open(&mut s);
+        s.synced();
+        assert_eq!((s.lean_after, s.lean_why), (None, RUN_SYNC_QUIET), "nothing wrote since the pass");
+        open(&mut s);
+        s.wrote();
+        assert_eq!(s.lean_after, Some(1), "a texture write keeps the run");
+        s.synced();
+        assert_eq!((s.lean_after, s.lean_why), (None, RUN_SYNC), "a wait after a write");
+        open(&mut s);
+        s.buffers_written();
+        assert_eq!(s.lean_why, RUN_DISPATCH);
+        // Only the first end counts: a later one finds the run gone.
+        s.copied();
+        assert_eq!(s.lean_why, RUN_DISPATCH);
+        open(&mut s);
+        s.lean_broken();
+        assert_eq!(s.lean_why, RUN_COPY);
     }
 }

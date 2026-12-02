@@ -84,6 +84,63 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    ".globl victory_safe_copy_nt",
+    ".globl victory_safe_copy_nt_at",
+    ".globl victory_safe_copy_nt_after",
+    ".globl victory_safe_copy_nt_failed",
+    // rcx destination, rdx source, r8 bytes: as `victory_safe_copy`, but the
+    // destination is written with streaming stores (`vmovntdq`, AVX), past
+    // the caches: the bytes to the destination's first 32-byte line and
+    // those after its last whole 128 bytes by `rep movsb`. eax: whether all
+    // were copied. The stores are fenced before it returns either way.
+    "victory_safe_copy_nt:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov r9, r8",
+    "victory_safe_copy_nt_at:",
+    // The head: up to the destination's next 32 bytes (at most all of it).
+    "mov rcx, rdi",
+    "neg rcx",
+    "and rcx, 31",
+    "cmp rcx, r9",
+    "cmova rcx, r9",
+    "sub r9, rcx",
+    "rep movsb",
+    "cmp r9, 128",
+    "jb 3f",
+    "2:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "vmovntdq ymmword ptr [rdi], ymm0",
+    "vmovntdq ymmword ptr [rdi + 32], ymm1",
+    "vmovntdq ymmword ptr [rdi + 64], ymm2",
+    "vmovntdq ymmword ptr [rdi + 96], ymm3",
+    "add rsi, 128",
+    "add rdi, 128",
+    "sub r9, 128",
+    "cmp r9, 128",
+    "jae 2b",
+    "3:",
+    "mov rcx, r9",
+    "rep movsb",
+    "victory_safe_copy_nt_after:",
+    "sfence",
+    "vzeroupper",
+    "mov eax, 1",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_safe_copy_nt_failed:",
+    "sfence",
+    "vzeroupper",
+    "xor eax, eax",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
     ".globl victory_safe_put",
     ".globl victory_safe_put_at",
     ".globl victory_safe_put_after",
@@ -262,6 +319,10 @@ unsafe extern "system" {
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_copy_nt(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy_nt_at();
+    fn victory_safe_copy_nt_after();
+    fn victory_safe_copy_nt_failed();
     fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn victory_safe_put_at();
     fn victory_safe_put_after();
@@ -506,6 +567,28 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     unsafe { victory_safe_copy(dst, src, len, small_copy()) != 0 }
 }
 
+/// [`copy`] with the destination written by streaming stores, past the
+/// caches (`vmovntdq`; the ends by `rep movsb`), fenced before it returns.
+/// For a destination nothing reads soon: a cold copy into memory not in the
+/// caches is spared the reads of the destination's lines before they are
+/// written (`refbench`, i7-14700F: 11.8 -> 16.8 GB/s on a P-core, 4.9 -> 7.7
+/// on an E-core, at 214 KB). Needs AVX ([`streams`]).
+///
+/// # Safety
+/// As [`copy`]'s, and [`streams`] said yes.
+pub(crate) unsafe fn copy_nt(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // SAFETY: a fault on either side leaves through the failing exit
+    // ([`failing_exit`]); the rest is the caller's.
+    unsafe { victory_safe_copy_nt(dst, src, len) != 0 }
+}
+
+/// Whether [`copy_nt`] can be used: copies made here ([`on`]) on a processor
+/// with AVX.
+pub(crate) fn streams() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && std::arch::is_x86_feature_detected!("avx"))
+}
+
 /// [`copy`] with the small-copy limit given (tests run both ways).
 #[cfg(test)]
 unsafe fn copy_under(dst: *mut u8, src: *const u8, len: usize, small: usize) -> bool {
@@ -536,7 +619,7 @@ static FAILED: [[std::sync::atomic::AtomicU64; KINDS.len()]; ROUTINES.len()] =
 static FAILED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The routines of [`failing_exit`], in [`FAILED`]'s order.
-pub(crate) const ROUTINES: [&str; 5] = ["copy", "put", "changed", "changed_words", "merge"];
+pub(crate) const ROUTINES: [&str; 6] = ["copy", "put", "changed", "changed_words", "merge", "copy_nt"];
 /// What stopped a copy: a read of memory that is not there or not readable,
 /// a write to memory that is not there or not writable (and not a block we
 /// guard, or one that could not be opened), a guard page (`PAGE_GUARD`:
@@ -555,6 +638,7 @@ pub(crate) fn note_failed(exit: usize, code: i32, write: bool, ns: u64) {
         victory_safe_changed_failed as *const () as usize,
         victory_safe_changed_words_failed as *const () as usize,
         victory_safe_merge_failed as *const () as usize,
+        victory_safe_copy_nt_failed as *const () as usize,
     ]
     .iter()
     .position(|&e| e == exit)
@@ -594,6 +678,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_changed_words_at as *const () as usize, victory_safe_changed_words_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_changed_words_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_copy_nt_at as *const () as usize, victory_safe_copy_nt_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_copy_nt_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
@@ -649,6 +737,47 @@ mod tests {
                     assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
                     }
                 }
+            }
+        }
+    }
+
+    /// [`copy_nt`] copies exactly what [`copy`] does, at every length and
+    /// alignment of both sides, and fails on a source page that is not there
+    /// (the bytes before it copied, none after it past the page).
+    #[test]
+    fn streamed_copies_copy_every_length_and_alignment() {
+        if !streams() {
+            return;
+        }
+        let (a, b) = (Pages::new(1 << 17), Pages::new(1 << 17));
+        a.fill();
+        for len in [0usize, 1, 3, 31, 32, 33, 63, 64, 127, 128, 129, 159, 160, 255, 256, 257, 4095, 4096, 4097, 60_000, 100_003] {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2), (31, 31), (32, 1), (33, 64), (17, 100)] {
+                // SAFETY: inside the two allocations.
+                unsafe {
+                    std::ptr::write_bytes(b.0, 0xEE, b.1);
+                    assert!(copy_nt(b.0.add(da), a.0.add(sa), len));
+                    let (to, from) = (std::slice::from_raw_parts(b.0, b.1), std::slice::from_raw_parts(a.0, a.1));
+                    assert_eq!(to[da..da + len], from[sa..sa + len], "{len} {da} {sa}");
+                    assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE), "{len} {da} {sa}");
+                }
+            }
+        }
+        // The source's second page is not there: the copy fails, the first
+        // page's bytes are in, nothing past the source's hole is written.
+        let src = Pages::new(3 << 12);
+        src.fill();
+        // SAFETY: a page of our allocation.
+        unsafe { VirtualFree(src.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
+        for da in [0usize, 7, 32] {
+            // SAFETY: inside the allocations; the hole fails the copy.
+            unsafe {
+                std::ptr::write_bytes(b.0, 0xEE, b.1);
+                assert!(!copy_nt(b.0.add(da), src.0, 3 << 12));
+                let (to, from) = (std::slice::from_raw_parts(b.0, b.1), std::slice::from_raw_parts(src.0, 4096));
+                // (The copy stops within 128 bytes of the hole.)
+                assert_eq!(to[da..da + 4096 - 128], from[..4096 - 128]);
+                assert!(to[da + 4096 + 128..].iter().all(|&x| x == 0xEE));
             }
         }
     }

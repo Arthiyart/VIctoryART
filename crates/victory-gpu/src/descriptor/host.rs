@@ -5315,6 +5315,9 @@ impl HostHeap {
             self.made.set(index, if later { 0 } else { key });
             let kept = if later {
                 None
+            } else if !for_draw && !self.sampler {
+                // (The heaps' records and the title's calls: `VICTORY_SYNC_VIEW_CACHE`.)
+                make_twinned_cached(&view, self.at(index), self.twin(index))
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
@@ -6585,84 +6588,9 @@ fn make_twinned(
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
-                let texture = &copy.texture;
-                // The title's views of textures with a stencil plane, as it
-                // describes them (format, dimension, component mapping, a
-                // pad, then first level, levels, plane): each distinct one
-                // once. They say how its shaders read the stencil plane
-                // (the lighting takes each pixel's material class and its
-                // "inside a room" bit from it).
-                #[cfg(feature = "diagnostics")]
-                {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() }.Format.0;
-                    if matches!(own, 19..=22 | 44..=47) {
-                        static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
-                        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                        if seen.len() < 64 && !seen.contains(&(own, *desc)) {
-                            seen.push((own, *desc));
-                            tracing::info!(
-                                ?resource,
-                                texture_format = own,
-                                view = ?desc,
-                                "shader view of a depth-stencil texture"
-                            );
-                        }
-                    }
-                }
-                let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
-                    return None;
-                }
-                // Levels on demand (`crate::tiles`): a texture made level by
-                // level is shown from the first level that is the title's
-                // and has memory, if the title's view starts before it (a
-                // level without memory reads zeros: a black texture). The
-                // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
-                    && first > 0
-                {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() };
-                    // The texture's own view (the title gave none): all of it.
-                    let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: own.Format,
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                        Shader4ComponentMapping: 5768,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2D: D3D12_TEX2D_SRV {
-                                MostDetailedMip: 0,
-                                MipLevels: u32::MAX,
-                                PlaneSlice: 0,
-                                ResourceMinLODClamp: 0.0,
-                            },
-                        },
-                    };
-                    crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
-                }
-                if copy.base > 0
-                    && let Some(desc) = &mut desc
-                {
-                    // SAFETY: a live resource.
-                    let own_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels);
-                    from_base(desc, copy.base, own_mips);
-                }
-                // Made whole from the store: all its levels.
+                let first = crate::resource::first_shown(resource);
                 let prefilled = copy.prefilled.load(std::sync::atomic::Ordering::Relaxed);
-                if prefilled > 0
-                    && let Some(desc) = &mut desc
-                {
-                    show_prefilled(desc, prefilled);
-                }
-                // SAFETY: a live texture and a slot of our heap.
-                unsafe {
-                    device.CreateShaderResourceView(
-                        texture,
-                        desc.as_ref().map(std::ptr::from_ref),
-                        at,
-                    )
-                };
-                Some(Some(texture.clone()))
+                texture_srv(resource, &copy, desc, first, prefilled, at).then(|| Some(copy.texture.clone()))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
@@ -6806,6 +6734,281 @@ fn make_twinned(
             }
         }
     }
+}
+
+/// The shader resource view of `copy`, the host copy of title texture
+/// `resource`, as the title describes it (`desc`), made at `at`, the
+/// texture shown from level `first` on ([`crate::resource::first_shown`])
+/// and with `prefilled` levels made whole from the store. False: the host
+/// cannot make it. All a made descriptor depends on is given here:
+/// [`ViewCache`] keeps one by these.
+fn texture_srv(
+    resource: crate::object::This,
+    copy: &crate::resource::HostTexture,
+    desc: &Option<[u32; 10]>,
+    first: Option<u32>,
+    prefilled: u32,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(host) = host() else {
+        return false;
+    };
+    let device = &host.device;
+    // (Named in the diagnostics' lines.)
+    let _ = resource;
+    let texture = &copy.texture;
+    // The title's views of textures with a stencil plane, as it
+    // describes them (format, dimension, component mapping, a
+    // pad, then first level, levels, plane): each distinct one
+    // once. They say how its shaders read the stencil plane
+    // (the lighting takes each pixel's material class and its
+    // "inside a room" bit from it).
+    #[cfg(feature = "diagnostics")]
+    {
+        // SAFETY: a live resource.
+        let own = unsafe { texture.GetDesc() }.Format.0;
+        if matches!(own, 19..=22 | 44..=47) {
+            static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 64 && !seen.contains(&(own, *desc)) {
+                seen.push((own, *desc));
+                tracing::info!(
+                    ?resource,
+                    texture_format = own,
+                    view = ?desc,
+                    "shader view of a depth-stencil texture"
+                );
+            }
+        }
+    }
+    let mut desc = desc.as_ref().map(srv_desc);
+    if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+        return false;
+    }
+    // Levels on demand (`crate::tiles`): a texture made level by
+    // level is shown from the first level that is the title's
+    // and has memory, if the title's view starts before it (a
+    // level without memory reads zeros: a black texture). The
+    // title's own view mostly starts there already.
+    if let Some(first) = first
+        && first > 0
+    {
+        // SAFETY: a live resource.
+        let own = unsafe { texture.GetDesc() };
+        // The texture's own view (the title gave none): all of it.
+        let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: own.Format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: 5768,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: u32::MAX,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
+    }
+    if copy.base > 0
+        && let Some(desc) = &mut desc
+    {
+        // SAFETY: a live resource.
+        let own_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels);
+        from_base(desc, copy.base, own_mips);
+    }
+    // Made whole from the store: all its levels.
+    if prefilled > 0
+        && let Some(desc) = &mut desc
+    {
+        show_prefilled(desc, prefilled);
+    }
+    // SAFETY: a live texture and a slot of our heap.
+    unsafe {
+        device.CreateShaderResourceView(
+            texture,
+            desc.as_ref().map(std::ptr::from_ref),
+            at,
+        )
+    };
+    true
+}
+
+/// Whether a texture view the heaps' records ask for is copied from one this
+/// thread made before of the same description of the same host copy
+/// (`VICTORY_SYNC_VIEW_CACHE=1`; off by default: each made afresh, as before).
+///
+/// The title writes the same views of its textures into other slots frame
+/// after frame (its slots that showed one texture and were written with
+/// another number a million in a few minutes): 11,000 to 12,000 views of
+/// objects made a frame from the records alone, each a description
+/// translated, the texture asked about and a descriptor made by the driver,
+/// where a copy of the one made before would do. Off the submitting
+/// thread (the records' own threads), which waited 0.07 ms a frame for them.
+fn view_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SYNC_VIEW_CACHE"))
+}
+
+/// What a made texture view depends on besides the title's description
+/// ([`texture_srv`]): the host copy (its address and serial, which tell
+/// apart copies one texture had one after the other), the level it is shown
+/// from, the title's level its level 0 is, the levels the store filled.
+type ViewStamp = (usize, u64, Option<u32>, u32, u32);
+
+/// A thread's texture views made before ([`view_cache_on`]), in a heap the
+/// card does not see, by the title's texture and description.
+struct ViewCache {
+    _heap: ID3D12DescriptorHeap,
+    step: usize,
+    start: usize,
+    /// The next slot of the heap given out; all of them given: the cache
+    /// starts again.
+    next: u32,
+    made: std::collections::HashMap<(usize, Option<[u32; 10]>), (ViewStamp, u32), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+}
+
+impl ViewCache {
+    const SLOTS: u32 = 4096;
+
+    fn new() -> Option<ViewCache> {
+        let host = host()?;
+        // SAFETY: plain object creation.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: Self::SLOTS,
+                    ..Default::default()
+                })
+                .ok()?;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            Some(ViewCache { _heap: heap, step, start, next: 0, made: Default::default() })
+        }
+    }
+
+    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
+    }
+
+    /// The slot for `key`: its own if it had one, else the next (all given:
+    /// the cache emptied first).
+    fn slot_for(&mut self, key: &(usize, Option<[u32; 10]>)) -> u32 {
+        if let Some(&(_, slot)) = self.made.get(key) {
+            return slot;
+        }
+        if self.next >= Self::SLOTS {
+            self.made.clear();
+            self.next = 0;
+        }
+        self.next += 1;
+        self.next - 1
+    }
+}
+
+thread_local! {
+    static VIEW_CACHE: std::cell::RefCell<Option<ViewCache>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Since the last frame line, of [`make_twinned_cached`]: views copied from
+/// one made before, views made (and cached), of them those made again for
+/// a host copy that changed, nanoseconds on all threads copying and making.
+pub(crate) static VIEW_CACHE_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// With the frame line: [`VIEW_CACHE_STATS`] per frame over `frames`.
+/// Nothing while the switch is off.
+pub(crate) fn view_cache_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !view_cache_on() {
+        return;
+    }
+    let [hits, made, again, hit_ns, made_ns] = [0, 1, 2, 3, 4].map(|i| VIEW_CACHE_STATS[i].swap(0, Relaxed) as f64);
+    tracing::info!(
+        "texture views of the heaps' records per frame (VICTORY_SYNC_VIEW_CACHE=1): {:.0} copied from one made before, \
+         {:.0} made ({:.0} of them again, the host copy changed); on all threads {:.3} ms copying, {:.3} ms making \
+         ({:.2} us a copy, {:.2} us a view made)",
+        hits / frames,
+        made / frames,
+        again / frames,
+        hit_ns / 1e6 / frames,
+        made_ns / 1e6 / frames,
+        if hits > 0.0 { hit_ns / 1e3 / hits } else { 0.0 },
+        if made > 0.0 { made_ns / 1e3 / made } else { 0.0 },
+    );
+}
+
+/// [`make_twinned`], a texture object's shader view copied from the one this
+/// thread made before of the same description of the same host copy, made
+/// as by [`texture_srv`] (and kept) if it made none or the host copy is not
+/// the same ([`view_cache_on`]; other views: [`make_twinned`]). Only into
+/// this thread's staged slot ([`HostHeap::at`]), from a heap the card does
+/// not see: a copy reads its source on the CPU.
+fn make_twinned_cached(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>) -> Option<Kept> {
+    if !view_cache_on() {
+        return make_twinned(view, at, twin);
+    }
+    make_twinned_from_cache(view, at, twin)
+}
+
+/// [`make_twinned_cached`] with the switch on.
+fn make_twinned_from_cache(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>) -> Option<Kept> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let &View::Shader(resource, ref desc) = view else {
+        return make_twinned(view, at, twin);
+    };
+    if staged(false, 0).is_none_or(|s| s.ptr != at.ptr) {
+        return make_twinned(view, at, twin);
+    }
+    let this = resource as crate::object::This;
+    let Some(copy) = crate::resource::host_copy(this) else {
+        return make_twinned(view, at, twin);
+    };
+    let began = std::time::Instant::now();
+    // (As `make_twinned`: a texture's view has no twin, nor a bias.)
+    let _ = take_twin_bias();
+    let first = crate::resource::first_shown(this);
+    let prefilled = copy.prefilled.load(Relaxed);
+    let stamp: ViewStamp = (std::sync::Arc::as_ptr(&copy) as usize, copy.serial, first, copy.base, prefilled);
+    let key = (resource, *desc);
+    let device = &host()?.device;
+    VIEW_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_none() {
+            *cache = ViewCache::new();
+        }
+        let Some(cache) = cache.as_mut() else {
+            return texture_srv(this, &copy, desc, first, prefilled, at).then(|| Some(copy.texture.clone()));
+        };
+        let again = match cache.made.get(&key) {
+            Some(&(was, slot)) if was == stamp => {
+                // SAFETY: a slot of this thread's cache heap, made by
+                // `texture_srv` from a host copy that is still this one
+                // (held by `copy`), to this thread's staged slot.
+                unsafe { device.CopyDescriptorsSimple(1, at, cache.slot(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+                VIEW_CACHE_STATS[0].fetch_add(1, Relaxed);
+                VIEW_CACHE_STATS[3].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+                return Some(Some(copy.texture.clone()));
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if !texture_srv(this, &copy, desc, first, prefilled, at) {
+            cache.made.remove(&key);
+            return None;
+        }
+        let slot = cache.slot_for(&key);
+        // SAFETY: this thread's staged slot, just made, to a slot of its
+        // cache heap; neither is seen by the card.
+        unsafe { device.CopyDescriptorsSimple(1, cache.slot(slot), at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        cache.made.insert(key, (stamp, slot));
+        VIEW_CACHE_STATS[1].fetch_add(1, Relaxed);
+        VIEW_CACHE_STATS[2].fetch_add(u64::from(again), Relaxed);
+        VIEW_CACHE_STATS[4].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        Some(Some(copy.texture.clone()))
+    })
 }
 
 /// The view `desc` of a host copy whose levels below `levels` the store
@@ -8279,6 +8482,77 @@ mod tests {
     /// What a slot is made as is made beside the heap and copied in whole: the
     /// slot's descriptor is the one the view has, and each thread makes its
     /// own.
+    /// A texture view copied from the thread's cache (`VICTORY_SYNC_VIEW_CACHE`)
+    /// is the descriptor made afresh, made once; another host copy of the
+    /// texture's has it made again, as made afresh for that one.
+    #[test]
+    fn a_cached_texture_view_is_the_one_made_afresh() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let (Some(_), Some(at)) = (host(), staged(false, 0)) else {
+            return; // no host GPU here
+        };
+        // 256x256 BC7, nine levels.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap();
+        // SAFETY: memory of our own that stays.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let texture = crate::resource::texture_at(memory as u64, &desc).unwrap();
+        let Some(copy) = crate::resource::host_copy(texture) else {
+            return; // the host made none
+        };
+        let bytes = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+            let mut bytes = [0u8; 32];
+            assert!(crate::host::read_into(at.ptr as *const u8, &mut bytes));
+            bytes
+        };
+        let stats = || [0, 1, 2].map(|i| VIEW_CACHE_STATS[i].load(Relaxed));
+        // Its own view, and one of its levels 2 on.
+        let mut levels = [98u32, 4, 5768, 0, 2, u32::MAX, 0, 0, 0, 0];
+        for view in [View::Shader(texture as usize, None), View::Shader(texture as usize, Some(levels))] {
+            assert!(make_twinned(&view, at, None).flatten().is_some());
+            let fresh = bytes(at);
+            null_view(at);
+            assert_ne!(bytes(at), fresh);
+            let [hits, made, again] = stats();
+            assert!(make_twinned_from_cache(&view, at, None).flatten().is_some());
+            assert_eq!(bytes(at), fresh, "made and kept");
+            assert_eq!(stats(), [hits, made + 1, again]);
+            null_view(at);
+            let kept = make_twinned_from_cache(&view, at, None).flatten();
+            assert_eq!(kept.as_ref().map(windows::core::Interface::as_raw), Some(windows::core::Interface::as_raw(&copy.texture)));
+            assert_eq!(bytes(at), fresh, "copied");
+            assert_eq!(stats(), [hits + 1, made + 1, again]);
+        }
+        // The same description of another texture is another view.
+        let mut other = desc;
+        other[4] = 128;
+        // SAFETY: as above.
+        let elsewhere = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let other = crate::resource::texture_at(elsewhere as u64, &other).unwrap();
+        levels[4] = 0;
+        let view = View::Shader(other as usize, Some(levels));
+        if crate::resource::host_copy(other).is_some() {
+            assert!(make_twinned(&view, at, None).flatten().is_some());
+            let fresh = bytes(at);
+            let [hits, made, again] = stats();
+            assert!(make_twinned_from_cache(&view, at, None).flatten().is_some());
+            assert_eq!(bytes(at), fresh);
+            assert_eq!(stats(), [hits, made + 1, again]);
+        }
+        // Levels made whole from the store since: made again.
+        let view = View::Shader(texture as usize, None);
+        let was = copy.prefilled.swap(3, Relaxed);
+        assert!(make_twinned(&view, at, None).flatten().is_some());
+        let fresh = bytes(at);
+        null_view(at);
+        let [hits, made, again] = stats();
+        assert!(make_twinned_from_cache(&view, at, None).flatten().is_some());
+        assert_eq!(bytes(at), fresh);
+        assert_eq!(stats(), [hits, made + 1, again + 1]);
+        copy.prefilled.store(was, Relaxed);
+    }
+
     #[test]
     fn views_are_made_beside_the_heap_and_copied_in() {
         let Some(host) = host() else {

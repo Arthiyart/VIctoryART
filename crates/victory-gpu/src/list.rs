@@ -2299,6 +2299,15 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 // SAFETY: an open list.
                 unsafe { list.list.barriers(&[barrier]) };
+                // A wait on every resource, as a title barrier's that
+                // `full_wait_noted` notes: the clamp passes after it may
+                // lean on it (`VICTORY_CLAMP_LEAD_QUIET`,
+                // `VICTORY_CLAMP_ENHANCED`). The title's waits after its
+                // compute passes are mostly these: noted only at barriers,
+                // no clamp pass ever found one (0.0 a frame in game).
+                if crate::draw::clamp_lead_quiet() || crate::indirect::enhanced_leads() {
+                    with_state(this, |list, state| state.full_wait_recorded(list));
+                }
             }
         }
     }

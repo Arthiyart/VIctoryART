@@ -557,6 +557,15 @@ impl<'a> Lower<'a> {
             let at = self.s.m.select(c, inside, at, outside);
             return (handle, at, inside, self.waterfall_here().then_some(slot));
         }
+        // `VICTORY_MEMORY_NEAR_WATERFALL=1`: the node's look shared as
+        // `memory_near` shares it, the waterfall over its slot as below.
+        if let Some(record) = near
+            && self.waterfall_shares()
+        {
+            let (slot, byte, mapped) = self.memory_near_slot(low, high, (low, high), guard, record);
+            let handle = self.memory_handle_at(slot, true);
+            return (handle, byte, mapped, Some(slot));
+        }
         if self.waterfall_here() {
             let (slot, byte) = self.memory_slot(low, high, guard, false);
             let mapped = self.page_there.expect("memory says");
@@ -608,6 +617,7 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::WAVE_OPS;
         let i32t = self.s.t.i32;
         let first = self.s.op(header, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[slot]);
+        self.s.m.tag(first, crate::emit::bitcode::Tag::Waterfall);
         let mine = self.s.m.cmp(header, pred::EQ, slot, first);
         self.s.m.terminate(header, Term::CondBr(mine, body, latch));
         self.cur = body;

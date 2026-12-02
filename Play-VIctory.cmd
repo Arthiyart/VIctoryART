@@ -158,6 +158,14 @@ rem 64 KiB view block, and blocks landed by several copies are checked per copy:
 rem 74.9 -> 56.1 MB a frame, frame 57.3 -> 54.7 ms.
 if not defined VICTORY_GUARD_FINE set "VICTORY_GUARD_FINE=1"
 if not defined VICTORY_LAND_TAKEN_SHARED set "VICTORY_LAND_TAKEN_SHARED=1"
+rem Our card work, 2 Dec A/B with VICTORY_GPU_SPLIT: narrower waits before indirect clamps, a
+rem clamp run kept across quiet syncs, no transitions back to common at list close, small sends
+rem copied by one pass: ours 8.7 -> 7.2 ms, card 36.4 -> 34.0 ms, frame 56.9 -> 53.0 ms.
+if not defined VICTORY_CLAMP_ENHANCED set "VICTORY_CLAMP_ENHANCED=1"
+if not defined VICTORY_CLOSE_NO_COMMON set "VICTORY_CLOSE_NO_COMMON=1"
+if not defined VICTORY_CLAMP_LEAD_QUIET set "VICTORY_CLAMP_LEAD_QUIET=1"
+if not defined VICTORY_RUN_THROUGH_QUIET_SYNCS set "VICTORY_RUN_THROUGH_QUIET_SYNCS=1"
+if not defined VICTORY_SEND_RUN_PASS set "VICTORY_SEND_RUN_PASS=1"
 rem Stage 3: the title records the next frame while the card finishes this one.
 rem It used to stretch skinned meshes and cloth for a frame; three fixes close the
 rem paths that sent older bytes over what the card had just written:
@@ -174,7 +182,11 @@ if not defined VICTORY_LATE_WAIT set "VICTORY_LATE_WAIT=3"
 if not defined VICTORY_ALIAS_LANDINGS set "VICTORY_ALIAS_LANDINGS=1"
 if not defined VICTORY_CARD_WRITES_HELD set "VICTORY_CARD_WRITES_HELD=1"
 if not defined VICTORY_CROSS_CARD set "VICTORY_CROSS_CARD=1"
-if not defined VICTORY_FRAMES_IN_FLIGHT set "VICTORY_FRAMES_IN_FLIGHT=1"
+rem Two frames in flight and the write watch asked on several threads, 2 Dec runs
+rem z-base/z-base2 against s-f2/s-ask: frame 49-51 -> 46.1 (two frames) -> 42.9 ms
+rem (with the asking spread), picture alike; copies spread too (VICTORY_COPY_SPREAD) were slower.
+if not defined VICTORY_FRAMES_IN_FLIGHT set "VICTORY_FRAMES_IN_FLIGHT=2"
+if not defined VICTORY_ASK_SPREAD set "VICTORY_ASK_SPREAD=1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 rem Opt-in, off here (ours, A/B pending): the frame limit lets the next frame
 rem be prepared once the flights still on the card write nothing back into
