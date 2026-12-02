@@ -1061,6 +1061,10 @@ impl Written {
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);
+        // Polled by the CPU: never a block the card owns (`crate::gpu_owned`;
+        // from RedLightDOWN/VIvidia 0c14ae5eff).
+        #[cfg(windows)]
+        crate::gpu_owned::pin_title_range(at as usize, bytes, "a value written when a list had run");
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
             if bytes == 4 {

@@ -375,6 +375,27 @@ mod range_memo_tests {
 /// kept from being read again.
 pub(crate) static MEMO_SAVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Whether a refresh around ranges shaders are writing asks the write watch
+/// once for the span of its gaps ([`Shadow::update_free_gaps`];
+/// `VICTORY_GAPS_ONE_ASK=1`; off by default: one asking per gap, as before).
+///
+/// From trustno1-coder/VIctory-NVIDIA dc66b9b787 (PR #2656, 0x4e454f; on
+/// there), opt-in as in ByBogdy/victory-bogdy c911af088e: a large heap can
+/// have 20 and more such ranges, each gap an asking with the ranges', the
+/// journal's and the guards' locks. The span's asking also covers the ranges
+/// shaders write (their notes stay in the journal; the gaps alone are
+/// copied), so it may guard blocks there that the gaps' askings left alone.
+/// Its line: "refreshes around ranges shaders write asked once" (per frame,
+/// spans and askings spared).
+fn gaps_one_ask() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GAPS_ONE_ASK").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame-rate line: refreshes whose gaps were asked about in
+/// one asking ([`gaps_one_ask`]), and the askings that spared.
+pub(crate) static GAPS_ONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Since the last frame-rate line, bytes of pages held in part that
 /// [`page_cover`] kept refreshes from reading and moving again.
 pub(crate) static COVER_KEPT: AtomicU64 = AtomicU64::new(0);
@@ -486,6 +507,9 @@ pub(crate) struct Shadow {
     /// made the first time a refresh of it meets a flight's reads, `None`
     /// inside if the window is too big for them.
     prints: std::sync::OnceLock<Option<crate::prints::Prints>>,
+    /// Its blocks the card owns now ([`crate::gpu_owned`],
+    /// `VICTORY_GPU_RESIDENT`): refreshes split around them only if any.
+    owned_blocks: std::sync::atomic::AtomicUsize,
 }
 
 /// Whether a refresh of a title buffer committed in a default heap (memory
@@ -6016,6 +6040,11 @@ impl Drop for Shadow {
         if self.mapped {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
+        // Blocks the card owns go back into title memory, which may outlive
+        // the copy (`crate::gpu_owned`).
+        if self.card.is_some() {
+            crate::gpu_owned::shadow_gone(self.id, self.start, self.len, &self.buffer, self.card_offset());
+        }
         if let Some(card) = &mut self.card {
             // From AnyXboxX (KainanP) d13ab9a9d.
             if self.by_address_card && by_address_live() {
@@ -7324,6 +7353,7 @@ impl Shadow {
             place_view: None,
             volume: std::sync::OnceLock::new(),
             prints: std::sync::OnceLock::new(),
+            owned_blocks: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -8541,11 +8571,31 @@ impl Shadow {
         }
         // From edsuuu/VI-BR-PORT 8f09bda62: no lock when no range is declared.
         let mut busy = self.pending_in(from, to);
+        // Blocks the card owns are left out as these are (`crate::gpu_owned`).
+        self.owned_out(from, to, &mut busy);
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
             busy.sort_unstable();
+            if gaps_one_ask() {
+                let mut gaps: Vec<(usize, usize)> = Vec::with_capacity(busy.len() + 1);
+                let mut at = from;
+                for (a, e) in busy {
+                    if a > at {
+                        gaps.push((at, a));
+                    }
+                    at = at.max(e);
+                }
+                if at < to {
+                    gaps.push((at, to));
+                }
+                return match gaps.as_slice() {
+                    [] => 0,
+                    &[(a, b)] => self.update_free(a, b),
+                    _ => self.update_free_gaps(&gaps),
+                };
+            }
             let (mut at, mut bytes) = (from, 0);
             for (a, e) in busy {
                 if a > at {
@@ -8559,6 +8609,19 @@ impl Shadow {
             return bytes;
         }
         self.update_free(from, to)
+    }
+
+    /// With blocks the card owns ([`crate::gpu_owned`]): their parts of
+    /// `[from, to)` join `busy`, which a refresh leaves out (counted).
+    fn owned_out(&self, from: usize, to: usize, busy: &mut Vec<(usize, usize)>) {
+        if !self.has_owned() {
+            return;
+        }
+        let owned = crate::gpu_owned::owned_runs(from, to);
+        if !owned.is_empty() {
+            crate::gpu_owned::note_skipped_refresh(owned.iter().map(|r| (r.1 - r.0) as u64).sum());
+            busy.extend(owned);
+        }
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -8846,6 +8909,50 @@ impl Shadow {
         Ok((from, to, taken.to_vec(), copied.ranged(from, to)))
     }
 
+    /// [`Shadow::update_free`] of several gaps (in order, apart) around
+    /// ranges shaders are writing, with one asking of the write watch for the
+    /// span from the first gap's start to the last one's end, whose pages are
+    /// then cut per gap ([`gaps_one_ask`]). From trustno1-coder/VIctory-NVIDIA
+    /// dc66b9b787 (PR #2656, 0x4e454f), via ByBogdy/victory-bogdy c911af088e.
+    fn update_free_gaps(&self, gaps: &[(usize, usize)]) -> usize {
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
+        }
+        let (span_from, span_to) = (gaps[0].0, gaps[gaps.len() - 1].1);
+        let refreshed = crate::watch::writes_with(span_from, span_to, true, |now, written| {
+            let prev = self.watched.load(Ordering::Relaxed);
+            let next = if prev == GUARDED || crate::watch::guarded(span_from, span_to) { GUARDED } else { 1 };
+            if next != prev {
+                self.watched.store(next, Ordering::Relaxed);
+            }
+            let mut total = 0;
+            for &(from, to) in gaps {
+                let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+                let lo = written.partition_point(|&(p, _)| p < first);
+                let hi = written.partition_point(|&(p, _)| p < last);
+                let copied = self.copy_stale(from, to, now, &written[lo..hi]);
+                total += copied;
+                self.refresh_check(from, to);
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                }
+            }
+            total
+        });
+        match refreshed {
+            Some(copied) => {
+                GAPS_ONE[0].fetch_add(1, Ordering::Relaxed);
+                GAPS_ONE[1].fetch_add(gaps.len() as u64 - 1, Ordering::Relaxed);
+                copied
+            }
+            // Not answered for the span: each gap as before.
+            None => gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum(),
+        }
+    }
+
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
@@ -8900,12 +9007,33 @@ impl Shadow {
             return (plans, 0);
         }
         let mut busy = self.pending_in(from, to);
+        // (Blocks the card owns: as in `update_counted`.)
+        self.owned_out(from, to, &mut busy);
         if busy.is_empty() {
             let copied = self.plan_free(from, to, &mut plans);
             return (plans, copied);
         }
         // Around ranges shaders are writing: the gaps, each as below.
         busy.sort_unstable();
+        if gaps_one_ask() {
+            let mut gaps: Vec<(usize, usize)> = Vec::with_capacity(busy.len() + 1);
+            let mut at = from;
+            for (a, e) in busy {
+                if a > at {
+                    gaps.push((at, a));
+                }
+                at = at.max(e);
+            }
+            if at < to {
+                gaps.push((at, to));
+            }
+            let copied = match gaps.as_slice() {
+                [] => 0,
+                &[(a, b)] => self.plan_free(a, b, &mut plans),
+                _ => self.plan_free_gaps(&gaps, &mut plans),
+            };
+            return (plans, copied);
+        }
         let (mut at, mut copied) = (from, 0);
         for (a, e) in busy {
             if a > at {
@@ -8917,6 +9045,42 @@ impl Shadow {
             copied += self.plan_free(at, to, &mut plans);
         }
         (plans, copied)
+    }
+
+    /// [`Shadow::plan_free`] of several gaps with one asking for their span,
+    /// as [`Shadow::update_free_gaps`] (`VICTORY_GAPS_ONE_ASK=1`).
+    fn plan_free_gaps<'a>(&'a self, gaps: &[(usize, usize)], plans: &mut Vec<Refreshed<'a>>) -> usize {
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            return gaps.iter().map(|&(a, b)| self.plan_free(a, b, plans)).sum();
+        }
+        let (span_from, span_to) = (gaps[0].0, gaps[gaps.len() - 1].1);
+        let planned = crate::watch::writes_with(span_from, span_to, true, |now, written| {
+            let prev = self.watched.load(Ordering::Relaxed);
+            let next = if prev == GUARDED || crate::watch::guarded(span_from, span_to) { GUARDED } else { 1 };
+            if next != prev {
+                self.watched.store(next, Ordering::Relaxed);
+            }
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            gaps.iter()
+                .map(|&(from, to)| {
+                    let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+                    let lo = written.partition_point(|&(p, _)| p < first);
+                    let hi = written.partition_point(|&(p, _)| p < last);
+                    let mut plan = self.plan_stale(&mut copied, from, to, now, &written[lo..hi], true);
+                    plan.flush = true;
+                    plan
+                })
+                .collect::<Vec<_>>()
+        });
+        match planned {
+            Some(made) => {
+                GAPS_ONE[0].fetch_add(1, Ordering::Relaxed);
+                GAPS_ONE[1].fetch_add(gaps.len() as u64 - 1, Ordering::Relaxed);
+                plans.extend(made);
+                0
+            }
+            None => gaps.iter().map(|&(a, b)| self.plan_free(a, b, plans)).sum(),
+        }
     }
 
     /// [`Shadow::plans`] of `[from, to)` (inside the buffer) where no shader
@@ -9701,6 +9865,47 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// Whether blocks of it are the card's ([`crate::gpu_owned`]).
+    pub(crate) fn has_owned(&self) -> bool {
+        self.owned_blocks.load(Ordering::Acquire) != 0
+    }
+
+    /// `n` more of its blocks are the card's.
+    pub(crate) fn add_owned_blocks(&self, n: usize) {
+        self.owned_blocks.fetch_add(n, Ordering::Release);
+    }
+
+    /// `n` of its blocks are the title's again.
+    pub(crate) fn sub_owned_blocks(&self, n: usize) {
+        let _ = self.owned_blocks.fetch_update(Ordering::Release, Ordering::Acquire, |n0| Some(n0.saturating_sub(n)));
+    }
+
+    /// The asking after which the copy took the 64 KiB block at title
+    /// address `va` whole (by page, or in a range taken whole; 0: not known).
+    pub(crate) fn copied_at_piece(&self, va: usize) -> u64 {
+        let start = self.start as usize;
+        let (lo, hi) = (va.max(start), (va + PAGE).min(start + self.len as usize));
+        if lo >= hi {
+            return 0;
+        }
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let page = copied.pages.get(va / PAGE - start / PAGE).copied().unwrap_or(0);
+        page.max(copied.ranged(lo, hi))
+    }
+
+    /// A block of it the card owned came back ([`crate::gpu_owned`]): its
+    /// bytes from the card, `bytes` at offset `at`, go into the CPU side
+    /// too, which no landing put them in while the card owned it. Nothing
+    /// else writes these bytes now: refreshes and landings left the block
+    /// out until it was listed the title's.
+    pub(crate) fn owned_pulled(&self, at: usize, bytes: &[u8]) {
+        if self.card.is_none() || self.data.is_null() || at.saturating_add(bytes.len()) > self.len as usize {
+            return;
+        }
+        // SAFETY: inside the CPU side's mapping (checked above).
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(at), bytes.len()) };
+    }
+
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
@@ -9958,6 +10163,10 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        // A block the card owns keeps what it wrote (`crate::gpu_owned`).
+        if crate::gpu_owned::keeps_landing(start + at, gpu.len()) {
+            return 0;
+        }
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -9999,6 +10208,7 @@ impl Shadow {
         self.card_changed(at, at + n);
         if written > 0 {
             crate::land::note_merged(self, start + at, n);
+            crate::gpu_owned::landed(self.id, self.len, start + at, n);
         }
         written
     }
@@ -10027,6 +10237,10 @@ impl Shadow {
             return 0;
         };
         if at + gpu.len() > self.len as usize {
+            return 0;
+        }
+        // A block the card owns keeps what it wrote (`crate::gpu_owned`).
+        if crate::gpu_owned::keeps_landing(start + at, gpu.len()) {
             return 0;
         }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -10076,6 +10290,7 @@ impl Shadow {
         if put > 0 {
             self.check_gpu_ro_merge(start + at, n, "card_merge_relay");
             crate::land::note_merged(self, start + at, n);
+            crate::gpu_owned::landed(self.id, self.len, start + at, n);
         }
         put
     }
@@ -10173,6 +10388,10 @@ impl Shadow {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
+            // A block the card owns keeps what it wrote (`crate::gpu_owned`).
+            if crate::gpu_owned::keeps_landing(self.start as usize + lo, hi - lo) {
+                continue;
+            }
             if held {
                 let mut near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
                 // SAFETY: the caller's: `hi - lo` fetched bytes.
@@ -10209,6 +10428,7 @@ impl Shadow {
             if merged > 0 {
                 self.check_gpu_ro_merge(self.start as usize + lo, hi - lo, "land_card");
                 self.note_landing(lo, hi);
+                crate::gpu_owned::landed(self.id, self.len, self.start as usize + lo, hi - lo);
             }
             put += merged;
         }

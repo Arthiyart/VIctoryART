@@ -696,6 +696,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             // ZigZagBoi1/ScarlettPort 745d6f36 (`engine/`, GPL-3.0-or-later).
             victory_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
+            victory_gpu::title_memory_freed_after(address as usize, 0);
             return;
         }
         let user = address.cast::<u8>();
@@ -705,6 +706,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
                 victory_gpu::title_memory_freed(user.sub(align) as usize, size & !WATCHED_BIT);
             }
             VirtualFree(user.sub(align).cast(), 0, MEM_RELEASE);
+            if watch_large() {
+                victory_gpu::title_memory_freed_after(user.sub(align) as usize, size & !WATCHED_BIT);
+            }
             return;
         }
         dealloc(
@@ -3021,6 +3025,11 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     }
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualFree(address, size, kind) };
+    // (What a look found there while it went is forgotten too:
+    // `VICTORY_COMMITTED_CACHE`.)
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        victory_gpu::title_memory_freed_after(address as usize, size);
+    }
     // Joined placeholders are empty again: no GPU protection is left.
     if ok != 0
         && kind & MEM_COALESCE_PLACEHOLDERS != 0

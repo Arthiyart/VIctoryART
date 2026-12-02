@@ -72,9 +72,15 @@ pub mod dxr_sizes;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod gpu_owned;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
+// Title memory known to be committed (`VICTORY_COMMITTED_CACHE`); the idea
+// of xcl-dev/xcl 3e04ddb464.
+#[cfg(windows)]
+mod known_committed;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
@@ -216,7 +222,7 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_protection};
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
+    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_freed_after, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };

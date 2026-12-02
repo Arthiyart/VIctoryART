@@ -620,6 +620,44 @@ pub fn rt_count() -> bool {
     rt_translation() && *ON.get_or_init(|| std::env::var_os("VICTORY_RT_COUNT").is_some_and(|v| v == "1"))
 }
 
+/// Whether the structure builder's views of title memory are globally
+/// coherent only in programs that load or store past their wave's cache
+/// (`VICTORY_BVH_COHERENT_GLC=1`; unset: all of them are, as before). From
+/// trustno1-coder/VIctory-NVIDIA #3063, via ByBogdy/victory-bogdy
+/// 34399c776c: of the builder's 52 programs 3 do (the refits that read what
+/// other groups wrote); a coherent view is not kept in the card's
+/// first-level cache. With the per-program loop limit below upstream
+/// measured 27.4 -> 31.4 fps in play with ray tracing (RTX 5090, 1440p).
+/// Part of the translation: the shader cache keys on it when on.
+pub fn builder_coherent_glc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_COHERENT_GLC").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// The loop limit of its own of the program translated on this thread
+    /// ([`with_program_loop_limit`]).
+    static PROGRAM_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, which translates one program, with `limit` as the limit of its
+/// loops in place of its stage's (`None`: its stage's). The host names such
+/// programs (`VICTORY_SHADER_LOOP_LIMIT_OF`, `victory-gpu`'s shader cache,
+/// which keys them apart). From trustno1-coder/VIctory-NVIDIA #3063, via
+/// ByBogdy/victory-bogdy 34399c776c.
+pub fn with_program_loop_limit<R>(limit: Option<u32>, f: impl FnOnce() -> R) -> R {
+    let was = PROGRAM_LOOP_LIMIT.with(|l| l.replace(limit.filter(|&n| n > 0)));
+    let r = f();
+    PROGRAM_LOOP_LIMIT.with(|l| l.set(was));
+    r
+}
+
+/// The loop limit of its own of the program being translated on this
+/// thread, if it has one ([`with_program_loop_limit`]).
+pub(crate) fn translating_loop_limit() -> Option<u32> {
+    PROGRAM_LOOP_LIMIT.with(std::cell::Cell::get)
+}
+
 /// Whether the builder runs ([`rt_translation`]), for the switches of other
 /// modules that act only with it (`crate::ir::clone_bound`).
 pub(crate) fn with_builder() -> bool {
@@ -631,21 +669,55 @@ pub(crate) fn with_builder() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass but the last one below (63).
+/// - unset: the first six passes below (63).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
 ///   says about its condition, 16 one read for one place within a block,
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
-///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   Not on unless asked: 64 the dwords of one console load read by one
+///   call for every four; and from caiocpl/victory-low-end (numbered 128 and
+///   256 there for the first two; 128 is taken here): 4096 more integer
+///   identities, compare and select folds; 8192 a private value's store
+///   given to its later reads, a store overwritten before any read left out,
+///   a group-shared read reused; 512 loop-invariant code out of loops (from
+///   blocks every iteration runs); 2048 the same from blocks an iteration
+///   may skip; 1024 a barrier left out where the one before already covers
+///   it, or between group-shared reads with no write between.
+///   `63 + 512 + 1024 + 2048 + 4096 + 8192 = 15935` is every pass but 64;
+///   `15999` every pass.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
+        return passes & bitcode::opt::ALL;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+// From caiocpl/victory-low-end 6a52a47b5a: a test's own passes.
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `shader_opt()` overridden to `passes` on the current thread
+/// (tests only; restores the previous override on unwind).
+#[cfg(test)]
+pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(passes)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// Whether the clean-up's reuse ([`shader_opt`]'s 4) gives a `getDimensions`
@@ -1648,7 +1720,17 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(all, 15999, "every pass, the opt-in ones and WIDE");
+        assert_eq!(parse_shader_opt(Some("127")), 127);
+        assert_eq!(parse_shader_opt(Some("128")), 0, "LOCAL_DIMS is not the switch's");
+        assert_eq!(parse_shader_opt(Some("256")), 0);
+        assert_eq!(parse_shader_opt(Some("4096")), super::bitcode::opt::EXT_FOLD);
+        assert_eq!(parse_shader_opt(Some("8192")), super::bitcode::opt::MEM_FWD);
+        assert_eq!(parse_shader_opt(Some("512")), super::bitcode::opt::LICM);
+        assert_eq!(parse_shader_opt(Some("1024")), super::bitcode::opt::BARRIERS);
+        assert_eq!(parse_shader_opt(Some("2048")), super::bitcode::opt::SPEC_LICM);
+        assert_eq!(parse_shader_opt(Some("15935")), all & !super::bitcode::opt::WIDE);
+        assert_eq!(parse_shader_opt(Some("15999")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

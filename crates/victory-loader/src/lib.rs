@@ -38,6 +38,8 @@ mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]
+pub mod submit_merge;
+#[cfg(windows)]
 mod threads;
 #[cfg(windows)]
 mod thunks;

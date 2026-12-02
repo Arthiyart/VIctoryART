@@ -2886,6 +2886,10 @@ impl ValueWait {
         if self.address == 0 {
             return true;
         }
+        // Polled by the CPU: never a block the card owns (`crate::gpu_owned`;
+        // from RedLightDOWN/VIvidia 0c14ae5eff).
+        #[cfg(windows)]
+        crate::gpu_owned::pin_title_range(self.address as usize, bytes, "a value a wait looks at");
         static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
             && !crate::texture::committed(self.address as *const u8, bytes)

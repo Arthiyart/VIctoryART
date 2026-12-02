@@ -1195,6 +1195,7 @@ impl<'a> Lower<'a> {
             let on = self.s.m.bin(c, Bin::Xor, off, on);
             let hit = self.s.m.bin(c, Bin::And, through, before);
             let hit = self.s.m.bin(c, Bin::And, hit, on);
+            let hit = self.bvh_not_inverted(c, bx, hit);
             let child = self.s.m.cmp(c, pred::NE, children[n], none);
             let hit = self.s.m.bin(c, Bin::And, hit, child);
             let hit = match there {
@@ -1216,6 +1217,24 @@ impl<'a> Lower<'a> {
             }
         }
         ids
+    }
+
+    /// `hit`, and not an inverted box (a minimum above its maximum on an
+    /// axis) when [`bvh::inverted_miss`] asks it missed; `hit` as it is
+    /// otherwise. From trustno1-coder/VIctory-NVIDIA #3067, via
+    /// ByBogdy/victory-bogdy 34399c776c.
+    fn bvh_not_inverted(&mut self, c: usize, bx: &[V], hit: V) -> V {
+        if !bvh::inverted_miss() {
+            return hit;
+        }
+        let mut inverted = self.s.m.cmp(c, pred::OGT, bx[0], bx[3]);
+        for a in 1..3 {
+            let past = self.s.m.cmp(c, pred::OGT, bx[a], bx[3 + a]);
+            inverted = self.s.m.bin(c, Bin::Or, inverted, past);
+        }
+        let yes = self.s.m.bool(true);
+        let ordered = self.s.m.bin(c, Bin::Xor, inverted, yes);
+        self.s.m.bin(c, Bin::And, hit, ordered)
     }
 
     /// One box (`[min x, y, z, max x, y, z]`) against the ray, in the current
@@ -1255,6 +1274,7 @@ impl<'a> Lower<'a> {
         let on = self.s.m.bin(c, Bin::Xor, off, on);
         let hit = self.s.m.bin(c, Bin::And, through, before);
         let hit = self.s.m.bin(c, Bin::And, hit, on);
+        let hit = self.bvh_not_inverted(c, &bx, hit);
         let has_child = self.s.m.cmp(c, pred::NE, child, none);
         let hit = self.s.m.bin(c, Bin::And, hit, has_child);
         let hit = match mapped {

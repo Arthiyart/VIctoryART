@@ -923,9 +923,81 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         drop(object);
         return;
     }
+    // From caiocpl/victory-low-end 094c272a08 (`VICTORY_RETIRE_ONCE`).
+    let started = if retire_once() { started.next_multiple_of(RETIRE_ROUND) } else { started };
+    if retire_once() && RETIRED_BY.with_borrow_mut(|by| already_waiting(by, object.as_raw() as usize, started)) {
+        RETIRED_ONCE[0].fetch_add(1, Ordering::Relaxed);
+        drop(object);
+        return;
+    }
+    if retire_once() {
+        RETIRED_ONCE[1].fetch_add(1, Ordering::Relaxed);
+    }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     reap::retired_one();
     retired().push_back((started, Retired::Resource(object)));
+}
+
+/// Whether a resource this thread retired already, for as late a submission,
+/// is let go at once instead of waiting again (`VICTORY_RETIRE_ONCE=1`; off
+/// by default): the entry that waits keeps it alive as long (or [`bury`]
+/// dropped that entry, and then this one is due too, so an address used
+/// again is safe as well). Descriptor slots retire their old resource at
+/// every draw's slot, the same textures and scratch chunks over and over:
+/// each was a lock of [`RETIRED`], an entry, and a release on the thread
+/// that buries (upstream ~82,000 a frame). Submission numbers are rounded up
+/// to [`RETIRE_ROUND`] with it, so most of a frame's retirements of one find
+/// it waiting. From caiocpl/victory-low-end 094c272a08 (a fork of
+/// edsuuu/VI-BR-PORT; on by default there).
+fn retire_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_RETIRE_ONCE"))
+}
+
+/// Submissions a retired resource may wait longer than it has to with
+/// [`retire_once`].
+const RETIRE_ROUND: u64 = 8;
+
+/// With [`retire_once`], since the last line: resources let go at once
+/// (already waiting), and those that went to wait.
+static RETIRED_ONCE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the object at `at` is in `by` waiting for `started` or later;
+/// if not, it is from now on.
+fn already_waiting(by: &mut [(usize, u64)], at: usize, started: u64) -> bool {
+    let entry = &mut by[((at >> 4) ^ (at >> 14)) % by.len()];
+    let waits = entry.0 == at && entry.1 >= started;
+    if !waits {
+        *entry = (at, started);
+    }
+    waits
+}
+
+thread_local! {
+    /// The resources this thread retired lately, by address, with the
+    /// submission they wait for ([`retire_once`]).
+    static RETIRED_BY: std::cell::RefCell<[(usize, u64); 512]> = const { std::cell::RefCell::new([(0, 0); 512]) };
+}
+
+/// The lines of [`retire_once`] and [`card_before_aside`] (with their
+/// switches on), every second.
+fn retire_once_line(frames: f64) {
+    if card_before_aside() {
+        let [n, us, ready] = [0, 1, 2].map(|i| CARD_RESETS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "lists of the copies in the card's memory per frame (VICTORY_CARD_BEFORE_ASIDE=1): {n:.1} reset aside, {:.2} ms \
+             there (off the submitting thread); {ready:.1} taken reset already",
+            us / 1e3
+        );
+    }
+    if !retire_once() {
+        return;
+    }
+    let [once, waited] = [0, 1].map(|i| RETIRED_ONCE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "resources retired per frame (VICTORY_RETIRE_ONCE=1): {once:.0} already waiting and let go at once (a lock of the \
+         retired objects and an entry spared each), {waited:.0} went to wait"
+    );
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -3996,6 +4068,109 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// A mapped buffer a list holds until it is reset ([`held_buffer`]).
+struct HeldBuf {
+    buffer: ID3D12Resource,
+    data: usize,
+}
+
+// SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
+// used by the one list that holds it.
+unsafe impl Send for HeldBuf {}
+
+/// Kinds of [`HeldBuf`]: upload heap; shared (with [`card_steps`] the card
+/// may fill a list's upload).
+const HELD_UPLOAD: usize = 0;
+const HELD_SHARED: usize = 1;
+
+/// Buffers lists held, by kind, that nothing else references since their
+/// list was reset (its submissions ran: as its scratch chunks), kept for the
+/// next of the same kind and size ([`buffer_pool`]).
+static HELD_SPARE: Mutex<[Spare<HeldBuf>; 2]> = Mutex::new([const { Spare::new() }; 2]);
+
+/// Since the last line: held buffers made, taken from [`HELD_SPARE`], and
+/// let go at a reset (still referenced, or past [`held_most`]).
+static HELD_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether lists' uploads (`HostList::upload`) and scratch too big for a
+/// chunk are kept when the list is reset and given to the next list that
+/// asks for one of the same kind and size (rounded up to a power of two,
+/// 64 KiB at least), as scratch chunks are (`VICTORY_BUFFER_POOL=1`; off by
+/// default): each was made anew, several a frame on the list threads, each
+/// waited for at its creation and residency (upstream 11-21 ms a frame among
+/// them, run s4). Reused only after the reset that let them go, and only
+/// with no other reference. From caiocpl/victory-low-end 094c272a08 (a fork
+/// of edsuuu/VI-BR-PORT; on by default there).
+fn buffer_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BUFFER_POOL"))
+}
+
+/// The most bytes [`HELD_SPARE`] keeps, all kinds (`VICTORY_BUFFER_POOL_MB`,
+/// 128 by default: half of upstream's, for a PC of 16 GB).
+fn held_most() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| std::env::var("VICTORY_BUFFER_POOL_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(128).min(4096)) << 20
+}
+
+/// A mapped buffer of `kind` and at least `size` bytes for a list to hold
+/// until it is reset: one kept ([`HELD_SPARE`]) or one `make` makes of the
+/// size rounded; with its bytes.
+fn held_buffer(
+    size: u64,
+    kind: usize,
+    make: impl FnOnce(u64) -> Option<(ID3D12Resource, *mut u8)>,
+) -> Option<(HeldBuf, u64)> {
+    let size = size.max(64 << 10).next_power_of_two();
+    if let Some(held) = HELD_SPARE.lock().unwrap_or_else(|e| e.into_inner())[kind].take(size) {
+        HELD_STATS[1].fetch_add(1, Ordering::Relaxed);
+        return Some((held, size));
+    }
+    let (buffer, data) = make(size)?;
+    HELD_STATS[0].fetch_add(1, Ordering::Relaxed);
+    Some((HeldBuf { buffer, data: data as usize }, size))
+}
+
+/// A list was reset: the buffers it held go to [`HELD_SPARE`], but those
+/// something else still references (a descriptor slot) and those past
+/// [`held_most`].
+fn give_held(held: Vec<(HeldBuf, u64, usize)>) {
+    if held.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = HELD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for (buffer, size, kind) in held {
+            let others = spare.iter().map(|s| s.bytes).sum::<u64>() - spare[kind].bytes;
+            let back = if references(&buffer.buffer) > 1 {
+                Some(buffer)
+            } else {
+                spare[kind].give(buffer, size, held_most().saturating_sub(others))
+            };
+            if let Some(buffer) = back {
+                HELD_STATS[2].fetch_add(1, Ordering::Relaxed);
+                freed.push(buffer);
+            }
+        }
+    }
+    // Freed outside the lock.
+    drop(freed);
+}
+
+/// The line of [`buffer_pool`] (with its switch on), every second.
+fn buffer_pool_line(frames: f64) {
+    if !buffer_pool() {
+        return;
+    }
+    let [made, taken, freed] = [0, 1, 2].map(|i| HELD_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let kept = HELD_SPARE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.bytes).sum::<u64>() >> 20;
+    tracing::info!(
+        "lists' uploads and big scratch per frame (VICTORY_BUFFER_POOL=1): {made:.1} made, {taken:.1} taken from those kept \
+         (a creation and its wait spared each), {freed:.1} let go; {kept} MB kept"
+    );
+}
+
 /// Scratch chunks in the card's memory no list holds ([`scratch_card`]), at
 /// most [`SPARE_CARD_MOST`] bytes of them. From ProjectLeonida/mandy 7b907de52.
 static SPARE_CARD: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
@@ -4228,6 +4403,10 @@ struct CardWork {
     /// After them, in the same submission: the compare of the declared
     /// ranges with their bytes from before. As `sync`.
     check: Vec<Prelude>,
+    /// Lists of `sync` and of `check` reset already, by the thread that
+    /// resets them once their plan is done ([`card_before_aside`]).
+    sync_ready: Vec<Prelude>,
+    check_ready: Vec<Prelude>,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
     /// Where the pieces that differ are fetched to: PC memory, mapped.
@@ -4261,6 +4440,103 @@ struct CardWork {
 unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
+
+impl CardWork {
+    /// A list of `check` (or of `sync`) for a plan, and whether it is reset
+    /// already ([`card_before_aside`]). One the resetting thread has not
+    /// come to yet is taken from it (the caller resets it) before the caller
+    /// makes a new one. `None`: make one.
+    fn take(&mut self, check: bool) -> Option<(Prelude, bool)> {
+        let (ready, given) = if check { (&mut self.check_ready, &mut self.check) } else { (&mut self.sync_ready, &mut self.sync) };
+        if let Some(list) = ready.pop() {
+            CARD_RESETS[2].fetch_add(1, Ordering::Relaxed);
+            return Some((list, true));
+        }
+        if let Some(list) = given.pop() {
+            return Some((list, false));
+        }
+        if !card_before_aside() {
+            return None;
+        }
+        let mut resetting = RESETTING.lock().unwrap_or_else(|e| e.into_inner());
+        let at = resetting.iter().rposition(|g| g.0 == check)?;
+        Some((resetting.swap_remove(at).1, false))
+    }
+}
+
+/// Whether the lists of [`CardWork`] are reset by a thread of their own once
+/// their plan is done (`VICTORY_CARD_BEFORE_ASIDE=1`; off by default), not by
+/// the submitting thread (or the card thread) when the next plan takes them:
+/// a round of the copies in the card's memory resets two lists, each two
+/// slow calls into the driver, and nothing needs them done before the next
+/// plan takes the list. From caiocpl/victory-low-end 094c272a08 (a fork of
+/// edsuuu/VI-BR-PORT; on by default there: profile r8, 142 samples for a
+/// handful of rounds a frame, ~28 rounds a frame in heavy scenes).
+fn card_before_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_BEFORE_ASIDE"))
+}
+
+/// A list of [`CardWork`] given back by its plan (`true`: one of `check`),
+/// not reset yet.
+struct Given(bool, Prelude);
+
+// SAFETY: D3D12 objects, used by one thread at a time: whoever took it out
+// of [`RESETTING`] or [`CardWork`].
+unsafe impl Send for Given {}
+
+/// The lists given back for the resetting thread ([`reset_given`]). Taken
+/// after [`CARD_WORK`] where both are held.
+static RESETTING: Mutex<Vec<Given>> = Mutex::new(Vec::new());
+static RESET_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// With [`card_before_aside`], since the last line: lists reset aside and
+/// their microseconds, lists a plan took reset already.
+static CARD_RESETS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// With [`card_before_aside`]: `list`, whose plan is done, goes to the
+/// resetting thread.
+fn give_to_reset(check: bool, list: Prelude) {
+    RESETTING.lock().unwrap_or_else(|e| e.into_inner()).push(Given(check, list));
+    RESET_MOVED.notify_one();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-card-reset".into()).spawn(reset_given);
+    });
+}
+
+/// The resetting thread: each list given back is reset (outside every lock)
+/// and goes back to [`CardWork`] ready for the next plan.
+fn reset_given() {
+    loop {
+        let Given(check, list) = {
+            let mut given = RESETTING.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(g) = given.pop() {
+                    break g;
+                }
+                given = RESET_MOVED.wait(given).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let began = std::time::Instant::now();
+        let (allocator, command) = &list;
+        // SAFETY: the list's plan is done: it has run on the card.
+        let reset = unsafe { allocator.Reset().and_then(|()| command.Reset(allocator, None)) }.is_ok();
+        CARD_RESETS[0].fetch_add(1, Ordering::Relaxed);
+        CARD_RESETS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = work.as_mut() else {
+            continue;
+        };
+        // (One that failed is reset again when taken, which then says why.)
+        match (check, reset) {
+            (true, true) => work.check_ready.push(list),
+            (true, false) => work.check.push(list),
+            (false, true) => work.sync_ready.push(list),
+            (false, false) => work.sync.push(list),
+        }
+    }
+}
 
 /// What of [`CardWork`] never changes once made, read without its lock
 /// (trustno1-coder/VIctory-NVIDIA c00ff464e): `CARD_WORK` is then held only
@@ -4909,6 +5185,9 @@ struct Deferred {
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
+    /// With [`buffer_pool`]: those of `uploads` from [`held_buffer`], with
+    /// their bytes and kind, for [`HELD_SPARE`] at the reset.
+    pooled: Vec<(HeldBuf, u64, usize)>,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
@@ -5041,6 +5320,7 @@ impl Deferred {
             copies,
             uploads,
             upload_bytes,
+            pooled,
             kept,
             kept_once,
             bound,
@@ -5061,6 +5341,8 @@ impl Deferred {
         copies.clear();
         uploads.clear();
         *upload_bytes = 0;
+        // (After `uploads`: what they held of these is let go.)
+        give_held(std::mem::take(pooled));
         kept.clear();
         kept_once.clear();
         bound.clear();
@@ -5998,13 +6280,13 @@ fn card_spawn(job: CompareJob) -> Result<std::sync::mpsc::Receiver<CompareDone>,
         };
         let _recording = crate::timeline::span("copies in the card's memory: the compare, beside");
         let began = std::time::Instant::now();
-        let CompareJob { check, ranges, jobs_window, capture, flown } = job;
+        let CompareJob { check, ready, ranges, jobs_window, capture, flown } = job;
         let recorded = match CARD_SHARED.get() {
             // SAFETY: as `record_compare` asks: the list is this thread's
             // until it answers (its last run finished before it was pooled);
             // the plan holds the copies; the entries are the plan's.
             Some(shared) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                record_compare(shared, &check, &ranges, jobs_window, capture, flown)
+                record_compare(shared, &check, ready, &ranges, jobs_window, capture, flown)
             })),
             None => Ok(Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))),
         };
@@ -6035,6 +6317,8 @@ fn card_spawn(job: CompareJob) -> Result<std::sync::mpsc::Receiver<CompareDone>,
 /// that thread alone until it answers, and what [`record_compare`] reads.
 struct CompareJob {
     check: Prelude,
+    /// `check` is reset already ([`card_before_aside`]).
+    ready: bool,
     ranges: Vec<CardRange>,
     jobs_window: Option<u32>,
     capture: Option<Capture>,
@@ -6079,6 +6363,7 @@ struct CardAside {
 unsafe fn record_compare(
     shared: &CardShared,
     check: &Prelude,
+    ready: bool,
     ranges: &[CardRange],
     jobs_window: Option<u32>,
     capture: Option<Capture>,
@@ -6095,8 +6380,11 @@ unsafe fn record_compare(
     }
     // SAFETY: the caller's; live buffers; the compare's own root signature.
     unsafe {
-        allocator.Reset()?;
-        list.Reset(allocator, None)?;
+        // (Reset already, by the resetting thread: `card_before_aside`.)
+        if !ready {
+            allocator.Reset()?;
+            list.Reset(allocator, None)?;
+        }
         // What the submission's shaders wrote, first.
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -6771,6 +7059,39 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
         }
     }
     *ranges = out;
+}
+
+std::thread_local! {
+    /// What this thread submits is a list of ours ([`Host::own_flight`]) that
+    /// needs no round of the title's heaps' records ([`own_needs_no_records`]).
+    static OWN_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// From ReTerryDavis/ReVIctory 57aa7d105f (via ByBogdy/victory-bogdy
+// 34399c776c): a present's copy goes to the card without a round of the
+// heaps' records of its own.
+/// Whether a list of ours ([`Host::own_flight`]: the present's copy, in play)
+/// goes to the card without a round of the heaps' records of its own
+/// (`VICTORY_PRESENT_ALONE=1`; off by default: with one, as before; named by
+/// `VICTORY_AB` in diagnostics builds).
+///
+/// A submission waits, before it is sent, until what the title copied into
+/// its descriptor heaps as bytes is made for the card
+/// (`crate::descriptor::SyncedHeaps`): its lists read it there. The present's
+/// copy names nothing of the title's heaps: the picture is copied or
+/// composed, the panel, notices and menu drawn out of heaps of ours, FSR with
+/// its own. Its round had nothing to run beside and the submitting thread
+/// stood through it: ReVIctory measured 1.1 ms a frame (play-20261128-170540).
+/// The rounds the title's submissions need are asked for by them; only the
+/// case where no round is known yet (`crate::port_journal::needed` 0) is left
+/// out, as upstream. The heaps' line's "ms waited for" shows the change.
+fn own_needs_no_records() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PRESENT_ALONE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PRESENT_ALONE"))
 }
 
 /// Whether anything is in the air.
@@ -8214,6 +8535,7 @@ mod frame_ranges;
 pub(crate) mod frameholds;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
+mod fastcopy;
 mod lazy;
 mod panel;
 pub(crate) mod place;
@@ -8929,6 +9251,8 @@ impl Host {
                 CardWork {
                     sync: vec![list()?],
                     check: vec![list()?],
+                    sync_ready: Vec::new(),
+                    check_ready: Vec::new(),
                     fetch: list()?,
                     fetched: None,
                     fetched_large_at: 0,
@@ -9076,9 +9400,9 @@ impl Host {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_mut()
-                .and_then(|w| w.sync.pop())
-                .or_else(|| self.make_prelude());
-            let Some(sync) = sync else {
+                .and_then(|w| w.take(false))
+                .or_else(|| self.make_prelude().map(|p| (p, false)));
+            let Some((sync, ready)) = sync else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
@@ -9088,8 +9412,12 @@ impl Host {
             // live buffers, and the ranges lie in them.
             let recorded = unsafe {
                 (|| -> windows::core::Result<()> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
+                    // (Reset already, by the resetting thread:
+                    // `card_before_aside`.)
+                    if !ready {
+                        allocator.Reset()?;
+                        list.Reset(allocator, None)?;
+                    }
                     // (`send::take`'s long copies run beside this recording,
                     // which names offsets only; with the up-copy check they
                     // are waited for first, as before. From
@@ -9360,6 +9688,26 @@ impl Host {
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             let lazy_copy = twin && lazy::on(shadow);
             let start = shadow.span().0 as usize;
+            // Blocks the card owns are not compared: what it wrote there
+            // stays there (`crate::gpu_owned`; from RedLightDOWN/VIvidia
+            // 0c14ae5eff).
+            let spans: Vec<(usize, usize)> = if shadow.has_owned() {
+                spans
+                    .into_iter()
+                    .flat_map(|(from, to)| {
+                        if !crate::gpu_owned::any_in(from, to) {
+                            return vec![(from, to)];
+                        }
+                        let parts = crate::gpu_owned::unowned_subranges(from, to);
+                        let all = shadow.card_span(from, to).map_or(0, |s| u64::from(s.pieces));
+                        let kept: u64 = parts.iter().filter_map(|&(a, b)| shadow.card_span(a, b)).map(|s| u64::from(s.pieces)).sum();
+                        crate::gpu_owned::note_skipped_compare(all.saturating_sub(kept));
+                        parts
+                    })
+                    .collect()
+            } else {
+                spans
+            };
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
@@ -9464,10 +9812,10 @@ impl Host {
             }
             work.taken = at;
             work.out += 1;
-            any.then(|| work.check.pop())
+            any.then(|| work.take(true))
         };
         if let Some(pooled) = check {
-            let Some(check) = pooled.or_else(|| self.make_prelude()) else {
+            let Some((check, ready)) = pooled.or_else(|| self.make_prelude().map(|p| (p, false))) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let capture = plan.capture.map(|(c, _)| c);
@@ -9475,7 +9823,7 @@ impl Host {
             // it alone holds until it answers; this thread waits for it where
             // the list joins the submission's (`card_join`).
             let check = if aside && card_aside() {
-                match card_spawn(CompareJob { check, ranges: plan.ranges.clone(), jobs_window, capture, flown }) {
+                match card_spawn(CompareJob { check, ready, ranges: plan.ranges.clone(), jobs_window, capture, flown }) {
                     Ok(answer) => {
                         plan.aside = Some(CardAside { answer, jobs_window, flown });
                         None
@@ -9493,7 +9841,7 @@ impl Host {
                 // SAFETY: the list's last run finished (its submission was
                 // waited for, and it came back after that); live buffers; the
                 // entries of `jobs_window` are this plan's.
-                match unsafe { record_compare(shared, &check, &plan.ranges, jobs_window, capture, flown) } {
+                match unsafe { record_compare(shared, &check, ready, &plan.ranges, jobs_window, capture, flown) } {
                     Ok(list) => plan.check = Some(list),
                     Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
                 }
@@ -9548,7 +9896,7 @@ impl Host {
         // SAFETY: a list of our own, just made; live buffers; the entries of
         // `jobs_window` are this plan's (the card thread is done with them:
         // it answered, or is gone).
-        match unsafe { record_compare(shared, &check, &plan.ranges, aside.jobs_window, capture, aside.flown) } {
+        match unsafe { record_compare(shared, &check, false, &plan.ranges, aside.jobs_window, capture, aside.flown) } {
             Ok(list) => plan.check = Some(list),
             Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
         }
@@ -9587,8 +9935,16 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
+        // (Off the submitting and card threads: `card_before_aside`.)
+        let aside = card_before_aside();
         for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+            if aside {
+                give_to_reset(check, list);
+            } else if check {
+                work.check.push(list)
+            } else {
+                work.sync.push(list)
+            }
         }
         // Its captured pieces are merged (or it never ran): its slots are
         // free ([`land_capture`]).
@@ -9889,6 +10245,12 @@ impl Host {
                             // Write-combined title memory: counted, left out with
                             // VICTORY_SKIP_WC_LAND (`crate::wc`; bymsec/victory-rx580 f06c9e4 (GPL-3)).
                             let title = r.shadow.span().0 as usize + lo;
+                            // A block the card owns: not fetched, nor landed
+                            // (`crate::gpu_owned`).
+                            if crate::gpu_owned::keeps_landing(title, hi - lo) {
+                                seen.insert((copy, lo, hi));
+                                continue;
+                            }
                             if !crate::wc::land_card_piece(&r.shadow, title, hi - lo, r.declared.1.saturating_sub(r.declared.0)) {
                                 seen.insert((copy, lo, hi));
                                 continue;
@@ -10608,7 +10970,10 @@ impl Host {
     // From Biskwit/VIctory-reloaded a82c8c6 (via bymsec/victory-rx580 58337f726f).
     fn own_flight(&self, list: &HostList, present: Option<(&IDXGISwapChain3, bool)>) -> (u64, bool) {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true, present.is_some()) else {
+        OWN_LIST.set(own_needs_no_records());
+        let submitted = self.submit(&[list], &[], true, present.is_some());
+        OWN_LIST.set(false);
+        let Some((submitted, sent)) = submitted else {
             return (0, false);
         };
         let number = sent.number;
@@ -11269,6 +11634,8 @@ impl Host {
         // the title submitted it, if that is known (`crate::port_journal`).
         let heaps_on = crate::port_journal::on();
         let heaps_synced = match crate::port_journal::needed() {
+            // `VICTORY_PRESENT_ALONE=1`: a list of ours reads no heap of the title's.
+            0 if OWN_LIST.get() => crate::descriptor::SyncedHeaps::none(),
             0 => crate::descriptor::begin_sync_heaps(),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
         };
@@ -11856,6 +12223,11 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
+            // Signalled: the sends that brought the card's copies up to date
+            // are behind the highest fence value, which a pull back waits
+            // for. Blocks landed in frames in a row may be the card's now
+            // (`VICTORY_GPU_RESIDENT`; from RedLightDOWN/VIvidia 0c14ae5eff).
+            crate::gpu_owned::promote_ready(&back);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
@@ -13736,6 +14108,27 @@ impl HostList {
         // With `VICTORY_UPLOAD_RESIDENT=1` too: resident at creation, no
         // `MakeResident()` per upload. From bymsec/victory-rx580 6a174a4,
         // from ITzNomadic/VIctory ce8f46eb (GPL-3).
+        // (`VICTORY_BUFFER_POOL`: one a list let go at its reset, if one of
+        // the size is kept. From caiocpl/victory-low-end 094c272a08.)
+        let kind = if card_steps::stage() > 1 { HELD_SHARED } else { HELD_UPLOAD };
+        if buffer_pool() {
+            let (held, size) = held_buffer(size, kind, |size| {
+                if kind == HELD_SHARED {
+                    if reap::upload_resident() {
+                        reap::list_upload_made();
+                    }
+                    if upload_no_map_wait() || reap::upload_resident() { host.later_shared_buffer(size) } else { host.shared_buffer(size) }
+                } else {
+                    host.upload_buffer(size)
+                }
+            })?;
+            let (buffer, data) = (held.buffer.clone(), held.data as *mut u8);
+            name(&buffer, || format!("list upload {size:#x}"));
+            let mut deferred = self.deferred();
+            deferred.hold_upload(buffer.clone(), size);
+            deferred.pooled.push((held, size, kind));
+            return Some((buffer, data));
+        }
         let (buffer, data) = if card_steps::stage() > 1 {
             if reap::upload_resident() {
                 reap::list_upload_made();
@@ -13778,6 +14171,20 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
+            // (`VICTORY_BUFFER_POOL`: as `HostList::upload`.)
+            if buffer_pool() {
+                drop(s);
+                let (chunk, size) = held_buffer(len, HELD_UPLOAD, |size| host.upload_buffer(size))?;
+                let (buffer, data) = (chunk.buffer.clone(), chunk.data as *mut u8);
+                name(&buffer, || format!("list scratch {size:#x}"));
+                // SAFETY: a live buffer.
+                let base = unsafe { buffer.GetGPUVirtualAddress() };
+                let kept = held.then(|| buffer.clone());
+                let mut deferred = self.deferred();
+                deferred.hold_upload(buffer, size);
+                deferred.pooled.push((chunk, size, HELD_UPLOAD));
+                return Some((base, 0, data, kept));
+            }
             let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
@@ -16850,6 +17257,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
+        // Nor a block the card owns (`crate::gpu_owned`).
+        crate::gpu_owned::demote_range(dst as usize, len, "a copy into title memory");
     }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
@@ -16942,6 +17351,7 @@ pub(crate) fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize) -> bool 
     }
     // The kernel writes the destination: it must not be guarded.
     crate::watch::writing(dst as usize, len);
+    crate::gpu_owned::demote_range(dst as usize, len, "a copy into title memory");
     read(src, dst, len)
 }
 
@@ -17004,6 +17414,7 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
 /// it is there and this.
 fn zero(to: *mut u8, n: usize) {
     static ZEROS: [u8; 4096] = [0; 4096];
+    crate::gpu_owned::demote_range(to as usize, n, "zeros into title memory");
     if n <= ZEROS.len() && crate::safecopy::on() {
         // SAFETY: a destination that is not there fails the copy.
         if !unsafe { crate::safecopy::copy(to, ZEROS.as_ptr(), n) } {
@@ -17067,6 +17478,10 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // A block the card owns is pulled back first: the kernel's read would
+    // fail on it (a copy of ours would fault, and pull it back too).
+    // (`crate::gpu_owned`; from RedLightDOWN/VIvidia 0c14ae5eff.)
+    crate::gpu_owned::demote_range(src as usize, len, "a read of title memory");
     // (Which way the bytes came, counted only when they all did: from
     // zortos293/XSEmu ed58ff898d, 550e6de709.)
     if crate::safecopy::on() {
@@ -17118,6 +17533,8 @@ fn direct_writes() -> bool {
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // (A block the card owns: the kernel's write would fail on it.)
+    crate::gpu_owned::demote_range(dst as usize, len, "a write into title memory");
     let direct = direct_writes();
     let since = crate::watch::changes();
     let write = |at: usize, n: usize| {
@@ -17575,6 +17992,10 @@ impl Meter {
             crate::volume::line();
             crate::draw::constant_views_line(frames);
             crate::descriptor::sync_line(frames);
+            // VICTORY_COMMITTED_CACHE, VICTORY_RETIRE_ONCE, VICTORY_CARD_BEFORE_ASIDE.
+            crate::known_committed::line(frames);
+            retire_once_line(frames);
+            buffer_pool_line(frames);
             late_line(frames);
             reap::line(frames);
             overlap_line(frames);
@@ -17594,6 +18015,8 @@ impl Meter {
             // VICTORY_REFRESH_STAMPS, VICTORY_REFRESH_CHECK.
             crate::watch::stamp_line(frames);
             crate::shadow::skip_check_line(frames);
+            // VICTORY_GPU_RESIDENT.
+            crate::gpu_owned::report(frames);
             let walked = ONE_WALKS.swap(0, Ordering::Relaxed) as f64 / frames;
             if walked > 0.0 {
                 tracing::info!("lists gone through once for a submission's asking and its refreshes in front per frame (VICTORY_ONE_WALK=1): {walked:.1}");
@@ -17873,6 +18296,16 @@ impl Meter {
                             "ranges of copies known as taken whole by the memo alone, per frame (VICTORY_RANGE_MEMO=1; unset: the last and the longest only): {looks:.0} refreshes found to copy nothing ({:.1} MB not read again), {:.1} MB more left out of refreshes that copied",
                             look_bytes / 1e6,
                             kept / 1e6
+                        );
+                    }
+                }
+                {
+                    // `VICTORY_GAPS_ONE_ASK=1` (`crate::shadow::gaps_one_ask`).
+                    let [spans, spared] =
+                        [0, 1].map(|i| crate::shadow::GAPS_ONE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    if spans != 0.0 {
+                        tracing::info!(
+                            "refreshes around ranges shaders write asked once, per frame (VICTORY_GAPS_ONE_ASK=1): {spans:.1} spans, {spared:.1} askings of the write watch spared"
                         );
                     }
                 }

@@ -1055,7 +1055,25 @@ pub(crate) fn lock_waits(frames: f64) -> String {
         let [n, ns] = [0, 1].map(|i| WAITS[what][i].swap(0, std::sync::atomic::Ordering::Relaxed));
         format!("{:.0} {:.2} ms", n as f64 / frames, ns as f64 / 1e6 / frames)
     };
-    format!("ranges held {}, journal read {}, journal noted in {}, guards {}", of(0), of(1), of(2), of(3))
+    let [spun, slept] = [0, 1].map(|i| GUARD_SPUN[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    format!(
+        "ranges held {}, journal read {}, journal noted in {}, guards {} ({spun:.0} had by trying again, {slept:.0} tried and slept; VICTORY_GUARD_SPIN)",
+        of(0),
+        of(1),
+        of(2),
+        of(3)
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn guard_spin_is_off_unless_set_and_capped() {
+    // From ByBogdy/victory-bogdy c4dbea2857's test, with our default (off).
+    assert_eq!(guard_spin_from(None), 0);
+    assert_eq!(guard_spin_from(Some("x")), 0);
+    assert_eq!(guard_spin_from(Some("0")), 0);
+    assert_eq!(guard_spin_from(Some(" 50 ")), 50);
+    assert_eq!(guard_spin_from(Some("5000")), 1000);
 }
 
 /// The page ranges some thread is asking about: asking forgets what it
@@ -3697,6 +3715,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    crate::known_committed::allocated(at, len);
     refusals_given(at, len);
     // (Title memory may be sealed when cold, `VICTORY_ASK_SEAL`.)
     seal::allocated(at, len);
@@ -4349,7 +4368,14 @@ fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_write() {
         return g;
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+    waited(3, || {
+        spun(|| match GUARDS.try_write() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        })
+        .unwrap_or_else(|| GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+    })
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -4358,7 +4384,77 @@ fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_read() {
         return g;
     }
-    waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+    waited(3, || {
+        spun(|| match GUARDS.try_read() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        })
+        .unwrap_or_else(|| GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+    })
+}
+
+// From trustno1-coder/VIctory-NVIDIA PR #3523 (lexical-scope), via
+// ByBogdy/victory-bogdy c4dbea2857: the guards' lock is tried again for a
+// while before the thread sleeps for it.
+/// How long a thread that finds the guards' lock held tries again before it
+/// sleeps for it (`VICTORY_GUARD_SPIN=<microseconds>`, at most 1000; unset,
+/// 0 or not a number: it sleeps at once, as before).
+///
+/// Upstream (RTX 3080 Ti, 24 logical processors) the lock was held ~11 us at
+/// a time, over a thousand times a frame, by refreshes guarding: the
+/// preparing went 43.5 -> 38.0 / 53.0 -> 44.0 / 63.6 -> 53.2 ms by draw
+/// bucket in one pair of runs; ByBogdy made 50 us its default after play
+/// tests on a 6-core Zen 2 (with its submit split). A waiter that sleeps is
+/// woken through the scheduler, and threads that come meanwhile take the
+/// lock ahead of it; one that tries again has it as the holder lets go. The
+/// cost: a spinner takes time from its SMT sibling. What it changes shows in
+/// the "waits for the write trackers' locks" line (guards: waits, time, and
+/// with this how many were had by trying again).
+fn guard_spin_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        let us = guard_spin_from(std::env::var("VICTORY_GUARD_SPIN").ok().as_deref());
+        if us != 0 {
+            tracing::info!(us, "the guards' lock is tried again before sleeping for it (VICTORY_GUARD_SPIN)");
+        }
+        us
+    })
+}
+
+/// [`guard_spin_us`] from the variable's value.
+fn guard_spin_from(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(0u64).min(1000)
+}
+
+/// Since the last line: guard locks had by trying again ([`spun`]), and
+/// tries that gave up and slept.
+#[cfg(feature = "diagnostics")]
+static GUARD_SPUN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `take` tried again for [`guard_spin_us`]; `None` if it never had it in
+/// that time (or the switch is off).
+fn spun<G>(mut take: impl FnMut() -> Option<G>) -> Option<G> {
+    let us = guard_spin_us();
+    if us == 0 {
+        return None;
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_micros(us);
+    loop {
+        for _ in 0..32 {
+            std::hint::spin_loop();
+        }
+        if let Some(g) = take() {
+            #[cfg(feature = "diagnostics")]
+            GUARD_SPUN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(g);
+        }
+        if std::time::Instant::now() >= until {
+            #[cfg(feature = "diagnostics")]
+            GUARD_SPUN[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+    }
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -4818,6 +4914,11 @@ fn guard_known(first: usize, last: usize) -> Vec<(usize, u16)> {
         let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    // Blocks the card owns (`crate::gpu_owned`) are not ours to guard, and
+    // nothing writes them unseen: told nothing, left as they are.
+    if crate::gpu_owned::any_owned() {
+        written.retain(|&block| !crate::gpu_owned::is_owned_block(block));
+    }
     fine_close_runs(&g, &written, rest, false);
     let mut run: Option<(usize, usize)> = None;
     let mut told: Vec<(usize, u16)> = Vec::with_capacity(written.len());
@@ -5087,6 +5188,10 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
     for word in first / 64..last.div_ceil(64) {
         let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
+    }
+    // (Blocks the card owns: as in `guard`.)
+    if crate::gpu_owned::any_owned() {
+        written.retain(|&block| !crate::gpu_owned::is_owned_block(block));
     }
     fine_close_runs(&g, &written, rest, true);
     let mut run: Option<(usize, usize)> = None;
@@ -6027,6 +6132,8 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // (Blocks the card owns: the kernel's write would fail on them.)
+    crate::gpu_owned::demote_range(at, len, "the kernel's write");
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     // (Sealed title memory too, and none sealed until it is done: `VICTORY_ASK_SEAL`.)
     seal::kernel_write_begin(first * BLOCK, if len == 0 { 0 } else { (last - first) * BLOCK });
@@ -6154,6 +6261,14 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
+    // A block the card owns now shown at a second address, writable there:
+    // the title's again before a write through it goes unseen
+    // (`crate::gpu_owned`; from RedLightDOWN/VIvidia 0c14ae5eff).
+    if crate::gpu_owned::any_owned() {
+        for (at, n) in crate::inplace::all_views_of_section(section, offset, len) {
+            crate::gpu_owned::demote_range(at, n, "another view mapped");
+        }
+    }
     if !view_guard() {
         return;
     }
@@ -6562,6 +6677,61 @@ pub fn title_memory_reading_now() -> Option<Reading> {
     }
 }
 
+/// Whether the kernel's askings go by sealed regions (`VICTORY_ASK_SEAL=1`),
+/// whose protection changes would undo a block the card owns
+/// ([`crate::gpu_owned`]).
+pub(crate) fn sealing() -> bool {
+    seal::on()
+}
+
+/// Whether our guards hold block `block` read-only ([`PROTECTED`]).
+pub(crate) fn is_protected_block(block: usize) -> bool {
+    PROTECTED.any(block, block + 1)
+}
+
+/// Whether block `block` is known clean by its bit ([`PUBLISHED`]): guarded
+/// read-only, with nothing written since the guard.
+pub(crate) fn is_published_block(block: usize) -> bool {
+    PUBLISHED.any(block, block + 1)
+}
+
+/// Whether the journal holds a write of block `block` (a 64 KiB page) noted
+/// after asking `since` (our landings are such notes too). Nothing asked.
+pub(crate) fn journal_written_after(block: usize, since: u64) -> bool {
+    let j = journal();
+    let held = j.notes.hold(shards_of(block, block + 1), false);
+    held.range(block, block + 1).iter().any(|&(_, at)| at > since)
+}
+
+/// Whether block `block` of write-watched memory was written after asking
+/// `since`: the kernel asked now (what it says is noted in the journal, as
+/// any asking's), then the journal. `None` if the kernel cannot say (memory
+/// not write-watched). For [`crate::gpu_owned`], after the block's
+/// protection changed: from VIvidia's Dekker check (RedLightDOWN/VIvidia
+/// 0c14ae5eff).
+pub(crate) fn block_written_since(block: usize, since: u64) -> Option<bool> {
+    let _range = Asking::hold(block, block + 1);
+    let pages = kernel_written(block, block + 1)?;
+    if !pages.is_empty() {
+        note_shared(&pages);
+        return Some(true);
+    }
+    Some(journal_written_after(block, since))
+}
+
+/// Bytes the card held went into title memory at `spans` (address, bytes),
+/// [`crate::gpu_owned`] pulling a block back: noted as a landing beside the
+/// guards, so that the copies take them again.
+pub(crate) fn told(spans: &[(usize, usize)]) {
+    let mut pages = Vec::new();
+    for &(at, len) in spans.iter().filter(|s| s.1 > 0) {
+        pages.extend(at / KERNEL_PAGE..=(at + len - 1) / KERNEL_PAGE);
+    }
+    if !pages.is_empty() {
+        landed_beside(&pages, spans);
+    }
+}
+
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,
 /// so it is no longer guarded (nor known unmapped), and read-write.
 ///
@@ -6573,6 +6743,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::gpu_owned::forget_range(at, len);
     crate::texback::remapped(at, len);
     // (`VICTORY_STREAM_BOUND`: a texture whose memory was mapped anew ends no
     // stream. From readmet3xt-lab/foxhound 9210cdf2f8.)
@@ -6586,6 +6757,10 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    // (`VICTORY_COMMITTED_CACHE`: inside the change of mapping, which no
+    // look that keeps anything overlaps.)
+    crate::known_committed::forget(at, len, true);
+    crate::gpu_owned::forget_range(at, len);
     crate::texback::remapped(at, len);
     crate::texture::live_freed(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -6608,14 +6783,28 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     }
 }
 
+/// The title's free or decommit of `[at, at + len)` ([`title_memory_freed`])
+/// is done: what a look found there meanwhile is forgotten too
+/// (`VICTORY_COMMITTED_CACHE`).
+pub fn title_memory_freed_after(at: usize, len: usize) {
+    crate::known_committed::forget(at, len, len == 0);
+}
+
 /// The title is about to free or decommit memory of its own,
 /// `[at, at + len)`, or with no length the whole allocation at `at`: what
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (Known to be there no more before it goes, `VICTORY_COMMITTED_CACHE`;
+    // no length: the whole reservation, released.)
+    crate::known_committed::forget(at, len, len == 0);
     // (Opened and sealed no more, `VICTORY_ASK_SEAL`: the address may be
     // other memory's the moment it is free.)
     seal::freed(at, len);
+    if crate::gpu_owned::enabled() {
+        let n = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        crate::gpu_owned::forget_range(at, n);
+    }
     crate::wc::freed(at, len);
     crate::shadow::protection_freed(at, len);
     // (`VICTORY_STREAM_BOUND`: textures whose memory went end no stream; a
@@ -6771,6 +6960,18 @@ pub(crate) fn install() {
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
         const WRITE: usize = 1;
+        // A block the card owns (`VICTORY_GPU_RESIDENT=1`), touched by
+        // anyone, ours (a copy that would fail) or the title's: pulled back
+        // from the card, the title's again, and the access made again.
+        // From RedLightDOWN/VIvidia 0c14ae5eff.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && (r.ExceptionInformation[0] == READ || r.ExceptionInformation[0] == WRITE)
+            && crate::gpu_owned::any_owned()
+            && crate::gpu_owned::handle_fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == WRITE, r.ExceptionAddress as usize)
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
@@ -6871,6 +7072,8 @@ pub(crate) fn install() {
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
+    // (`VICTORY_GUARD_SPIN` read and said here, not first in the handler.)
+    guard_spin_us();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));

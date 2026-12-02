@@ -121,6 +121,104 @@ struct Last {
     hot_until: u64,
     /// Detiled because the write watch told of a write, without a hash.
     watched: bool,
+    /// A guarded texture is hashed on its turn every `1 << turn_shift`
+    /// frames ([`turn_frames`]); 0: not set yet (the first interval,
+    /// [`TURN_FIRST`]).
+    turn_shift: u8,
+}
+
+// From readmet3xt-lab/foxhound PR #83 (head 6e6d81d23c), via
+// ByBogdy/victory-bogdy c4dbea2857: guarded textures' hash turns back off
+// while they find nothing.
+/// The first interval of a guarded texture's turns (frames, as a shift):
+/// every eighth frame, as before.
+const TURN_FIRST: u8 = 3;
+
+/// The longest interval of a guarded texture's turns, as a shift
+/// (`VICTORY_TEXTURE_TURN_MAX=<frames>`, a power of two from 8 to 1024;
+/// unset: 8, every eighth frame, exactly as before).
+///
+/// A turn hashes the whole texture to find a write the guard cannot see
+/// (through another view of its pages). Upstream (RTX 4070 + Ryzen 5 5600X,
+/// Series S) those turns read ~30 MB a frame and found nothing changed in a
+/// whole run; backed off to 64 frames, texture refreshes went 11-15 -> 3-5
+/// ms a frame over all threads. Each turn that finds nothing doubles the
+/// texture's interval up to this; a turn that finds a change takes it back
+/// to the first one (and the texture is hot again, [`hot_textures`]).
+///
+/// The cost: a texture written only through another view is caught up to
+/// this many frames late the first time after it has been quiet (later
+/// changes are caught at every check while hot). That changes when such a
+/// texture shows, so it is opt-in (as at ByBogdy's); `=64` is upstream's
+/// default. The texture lines' MB hashed per frame show the change.
+fn turn_max() -> u8 {
+    static MAX: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = turn_max_from(std::env::var("VICTORY_TEXTURE_TURN_MAX").ok().as_deref());
+        if max > TURN_FIRST {
+            tracing::info!(frames = 1u64 << max, "guarded textures' hash turns back off up to this (VICTORY_TEXTURE_TURN_MAX)");
+        }
+        max
+    })
+}
+
+/// [`turn_max`] from the variable's value (unset or bad: 8 frames).
+fn turn_max_from(value: Option<&str>) -> u8 {
+    let frames = value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(8);
+    (frames.clamp(8, 1024).ilog2() as u8).max(TURN_FIRST)
+}
+
+/// The interval in frames of a texture whose turns are `shift` (0: the first).
+fn turn_frames(shift: u8) -> u64 {
+    1 << if shift == 0 { TURN_FIRST } else { shift }
+}
+
+/// Whether frame `frame` is the turn of the texture at `start` with turns
+/// every `turn_frames(shift)`: by the address, so that textures take turns.
+fn turn_due(frame: u64, start: usize, shift: u8) -> bool {
+    frame.wrapping_add((start >> 16) as u64).is_multiple_of(turn_frames(shift))
+}
+
+/// The shift after a turn that found nothing (its texture's interval
+/// doubled, up to `max`).
+fn turn_backed_off(shift: u8, max: u8) -> u8 {
+    (if shift == 0 { TURN_FIRST } else { shift } + 1).min(max.max(TURN_FIRST))
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    // From ByBogdy/victory-bogdy c4dbea2857.
+    #[test]
+    fn turns_back_off_while_nothing_changes() {
+        assert_eq!(turn_frames(0), 8);
+        assert_eq!([0, 3, 4, 5, 6, 6].map(|s| turn_backed_off(s, 6)), [4, 4, 5, 6, 6, 6]);
+        // With the longest interval at eight frames, as before.
+        assert_eq!(turn_backed_off(0, 3), 3);
+        let at = 5 << 16;
+        assert_eq!((0..64).filter(|&f| turn_due(f, at, 0)).count(), 8);
+        assert_eq!((0..64).filter(|&f| turn_due(f, at, 6)).count(), 1);
+        assert!(turn_due(3, at, 0) && turn_due(59, at, 6));
+        // The first interval is the old `HASH_EVERY` turn exactly.
+        for frame in 0..64u64 {
+            assert_eq!(turn_due(frame, at, 0), frame.wrapping_add(5).is_multiple_of(8));
+        }
+    }
+
+    #[test]
+    fn turn_max_defaults_to_every_eighth_frame() {
+        assert_eq!(turn_max_from(None), 3);
+        assert_eq!(turn_max_from(Some("bad")), 3);
+        assert_eq!(turn_max_from(Some("8")), 3);
+        assert_eq!(turn_max_from(Some("64")), 6);
+        assert_eq!(turn_max_from(Some(" 100 ")), 6);
+        assert_eq!(turn_max_from(Some("1")), 3);
+        assert_eq!(turn_max_from(Some("99999")), 10);
+        // Off (the default): the interval never grows past eight frames.
+        assert_eq!(turn_frames(turn_backed_off(0, turn_max_from(None))), 8);
+        assert_eq!(turn_frames(turn_backed_off(TURN_FIRST, turn_max_from(None))), 8);
+    }
 }
 
 impl Last {
@@ -190,6 +288,43 @@ fn partial_written() -> bool {
 fn hot_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_TEXTURE_COLD_START=1` (off unless set): a new guarded texture
+/// starts cold, hashed on its turn only, not at every check for its first
+/// [`HOT_FRAMES`]; it still becomes hot when the hash finds a change the
+/// guard did not see. The world's load brings thousands of new textures,
+/// and hashing all of them every frame held the texture pass at 40.8 ms a
+/// frame for seconds after it upstream (4.5 ms cold; 22.6 -> 27.8 fps in
+/// seconds 1-5, 29+ fps after 1 s instead of 6; RTX 5070 Ti + 5900X,
+/// Series X). From trustno1-coder/VIctory-NVIDIA PR #4509 (paales,
+/// 5b72568f), via ByBogdy/victory-bogdy 4e1be9a884, which removes the hot
+/// start; kept behind a switch because the hot start was added for the boot
+/// screen's textures written through another view (the six-star screen).
+fn cold_start() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COLD_START").is_some_and(|v| v == "1"))
+}
+
+/// The frame until which a guarded texture first checked at `frame` is hot:
+/// [`HOT_FRAMES`] on, or (`cold`) none (never 0, which means "not checked").
+fn start_hot_until(frame: u64, cold: bool) -> u64 {
+    if cold { frame.max(1) } else { frame + HOT_FRAMES }
+}
+
+#[cfg(test)]
+mod cold_start_tests {
+    use super::*;
+
+    /// From ByBogdy/victory-bogdy 4e1be9a884.
+    #[test]
+    fn a_new_texture_is_hot_unless_it_starts_cold() {
+        assert_eq!(start_hot_until(100, false), 100 + HOT_FRAMES);
+        // Cold: not hot at its own frame (hot means frame < hot_until).
+        let until = start_hot_until(100, true);
+        assert!(100 >= until && until != 0);
+        assert_eq!(start_hot_until(0, true), 1);
+    }
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -2245,27 +2380,36 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && !changed;
             last.asked = now;
             let frame = crate::frame::current();
-            let turn = frame
-                .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+            // From foxhound PR #83: the turn's interval by the texture (every
+            // eighth frame unless `VICTORY_TEXTURE_TURN_MAX` lets it grow).
+            let turn = turn_due(frame, start, last.turn_shift);
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
+            // (`VICTORY_TEXTURE_COLD_START=1`: it starts cold, [`cold_start`].)
             if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
+                last.hot_until = start_hot_until(frame, cold_start());
             }
             let hot = hot_textures() && frame < last.hot_until;
             if unwritten && !turn && !hot {
                 return 0;
+            }
+            // From foxhound PR #83: read on its turn alone, the next turn
+            // comes later, unless this one finds a change (`found_blind`
+            // takes it back to the first interval).
+            if unwritten && turn && !hot {
+                last.turn_shift = turn_backed_off(last.turn_shift, turn_max());
             }
             blind = unwritten;
             seen = !unwritten && partial_written();
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
+            if blind {
+                last.turn_shift = TURN_FIRST;
+            }
             if blind && hot_textures() {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
@@ -2731,7 +2875,23 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
     if len == 0 {
         return true;
     }
+    // (`VICTORY_COMMITTED_CACHE`: what is known to be there is not asked of
+    // the kernel again; the idea of xcl-dev/xcl 3e04ddb464.)
+    let cache = crate::known_committed::mode();
+    if cache == 0 {
+        let (there, of) = readable(at as usize, len, true);
+        return there == of;
+    }
+    if cache == 2 && crate::known_committed::known(at as usize, len) {
+        return true;
+    }
+    let before = crate::known_committed::before();
+    let asked = std::time::Instant::now();
     let (there, of) = readable(at as usize, len, true);
+    crate::known_committed::asked(asked.elapsed().as_nanos() as u64);
+    if there == of && cache == 2 {
+        crate::known_committed::remember(at as usize, len, before);
+    }
     there == of
 }
 
@@ -2785,7 +2945,14 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+            // (A block the card owns is there, and is not pulled back for
+            // this look: `crate::gpu_owned`, from RedLightDOWN/VIvidia
+            // 0c14ae5eff.)
+            let at = (page + i) * KERNEL_PAGE;
+            if valid
+                || crate::gpu_owned::is_owned_block(at / crate::gpu_owned::BLOCK)
+                || crate::host::read_into(at as *const u8, &mut byte)
+            {
                 there += 1;
             } else if all {
                 return (there, of);
@@ -2831,6 +2998,11 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     let end = start.saturating_add(len);
     if let Some(there) = by_views(start, len) {
         return there;
+    }
+    // (All of it known to be there, `VICTORY_COMMITTED_CACHE`: what the looks
+    // below would count.)
+    if crate::known_committed::mode() == 2 && !by_query() && crate::known_committed::known(start, len) {
+        return len as u64;
     }
     let query = by_query();
     let ends_missing = !committed(at, 1) && !committed((end - 1) as *const u8, 1);

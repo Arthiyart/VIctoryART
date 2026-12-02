@@ -300,6 +300,29 @@ fn build() -> [u8; 32] {
             // "deep": the counter also takes the deepest walk and the deep ones.
             bytes.extend_from_slice(b"walks counted deep");
         }
+        // From trustno1-coder/VIctory-NVIDIA #3067 and #3063, via
+        // ByBogdy/victory-bogdy 34399c776c: inverted boxes missed
+        // (`VICTORY_BVH_INVERTED_MISS=1`) and the builder's views coherent
+        // only where it asks (`VICTORY_BVH_COHERENT_GLC=1`). Each only when
+        // on, so caches made without them keep their key.
+        if victory_shader::bvh::inverted_miss() {
+            tracing::info!("VICTORY_BVH_INVERTED_MISS=1: the node test misses inverted boxes");
+            bytes.extend_from_slice(b"VICTORY_BVH_INVERTED_MISS=1\0");
+        }
+        if victory_shader::emit::builder_coherent_glc() {
+            tracing::info!(
+                "VICTORY_BVH_COHERENT_GLC=1: the structure builder's memory views are coherent only where it asks"
+            );
+            bytes.extend_from_slice(b"VICTORY_BVH_COHERENT_GLC=1\0");
+        }
+        // (Programs with loop limits of their own are keyed apart:
+        // [`limited`].)
+        if !program_loop_limits().is_empty() {
+            tracing::info!(
+                programs = ?program_loop_limits(),
+                "VICTORY_SHADER_LOOP_LIMIT_OF: these programs' loops stop sooner"
+            );
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -342,6 +365,72 @@ fn early_key(build: [u8; 32], early: bool) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// Loop limits of single programs (`VICTORY_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`):
+/// the 16 hex digits a run's log names a shader by (the start of the BLAKE3
+/// hash of its container), and the limit of that program's loops in place of
+/// its stage's. From trustno1-coder/VIctory-NVIDIA #3063, via
+/// ByBogdy/victory-bogdy 34399c776c: the title's structure rehydration
+/// programs (`caa78b8ca62bc3d6` Box16Rehydration, `28918b7150a7aad5`
+/// Box32Rehydration) go round a node's children as many times as the top
+/// byte of its header says, and the lanes past a structure's last node read
+/// that byte from whatever lies after it, up to 255 times; a real node has at
+/// most 4 children, their other loops at most 24 rounds. Upstream's recorded
+/// loading frame: the two programs 200 ms -> 32 ms with a limit of 32, the
+/// same picture. Unset: no program has a limit of its own (as before).
+fn program_loop_limits() -> &'static [(String, u32)] {
+    static LIMITS: OnceLock<Vec<(String, u32)>> = OnceLock::new();
+    LIMITS.get_or_init(|| parse_program_loop_limits(std::env::var("VICTORY_SHADER_LOOP_LIMIT_OF").ok().as_deref()))
+}
+
+/// `VICTORY_SHADER_LOOP_LIMIT_OF`'s value: entries that are not a hash of 16
+/// hex digits and a limit (decimal or `0x` hex) of at least 1 are left out.
+fn parse_program_loop_limits(value: Option<&str>) -> Vec<(String, u32)> {
+    value
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|entry| {
+            let (hash, limit) = entry.split_once(':')?;
+            let hash = hash.trim().to_ascii_lowercase();
+            let limit = limit.trim();
+            let limit = match limit.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => limit.parse().ok(),
+            }?;
+            (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && limit > 0).then_some((hash, limit))
+        })
+        .collect()
+}
+
+/// The limit `limits` names for `container` (hashed only when there are any).
+fn program_loop_limit_in(limits: &[(String, u32)], container: &[u8]) -> Option<u32> {
+    if limits.is_empty() {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex();
+    limits.iter().find(|(h, _)| h.as_str() == &hash[..16]).map(|&(_, limit)| limit)
+}
+
+/// `key` and the loop limit of its own `VICTORY_SHADER_LOOP_LIMIT_OF` names
+/// for `container`: a program with one is translated with it under a key of
+/// its own (`key` with the limit); every other program keeps `key`.
+fn limited(key: [u8; 32], container: &[u8]) -> ([u8; 32], Option<u32>) {
+    match program_loop_limit_in(program_loop_limits(), container) {
+        Some(limit) => {
+            let mut named = blake3::Hasher::new();
+            named.update(&key);
+            named.update(b"VICTORY_SHADER_LOOP_LIMIT_OF=");
+            named.update(&limit.to_le_bytes());
+            (*named.finalize().as_bytes(), Some(limit))
+        }
+        None => (key, None),
+    }
+}
+
+/// `translate` of `c` with the program's own loop limit ([`limited`]).
+fn translate_limited(c: &[u8], limit: Option<u32>) -> Result<HostShader, String> {
+    victory_shader::emit::with_program_loop_limit(limit, || victory_shader::emit::translate(c)).map_err(|e| e.to_string())
+}
+
 /// The console programs of `container` (none if it does not parse).
 fn programs(container: &[u8]) -> Vec<victory_shader::NativeProgram> {
     use victory_shader::{Container, FourCC};
@@ -376,7 +465,7 @@ pub(crate) fn entry_path(container: &[u8], masked: bool) -> Option<PathBuf> {
         }
     }
     let cache = CACHE.get()?;
-    let build = if masked { masked_key(build()) } else { build_for(&programs(container)) };
+    let build = if masked { masked_key(build()) } else { limited(build_for(&programs(container)), container).0 };
     let input = [&build[..], container].concat();
     Some(cache.path_for(&victory_pipeline::CacheKey::new(&Key, &input)))
 }
@@ -388,9 +477,10 @@ pub(crate) fn entry_path(container: &[u8], masked: bool) -> Option<PathBuf> {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let (key, limit) = limited(build_for(&programs(container)), container);
+    let translate = |c: &[u8]| translate_limited(c, limit);
     match CACHE.get() {
-        Some(cache) => cached(cache, &build_for(&programs(container)), container, translate, true)?,
+        Some(cache) => cached(cache, &key, container, translate, true)?,
         None => translate(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
@@ -401,9 +491,10 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one. `programs`: the container's console programs, which the
 /// caller has parsed already ([`build_for`]).
 pub(crate) fn host_shader(container: &[u8], programs: &[victory_shader::NativeProgram]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let (key, limit) = limited(build_for(programs), container);
+    let translate = |c: &[u8]| translate_limited(c, limit);
     match CACHE.get() {
-        Some(cache) => cached(cache, &build_for(programs), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &key, container, translate, refresh_in_runs()),
         None => translate(container),
     }
 }
@@ -752,6 +843,27 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_named_with_a_loop_limit_are_found_by_the_hash_of_their_container() {
+        // VIctory-NVIDIA #3063's test (via ByBogdy/victory-bogdy 34399c776c).
+        let a = blake3::hash(b"one container").to_hex()[..16].to_owned();
+        let b = blake3::hash(b"another").to_hex()[..16].to_owned();
+        let limits = parse_program_loop_limits(Some(&format!(" {}:32, {b}:0x20,", a.to_uppercase())));
+        assert_eq!(limits, [(a.clone(), 32), (b, 32)]);
+        assert_eq!(program_loop_limit_in(&limits, b"one container"), Some(32));
+        assert_eq!(program_loop_limit_in(&limits, b"another"), Some(32));
+        assert_eq!(program_loop_limit_in(&limits, b"not named"), None);
+        assert_eq!(program_loop_limit_in(&[], b"one container"), None);
+        // A hash that is not 16 hex digits, a limit of 0 or none, no colon.
+        for bad in [format!("{}:32", &a[..15]), format!("{a}z:32"), format!("{a}:0"), format!("{a}:"), a.clone()] {
+            assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
+        }
+        assert_eq!(parse_program_loop_limits(None), []);
+        // Without names every program keeps its key.
+        let key = [7u8; 32];
+        assert_eq!(limited(key, b"one container"), (key, None));
+    }
 
     fn shader() -> HostShader {
         HostShader {

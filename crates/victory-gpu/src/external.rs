@@ -83,3 +83,33 @@ pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
     });
     out
 }
+
+/// As [`record`], at this place of the title list `list` but perhaps later:
+/// with `VICTORY_THIN=1` when its calls are translated, by a thread of ours,
+/// in their order, so that the title does not wait at the call for the
+/// translation of what it recorded before; otherwise now. What `f` binds is
+/// replaced before the list's next draw or dispatch. False if the list
+/// records nowhere. From caiocpl/victory-low-end 094c272a08.
+pub fn record_later(list: This, f: impl FnOnce(&Recording<'_>) + Send + 'static) -> bool {
+    crate::list::external(
+        list,
+        Box::new(move |host| {
+            host.prof_own(crate::host::gpuprof::Own::Upscaler);
+            f(&Recording(host));
+            true
+        }),
+    )
+}
+
+/// Whether a host library's work goes in with [`record_later`]
+/// (`VICTORY_EXTERNAL_LATER=1`; off by default) rather than [`record`]: the
+/// title's thread that records the upscaling waited at the call for every
+/// call of its list before to be translated (upstream 42 ms a frame there).
+/// Read once, never switched while the title runs: a call at [`record`] that
+/// holds a lock while it waits for its list's translation would wait for
+/// ever on work written down before that takes the same lock. From
+/// caiocpl/victory-low-end 094c272a08 (on by default there).
+pub fn later() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_EXTERNAL_LATER"))
+}

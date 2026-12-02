@@ -200,6 +200,20 @@ unsafe impl Sync for CreateChain {}
 
 static CONTEXTS: Mutex<BTreeMap<usize, Arc<Context>>> = Mutex::new(BTreeMap::new());
 
+/// The context the title's slot `context` names, if it is one of ours and
+/// dispatches run later by a thread of ours
+/// (`victory_gpu::external::later`): configure and query hold its lock, as
+/// such a dispatch does. Without, the title's calls are its own to order,
+/// as before. From caiocpl/victory-low-end 094c272a08.
+fn registered(context: *mut *mut c_void) -> Option<Arc<Context>> {
+    if context.is_null() || !victory_gpu::external::later() {
+        return None;
+    }
+    // SAFETY: the title passes its context slot.
+    let handle = unsafe { *context } as usize;
+    CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned()
+}
+
 fn fits(extent: [u32; 2], maximum: [u32; 2]) -> bool {
     extent[0] != 0 && extent[1] != 0 && extent[0] <= maximum[0] && extent[1] <= maximum[1]
 }
@@ -492,13 +506,22 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
         .get(&handle)
         .cloned();
     let Some(ctx) = ctx else { return PARAMETER };
+    // The guest releases a context after submitting its frames. The host
+    // may still be executing their lists, even after guest Execute returns.
+    // Dispatches run later (`victory_gpu::external::later`) are settled
+    // before the lock: one in those lists takes it when they are
+    // translated, and settling waits for that.
+    let later = victory_gpu::external::later();
+    if later {
+        victory_gpu::external::finish_submitted();
+    }
     let mut live = ctx.live.lock().unwrap_or_else(|e| e.into_inner());
     if !*live {
         return PARAMETER;
     }
-    // The guest releases a context after submitting its frames. The host
-    // may still be executing their lists, even after guest Execute returns.
-    victory_gpu::external::finish_submitted();
+    if !later {
+        victory_gpu::external::finish_submitted();
+    }
     let code = unsafe { (host.destroy)(context, memory) };
     if code == OK {
         *live = false;
@@ -516,6 +539,8 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    let ctx = registered(context);
+    let _held = ctx.as_ref().map(|c| c.live.lock().unwrap_or_else(|e| e.into_inner()));
     // SAFETY: the title passes its context and descriptions.
     HOST.get()
         .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })
@@ -528,6 +553,8 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     if desc.is_null() {
         return PARAMETER;
     }
+    let ctx = registered(context);
+    let _held = ctx.as_ref().map(|c| c.live.lock().unwrap_or_else(|e| e.into_inner()));
     // SAFETY: the title passes a description.
     let kind = unsafe { (*desc).kind };
     // Substitute the native device; the SDK returns values through the
@@ -621,10 +648,69 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         return PARAMETER;
     };
     let list = dispatch.list.cast::<Object>().cast_const();
+    if victory_gpu::external::later() {
+        drop(live);
+        return dispatch_later(list, host, handle, ctx, dispatch, output_size);
+    }
     victory_gpu::external::record(list, |list| {
         record_dispatch(list, host, context, &ctx, &mut dispatch, output_size)
     })
     .unwrap_or_else(|| {
+        once!(
+            warn,
+            "FidelityFX could not record to the title command list"
+        );
+        PARAMETER
+    })
+}
+
+/// An upscaling's description, taken to a thread of ours ([`dispatch_later`]).
+struct Later(DispatchUpscale);
+
+// SAFETY: its pointers name title objects the list holds until it runs, and
+// a host list read only by the thread that records it.
+unsafe impl Send for Later {}
+
+/// [`ffxDispatch`] with `VICTORY_EXTERNAL_LATER=1`: the upscaling is
+/// recorded where the title list's calls are translated, by a thread of
+/// ours, and the title does not wait for what it recorded before. The title
+/// is told OK: what fails there is logged. The context's lock is taken
+/// there, not held over a wait for translation, which may run another such
+/// dispatch that takes it. From caiocpl/victory-low-end 094c272a08.
+fn dispatch_later(
+    list: *const Object,
+    host: &'static Host,
+    handle: usize,
+    ctx: Arc<Context>,
+    dispatch: DispatchUpscale,
+    output_size: [u32; 2],
+) -> u32 {
+    let chained = !dispatch.header.next.is_null();
+    let later = Later(dispatch);
+    let run = move |list: &victory_gpu::external::Recording<'_>| {
+        let later = later;
+        let live = ctx.live.lock().unwrap_or_else(|e| e.into_inner());
+        if !*live {
+            return PARAMETER;
+        }
+        // A slot of ours: the SDK only reads it, and the title's may be gone.
+        let mut slot = handle as *mut c_void;
+        let mut dispatch = later.0;
+        let code = record_dispatch(list, host, &mut slot, &ctx, &mut dispatch, output_size);
+        drop(live);
+        code
+    };
+    let code = if chained {
+        // A chain after the description is title memory that may be gone later.
+        once!(info, "FidelityFX: a dispatch description has a chain; it is recorded at the call");
+        victory_gpu::external::record(list, run)
+    } else {
+        victory_gpu::external::record_later(list, move |list| {
+            run(list);
+        })
+        .then_some(OK)
+    };
+    code.unwrap_or_else(|| {
         once!(
             warn,
             "FidelityFX could not record to the title command list"

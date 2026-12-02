@@ -190,6 +190,21 @@ if not defined VICTORY_ASK_SPREAD set "VICTORY_ASK_SPREAD=1"
 rem Root views read up to the next texture in use, not to the end of their cell (from
 rem readmet3xt-lab/foxhound 0aab0c58fc): 2 Dec ABBA runs i-*, frame 45.2/44.4 -> 43.5/41.3 ms.
 if not defined VICTORY_STREAM_BOUND set "VICTORY_STREAM_BOUND=1"
+rem From ByBogdy/victory-bogdy (guard lock spun before sleeping, the present's list without the heaps'
+rem records, one asking for a refresh's gaps, quiet textures hashed less often): 2 Dec ABBA runs k-*,
+rem frame 45.5/43.6 -> 43.5/41.8 ms, copies 17 -> 14 ms, picture alike.
+if not defined VICTORY_GUARD_SPIN set "VICTORY_GUARD_SPIN=50"
+if not defined VICTORY_PRESENT_ALONE set "VICTORY_PRESENT_ALONE=1"
+if not defined VICTORY_GAPS_ONE_ASK set "VICTORY_GAPS_ONE_ASK=1"
+if not defined VICTORY_TEXTURE_TURN_MAX set "VICTORY_TEXTURE_TURN_MAX=64"
+rem Committed memory remembered instead of asked of the kernel (idea of xcl-dev/xcl 3e04ddb464), card
+rem copies' lists reset aside, retire once, list buffer pool, upscaler recorded later (from
+rem caiocpl/victory-low-end 094c272a08): 2 Dec ABBA runs m-*, frame 42.7/44.0 -> 42.5/41.5 ms.
+if not defined VICTORY_COMMITTED_CACHE set "VICTORY_COMMITTED_CACHE=1"
+if not defined VICTORY_CARD_BEFORE_ASIDE set "VICTORY_CARD_BEFORE_ASIDE=1"
+if not defined VICTORY_RETIRE_ONCE set "VICTORY_RETIRE_ONCE=1"
+if not defined VICTORY_BUFFER_POOL set "VICTORY_BUFFER_POOL=1"
+if not defined VICTORY_EXTERNAL_LATER set "VICTORY_EXTERNAL_LATER=1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 rem Opt-in, off here (ours, A/B pending): the frame limit lets the next frame
 rem be prepared once the flights still on the card write nothing back into

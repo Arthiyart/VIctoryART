@@ -749,6 +749,10 @@ struct Lower<'a> {
     /// they are globally coherent; a load in a loop that only waits would
     /// be made once otherwise.
     coherent: HashSet<(usize, u32)>,
+    /// Whether the program loads or stores past its wave's cache
+    /// ([`past_wave_cache`]), looked at only with `VICTORY_BVH_COHERENT_GLC=1`
+    /// ([`Lower::builder_coherent`]).
+    past_cache: bool,
     /// In the instruction being lowered: the host copy its root view's bytes
     /// are in ([`Lower::root_memory`]).
     root_copy: Option<V>,
@@ -3041,6 +3045,7 @@ impl<'a> Lower<'a> {
             packed_phis: HashSet::new(),
             stale: HashSet::new(),
             coherent: HashSet::new(),
+            past_cache: super::builder_coherent_glc() && past_wave_cache(p),
             root_copy: None,
             page_there: None,
             looks: Vec::new(),
@@ -4915,10 +4920,21 @@ impl<'a> Lower<'a> {
     pub(super) fn memory_handle(&mut self, base: V, copy: V, uniform: bool) -> V {
         let c = self.cur;
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        let coherent = self.builder_coherent();
         self.s.heap_handle(c, slot, false, !uniform, (11 | 0x1000 | coherent, 0))
+    }
+
+    /// The globally-coherent flag (0x4000) of a view of title memory, or 0.
+    /// The builder's threads read what others of the dispatch wrote (a
+    /// refit climbs from children to parents): its views are globally
+    /// coherent. From trustno1-coder/VIctory-NVIDIA #3063, via
+    /// ByBogdy/victory-bogdy 34399c776c (`VICTORY_BVH_COHERENT_GLC=1`; off
+    /// unless set): only in the builder's programs that load or store past
+    /// their wave's cache ([`past_wave_cache`], 3 of its 52); the others'
+    /// views stay in the card's first-level cache.
+    fn builder_coherent(&self) -> u32 {
+        let builder = crate::spill::is_spilled(self.x.native);
+        if builder && (!super::builder_coherent_glc() || self.past_cache) { 0x4000 } else { 0 }
     }
 
     /// [`Lower::memory_lookup`] and the view: its handle and the byte in it.
@@ -4950,7 +4966,7 @@ impl<'a> Lower<'a> {
 
     /// [`Lower::memory_handle_at`], made in host block `block`.
     fn memory_handle_in(&mut self, block: usize, slot: V, nonuniform: bool) -> V {
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        let coherent = self.builder_coherent();
         self.s.heap_handle(block, slot, false, nonuniform, (11 | 0x1000 | coherent, 0))
     }
 
@@ -16449,7 +16465,14 @@ impl<'a> Lower<'a> {
         // and 512 samples a texel were cut to 128 (From
         // trustno1-coder/VIctory-NVIDIA 1d5362804a).
         let own = self.trips.get(&to).copied().unwrap_or(0);
+        // From trustno1-coder/VIctory-NVIDIA #3063, via ByBogdy/victory-bogdy
+        // 34399c776c: a program named with a limit of its own
+        // (`VICTORY_SHADER_LOOP_LIMIT_OF`, set by the host around its
+        // translation) has it in place of its stage's (a count the program
+        // fixes still runs whole).
+        let named_here = super::translating_loop_limit();
         match super::loop_limit() {
+            LOOP_LIMIT if named_here.is_some() => own.max(named_here.unwrap_or(LOOP_LIMIT)),
             // From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip): a walk
             // through a ray-tracing structure that is not over after so many
             // steps is one through a structure that is not right (pointers
@@ -16939,6 +16962,26 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
     })
 }
 
+/// Whether `p` loads or stores past its wave's cache: `glc` or `dlc` on a
+/// buffer or memory load or store (on an atomic, `glc` asks for the value
+/// from before instead). The console's compiler sets them where other groups
+/// of the dispatch write what the program reads, or read what it writes
+/// (`globallycoherent` in the source). From trustno1-coder/VIctory-NVIDIA
+/// #3063, via ByBogdy/victory-bogdy 34399c776c.
+fn past_wave_cache(p: &Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let n = i.name();
+        let access = ["buffer_", "tbuffer_", "global_", "flat_"]
+            .iter()
+            .any(|k| n.strip_prefix(k).is_some_and(|r| r.starts_with("load") || r.starts_with("store")));
+        let cache = match &i.fields {
+            Fields::Buffer { cache, .. } | Fields::Flat { cache, .. } => Some(cache),
+            _ => None,
+        };
+        access && cache.is_some_and(|c| c.glc || c.dlc)
+    })
+}
+
 // From ZigZagBoi1/ScarlettPort 983c5d233.
 #[cfg(test)]
 mod whole_wave_effect_tests;
@@ -16952,6 +16995,25 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn a_load_or_store_past_the_wave_cache_is_found_and_an_atomic_return_is_not() {
+        use super::past_wave_cache;
+        // buffer_load_dword, buffer_store_dword or buffer_atomic_add v17,
+        // v20, s[8:11], 0 offen offset:48, with and without glc (bit 14 of
+        // the first word) or dlc (bit 15); VIctory-NVIDIA #3063's test (via
+        // ByBogdy/victory-bogdy 34399c776c).
+        let past = |w0: u32| {
+            let code: Vec<u8> = [w0, 0x8002_1114, S_ENDPGM].iter().flat_map(|w| w.to_le_bytes()).collect();
+            past_wave_cache(&ir::build(&code, false, 32).expect("ir::build"))
+        };
+        assert!(!past(0xE030_1030), "a plain load");
+        assert!(past(0xE030_5030), "a glc load");
+        assert!(past(0xE030_9030), "a dlc load");
+        assert!(!past(0xE070_1030), "a plain store");
+        assert!(past(0xE070_5030), "a glc store");
+        assert!(!past(0xE0C8_5030), "an atomic's glc asks for the value from before");
+    }
 
     /// A program's constant table starts after its instructions, unless a
     /// load at a fixed offset reads below that. From brunofgmag 179497950.
