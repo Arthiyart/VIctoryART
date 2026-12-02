@@ -108,6 +108,7 @@ pub(super) struct Clock {
 
 impl Clock {
     pub(super) fn begin() -> Clock {
+        crate::sample::mark_submitting();
         let outer = on().then(|| {
             CLOCK[STAGES.len()].fetch_add(1, Ordering::Relaxed);
             let outer = NOW.with(|n| n.replace(Some((Instant::now(), LOCK))));

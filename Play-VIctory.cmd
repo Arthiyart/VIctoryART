@@ -148,6 +148,11 @@ rem list's close records no statistics copy but one frame in 32: our card work
 rem 9.9 -> 9.2 and 8.5 ms a frame, p95 frame 70 -> 62-67 ms with the copy queue.
 if not defined VICTORY_UP_QUEUE set "VICTORY_UP_QUEUE=1"
 if not defined VICTORY_LEAN_CLOSE set "VICTORY_LEAN_CLOSE=1"
+rem Submitting thread, 2 Dec profile: presents no longer held to the mean interval, a sleep of
+rem 6.6 ms a frame on the submitting thread; our own landings marked as held by their copies,
+rem so they are not sent back up. Frame 59.8 -> 52.7 and 55.0 ms in A/B runs.
+if not defined VICTORY_PRESENT_SMOOTH set "VICTORY_PRESENT_SMOOTH=0"
+if not defined VICTORY_LAND_TAKEN_TITLE set "VICTORY_LAND_TAKEN_TITLE=1"
 rem Stage 3: the title records the next frame while the card finishes this one.
 rem It used to stretch skinned meshes and cloth for a frame; three fixes close the
 rem paths that sent older bytes over what the card had just written:

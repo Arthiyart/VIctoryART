@@ -37,6 +37,9 @@ pub use victory_gpu::replay;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
+/// The stack sampler (`VICTORY_SAMPLE`) and its report (`victory samples`).
+#[cfg(windows)]
+pub use victory_gpu::sample;
 /// The title's acceleration-structure builder, watched for sizes answered
 /// at its call (`VICTORY_BVH_SIZE_ANSWER`; trustno1-coder/VIctory-NVIDIA
 /// 801070ae1).

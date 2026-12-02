@@ -16922,6 +16922,7 @@ impl Meter {
         // From edsuuu/VI-BR-PORT 813b1dc5e
         crate::rtcalls::frame();
         crate::resend::presented();
+        crate::volume::presented();
         crate::dxr::frame();
         #[cfg(feature = "diagnostics")]
         {
@@ -16979,6 +16980,7 @@ impl Meter {
             );
             crate::shadow::exact_line(frames);
             crate::shadow::class_line(frames);
+            crate::volume::line();
             crate::draw::constant_views_line(frames);
             crate::descriptor::sync_line(frames);
             late_line(frames);

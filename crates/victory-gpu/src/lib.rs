@@ -114,6 +114,9 @@ pub mod rtcalls;
 mod safecopy;
 #[cfg(windows)]
 mod sampler;
+// The in-process stack sampler (`VICTORY_SAMPLE`).
+#[cfg(windows)]
+pub mod sample;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
@@ -141,6 +144,9 @@ mod upload;
 mod upstat;
 #[cfg(windows)]
 mod watch;
+// What the copies move, copy by copy (`VICTORY_VOLUME`).
+#[cfg(windows)]
+mod volume;
 #[cfg(windows)]
 mod texback;
 // From edsuuu/VI-BR-PORT 8cb9a0d74.

@@ -323,6 +323,9 @@ pub fn run(
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    // `VICTORY_SAMPLE=1`: the stacks of our submitting threads, sampled.
+    #[cfg(windows)]
+    victory_hle::sample::start();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {

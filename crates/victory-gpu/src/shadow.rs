@@ -478,6 +478,9 @@ pub(crate) struct Shadow {
     /// last holder goes. Last of the fields, so it goes after `buffer` and
     /// `place` (the heap opened on the view) have been released.
     place_view: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// Its counters for `crate::volume` (`VICTORY_VOLUME`), made when first
+    /// counted.
+    volume: std::sync::OnceLock<Arc<crate::volume::Entry>>,
 }
 
 /// Whether a refresh of a title buffer committed in a default heap (memory
@@ -5922,7 +5925,9 @@ impl Refreshed<'_> {
     /// Copies `[from, to)` of one of the runs ([`Shadow::take_run`]), cut as
     /// the flush's dispatch cuts it. Any thread, any order.
     pub(crate) fn copy(&self, from: usize, to: usize, known: bool) {
+        let volume = self.shadow.volume_before(&[(from, to, known)], false);
         self.shadow.take_run(from, to, known);
+        self.shadow.volume_after(volume, None, 0);
     }
 
     /// Of the pages taken before and copied in the parts the journal said
@@ -6897,6 +6902,107 @@ impl Shadow {
             notes_writes: false,
             place_shared: false,
             place_view: None,
+            volume: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Its counters for `crate::volume`, made the first time.
+    fn volume(&self) -> &Arc<crate::volume::Entry> {
+        self.volume.get_or_init(|| {
+            crate::volume::register(crate::volume::Desc {
+                id: self.id,
+                start: self.start,
+                len: self.len,
+                kind: self.census_kind(),
+                class: class_at(self.start),
+                default_heap: self.title_cannot_write,
+            })
+        })
+    }
+
+    /// `crate::volume`: draws use it as `bits` say (vertex, index, ...).
+    pub(crate) fn used_as(&self, bits: u32) {
+        if crate::volume::on() {
+            self.volume().used(bits);
+        }
+    }
+
+    /// `crate::volume`: a landing looked at `fetched` bytes of the copy the
+    /// card wrote and put `written` of them into title memory.
+    fn volume_landed(&self, fetched: usize, written: usize) {
+        if crate::volume::on() {
+            self.volume().landed(fetched as u64, written as u64);
+        }
+    }
+
+    /// `crate::volume`: a refresh is about to copy `runs` (title addresses,
+    /// whether the copy held them); `unwatched`: memory nobody watches.
+    /// Who wrote each byte is split here (the landings' page notes are
+    /// taken by the copy), and on its turn a few chunks are kept as the
+    /// copy holds them now, to compare after ([`crate::volume::Probe::done`]).
+    fn volume_before(&self, runs: &[(usize, usize, bool)], unwatched: bool) -> Option<crate::volume::Probe> {
+        use crate::volume::{FIRST, GUARD, LANDED, UNWATCHED, WATCH};
+        if !crate::volume::on() || self.place.is_some() {
+            return None;
+        }
+        let entry = self.volume();
+        if self.written.load(Ordering::Relaxed) {
+            entry.used(crate::volume::WRITTEN);
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let writer = if unwatched {
+            UNWATCHED
+        } else if self.guarded_copy() {
+            GUARD
+        } else {
+            WATCH
+        };
+        let mut split = [0u64; 5];
+        let bits = self.landing.load(Ordering::Acquire).then(|| self.landings.lock().unwrap_or_else(|e| e.into_inner()));
+        let first = start / KERNEL_PAGE;
+        for &(from, to, known) in runs {
+            let n = to.saturating_sub(from) as u64;
+            if !known && !unwatched {
+                split[FIRST] += n;
+                continue;
+            }
+            let mut landed = 0;
+            if let Some(bits) = &bits {
+                let mut at = from;
+                while at < to {
+                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                    let page = at / KERNEL_PAGE - first;
+                    if bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0) {
+                        landed += (next - at) as u64;
+                    }
+                    at = next;
+                }
+            }
+            split[LANDED] += landed;
+            split[writer] += n - landed;
+        }
+        drop(bits);
+        // (A window in card memory the CPU maps is read over the bus: not
+        // compared.)
+        let chunks = if !self.mapped && entry.turn() {
+            let spans: Vec<(usize, usize)> = runs.iter().map(|r| (r.0.max(start), r.1.min(end))).filter(|r| r.0 < r.1).collect();
+            crate::volume::chunks_of(&spans)
+                .into_iter()
+                // SAFETY: inside the copy's mapping (cut to the buffer above); only read.
+                .map(|(at, n)| (at, unsafe { std::slice::from_raw_parts(self.data.add(at - start), n) }.to_vec()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(crate::volume::Probe { entry: entry.clone(), split, chunks })
+    }
+
+    /// `crate::volume`: the refresh [`Shadow::volume_before`] saw is done.
+    fn volume_after(&self, probe: Option<crate::volume::Probe>, actual: Option<usize>, ranges: usize) {
+        if let Some(probe) = probe {
+            let start = self.start as usize;
+            // SAFETY: the chunks lie inside the copy's mapping; only read.
+            probe.done(actual.map(|n| n as u64), ranges, |at, n| unsafe { std::slice::from_raw_parts(self.data.add(at - start), n) });
         }
     }
 
@@ -7166,6 +7272,16 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
+        let written = self.copy_back_counted(address, len, found);
+        if self.place.is_none() {
+            let (from, to) = self.inside(address, len);
+            self.volume_landed(to - from, written);
+        }
+        written
+    }
+
+    /// [`Shadow::copy_back_with`], without `crate::volume`'s count.
+    fn copy_back_counted(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
         if self.place.is_some() {
             return 0;
         }
@@ -7271,6 +7387,15 @@ impl Shadow {
     /// never see each other half done. `now` and `title` are scratch
     /// memory. Returns the bytes written to title memory.
     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
+        let put = self.relay_merge_counted(at, n, now, title);
+        if self.card.is_none() {
+            self.volume_landed(n, put);
+        }
+        put
+    }
+
+    /// [`Shadow::relay_merge`], without `crate::volume`'s count.
+    fn relay_merge_counted(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
@@ -8369,6 +8494,14 @@ impl Shadow {
 
     /// [`Shadow::update_free`] of memory the write watch does not answer for.
     fn update_unwatched(&self, from: usize, to: usize) -> usize {
+        let volume = self.volume_before(&[(from, to, true)], true);
+        let bytes = self.update_unwatched_counted(from, to);
+        self.volume_after(volume, Some(bytes), 1);
+        bytes
+    }
+
+    /// [`Shadow::update_unwatched`], without `crate::volume`'s count.
+    fn update_unwatched_counted(&self, from: usize, to: usize) -> usize {
         // From voidopcode/vilocity 9dfacff1b
         if self.card.is_some() && self.title_cannot_write && unwatched_changes() && !crate::host::upcheck::on() {
             return self.copy_changed(from, to);
@@ -8628,6 +8761,9 @@ impl Shadow {
     /// either wrote last: the marks say the oldest asking among them, and a
     /// write since that one is copied again.
     fn settle_into(&self, copied: &mut Copied, plan: &Refreshed<'_>, raced: &[usize]) {
+        if crate::volume::on() {
+            self.volume().ranges(plan.runs.len());
+        }
         let base = self.start as usize / PAGE;
         let mut now = plan.now;
         if !copied.flying.is_empty() {
@@ -8692,6 +8828,8 @@ impl Shadow {
         // by range size (from zortos293/XSEmu a87bdabd8f, 94c222e1c9).
         use crate::host::refresh_split as split;
         let (split_at, ranges) = (split::take_begins(), runs.len());
+        // (Its ranges are counted when the plan is settled.)
+        let volume = self.volume_before(runs, false);
         if bytes < long || !crate::watch::light() {
             for &(from, to, known) in runs {
                 let at = split::sample();
@@ -8703,6 +8841,7 @@ impl Shadow {
                 split::run(to - from, at);
             }
             split::took_one(split_at, bytes, ranges);
+            self.volume_after(volume, None, 0);
             return bytes;
         }
         let mut parts = Vec::with_capacity(bytes / part + runs.len());
@@ -8734,6 +8873,7 @@ impl Shadow {
             }
         });
         split::took_pool(split_at, bytes, ranges, threads);
+        self.volume_after(volume, None, 0);
         bytes
     }
 
@@ -9319,6 +9459,7 @@ impl Shadow {
     /// which shader-written buffers the title's CPU could see fresh in
     /// that frame, and how much of each changed.
     pub(crate) fn walls_merged(&self, fetched: usize, written: usize) {
+        self.volume_landed(fetched, written);
         if !crate::host::walls_trace() {
             return;
         }
@@ -9616,6 +9757,15 @@ impl Shadow {
     /// as [`Shadow::land_card`]. The copy is read once and never written.
     /// Returns the bytes put into title memory.
     pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
+        let put = self.land_back_counted(at, n, notes);
+        if self.card.is_none() {
+            self.volume_landed(n, put as usize);
+        }
+        put
+    }
+
+    /// [`Shadow::land_back`], without `crate::volume`'s count.
+    fn land_back_counted(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
         }

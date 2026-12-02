@@ -188,6 +188,16 @@ enum Command {
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
+    /// Name and count the stacks a `VICTORY_SAMPLE=1` run wrote: per
+    /// thread, the functions by self and by inclusive samples, with ms per
+    /// frame (symbols from the PDB files beside the modules).
+    #[cfg(windows)]
+    Samples {
+        file: PathBuf,
+        /// Functions shown per list.
+        #[arg(long, default_value_t = 40)]
+        top: usize,
+    },
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -268,6 +278,11 @@ fn main() -> Result<()> {
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
+        #[cfg(windows)]
+        Command::Samples { file, top } => {
+            print!("{}", victory_hle::sample::analyse(&file, top).map_err(anyhow::Error::msg)?);
+            Ok(())
+        }
         Command::Config => show_config(),
     }
 }

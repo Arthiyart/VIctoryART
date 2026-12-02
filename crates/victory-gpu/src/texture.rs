@@ -2119,6 +2119,9 @@ impl Staging {
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        if crate::volume::on() {
+            crate::volume::texture(self.memory as u64, self.shape, read as u64);
+        }
     }
 
     /// Returns the bytes of title memory read.

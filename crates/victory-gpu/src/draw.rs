@@ -1764,6 +1764,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
+        shadow.used_as(if srv { crate::volume::SRV } else { crate::volume::CONSTANT });
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
         return Some(gpu);
@@ -1813,6 +1814,7 @@ fn direct_constant(list: &HostList, address: u64, size: u32) -> Option<(ID3D12Re
             return None;
         }
         shadow.refresh(list, address, rounded);
+        shadow.used_as(crate::volume::CONSTANT);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, rounded);
         Some((shadow.buffer.clone(), gpu))
@@ -2623,6 +2625,7 @@ impl State {
                 crate::host::upcheck::kind("vertex");
             }
             shadow.refresh(list, v.address, u64::from(v.size));
+            shadow.used_as(crate::volume::VERTEX);
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -2644,6 +2647,7 @@ impl State {
                 crate::host::upcheck::kind("index");
             }
             shadow.refresh(list, v.address, u64::from(v.size));
+            shadow.used_as(crate::volume::INDEX);
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -3111,6 +3115,7 @@ impl State {
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
+            s.used_as(crate::volume::UAV);
             if writes {
                 s.shader_writes(list, a, len, pipeline);
             }
@@ -3220,6 +3225,7 @@ impl State {
         let index = if let Some(&(index, ref shadow)) = self.root_srv_slots.get(&key) {
             if let Some((a, s)) = address.zip(shadow.as_ref()) {
                 s.refresh(list, a, s.left(a));
+                s.used_as(crate::volume::SRV);
             }
             index
         } else {
@@ -3249,6 +3255,7 @@ impl State {
                         host.null_raw_at(index);
                     }
                     s.refresh(list, *a, s.left(*a));
+                    s.used_as(crate::volume::SRV);
                 }
                 None => host.null_raw_at(index),
             }
@@ -3370,6 +3377,7 @@ impl State {
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
                 shadow.refresh(list, from, to - from);
+                shadow.used_as(crate::volume::HEAP);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -6675,6 +6683,7 @@ impl State {
                     _ => (stride, max),
                 };
                 args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
+                args.used_as(crate::volume::ARGS);
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
                 }
@@ -7171,6 +7180,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
+        shadow.used_as(match kind {
+            ResourceType::Uav => crate::volume::UAV,
+            ResourceType::Cbv => crate::volume::CONSTANT,
+            _ => crate::volume::SRV,
+        });
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
