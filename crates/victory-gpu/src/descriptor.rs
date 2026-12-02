@@ -155,6 +155,15 @@ fn mirror(handle: u64) {
     };
     // Renderer port #2: its record is looked at again with the title's own.
     crate::port_descriptors::mark(handle);
+    // From edsuuu/VI-BR-PORT 84b6034aa: the host heap made (nearly always),
+    // no lock of the pending writes: it is published only once those were
+    // put in ([`Heap::host`]).
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            host.mirror(index, handle, false);
+        }
+        return;
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -1035,7 +1044,8 @@ fn view_heap_at() -> Option<usize> {
 
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
-/// bytes of `buffer` at `gpu`.
+/// bytes of `buffer` at `gpu`; held by the slot with `hold` (a buffer kept
+/// alive otherwise needs no holding: edsuuu/VI-BR-PORT 445cad13a).
 #[cfg(windows)]
 pub(crate) fn constant_slot(
     heap: usize,
@@ -1043,13 +1053,14 @@ pub(crate) fn constant_slot(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     gpu: u64,
     size: u32,
+    hold: bool,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.constant_at(index, buffer, gpu, size);
+        host.constant_at_held(index, buffer, gpu, size, hold);
     }
 }
 
@@ -1060,6 +1071,7 @@ pub(crate) fn constant_slot(
 pub(crate) fn constant_slots(
     slots: &[(usize, u32, u64, u32)],
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    hold: bool,
 ) {
     // From edsuuu/VI-BR-PORT 6b2ca466f
     // (Not the whole lot under one taking: a heap made or dropped meanwhile
@@ -1083,7 +1095,7 @@ pub(crate) fn constant_slots(
                 }
             };
             if let Some(host) = host {
-                host.constant_at(index, buffer, gpu, size);
+                host.constant_at_held(index, buffer, gpu, size, hold);
             }
         }
     }

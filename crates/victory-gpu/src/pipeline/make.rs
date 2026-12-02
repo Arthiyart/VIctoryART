@@ -70,6 +70,12 @@ pub(crate) struct Pending {
     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
     /// memory is not tried again (`crate::compilemem`).
     retry_at: AtomicU64,
+    /// Its build went past the library to the driver's compiler, or
+    /// translates a shader afresh ([`compile_begins`]). From
+    /// johncitizen/VIctory-NVIDIA c7f3c36e6b.
+    compiling: AtomicBool,
+    /// When that began (`crate::host::now_ms`), for [`compile_grace`].
+    compile_at: AtomicU64,
 }
 
 /// The shader hashes in a `VICTORY_LEAVE_OUT` value: 16 hex digits each,
@@ -213,6 +219,8 @@ impl Pending {
             used: AtomicBool::new(false),
             waited_us: AtomicU64::new(0),
             retry_at: AtomicU64::new(0),
+            compiling: AtomicBool::new(false),
+            compile_at: AtomicU64::new(0),
         }
     }
 
@@ -232,6 +240,8 @@ impl Pending {
                 None
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
+                // Marks this build for [`compile_begins`] until it ends.
+                let _marked = Building::begin(self);
                 let began = Instant::now();
                 // A build that panics still completes this entry and wakes
                 // its waiters (Filip Michalski's fxceless commit 46da5ee,
@@ -565,8 +575,154 @@ pub(crate) fn hashes(p: &Pending) -> String {
     hashes.join("+")
 }
 
-/// Signalled whenever a worker has made a pipeline.
+/// Signalled whenever a worker has made a pipeline (and, with
+/// [`skip_compiles`], when a build goes to the driver's compiler).
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+/// `VICTORY_PIPELINE_SKIP_COMPILES` (off by default): draws stop waiting for
+/// a pipeline once its build goes to the driver's compiler (the library did
+/// not have it) or translates one of its shaders afresh; its draws are left
+/// out until a worker has made it, as past the frame's budget.
+///
+/// - `1`: draws only. Passes over the screen and dispatches wait as before
+///   (the title fills its lighting tables with passes it runs once).
+/// - `2`: passes over the screen and dispatches too, each waiting at most
+///   [`compile_grace`] into the compile (johncitizen's default).
+///
+/// A load from the pipeline library takes about 11 ms; a driver compile 580
+/// to 720 ms on average (RTX 4090), so a frame's wait budget rarely got it
+/// and its draws were dropped anyway after a frame of up to 500 ms, often two
+/// in a row: the hard stutters while driving into new streets. johncitizen
+/// measured, moving through new areas: frames over 50 ms 400 -> 89 a minute,
+/// over 100 ms 11.6 -> 1.9. After upstream PR #2580 (Kajcsi).
+/// From johncitizen/VIctory-NVIDIA c7f3c36e6b.
+fn skip_compiles() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = std::env::var("VICTORY_PIPELINE_SKIP_COMPILES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(2);
+        if level > 0 {
+            tracing::info!(
+                level,
+                grace_ms = compile_grace().as_millis() as u64,
+                "draws stop waiting for a pipeline once the driver compiles it (VICTORY_PIPELINE_SKIP_COMPILES; 2: passes over the screen and dispatches after the grace too)"
+            );
+        }
+        level
+    })
+}
+
+/// `VICTORY_PIPELINE_COMPILE_GRACE_MS` (default 50): with
+/// `VICTORY_PIPELINE_SKIP_COMPILES=2`, how long a pass over the screen or a
+/// dispatch still waits once its build has gone to the driver's compiler,
+/// counted from then. A pipeline in the driver's own cache on disk comes
+/// within it; a real compile does not. From johncitizen/VIctory-NVIDIA
+/// c7f3c36e6b.
+fn compile_grace() -> Duration {
+    static GRACE: OnceLock<Duration> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PIPELINE_COMPILE_GRACE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50);
+        Duration::from_millis(ms)
+    })
+}
+
+/// Waits that stopped because the pipeline went to the driver's compiler
+/// ([`skip_compiles`]), for the log.
+static COMPILE_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The pending pipeline this thread is building ([`Pending::make`]).
+    static BUILDING: std::cell::Cell<*const Pending> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Sets [`BUILDING`] for the time of a build, and clears it when the build
+/// ends (a panicking one too).
+struct Building(*const Pending);
+
+impl Building {
+    fn begin(p: &Pending) -> Building {
+        let before = BUILDING.with(|b| b.replace(p));
+        Building(before)
+    }
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        BUILDING.with(|b| b.set(self.0));
+    }
+}
+
+/// The library did not have the pipeline this thread is building and the
+/// driver compiles it now, or one of its shaders is translated afresh: it is
+/// marked, and threads waiting for pipelines are woken to look again
+/// ([`skip_compiles`]). Nothing without the switch, or outside a build.
+pub(crate) fn compile_begins() {
+    if skip_compiles() == 0 {
+        return;
+    }
+    let p = BUILDING.with(|b| b.get());
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: set by `Pending::make` on this thread for the time of its
+    // build, which is under way: the pending pipeline it borrows is alive.
+    let p = unsafe { &*p };
+    if !p.compiling.load(Ordering::SeqCst) {
+        p.compile_at.store(crate::host::now_ms(), Ordering::SeqCst);
+        p.compiling.store(true, Ordering::SeqCst);
+        // Both signals: a wait sleeps on one or the other ([`own_wake`]).
+        for (lock, done) in [&p.completion, &DONE] {
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+    }
+}
+
+/// Whether `p`'s build went to the compiler at least `grace` ago.
+fn compile_over(p: &Pending, grace: Duration) -> bool {
+    p.compiling.load(Ordering::SeqCst)
+        && crate::host::now_ms().saturating_sub(p.compile_at.load(Ordering::SeqCst)) >= grace.as_millis() as u64
+}
+
+/// A wait for `p` stopped (or was not begun) because the driver compiles it.
+fn note_compile_skip(p: &Pending) {
+    let n = COMPILE_SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        tracing::info!(
+            so_far = n,
+            shaders = ?p.shaders,
+            "a draw stopped waiting for its pipeline: the driver compiles it, its draws are left out until it is made (VICTORY_PIPELINE_SKIP_COMPILES)"
+        );
+    }
+}
+
+/// The most draws wait for one pipeline over all frames
+/// (`VICTORY_PIPELINE_WAIT_EACH_MS`; unset: no such bound beyond
+/// [`wait_budget`]). Not for passes over the screen nor for dispatches that
+/// wait ([`compute_waits`]). With [`wait_once`] (the default) a pipeline is
+/// already waited for at most one budget over the run; this lowers that one
+/// budget for draws alone, leaving the frame's half second for the others.
+///
+/// johncitizen: in a fourteen-minute play log (RTX 5070 Ti) 16 of the 22
+/// frame-time lines with a frame of 300 ms or more had a shader translated
+/// in the same second, most frames at 497-515 ms (the per-frame budget), some
+/// two or three in a row while the same pipeline was still being made.
+/// Bounded (60 ms in their launcher), a draw is left out once that much was
+/// waited for it, until it is made. From johncitizen/VIctory-NVIDIA
+/// b316544ed0.
+fn each_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_WAIT_EACH_MS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if let Some(millis) = millis {
+            tracing::info!(millis, "the most draws wait for one host pipeline (VICTORY_PIPELINE_WAIT_EACH_MS)");
+        }
+        millis.map(Duration::from_millis)
+    })
+}
 
 /// `VICTORY_PIPELINE_OWN_WAKE=1` (off by default): a thread waiting for a
 /// pipeline sleeps on that pipeline's own signal, woken when it is made, not
@@ -932,20 +1088,42 @@ fn wait(p: &Pending, frame: u64) {
     // screen. From trustno1-coder/VIctory-NVIDIA 661241550c.)
     let screen = (p.screen || (p.graphics.is_some() && wait_all())) && screens_first();
     let compute = !screen && p.graphics.is_none() && p.shaders.iter().any(|s| s.stage == "compute") && compute_waits();
-    let budget = if screen {
+    let mut budget = if screen {
         screen_budget()
     } else if compute {
         compute_budget().max(wait_budget())
     } else {
         wait_budget()
     };
+    // From johncitizen/VIctory-NVIDIA b316544ed0 ([`each_budget`]).
+    let each = if screen || compute { None } else { each_budget() };
+    if let Some(each) = each {
+        budget = budget.min(each);
+    }
+    // A draw does not wait for the driver's compile; with level 2 a pass
+    // over the screen or a dispatch only [`compile_grace`] into it
+    // ([`skip_compiles`]). From johncitizen/VIctory-NVIDIA c7f3c36e6b.
+    let grace = match skip_compiles() {
+        0 => None,
+        1 if screen || p.graphics.is_none() => None,
+        1 => Some(Duration::ZERO),
+        _ if screen || p.graphics.is_none() => Some(compile_grace()),
+        _ => Some(Duration::ZERO),
+    };
+    if grace.is_some_and(|g| compile_over(p, g)) {
+        note_compile_skip(p);
+        return;
+    }
     let room = held_room();
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
         return;
     }
     // What `p` was waited for before ([`wait_once`]); nothing counts without.
     let once = wait_once();
-    let before = if once { Duration::from_micros(p.waited_us.load(Ordering::Relaxed)) } else { Duration::ZERO };
+    // (A per-pipeline bound counts what was waited before, with or without
+    // [`wait_once`].)
+    let counts = once || each.is_some();
+    let before = if counts { Duration::from_micros(p.waited_us.load(Ordering::Relaxed)) } else { Duration::ZERO };
     if before >= budget {
         return;
     }
@@ -977,17 +1155,32 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     let (lock, done) = p.completion();
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut skipped = false;
     while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
+        let mut rest = left.saturating_sub(started.elapsed());
+        // ([`skip_compiles`]: no further than the grace into a compile.)
+        if let Some(grace) = grace
+            && p.compiling.load(Ordering::SeqCst)
+        {
+            let since = crate::host::now_ms().saturating_sub(p.compile_at.load(Ordering::SeqCst));
+            let room = grace.saturating_sub(Duration::from_millis(since));
+            if room <= rest {
+                skipped = skipped || room.is_zero();
+                rest = room;
+            }
+        }
         if rest.is_zero() {
             break;
         }
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
+    if skipped {
+        note_compile_skip(p);
+    }
     let waited = started.elapsed().min(left);
     waiting.end();
-    if once && p.made.get().is_none() {
+    if counts && p.made.get().is_none() {
         let before = Duration::from_micros(p.waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed));
         if before < budget && before + waited >= budget {
             tracing::info!(

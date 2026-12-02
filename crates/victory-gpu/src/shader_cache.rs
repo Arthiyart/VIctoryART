@@ -428,6 +428,10 @@ fn limited(key: [u8; 32], container: &[u8]) -> ([u8; 32], Option<u32>) {
 
 /// `translate` of `c` with the program's own loop limit ([`limited`]).
 fn translate_limited(c: &[u8], limit: Option<u32>) -> Result<HostShader, String> {
+    // Only a miss translates: a draw waiting for the pipeline this thread
+    // builds is told (`VICTORY_PIPELINE_SKIP_COMPILES`).
+    #[cfg(windows)]
+    crate::pipeline::translation_begins();
     victory_shader::emit::with_program_loop_limit(limit, || victory_shader::emit::translate(c)).map_err(|e| e.to_string())
 }
 
@@ -506,6 +510,8 @@ pub(crate) fn host_shader(container: &[u8], programs: &[victory_shader::NativePr
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
+        #[cfg(windows)]
+        crate::pipeline::translation_begins();
         victory_shader::emit::with_pixel_mask(|| victory_shader::emit::translate(c)).map_err(|e| e.to_string())
     };
     match CACHE.get() {

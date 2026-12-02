@@ -24,6 +24,129 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+// From trustno1-coder/VIctory-NVIDIA 27d312d38d (PR #1094),
+// via johncitizen/VIctory-NVIDIA b316544ed0.
+/// Whether the checks of a refresh that would copy nothing are made without
+/// locks (`VICTORY_REFRESH_LOCKFREE=1`; off by default: under the copy's
+/// lock and the write journal's, as before):
+/// - [`Shadow::nothing_new`] reads the copy's notes from a lock-free mirror
+///   of them ([`Marks`]) instead of under [`Copied`]'s lock, and what the
+///   journal says was written from a lock-free mirror of its notes
+///   (`crate::watch::nothing_new_unlocked`, kept from the first note on
+///   while this is on); the submission's ahead ranges from the thread's
+///   copy of them, taken again under the journal's lock only when they
+///   changed.
+///
+/// The mirror is written under the copy's lock wherever the notes are, after
+/// the bytes are in, so it says what the notes say once the copy holds it.
+/// Only the two ranges taken whole are mirrored, not the memo
+/// (`VICTORY_RANGE_MEMO`) nor the stretches (`VICTORY_PAGE_COVER`): a check
+/// that would need those answers "copy it" here, as it would without them.
+///
+/// Not ported from that commit: the ahead asking left out while the
+/// submission's one asking stands (ours has it already, trustno1 5c604fec1);
+/// `card_dirty`'s ranges shared with the relay's notes; the scoped pool of
+/// the wide threads and the landing pool's lock-free counter.
+///
+/// Read once, from the environment only (not `VICTORY_AB`): the mirrors must
+/// hold every note from the start.
+pub(crate) fn lockfree_refresh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_REFRESH_LOCKFREE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("refresh checks without locks: the copies' notes and the write journal's mirror (VICTORY_REFRESH_LOCKFREE)");
+        }
+        on
+    })
+}
+
+/// Since the last frame line ([`lockfree_refresh`]): checks answered without
+/// the copy's lock nor the journal's, and the times a thread took the
+/// submission's ahead ranges again under the journal's lock.
+pub(crate) static LOCKFREE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The log's line for [`lockfree_refresh`], per frame.
+pub(crate) fn lockfree_line(frames: f64) {
+    if !lockfree_refresh() || frames <= 0.0 {
+        return;
+    }
+    let [unlocked, retaken] = [0, 1].map(|i| LOCKFREE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "refresh checks per frame without the copy's or the journal's lock (VICTORY_REFRESH_LOCKFREE=1): {unlocked:.0}; \
+         ahead ranges taken again under the journal's lock: {retaken:.1}"
+    );
+}
+
+/// The lock-free mirror of a copy's notes ([`lockfree_refresh`]): its
+/// pages' notes ([`Copied::pages`]) and its two ranges taken whole
+/// ([`Copied::ranges`]). Written only under [`Copied`]'s lock, after the
+/// bytes are in; read without it. Empty without the switch.
+struct Marks {
+    pages: Box<[AtomicU64]>,
+    /// Odd while `ranges` is being written.
+    seq: AtomicU64,
+    ranges: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize, AtomicU64); 2],
+}
+
+impl Marks {
+    fn new(pages: usize) -> Marks {
+        let pages = if lockfree_refresh() { pages } else { 0 };
+        Marks {
+            pages: (0..pages).map(|_| AtomicU64::new(0)).collect(),
+            seq: AtomicU64::new(0),
+            ranges: [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0), AtomicU64::new(0)) }; 2],
+        }
+    }
+
+    /// Under the copy's lock: page `i`'s note is now `at` (its bytes in).
+    fn page(&self, i: usize, at: u64) {
+        if let Some(mark) = self.pages.get(i) {
+            mark.store(at, Ordering::Release);
+        }
+    }
+
+    /// Under the copy's lock: the two ranges are now `ranges`.
+    fn ranges(&self, ranges: &[(usize, usize, u64); 2]) {
+        if self.pages.is_empty() {
+            return;
+        }
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq + 1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        for (mirror, r) in self.ranges.iter().zip(ranges) {
+            mirror.0.store(r.0, Ordering::Relaxed);
+            mirror.1.store(r.1, Ordering::Relaxed);
+            mirror.2.store(r.2, Ordering::Relaxed);
+        }
+        self.seq.store(seq + 2, Ordering::Release);
+    }
+
+    /// [`Copied::ranged`] of the two ranges, without the lock: read again
+    /// until no write was under way.
+    fn ranged(&self, from: usize, to: usize) -> u64 {
+        loop {
+            let seq = self.seq.load(Ordering::Acquire);
+            if seq & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let ranged = self
+                .ranges
+                .iter()
+                .map(|r| (r.0.load(Ordering::Relaxed), r.1.load(Ordering::Relaxed), r.2.load(Ordering::Relaxed)))
+                .filter(|r| r.0 <= from && to <= r.1)
+                .map(|r| r.2)
+                .max()
+                .unwrap_or(0);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == seq {
+                return ranged;
+            }
+        }
+    }
+}
+
 /// What of title memory a copy took, by page and by range, under one lock
 /// (trustno1-coder/VIctory-NVIDIA 0174844ad: the range lock was always
 /// taken inside the page lock).
@@ -418,6 +541,8 @@ pub(crate) struct Shadow {
     len: u64,
     /// What title memory was taken, by page and by range.
     copied: Mutex<Copied>,
+    /// Its lock-free mirror ([`lockfree_refresh`]; empty without it).
+    marks: Marks,
     /// What of the copy is known to hold every write the journal holds
     /// ([`crate::watch::Stamp`], [`Shadow::fresh`]; `VICTORY_REFRESH_STAMPS`).
     stamp: crate::watch::Stamp,
@@ -3855,6 +3980,102 @@ fn back_piece(
 /// compared, changed runs put in, and their bytes.
 static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Since the last frame-rate line, with [`under_parts`]: [0] pages read in
+/// their written parts only, [1] pages read whole, [2] bytes of title memory
+/// read for both, [3] pages whose parts left out a changed byte (only counted
+/// with [`under_parts_check`]).
+static UNDER_PARTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`UNDER_PARTS`], taken.
+pub(crate) fn under_parts_stats() -> [u64; 4] {
+    std::array::from_fn(|i| UNDER_PARTS[i].swap(0, Ordering::Relaxed))
+}
+
+/// Whether [`Shadow::merge_under_writes`] reads, of a page the copy took
+/// before, only the 4 KiB parts the journal shows written since
+/// (`VICTORY_UNDER_PARTS=1`; off by default: the whole page, as before).
+///
+/// It compares title memory with the copy's reference under the flights'
+/// writes, 64 KiB a page: in edsuuu/VI-BR-PORT's prison walk some 330 pages a
+/// frame, 21 MB read and compared for 3-5 MB that changed, 7.8% of the
+/// submitting thread. A part the title did not write since the copy took the
+/// page is as the copy took it, so it holds no changed byte; the refresh
+/// already takes only the written parts the same way (`copy_stale`,
+/// [`by_parts`], with the same `crate::watch::parts_written`). A page never
+/// taken, and one the journal names no part of, is read whole. A page whose
+/// parts are not all put in (the budget of runs ran out, or a part could not
+/// be read) keeps the runs of the parts that were, and is not marked taken:
+/// it is looked at again. From edsuuu/VI-BR-PORT 93912c270 (ported there from
+/// Kemerd/VIctory-NVIDIA-RT e994b9005 and cdef33923), adapted to our merge.
+pub(crate) fn under_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_UNDER_PARTS") || under_parts_check())
+}
+
+/// The check of [`under_parts`] (`VICTORY_UNDER_PARTS_CHECK=1`, which turns
+/// it on too; off by default): each page read in parts is read whole as well,
+/// and one whose whole compare finds a changed byte outside the parts is
+/// counted, said, and merged whole. Slower than either; for a run that is to
+/// show the parts leave nothing out. From edsuuu/VI-BR-PORT 93912c270.
+fn under_parts_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_UNDER_PARTS_CHECK"))
+}
+
+/// The parts to read of each of the `stale` pages ([`under_parts`]): `took`
+/// says at which asking the copy took each (0: never). `written` is
+/// `crate::watch::parts_written` (a parameter for the tests). A page never
+/// taken, and one the journal names no part of, is read whole (all bits).
+/// From edsuuu/VI-BR-PORT 93912c270.
+fn page_parts(stale: &[usize], took: &[u64], written: impl FnOnce(&[(usize, u64)]) -> Vec<u16>) -> Vec<u16> {
+    if took.len() != stale.len() {
+        return vec![u16::MAX; stale.len()];
+    }
+    let seen: Vec<(usize, u64)> = stale.iter().zip(took).filter(|&(_, &t)| t != 0).map(|(&page, &t)| (page, t)).collect();
+    let mut answers = if seen.is_empty() { Vec::new() } else { written(&seen) }.into_iter();
+    took.iter()
+        .map(|&t| match (t, if t == 0 { None } else { answers.next() }) {
+            (0, _) | (_, None | Some(0)) => u16::MAX,
+            (_, Some(parts)) => parts,
+        })
+        .collect()
+}
+
+/// The ranges of `[lo, lo + n)` (inside one page) that lie in the parts of
+/// `parts` (bit k: the k-th 4 KiB of the page), parts side by side as one
+/// range, in order. All bits set gives the one range `[lo, lo + n)`. From
+/// edsuuu/VI-BR-PORT 93912c270.
+fn part_ranges(lo: usize, n: usize, parts: u16) -> Vec<(usize, usize)> {
+    if parts == u16::MAX || n == 0 {
+        return if n == 0 { Vec::new() } else { vec![(lo, lo + n)] };
+    }
+    let base = lo / PAGE * PAGE;
+    let mut ranges = Vec::new();
+    let mut k = 0;
+    while k < PAGE / KERNEL_PAGE {
+        if parts >> k & 1 == 0 {
+            k += 1;
+            continue;
+        }
+        let first = k;
+        while k < PAGE / KERNEL_PAGE && parts >> k & 1 != 0 {
+            k += 1;
+        }
+        let (a, b) = ((base + first * KERNEL_PAGE).max(lo), (base + k * KERNEL_PAGE).min(lo + n));
+        if a < b {
+            ranges.push((a, b));
+        }
+    }
+    ranges
+}
+
+/// Whether a changed byte of `whole` against `held` (both from title address
+/// `lo`) lies outside `ranges` (title addresses). For [`under_parts_check`].
+fn changed_outside(lo: usize, whole: &[u8], held: &[u8], ranges: &[(usize, usize)]) -> bool {
+    let inside = |at: usize| ranges.iter().any(|&(a, b)| a <= lo + at && lo + at < b);
+    changed_runs(whole, held).into_iter().any(|(r, m)| (r..r + m).any(|at| !inside(at)))
+}
+
 /// Why [`Shadow::merge_under_writes`] last left the caller to wait.
 static STALE_WHY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -5585,6 +5806,10 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     let merged = kept.as_deref().unwrap_or(merged);
     crate::host::upcheck::wrote("a put-back of shaders' bytes", 0, 0, at, merged, Some(title));
     crate::watch::landing(at, title.len());
+    // The arena uploaded on write: told again once the bytes are in, on
+    // whichever way out (`crate::arena`; from SandBar-developer/VIctory-SandBar
+    // ba56603ec8).
+    let _noting = crate::arena::Noting::new(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
         return merged.len();
@@ -6688,6 +6913,151 @@ mod parts_tests {
     }
 }
 
+/// From edsuuu/VI-BR-PORT 93912c270 (`VICTORY_UNDER_PARTS`).
+#[cfg(test)]
+mod under_parts_tests {
+    use super::*;
+
+    #[test]
+    fn part_ranges_join_neighbours_and_keep_to_the_bounds() {
+        let base = 5 * PAGE;
+        assert_eq!(part_ranges(base, PAGE, u16::MAX), [(base, base + PAGE)]);
+        assert_eq!(part_ranges(base + 8, 16, u16::MAX), [(base + 8, base + 24)]);
+        assert!(part_ranges(base, 0, u16::MAX).is_empty());
+        assert!(part_ranges(base, PAGE, 0).is_empty());
+        assert_eq!(part_ranges(base, PAGE, 0b101), [(base, base + KERNEL_PAGE), (base + 2 * KERNEL_PAGE, base + 3 * KERNEL_PAGE)]);
+        assert_eq!(part_ranges(base, PAGE, 0b1_1000), [(base + 3 * KERNEL_PAGE, base + 5 * KERNEL_PAGE)]);
+        assert_eq!(part_ranges(base, PAGE, 1 << 15), [(base + 15 * KERNEL_PAGE, base + PAGE)]);
+        // A range inside the page: parts cut to it, parts outside it gone.
+        let (lo, n) = (base + KERNEL_PAGE + 100, 2 * KERNEL_PAGE);
+        assert_eq!(part_ranges(lo, n, 0b1111), [(lo, lo + n)]);
+        assert_eq!(part_ranges(lo, n, 0b1001), [(base + 3 * KERNEL_PAGE, lo + n)]);
+        assert!(part_ranges(lo, n, 0b1 | 1 << 8).is_empty());
+    }
+
+    #[test]
+    fn page_parts_read_whole_what_the_journal_cannot_answer() {
+        let stale = [10, 11, 12, 13];
+        // Not used: everything whole, and the journal not asked.
+        assert_eq!(page_parts(&stale, &[], |_| unreachable!()), [u16::MAX; 4]);
+        // Page 11 never taken; the journal says nothing of 13.
+        let parts = page_parts(&stale, &[4, 0, 4, 4], |seen| {
+            assert_eq!(seen, [(10, 4), (12, 4), (13, 4)]);
+            vec![0b10, 0b1100, 0]
+        });
+        assert_eq!(parts, [0b10, u16::MAX, 0b1100, u16::MAX]);
+        // Fewer answers than asked: the rest whole.
+        assert_eq!(page_parts(&stale[..2], &[4, 4], |_| vec![1]), [1, u16::MAX]);
+        // None taken: the journal is not asked.
+        assert_eq!(page_parts(&stale[..1], &[0], |_| unreachable!()), [u16::MAX]);
+    }
+
+    #[test]
+    fn a_change_outside_the_parts_is_found() {
+        let lo = 3 * PAGE;
+        let held = vec![7u8; PAGE];
+        let mut whole = held.clone();
+        let ranges = part_ranges(lo, PAGE, 0b110);
+        assert!(!changed_outside(lo, &whole, &held, &ranges));
+        whole[KERNEL_PAGE + 5] = 1;
+        whole[3 * KERNEL_PAGE - 1] = 1;
+        assert!(!changed_outside(lo, &whole, &held, &ranges), "inside the parts");
+        whole[3 * KERNEL_PAGE] = 1;
+        assert!(changed_outside(lo, &whole, &held, &ranges), "the first byte past them");
+    }
+
+    /// A page merged in its written parts leaves the CPU's side of a copy
+    /// in the card's memory as the whole page's merge does, and its runs
+    /// cover the same bytes; a budget that runs out after the first piece
+    /// keeps that piece's runs and says the page was not done whole.
+    #[test]
+    fn a_page_read_in_its_written_parts_merges_as_the_whole_page() {
+        use windows_sys::Win32::System::Memory as mem;
+        let copy = |title: usize, len: usize| -> Option<Shadow> {
+            let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
+            let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
+            shadow.card = Some(Card {
+                staging: Some(buffer),
+                plain: None,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                me: Default::default(),
+                size: len as u64,
+                offset: 0,
+            });
+            Some(shadow)
+        };
+        const LEN: usize = 3 * PAGE;
+        // SAFETY: plain allocations of our own.
+        let title = unsafe { mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) } as usize;
+        let (Some(a), Some(b)) = (copy(title, LEN), copy(title, LEN)) else {
+            return; // no host GPU
+        };
+        // SAFETY: committed, `LEN` bytes; the mappings likewise.
+        let bytes = |at: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u8, LEN) };
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..64u64 {
+            for x in bytes(title).iter_mut() {
+                *x = next() as u8;
+            }
+            let side = bytes(title).to_vec();
+            bytes(a.data as usize).copy_from_slice(&side);
+            bytes(b.data as usize).copy_from_slice(&side);
+            let written = (next() as u16) | 1 << (round % 16);
+            for k in (0..16).filter(|k| written >> k & 1 != 0) {
+                let part = PAGE + k * KERNEL_PAGE;
+                match next() % 4 {
+                    0 => {}
+                    1 => bytes(title)[part + next() as usize % KERNEL_PAGE] ^= 0x5a,
+                    2 => bytes(title)[part + 64..part + 640].iter_mut().for_each(|x| *x = x.wrapping_add(1)),
+                    _ => bytes(title)[part..part + KERNEL_PAGE].iter_mut().for_each(|x| *x = !*x),
+                }
+            }
+            let (lo, n) = match round % 3 {
+                0 => (title + PAGE, PAGE),
+                1 => (title + PAGE + 100, PAGE - 200),
+                _ => (title + PAGE + 3 * KERNEL_PAGE + 8, 5 * KERNEL_PAGE),
+            };
+            let left = std::sync::atomic::AtomicI64::new(i64::MAX / 2);
+            // SAFETY: the CPU's sides hold the copies; nothing else writes them.
+            let whole = unsafe { a.merge_page_under_writes(lo, n, a.data, &left) }.unwrap().unwrap();
+            let (parts, done, over) = unsafe { b.merge_parts_under_writes(lo, n, b.data, &left, written) };
+            assert!(done && !over, "round {round}");
+            assert_eq!(bytes(a.data as usize), bytes(b.data as usize), "round {round}");
+            let cover = |runs: &[(usize, usize)]| {
+                let mut m = vec![false; n];
+                runs.iter().for_each(|&(r, len)| m[r..r + len].iter_mut().for_each(|x| *x = true));
+                m
+            };
+            let changed: Vec<bool> = (0..n).map(|i| bytes(title)[lo - title + i] != side[lo - title + i]).collect();
+            let (cw, cp) = (cover(&whole), cover(&parts.unwrap()));
+            assert!((0..n).all(|i| !changed[i] || (cw[i] && cp[i])), "round {round}: a changed byte left out");
+        }
+        // A budget of no copies of their own: a piece with changes is not
+        // put in, and the page is not done whole.
+        for x in bytes(title).iter_mut() {
+            *x = 0;
+        }
+        bytes(b.data as usize).fill(0);
+        bytes(title)[PAGE + 9 * KERNEL_PAGE..PAGE + 10 * KERNEL_PAGE].fill(0xee);
+        let left = std::sync::atomic::AtomicI64::new(0);
+        // SAFETY: as above.
+        let (_, done, over) = unsafe { b.merge_parts_under_writes(title + PAGE, PAGE, b.data, &left, 1 << 9) };
+        if !crate::host::words_under() {
+            assert!(!done && over);
+            assert!(bytes(b.data as usize).iter().all(|&x| x == 0), "nothing left behind");
+        }
+    }
+}
+
 #[cfg(test)]
 mod stale_tests {
     use super::*;
@@ -7325,6 +7695,7 @@ impl Shadow {
                 cover: Default::default(),
                 flying: Default::default(),
             }),
+            marks: Marks::new(pages as usize),
             stamp: Default::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -7652,11 +8023,14 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
+        // (One list beside it reused, and done once nothing is left: from
+        // edsuuu/VI-BR-PORT 3d0e6b400.)
         let mut parts = vec![self.inside(address, len)];
+        let mut rest = Vec::with_capacity(2);
         for &(a, e) in pending.iter() {
             let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
+            rest.clear();
+            for &(from, to) in &parts {
                 if e <= from || a >= to {
                     rest.push((from, to));
                     continue;
@@ -7668,7 +8042,10 @@ impl Shadow {
                     rest.push((e, to));
                 }
             }
-            parts = rest;
+            std::mem::swap(&mut parts, &mut rest);
+            if parts.is_empty() {
+                break;
+            }
         }
         pending.push(range);
         self.has_pending.store(true, Ordering::Release);
@@ -7795,7 +8172,8 @@ impl Shadow {
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
-            let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+            // (`was` reused too: from edsuuu/VI-BR-PORT 3d0e6b400.)
+            let (mut title, mut mask, mut runs, mut was) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
@@ -7807,7 +8185,8 @@ impl Shadow {
                 };
                 // Title memory as read, beside it with the card's bytes put
                 // in: only the dwords that differ are written.
-                let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
+                was.clear();
+                was.extend(title.iter().zip(&mask).map(|(now, changed)| now ^ changed));
                 if !runs.is_empty() {
                     let put = put_changed(start + at + first, &was[..n], &title[..n]);
                     if put > 0 {
@@ -8176,15 +8555,29 @@ impl Shadow {
                 return true;
             };
             let t = under_ns(0, t);
-            let mut stale: Vec<usize> = {
+            // (With [`under_parts`] also the asking each page was taken at.)
+            let (mut stale, mut took): (Vec<usize>, Vec<u64>) = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied.pages, a, e, &written)
+                let stale = stale_pages_in(base, &copied.pages, a, e, &written);
+                let took = if under_parts() {
+                    stale.iter().map(|&page| copied.pages.get(page - base).copied().unwrap_or(0)).collect()
+                } else {
+                    Vec::new()
+                };
+                (stale, took)
             };
             if alias_landings() && self.card.is_some() {
                 let n = stale.len();
-                stale.retain(|&page| !alias_landed_lately(page));
+                if took.is_empty() {
+                    stale.retain(|&page| !alias_landed_lately(page));
+                } else {
+                    let kept: Vec<(usize, u64)> = stale.iter().copied().zip(took.iter().copied()).filter(|&(page, _)| !alias_landed_lately(page)).collect();
+                    (stale, took) = kept.into_iter().unzip();
+                }
                 ALIAS_LEFT.fetch_add((n - stale.len()) as u64, Ordering::Relaxed);
             }
+            // The parts to read of each page: all of them without the switch.
+            let parts: Vec<u16> = if under_parts() { page_parts(&stale, &took, crate::watch::parts_written) } else { Vec::new() };
             UNDER_NS[8].fetch_add(stale.len() as u64, Ordering::Relaxed);
             let t = under_ns(1, t);
             if stale.is_empty() {
@@ -8217,6 +8610,10 @@ impl Shadow {
             let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
             let over = std::sync::atomic::AtomicBool::new(false);
             let done: Vec<Mutex<Done>> = stale.iter().map(|_| Mutex::new(None)).collect();
+            // With [`under_parts`]: pages whose parts were not all put in
+            // (their runs are kept; the page is not marked taken).
+            let partial: Vec<std::sync::atomic::AtomicBool> =
+                if under_parts() { stale.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect() } else { Vec::new() };
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
@@ -8225,6 +8622,18 @@ impl Shadow {
                     // copy's offsets, and these are in a declared range; the
                     // locks held above keep out what else writes them, and
                     // no two pages are the same.
+                    if let Some(&page_parts) = parts.get(i) {
+                        // SAFETY: as below.
+                        let (runs, whole, out) = unsafe { self.merge_parts_under_writes(lo, hi - lo, held as *mut u8, &left, page_parts) };
+                        *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs;
+                        if !whole {
+                            partial[i].store(true, Ordering::Relaxed);
+                        }
+                        if out {
+                            over.store(true, Ordering::Relaxed);
+                        }
+                        return;
+                    }
                     let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
                     match runs {
                         Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
@@ -8259,7 +8668,11 @@ impl Shadow {
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
                 // only whole pages, and the page is looked at again.
-                if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
+                if lo < hi
+                    && (stale[i] * PAGE).max(start) >= a
+                    && ((stale[i] + 1) * PAGE).min(end) <= e
+                    && !partial.get(i).is_some_and(|p| p.load(Ordering::Relaxed))
+                {
                     taken.push(stale[i]);
                 }
             }
@@ -8294,6 +8707,7 @@ impl Shadow {
                 for page in taken {
                     if let Some(at) = copied.pages.get_mut(page - base) {
                         *at = now;
+                        self.marks.page(page - base, now);
                     }
                 }
             }
@@ -8321,6 +8735,89 @@ impl Shadow {
         held: *mut u8,
         left: &std::sync::atomic::AtomicI64,
     ) -> Result<Option<Vec<(usize, usize)>>, ()> {
+        // SAFETY: the caller's.
+        unsafe { self.merge_piece_under_writes(lo, n, held, left, true) }
+    }
+
+    /// [`Shadow::merge_page_under_writes`] of the 4 KiB parts `parts` of the
+    /// page ([`under_parts`]), each run of parts side by side read, compared
+    /// and put in as a piece. The runs (offsets from `lo`) of the pieces put
+    /// in, none if none was; whether every piece was (else the page must not
+    /// be marked taken); and whether `left` ran out. A piece that is not put
+    /// in leaves nothing behind, and the pieces before it keep their runs, so
+    /// what was put into the reference always goes up. Parts that lie outside
+    /// `[lo, lo + n)` hold nothing to put in there.
+    ///
+    /// # Safety
+    /// As [`Shadow::merge_page_under_writes`].
+    unsafe fn merge_parts_under_writes(
+        &self,
+        lo: usize,
+        n: usize,
+        held: *mut u8,
+        left: &std::sync::atomic::AtomicI64,
+        parts: u16,
+    ) -> (Option<Vec<(usize, usize)>>, bool, bool) {
+        let whole_page = |me: &Self| {
+            UNDER_PARTS[1].fetch_add(1, Ordering::Relaxed);
+            UNDER_PARTS[2].fetch_add(n as u64, Ordering::Relaxed);
+            // SAFETY: the caller's.
+            match unsafe { me.merge_page_under_writes(lo, n, held, left) } {
+                Ok(runs) => (runs, true, false),
+                Err(()) => (None, true, true),
+            }
+        };
+        if parts == u16::MAX {
+            return whole_page(self);
+        }
+        let ranges = part_ranges(lo, n, parts);
+        if under_parts_check() {
+            let mut whole = vec![0u8; n];
+            if crate::host::read_into(lo as *const u8, &mut whole) {
+                let at = lo - self.start as usize;
+                // SAFETY: the reference holds the copy's bytes at the copy's
+                // offsets (the caller's); only read here.
+                let reference = unsafe { std::slice::from_raw_parts(held.add(at), n) };
+                if changed_outside(lo, &whole, reference, &ranges) {
+                    let missed = UNDER_PARTS[3].fetch_add(1, Ordering::Relaxed) + 1;
+                    if missed <= 8 || missed.is_power_of_two() {
+                        tracing::warn!(
+                            "title bytes under flights' writes: a page read in its written parts had a changed byte outside them at {lo:#x} \
+                             (VICTORY_UNDER_PARTS_CHECK=1, {missed} so far); it is merged whole"
+                        );
+                    }
+                    return whole_page(self);
+                }
+            }
+        }
+        UNDER_PARTS[0].fetch_add(1, Ordering::Relaxed);
+        let mut out: Option<Vec<(usize, usize)>> = None;
+        for (k, &(a, b)) in ranges.iter().enumerate() {
+            UNDER_PARTS[2].fetch_add((b - a) as u64, Ordering::Relaxed);
+            // SAFETY: a piece of the caller's page.
+            match unsafe { self.merge_piece_under_writes(a, b - a, held, left, k == 0) } {
+                Ok(Some(runs)) => out.get_or_insert_with(Vec::new).extend(runs.into_iter().map(|(r, m)| (a - lo + r, m))),
+                Ok(None) => return (out, false, false),
+                Err(()) => return (out, false, true),
+            }
+        }
+        // (No part in the range: nothing there was written since the take.)
+        (Some(out.unwrap_or_default()), true, false)
+    }
+
+    /// [`Shadow::merge_page_under_writes`] of `[lo, lo + n)`, a piece of one
+    /// page, counted as a page compared with `count`.
+    ///
+    /// # Safety
+    /// As [`Shadow::merge_page_under_writes`].
+    unsafe fn merge_piece_under_writes(
+        &self,
+        lo: usize,
+        n: usize,
+        held: *mut u8,
+        left: &std::sync::atomic::AtomicI64,
+        count: bool,
+    ) -> Result<Option<Vec<(usize, usize)>>, ()> {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -8333,7 +8830,9 @@ impl Shadow {
             }
             let t = under_ns(5, t);
             let _compared = Compared(t);
-            MERGED[0].fetch_add(1, Ordering::Relaxed);
+            if count {
+                MERGED[0].fetch_add(1, Ordering::Relaxed);
+            }
             let at = lo - self.start as usize;
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
@@ -8658,6 +9157,30 @@ impl Shadow {
             return false;
         }
         let stamps = crate::watch::stamps_on();
+        if lockfree_refresh() {
+            // The notes from their mirror, what was written from the
+            // journal's (see `Marks`).
+            let ranged = self.marks.ranged(from, to);
+            let same = crate::watch::nothing_new_unlocked(
+                from,
+                to,
+                start / PAGE,
+                &self.marks.pages,
+                ranged,
+                stamps.then_some((&self.stamp, start)),
+            );
+            LOCKFREE[0].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if same {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from) as u64);
+            }
+            if same && stamps && !self.stamp.registered() {
+                crate::watch::stamp_register(&self.stamp, start, end);
+            }
+            return same;
+        }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let (slots, memo) = copied.ranged_parts(from, to);
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots.max(memo), stamps.then_some((&self.stamp, start)));
@@ -9321,6 +9844,12 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
+        // `VICTORY_ARENA_UPLOAD_CHECK=1`: what of the arena this leaves as it
+        // was, compared with title memory (a sample; `crate::arena::check`).
+        if crate::arena::check_on() {
+            let taken: Vec<(usize, usize)> = runs.iter().map(|r| (r.0, r.1)).collect();
+            crate::arena::check(self.start as usize, self.data.cast_const(), from, to, &taken);
+        }
         // The pages the runs touch, as planned (whole pages and parts of
         // pages alike), for `Copied::flying`. (Under the lock to the end,
         // with none flying, nobody can begin to: not needed.)
@@ -9401,6 +9930,7 @@ impl Shadow {
         for &i in &plan.stamp {
             if raced.binary_search(&(i + base)).is_err() {
                 copied.pages[i] = now;
+                self.marks.page(i, now);
             }
         }
         let (from, to) = (plan.from, plan.to);
@@ -9411,6 +9941,7 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            self.marks.ranges(&copied.ranges);
             // And in the memo, in the range's own slot: found there whatever
             // other ranges of the copy were taken since.
             copied.remember(from, to, now);
@@ -10539,6 +11070,7 @@ impl Shadow {
         let held = *at != 0 && *at >= before && crate::watch::block_published(block);
         if held {
             *at = (*at).max(now);
+            self.marks.page(page, *at);
         }
         held
     }
@@ -10566,6 +11098,7 @@ impl Shadow {
         match copied.pages.get_mut(page) {
             Some(at) if *at == taken => {
                 *at = now;
+                self.marks.page(page, now);
                 true
             }
             _ => false,

@@ -474,7 +474,8 @@ impl AutoPress {
 /// `VICTORY_AUTO_STICK=<x>,<y>:<from s>[:<for s>[:<every s>]]`, each of -1
 /// to 1 (y: 1 forward, -1 back), e.g. `0,-1:150:20`; for 10 s by default.
 /// With `every`, a short push (400 ms) every so many seconds of that time
-/// instead of a hold, e.g. `0,-1:170:40:3`. Off when unset. Buttons of `VICTORY_AUTO_PRESS` are not pressed while it holds.
+/// instead of a hold, e.g. `0,-1:170:40:3`; a fifth field holds each push
+/// that many seconds instead, e.g. `-0.25,0:98:60:15:3` (3 s every 15 s). Off when unset. Buttons of `VICTORY_AUTO_PRESS` are not pressed while it holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct AutoStick {
     x: f32,
@@ -483,6 +484,8 @@ struct AutoStick {
     until_ms: u64,
     /// 0: held all the time.
     every_ms: u64,
+    /// How long each push of `every` holds.
+    push_ms: u64,
 }
 
 const STICK_PUSH_MS: u64 = 400;
@@ -502,7 +505,11 @@ impl AutoStick {
             None => 0,
             Some(p) => p.trim().parse::<u64>().ok()?.saturating_mul(1000),
         };
-        Some(AutoStick { x, y, from_ms, until_ms: from_ms.saturating_add(for_ms), every_ms })
+        let push_ms = match parts.next() {
+            None => STICK_PUSH_MS,
+            Some(p) => (p.trim().parse::<f64>().ok().filter(|p| p.is_finite() && *p > 0.0)? * 1000.0) as u64,
+        };
+        Some(AutoStick { x, y, from_ms, until_ms: from_ms.saturating_add(for_ms), every_ms, push_ms })
     }
 
     fn from_env() -> Option<AutoStick> {
@@ -520,8 +527,51 @@ impl AutoStick {
 
     fn holds(&self, elapsed_ms: u64) -> bool {
         (self.from_ms..self.until_ms).contains(&elapsed_ms)
-            && (self.every_ms == 0 || (elapsed_ms - self.from_ms) % self.every_ms < STICK_PUSH_MS)
+            && (self.every_ms == 0 || (elapsed_ms - self.from_ms) % self.every_ms < self.push_ms)
     }
+}
+
+/// The right trigger held for the player for a while, for driving runs
+/// without a hand on the pad: `VICTORY_AUTO_RT=<from s>:<for s>` (ms from the
+/// start, as [`AutoStick`]). Off when unset.
+fn auto_right_trigger() -> Option<(u64, u64)> {
+    static AUTO: LazyLock<Option<(u64, u64)>> = LazyLock::new(|| {
+        let text = std::env::var("VICTORY_AUTO_RT").ok()?;
+        let (from, len) = text.trim().split_once(':')?;
+        let from = from.trim().parse::<u64>().ok()?.saturating_mul(1000);
+        let len = len.trim().parse::<u64>().ok()?.saturating_mul(1000);
+        tracing::info!(from, len, "holding the right trigger for the player (VICTORY_AUTO_RT)");
+        Some((from, from.saturating_add(len)))
+    });
+    *AUTO
+}
+
+/// The right stick (the camera) held for the player for a while, in the
+/// format of [`AutoStick`]: `VICTORY_AUTO_LOOK=<x>,<y>:<from s>[:<for s>[:<every s>]]`,
+/// e.g. `0.5,0:93:36` turns the view while a walk runs. Off when unset.
+fn auto_look() -> Option<AutoStick> {
+    static AUTO: LazyLock<Option<AutoStick>> = LazyLock::new(|| {
+        let auto = AutoStick::parse(&std::env::var("VICTORY_AUTO_LOOK").ok()?);
+        tracing::info!(?auto, "holding the right stick for the player (VICTORY_AUTO_LOOK)");
+        auto
+    });
+    *AUTO
+}
+
+/// One press of buttons for the player at a set time, for runs without a hand
+/// on the pad (e.g. Y to get out of a car before [`AutoStick`] walks):
+/// `VICTORY_AUTO_TAP=<buttons>:<at s>`, buttons named as [`AutoPress`]'s,
+/// held 250 ms. Off when unset.
+fn auto_tap() -> Option<(u32, u64)> {
+    static AUTO: LazyLock<Option<(u32, u64)>> = LazyLock::new(|| {
+        let text = std::env::var("VICTORY_AUTO_TAP").ok()?;
+        let (names, at) = text.trim().split_once(':')?;
+        let buttons = AutoPress::parse(names)?.buttons;
+        let at = at.trim().parse::<u64>().ok()?.saturating_mul(1000);
+        tracing::info!(buttons, at, "pressing buttons once for the player (VICTORY_AUTO_TAP)");
+        Some((buttons, at))
+    });
+    *AUTO
 }
 
 /// The keyboard's stand-in pad with [`AutoPress`] buttons and the
@@ -529,6 +579,19 @@ impl AutoStick {
 fn fallback_now(keys: &[KeyState]) -> PadState {
     let mut pad = fallback(keys);
     let elapsed = START.elapsed().as_millis() as u64;
+    if auto_right_trigger().is_some_and(|(from, until)| (from..until).contains(&elapsed)) {
+        pad.right_trigger = 1.0;
+    }
+    if let Some(look) = auto_look().filter(|s| s.holds(elapsed)) {
+        pad.right_x = look.x;
+        pad.right_y = look.y;
+    }
+    if let Some((buttons, at)) = auto_tap() {
+        if (at..at + 250).contains(&elapsed) {
+            pad.buttons |= buttons;
+            return pad;
+        }
+    }
     if let Some(stick) = AutoStick::from_env().filter(|s| s.holds(elapsed)) {
         pad.left_x = stick.x;
         pad.left_y = stick.y;
@@ -552,6 +615,8 @@ mod auto_stick_tests {
         assert_eq!(AutoStick::parse("2,0.5:3").map(|s| (s.x, s.y, s.until_ms)), Some((1.0, 0.5, 13_000)));
         let p = AutoStick::parse("0,-1:170:40:3").unwrap();
         assert!(p.holds(170_000) && p.holds(170_399) && !p.holds(170_400) && p.holds(173_100) && !p.holds(210_000));
+        let l = AutoStick::parse("-0.25,0:98:60:15:3").unwrap();
+        assert!(l.holds(98_000) && l.holds(100_999) && !l.holds(101_000) && l.holds(113_500) && !l.holds(158_000));
         assert_eq!(AutoStick::parse("0,-1"), None);
         assert_eq!(AutoStick::parse("up:3"), None);
     }

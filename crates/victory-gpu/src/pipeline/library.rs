@@ -706,6 +706,8 @@ pub(crate) fn pipeline(
             return Err(crate::memguard::refusal());
         };
         MADE.fetch_add(1, Ordering::Relaxed);
+        // From johncitizen/VIctory-NVIDIA c7f3c36e6b.
+        super::make::compile_begins();
         return create();
     };
     let began = std::time::Instant::now();
@@ -736,6 +738,10 @@ pub(crate) fn pipeline(
         let Some(_permit) = crate::compilemem::begin(name) else {
             return Err(crate::memguard::refusal());
         };
+        // Waiting draws are told the driver compiles it now
+        // (`VICTORY_PIPELINE_SKIP_COMPILES`). From johncitizen/VIctory-NVIDIA
+        // c7f3c36e6b.
+        super::make::compile_begins();
         let _call = call("make", name);
         create()?
     };

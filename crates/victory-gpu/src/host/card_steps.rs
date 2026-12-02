@@ -110,6 +110,27 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 /// may do this way (each place read once, however many fills take it).
 const BETWEEN: u64 = 4 << 20;
 
+/// Whether the buffer of each list of ours ([`Own`]) is kept for the run
+/// once made, so that the slots its steps make constant views of in title
+/// heaps need not hold it (`VICTORY_STEP_BUFFERS_KEPT=1`; off by default:
+/// each slot holds the buffer it shows, as before). From edsuuu/VI-BR-PORT
+/// 445cad13a (on by default there).
+///
+/// The lists and their buffers go back to [`POOL`] when they land (with
+/// the switch always, whatever `allocator_cap` says), so a slot never shows
+/// freed memory either way. But each of the 11,000 slots a frame (a street)
+/// held the buffer it showed and let go of the one before, which the lists
+/// take in turn: an AddRef, a retirement under the one lock every thread
+/// making descriptors takes (`crate::host::retire_resource`) and a Release
+/// later, for each slot. There: most of the 2.4% of the submitting thread in
+/// `constant_at` (keep 2.0%, retire 1.9%), and its share on the threads
+/// beside. With the switch a buffer is also kept by a reference of its own
+/// that is never given back, made with it. Only with `VICTORY_CARD_STEPS`.
+fn buffers_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STEP_BUFFERS_KEPT"))
+}
+
 /// The most steps of a submission done this way.
 const MOST: usize = 12288;
 
@@ -1188,13 +1209,13 @@ impl Slots {
             if slots_batched() {
                 let mine: Vec<(usize, u32, u64, u32)> =
                     ops.iter().copied().filter(|&(_, index, _, _)| index as usize / 4 % parts == part).collect();
-                crate::descriptor::constant_slots(&mine, &between);
+                crate::descriptor::constant_slots(&mine, &between, !buffers_kept());
                 return;
             }
             for &(heap, index, gpu, len) in &ops {
                 if index as usize / 4 % parts == part {
                     // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(heap, index, &between, gpu, len);
+                    crate::descriptor::constant_slot(heap, index, &between, gpu, len, !buffers_kept());
                 }
             }
         });
@@ -1245,7 +1266,8 @@ impl Taken {
         // ([`super::allocator_cap`]) 8 are kept; one more goes, its run done.
         // From voidopcode/vilocity 4ea5b295a
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if super::allocator_cap().is_none() || pool.len() < 8 {
+        // (With `buffers_kept` every one stays: slots show their buffers.)
+        if super::allocator_cap().is_none() || pool.len() < 8 || buffers_kept() {
             pool.push(self.own);
         } else {
             drop(pool);
@@ -1535,7 +1557,7 @@ impl Host {
                             _ => None,
                         })
                         .collect();
-                    crate::descriptor::constant_slots(&mine, &own.between);
+                    crate::descriptor::constant_slots(&mine, &own.between, !buffers_kept());
                     return;
                 }
                 for op in &ops {
@@ -1543,7 +1565,7 @@ impl Host {
                         && *index as usize / 4 % parts == part
                     {
                         // (A heap that is gone: nothing can read the slot.)
-                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32, !buffers_kept());
                     }
                 }
             });
@@ -1591,6 +1613,11 @@ impl Host {
         }
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
+        if buffers_kept() {
+            // Never given back: slots may show it for the rest of the run.
+            // From edsuuu/VI-BR-PORT 445cad13a.
+            std::mem::forget(between.clone());
+        }
         let list = self.new_list().ok()?;
         let back = if late::on() { self.read_back_buffer(BETWEEN) } else { None };
         Some(Own { list, between, back })

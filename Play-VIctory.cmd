@@ -205,6 +205,19 @@ if not defined VICTORY_CARD_BEFORE_ASIDE set "VICTORY_CARD_BEFORE_ASIDE=1"
 if not defined VICTORY_RETIRE_ONCE set "VICTORY_RETIRE_ONCE=1"
 if not defined VICTORY_BUFFER_POOL set "VICTORY_BUFFER_POOL=1"
 if not defined VICTORY_EXTERNAL_LATER set "VICTORY_EXTERNAL_LATER=1"
+rem Steadier walking, from trustno1-coder/VIctory-NVIDIA: textures waited for on the card
+rem before use (275044b021), presents paced (2bb803f758), 256 MB of mapped sections kept
+rem (46a3f4be4e), 7 file workers as there: 2 Dec ABBA walking runs t36-*, frames over 100 ms 23 -> 7 per minute, longest
+rem 265 -> 145 ms, median 43.4 -> 42.3 ms.
+if not defined VICTORY_WAIT_RESIDENT set "VICTORY_WAIT_RESIDENT=textures"
+if not defined VICTORY_PRESENT_PACE set "VICTORY_PRESENT_PACE=1"
+if not defined VICTORY_DSTORAGE_WORKERS set "VICTORY_DSTORAGE_WORKERS=7"
+if not defined VICTORY_SECTION_KEEP set "VICTORY_SECTION_KEEP=256"
+rem Draws stop waiting for a pipeline once it goes to the driver's compiler (they were left
+rem out past the frame's budget anyway), at most 60 ms a pipeline (johncitizen/VIctory-NVIDIA c7f3c36e6b, b316544ed0):
+rem 2 Dec ABBA walking runs t37-*, median 44.8 -> 41.6 ms, frames over 50 ms 263 -> 113 a minute.
+if not defined VICTORY_PIPELINE_SKIP_COMPILES set "VICTORY_PIPELINE_SKIP_COMPILES=1"
+if not defined VICTORY_PIPELINE_WAIT_EACH_MS set "VICTORY_PIPELINE_WAIT_EACH_MS=60"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 rem Opt-in, off here (ours, A/B pending): the frame limit lets the next frame
 rem be prepared once the flights still on the card write nothing back into

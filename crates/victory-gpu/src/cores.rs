@@ -173,6 +173,50 @@ fn lane_core() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
 }
 
+// From johncitizen/VIctory-NVIDIA b316544ed0 (`VICTORY_ISOLATE_SUBMIT`,
+// `VICTORY_SIBLING`), on our [`one_core`] (a fast core, where the processor
+// has two kinds: theirs kept the last core by index, an efficient one here).
+/// Whether the submitting thread gets one logical processor of a fast core,
+/// the core's other one left idle (`VICTORY_ISOLATE_SUBMIT=1`; off by
+/// default). As [`lane_core`] (the process's default processor sets leave the
+/// core out, so the title's threads and the driver's keep off it too), but
+/// the submitting thread asks for the core's first logical processor only,
+/// so that the core's caches and units are its alone: [`lane_core`] let our
+/// thread share the core with its own second logical processor, which the
+/// scheduler then may give it or leave idle.
+///
+/// Theirs (Ryzen 7 7800X3D, 8 cores / 16 threads): the submitting thread
+/// works 45 of a 47 ms frame while some twenty threads share its processors.
+fn isolate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ISOLATE_SUBMIT").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_SIBLING=<names>` (off by default; with [`isolate`]): the threads
+/// named (comma-separated, e.g. `victory-wide,victory-send`) may also run on
+/// the second logical processor of the submitting thread's core, which
+/// [`isolate`] otherwise leaves idle; a name ending in `!` runs there only.
+/// The helpers the submitting thread waits for then have a processor no list
+/// thread or title thread competes for; the cost: the two share the core's
+/// units while both run. Whether `what` is named, and only there.
+fn sibling_of(what: &str) -> Option<bool> {
+    static ASKED: std::sync::OnceLock<Vec<(String, bool)>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| sibling_names(&std::env::var("VICTORY_SIBLING").unwrap_or_default()));
+    asked.iter().find(|(name, _)| name == what).map(|&(_, only)| only)
+}
+
+/// The names [`sibling_of`] reads, each with whether it runs there only.
+fn sibling_names(text: &str) -> Vec<(String, bool)> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.strip_suffix('!') {
+            Some(name) => (name.to_string(), true),
+            None => (s.to_string(), false),
+        })
+        .collect()
+}
+
 /// Per logical processor of group 0 (by its index): its efficiency class
 /// and its core; and the best class. Empty where nothing is known.
 fn processors() -> &'static (Vec<(u8, u8)>, u8) {
@@ -238,6 +282,9 @@ enum Role {
     Fast,
     /// A landing thread with [`land_slow`]: the slow cores.
     Slow,
+    /// A thread named by `VICTORY_SIBLING` ([`sibling_of`]): the second
+    /// logical processor of the submitting thread's core too, or only.
+    Sibling(bool),
 }
 
 /// Whether the landing pool's threads (`victory-land`) are put on the slow
@@ -276,7 +323,7 @@ pub(crate) fn settle() {
     }
     let sets = cpu_sets();
     let fast = fast_of(&sets);
-    let one = one_core(&sets).filter(|_| lane_core());
+    let one = one_core(&sets).filter(|_| lane_core() || isolate());
     let others: &[u32] = one.as_ref().map_or(&[], |o| &o.1);
     let null = std::ptr::null::<u32>();
     // SAFETY: our own process and the system's own set ids (none: all).
@@ -289,16 +336,40 @@ pub(crate) fn settle() {
         None => fast.clone(),
     };
     let slow = slow_by_class(&sets);
+    // With `VICTORY_ISOLATE_SUBMIT`: the core's first logical processor for
+    // the submitting thread, its second for the threads `VICTORY_SIBLING`
+    // names (with the others, or alone).
+    let isolated = one.as_ref().filter(|_| isolate()).map(|(own, _)| own.split_at(1.min(own.len())));
+    let (beside, beside_only): (Vec<u32>, Vec<u32>) = match isolated {
+        Some((_, second)) if !second.is_empty() => (helpers.iter().chain(second).copied().collect(), second.to_vec()),
+        _ => (helpers.clone(), helpers.clone()),
+    };
     for &(thread, role) in ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        let sets = match (&one, role) {
-            (Some((own, _)), Role::Lane) => own,
+        let sets: &[u32] = match (&one, role) {
+            (Some((own, _)), Role::Lane) => isolated.map_or(own.as_slice(), |(first, _)| first),
             (_, Role::Slow) if !slow.is_empty() => &slow,
+            (Some(_), Role::Sibling(only)) if isolated.is_some() => {
+                if only {
+                    &beside_only
+                } else {
+                    &beside
+                }
+            }
             _ => &helpers,
         };
         // SAFETY: a handle kept open, and the system's own set ids.
         unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
     }
     tracing::info!(on = one.is_some(), core = ?one.as_ref().map(|o| &o.0), "the submitting thread has a core of its own (VICTORY_LANE_CORE)");
+    if isolate() {
+        tracing::info!(
+            on = isolated.is_some(),
+            submitting = ?isolated.map(|i| i.0),
+            beside = ?isolated.map(|i| i.1),
+            "the submitting thread has one logical processor of a fast core, the other left to VICTORY_SIBLING's threads \
+             (VICTORY_ISOLATE_SUBMIT)"
+        );
+    }
     tracing::info!(
         fast = fast.len(),
         of = sets.len(),
@@ -343,7 +414,18 @@ fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,
     };
-    if stage() < from {
+    if tiers() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        let tier = Tier::of(what, from);
+        let priority = tier.priority();
+        // SAFETY: this thread's own priority.
+        let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+        TIERED.set(Some(priority));
+        tracing::debug!(what, ?tier, priority, set, "the thread's priority (VICTORY_PRIORITY_TIERS)");
+    }
+    // (A thread `VICTORY_SIBLING` names asks whatever the stage.)
+    let sibling = if isolate() { sibling_of(what) } else { None };
+    if stage() < from && sibling.is_none() {
         return;
     }
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
@@ -365,12 +447,117 @@ fn ask(what: &str, from: u32) {
     }
     let role = match what {
         "victory-submit" => Role::Lane,
+        _ if sibling.is_some() => Role::Sibling(sibling == Some(true)),
         "victory-land" if land_slow() => Role::Slow,
         _ => Role::Fast,
     };
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, role));
     settle();
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+}
+
+// From johncitizen/VIctory-NVIDIA b316544ed0 (`VICTORY_PRIORITY_TIERS`,
+// `VICTORY_VIEWS_HELPER`, `VICTORY_LIST_BELOW`; the last after upstream PR
+// #1857 as that commit says).
+/// Whether our threads get one of three priorities by what waits for them
+/// (`VICTORY_PRIORITY_TIERS=1`; off by default), set when they ask here
+/// ([`keep_on_fast_cores`] and the like, whatever `VICTORY_FAST_CORES` says),
+/// in place of the one [`helpers_raised`] gives the helpers alike ([`Tier`]).
+///
+/// With `VICTORY_HELPER_PRIORITY=1` every helper is raised above normal, and
+/// the list threads, whose work is ahead of the frame, stand at normal with
+/// the title's threads; the submitting thread itself is above normal, level
+/// with its helpers. With the tiers the submitting thread is highest, the
+/// threads it waits for above normal, the work ahead of the frame normal.
+/// Theirs (Ryzen 7 7800X3D): some 20 runnable threads of ours above normal
+/// on 16 logical processors, the submitting thread waiting for the slowest
+/// of its helpers at every join.
+fn tiers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PRIORITY_TIERS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                views_helper = views_helper(),
+                list_below = list_below(),
+                "our threads' priorities by what waits for them: submitting highest, helpers above normal, work ahead normal \
+                 (VICTORY_PRIORITY_TIERS)"
+            );
+        }
+        on
+    })
+}
+
+/// What a thread of ours is to the frame, with [`tiers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tier {
+    /// The thread that prepares and sends submissions: highest.
+    Submit,
+    /// Threads it waits for, or that land what it waits for: above normal.
+    Helper,
+    /// Threads whose work is ahead of the frame (lists translated, views
+    /// picked by index made beside them): normal, level with the title's.
+    Ahead,
+    /// The list threads below normal (`VICTORY_LIST_BELOW=1`; off:
+    /// [`Tier::Ahead`]). Upstream PR #1857: with threads confined to few
+    /// cores, list threads above the helpers starved those the submission
+    /// waits for.
+    Below,
+}
+
+/// `VICTORY_VIEWS_HELPER=1`: the views pool ("victory-views", the heap
+/// pass's slot looks a list's close waits for) at the helpers' priority under
+/// [`tiers`] (off: [`Tier::Ahead`]).
+fn views_helper() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VIEWS_HELPER").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_LIST_BELOW=1`: the list threads below normal under [`tiers`]
+/// ([`Tier::Below`]).
+fn list_below() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LIST_BELOW").is_ok_and(|v| v.trim() == "1"))
+}
+
+impl Tier {
+    /// The thread named `what` (a pool's helpers by the pool's name) that
+    /// asked with stage `from` ([`keep_on_fast_cores`] 1,
+    /// [`keep_helper_on_fast_cores`] 2, [`keep_many_on_fast_cores`] 3).
+    fn of(what: &str, from: u32) -> Tier {
+        match what {
+            "victory-submit" => Tier::Submit,
+            // Pools of `crate::land` the submitting thread waits for.
+            "victory-under" | "victory-records" => Tier::Helper,
+            // The thread that sends what the submitting thread prepared: a
+            // helper, as the relay, so that it never stands ahead of the
+            // helpers the submitting thread waits for.
+            "victory-send" => Tier::Helper,
+            "victory-views" if views_helper() => Tier::Helper,
+            "victory-list" if list_below() => Tier::Below,
+            _ if from >= 3 => Tier::Ahead,
+            _ => Tier::Helper,
+        }
+    }
+
+    /// Its thread priority.
+    fn priority(self) -> i32 {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        };
+        match self {
+            Tier::Submit => THREAD_PRIORITY_HIGHEST,
+            Tier::Helper => THREAD_PRIORITY_ABOVE_NORMAL,
+            Tier::Ahead => THREAD_PRIORITY_NORMAL,
+            Tier::Below => THREAD_PRIORITY_BELOW_NORMAL,
+        }
+    }
+}
+
+thread_local! {
+    /// With [`tiers`]: the priority [`ask`] gave this thread, which
+    /// [`Priority::keep`] keeps whatever `VICTORY_HELPER_PRIORITY` says.
+    static TIERED: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the threads the submitting thread waits for run at its priority
@@ -418,7 +605,8 @@ impl Priority {
         if self.applied == on {
             return;
         }
-        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        // (With `VICTORY_PRIORITY_TIERS`, the thread's tier either way.)
+        let priority = TIERED.get().unwrap_or(if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL });
         // SAFETY: our own thread.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
         self.applied = on;
@@ -445,6 +633,41 @@ mod tests {
         // This machine's processors are known, and the one running us is one of them.
         assert!(!processors().0.is_empty());
         assert!(now().1.is_some());
+    }
+
+    /// The submitting thread above its helpers, they above the threads that
+    /// work ahead of the frame, whichever stage they asked with. From
+    /// johncitizen/VIctory-NVIDIA b316544ed0's test.
+    #[test]
+    fn tiers_put_the_submitting_thread_first_and_the_work_ahead_last() {
+        assert_eq!(Tier::of("victory-submit", 1), Tier::Submit);
+        for (what, from) in [
+            ("victory-wide", 2),
+            ("victory-land", 2),
+            ("victory-relay", 1),
+            ("victory-send", 1),
+            ("victory-send", 3),
+            ("victory-heap-sync", 1),
+            ("victory-under", 3),
+            ("victory-records", 3),
+        ] {
+            assert_eq!(Tier::of(what, from), Tier::Helper, "{what}");
+        }
+        for what in ["victory-list", "victory-views"] {
+            assert_eq!(Tier::of(what, 3), Tier::Ahead, "{what}");
+        }
+        assert!(Tier::Submit.priority() > Tier::Helper.priority());
+        assert!(Tier::Helper.priority() > Tier::Ahead.priority());
+        assert!(Tier::Ahead.priority() > Tier::Below.priority());
+    }
+
+    #[test]
+    fn sibling_names_are_listed_with_their_bang() {
+        assert!(sibling_names("").is_empty());
+        assert_eq!(
+            sibling_names(" victory-wide , victory-send! ,"),
+            vec![("victory-wide".to_string(), false), ("victory-send".to_string(), true)]
+        );
     }
 
     const MB: u32 = 1 << 20;

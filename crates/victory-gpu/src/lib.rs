@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod alive;
 #[cfg(windows)]
+mod arena;
+#[cfg(windows)]
 pub mod bvh_barrier;
 #[cfg(windows)]
 mod ambient;
@@ -220,6 +222,8 @@ pub fn draws_run() -> u64 {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_protection};
+#[cfg(windows)]
+pub use arena::arena_reserved;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_freed_after, title_memory_reading, title_memory_remapped,

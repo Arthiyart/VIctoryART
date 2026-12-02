@@ -1034,10 +1034,11 @@ pub(crate) struct Spans {
     /// When a newer view makes an older one stale.
     rule: Rule,
     by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
-    by_slot: std::collections::HashMap<u32, u64>,
+    // From edsuuu/VI-BR-PORT 4e26b2dff: the address hasher on these hot maps.
+    by_slot: std::collections::HashMap<u32, u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The level each slot's view starts at, and where what it is read from
     /// ends ([`Spans::shows`]).
-    first: std::collections::HashMap<u32, (u32, u64)>,
+    first: std::collections::HashMap<u32, (u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The bytes a placed texture takes, by resource description: worked
     /// out once for each (a title writes the views of a few thousand
     /// descriptions, thousands of times a frame).
@@ -4917,6 +4918,14 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        self.constant_at_held(index, buffer, gpu, size, true);
+    }
+
+    /// [`HostHeap::constant_at`]; the slot holds `buffer` only with `hold`
+    /// (without it the caller keeps the buffer alive for the run:
+    /// `VICTORY_STEP_BUFFERS_KEPT`, `crate::host::card_steps`). From
+    /// edsuuu/VI-BR-PORT 445cad13a.
+    pub(crate) fn constant_at_held(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, hold: bool) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
@@ -4955,7 +4964,7 @@ impl HostHeap {
         self.mark_constants(index);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep_ref(index, holds.then_some(buffer));
+        self.keep_ref(index, (holds && hold).then_some(buffer));
     }
 
     /// Marks slot `index` in the table of strides as one that holds a

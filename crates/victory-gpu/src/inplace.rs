@@ -958,6 +958,21 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     }
 }
 
+/// The view of physical pages that holds `at`: its address and bytes, as
+/// the runtime told of it ([`title_memory_view`]). One view is one mapping
+/// of the host's, so a change of protection over pages of one view is one
+/// call, and over two it fails (`crate::watch`'s `VICTORY_GUARD_MERGE`).
+/// From trustno1-coder/VIctory-NVIDIA 80c05dd8ab.
+pub(crate) fn view_span(at: usize) -> Option<(usize, usize)> {
+    views().views.range(..=at).next_back().filter(|(base, view)| at < **base + view.0).map(|(&base, view)| (base, view.0))
+}
+
+/// The address of the first view the runtime told of that begins after `at`.
+/// From trustno1-coder/VIctory-NVIDIA 80c05dd8ab.
+pub(crate) fn view_after(at: usize) -> Option<usize> {
+    views().views.range(at.saturating_add(1)..).next().map(|(&base, _)| base)
+}
+
 /// The 64 KiB pages of `[start, end)` that the title shows at other
 /// addresses too, in address order, each with those; not the ones it shows
 /// in very many views (`crate::watch::MANY_VIEWS`).

@@ -367,6 +367,36 @@ pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
 }
 
+/// Whether plain buffers are waited for as well ([`wait_resident`]).
+/// `VICTORY_WAIT_RESIDENT=textures` waits for texture blocks and textures
+/// only: the device losses above lay in texture blocks, and the waits for
+/// buffers are most of them (an RTX 4090 run: 59,000 waits, 18.1 s, the
+/// longest 1.2 s; on an RTX 3080, 212,000 waits, 60.8 s; an RTX 5090 run
+/// driving through the city: 110,600 waits, 20.9 s, the longest 48.8 ms,
+/// in the seconds with frames over 100 ms, 1,200 waits and 0.2 s after).
+/// Off unless set: the default is unchanged. The upload, shared, mapped
+/// card and unordered access buffers made one by one skip the wait; blocks
+/// of small buffers and tile heaps still wait.
+/// From trustno1-coder/VIctory-NVIDIA 275044b021 (bakdakonusuruz).
+fn wait_resident_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0" && v != "textures"))
+}
+
+/// [`not_resident`], [`resident`] and [`mapped`] for a plain buffer
+/// ([`wait_resident_buffers`]).
+fn buffer_not_resident() -> D3D12_HEAP_FLAGS {
+    if wait_resident_buffers() { not_resident() } else { D3D12_HEAP_FLAG_NONE }
+}
+
+fn buffer_resident(device: &ID3D12Device, object: &impl Interface, what: NewMemory) -> windows::core::Result<()> {
+    if wait_resident_buffers() { resident(device, object, what) } else { Ok(()) }
+}
+
+fn buffer_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    if wait_resident_buffers() { mapped(device) } else { Ok(()) }
+}
+
 /// A queue of its own that new memory is waited for with ([`mapped`]).
 struct Aside {
     queue: ID3D12CommandQueue,
@@ -2291,6 +2321,10 @@ pub(crate) struct HostList {
     /// Set once `twins` is non-empty so `twins_written` skips locking on
     /// lists with no depth twins.
     has_twins: std::sync::atomic::AtomicBool,
+    /// Whether an entry of `twins` is `writing` (set with it, taken by
+    /// `twins_written`): a draw that writes no twin takes no lock there. From
+    /// edsuuu/VI-BR-PORT 4e26b2dff.
+    writing_twins: std::sync::atomic::AtomicBool,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -8500,6 +8534,14 @@ fn late_line(frames: f64) {
              {runs:.0} changed runs, {:.2} MB",
             bytes / (1 << 20) as f64
         );
+        if crate::shadow::under_parts() {
+            // From edsuuu/VI-BR-PORT 93912c270.
+            let [parts, whole, read, missed] = crate::shadow::under_parts_stats().map(|n| n as f64 / frames);
+            tracing::info!(
+                "of those, read in their written 4 KiB parts (VICTORY_UNDER_PARTS) per frame: {parts:.0} pages in parts, {whole:.0} whole,                  {:.2} MB of title memory read, {missed:.2} pages whose parts left out a changed byte (VICTORY_UNDER_PARTS_CHECK)",
+                read / (1 << 20) as f64
+            );
+        }
         if crate::shadow::alias_landings() {
             let left = crate::shadow::ALIAS_LEFT.swap(0, Ordering::Relaxed) as f64 / frames;
             tracing::info!("pages a landing wrote through another address of their memory, left alone under flights' writes per frame (VICTORY_ALIAS_LANDINGS): {left:.1}");
@@ -8537,6 +8579,7 @@ pub(crate) mod frameholds;
 pub(crate) mod indirects;
 mod fastcopy;
 mod lazy;
+mod pace;
 mod panel;
 pub(crate) mod place;
 // From bymsec/victory-rx580 6a174a4 / 33699a5, from ITzNomadic/VIctory ce8f46eb (GPL-3).
@@ -9058,6 +9101,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
+                writing_twins: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -13110,6 +13154,7 @@ impl HostList {
         self.state_moves.fetch_add(1, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_twins.store(false, Ordering::Relaxed);
+        self.writing_twins.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13356,7 +13401,10 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                u.writing = true;
+                self.writing_twins.store(true, Ordering::Release);
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
@@ -13563,7 +13611,7 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
-        if !self.has_twins.load(Ordering::Acquire) {
+        if !self.has_twins.load(Ordering::Acquire) || !self.writing_twins.swap(false, Ordering::AcqRel) {
             return;
         }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
@@ -17254,6 +17302,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if ask_first && !crate::texture::committed(dst, len) {
         return;
     }
+    // The arena uploaded on write: noted again once the bytes are in
+    // (`crate::arena`; nothing when it is not taken).
+    let _noting = title_dst.then(|| crate::arena::Noting::new(dst as usize, len));
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
@@ -17535,6 +17586,8 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // (A block the card owns: the kernel's write would fail on it.)
     crate::gpu_owned::demote_range(dst as usize, len, "a write into title memory");
+    // The arena uploaded on write: noted once the bytes are in (`crate::arena`).
+    let _noting = crate::arena::Noting::new(dst as usize, len);
     let direct = direct_writes();
     let since = crate::watch::changes();
     let write = |at: usize, n: usize| {
@@ -17687,7 +17740,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    if direct { D3D12_HEAP_FLAG_NONE } else { not_resident() },
+                    if direct { D3D12_HEAP_FLAG_NONE } else { buffer_not_resident() },
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -17698,7 +17751,7 @@ impl Host {
                     if direct {
                         reap::upload_made();
                     } else {
-                        resident(&self.device, b, NewMemory::UploadBuffer)?;
+                        buffer_resident(&self.device, b, NewMemory::UploadBuffer)?;
                     }
                     b.Map(0, None, Some(&mut data))
                 })
@@ -17767,6 +17820,38 @@ struct Presenter {
     /// Presents ask for that; off for the rest of the run once one such
     /// present is refused.
     presents_tearing: bool,
+    /// Presents shown at an even pace ([`pace`], `VICTORY_PRESENT_PACE=1`).
+    pace: pace::Pace,
+}
+
+impl Presenter {
+    /// Shows the back buffer, which holds title frame `frame` (its copy was
+    /// sent in the frame's place among the submissions), and counts the
+    /// frame: the call of a present held back for an even pace ([`pace`]),
+    /// made when it is due or when the next present comes. `false` if the
+    /// swap chain did not present it.
+    /// From trustno1-coder/VIctory-NVIDIA 2bb803f758 (thatblend).
+    fn show(&mut self, frame: u64) -> bool {
+        let mut showing = crate::timeline::span("the host's Present call (held)");
+        // SAFETY: our own live swap chain, under the presenter's lock.
+        let mut status =
+            unsafe { self.swap_chain.Present(0, if self.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
+        if status != windows::Win32::Foundation::S_OK && self.presents_tearing && status.is_err() {
+            tracing::warn!(?status, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+            self.presents_tearing = false;
+            // SAFETY: as above.
+            status = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        }
+        crate::smooth::presented();
+        self.pace.shown(std::time::Instant::now());
+        showing.next("the frame meter");
+        if status == windows::Win32::Foundation::S_OK {
+            self.panel.frame(self.meter.line_due());
+        }
+        let presented = self.meter.record_present(self.hwnd, status);
+        showing.end();
+        presented
+    }
 }
 
 /// Whether the swap chain lets a frame be shown as soon as it is presented,
@@ -18014,9 +18099,15 @@ impl Meter {
             fresh_open_line(frames);
             // VICTORY_REFRESH_STAMPS, VICTORY_REFRESH_CHECK.
             crate::watch::stamp_line(frames);
+            // VICTORY_REFRESH_LOCKFREE.
+            crate::shadow::lockfree_line(frames);
+            // VICTORY_KEEP_GUARD_LOCK.
+            crate::watch::keep_guard_line(frames);
             crate::shadow::skip_check_line(frames);
             // VICTORY_GPU_RESIDENT.
             crate::gpu_owned::report(frames);
+            // VICTORY_ARENA_UPLOAD.
+            crate::arena::report(frames);
             let walked = ONE_WALKS.swap(0, Ordering::Relaxed) as f64 / frames;
             if walked > 0.0 {
                 tracing::info!("lists gone through once for a submission's asking and its refreshes in front per frame (VICTORY_ONE_WALK=1): {walked:.1}");
@@ -18478,6 +18569,11 @@ impl Host {
         // The swap chain is this thread's from here: the presents published
         // were made, and the back buffer moved past them ([`present_off_line`]).
         wait_presented(p.published);
+        // The present held back for an even pace ([`pace`]) is shown first:
+        // this frame's copy goes into the back buffer after it.
+        if let Some(held) = p.pace.take(true) {
+            p.show(held);
+        }
         if PRESENT_TEARING_REFUSED.load(Ordering::Relaxed) {
             p.presents_tearing = false;
         }
@@ -18769,6 +18865,30 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            // Ready early, and nothing reads the frame's textures at the call
+            // (no FSR 3 frame generation, not made by the sender, not read
+            // back at once): held back for an even pace ([`pace`]), shown by
+            // its own thread. From trustno1-coder/VIctory-NVIDIA 2bb803f758.
+            if !handed && !off_line && !read_now && pace::on() && !crate::framegen::wanted() && !crate::framegen::active() {
+                let now = std::time::Instant::now();
+                if let Some(due) = p.pace.ready(now)
+                    && pace::wake_at(due)
+                {
+                    p.pace.hold(frame, due, now);
+                    showing.end();
+                    return Some(false);
+                }
+                showing.next("the host's Present (paced, at once)");
+                let presented = p.show(frame);
+                showing.end();
+                if !presented {
+                    return None;
+                }
+                #[cfg(feature = "diagnostics")]
+                return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+                #[cfg(not(feature = "diagnostics"))]
+                return Some(false);
+            }
             let status = if handed {
                 // Made by the sender ([`present_off_line`]): the answer of
                 // the last present it made, one present late.
@@ -18792,6 +18912,7 @@ impl Host {
                 crate::smooth::presented();
                 status
             };
+            p.pace.shown(std::time::Instant::now());
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -18804,6 +18925,22 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// The present held back for an even pace ([`pace`]) is shown if its
+    /// time has come; when it is due, if that is later. For the thread
+    /// that shows them. From trustno1-coder/VIctory-NVIDIA 2bb803f758.
+    fn show_held(&self) -> Option<std::time::Instant> {
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let p = presenter.as_mut()?;
+        let (_, due) = p.pace.held?;
+        if std::time::Instant::now() < due {
+            return Some(due);
+        }
+        if let Some(frame) = p.pace.take(false) {
+            p.show(frame);
+        }
+        None
     }
 
     fn presenter(
@@ -18872,6 +19009,7 @@ impl Host {
                 panel: panel::Panel::new(),
                 tearing,
                 presents_tearing: tearing,
+                pace: pace::Pace::default(),
             })
         }
     }
@@ -19184,7 +19322,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    if later { D3D12_HEAP_FLAG_NONE } else { not_resident() },
+                    if later { D3D12_HEAP_FLAG_NONE } else { buffer_not_resident() },
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -19193,8 +19331,8 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     if !later {
-                        resident(&self.device, b, NewMemory::SharedBuffer)?;
-                        mapped(&self.device)?;
+                        buffer_resident(&self.device, b, NewMemory::SharedBuffer)?;
+                        buffer_mapped(&self.device)?;
                     }
                     b.Map(0, None, Some(&mut data))
                 })
@@ -19287,7 +19425,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    buffer_not_resident(),
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -19295,8 +19433,8 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b, NewMemory::MappedCardBuffer)?;
-                    mapped(&self.device)?;
+                    buffer_resident(&self.device, b, NewMemory::MappedCardBuffer)?;
+                    buffer_mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -19346,7 +19484,7 @@ impl Host {
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                not_resident(),
+                buffer_not_resident(),
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -19357,7 +19495,9 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b, NewMemory::UnorderedAccessBuffer))).and_then(|()| mapped(&self.device));
+        let made = made
+            .and_then(|()| buffer.as_ref().map_or(Ok(()), |b| buffer_resident(&self.device, b, NewMemory::UnorderedAccessBuffer)))
+            .and_then(|()| buffer_mapped(&self.device));
         if made.is_ok()
             && let Some(b) = &buffer
         {

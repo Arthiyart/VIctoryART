@@ -1000,6 +1000,11 @@ unsafe fn piece_at(
             }
         }
     });
+    // The arena uploaded on write: the bytes put at the title's own address
+    // are in (`crate::arena`; from SandBar-developer/VIctory-SandBar ba56603ec8).
+    if let Some((from, to)) = direct_span {
+        crate::arena::wrote(from, to - from);
+    }
     if let Some((from, to)) = direct_span.filter(|_| taken_title()) {
         // (A piece of which some was not there: another way in, not noted.)
         let through = if missing == 0 { copy } else { std::ptr::null() };
