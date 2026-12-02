@@ -179,7 +179,11 @@ static SPARE: Mutex<Vec<Part>> = Mutex::new(Vec::new());
 fn kept() -> u64 {
     static KEPT: OnceLock<u64> = OnceLock::new();
     *KEPT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_SEND_KEPT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        // (`VICTORY_SEND_SPARE_MB`: the same, under the name bymsec/victory-rx580
+        // 5108b97 gives it; `VICTORY_SEND_KEPT_MB` wins if both are set.)
+        let mb = ["VICTORY_SEND_KEPT_MB", "VICTORY_SEND_SPARE_MB"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()));
         let mb = mb.unwrap_or(if on_card() {
             256
         } else if crate::residency::limited_host_ram() {
@@ -233,10 +237,37 @@ fn steps() -> bool {
 /// The step of [`steps`].
 const STEP: u64 = 64 << 20;
 
+/// The smallest part made (`VICTORY_SEND_MIN_KB`, at least 64; unset:
+/// 512 KiB with `VICTORY_PRELUDE_BATCH=1`, else 8 MiB as before). Upstream
+/// (RX 580) a world submission sends some 380 KiB, and every part of 8 MiB
+/// was some 20 times that in memory shared with the card. Smaller parts are
+/// found by fewer of the larger requests; [`kept`] and [`trim`] are as
+/// before.
+// From bymsec/victory-rx580 5108b97, from ITzNomadic/VIctory ce8f46eb (GPL-3).
+fn min_size() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        let kb = std::env::var("VICTORY_SEND_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        min_size_for(kb, super::prelude_batch())
+    })
+}
+
+fn min_size_for(kb: Option<u64>, batch: bool) -> u64 {
+    match kb {
+        Some(kb) => kb.max(64) << 10,
+        None if batch => 512 << 10,
+        None => 8 << 20,
+    }
+}
+
 /// The bytes a part made for a request of `size` takes: by doubles from
-/// 8 MiB, or with `steps` past [`STEP`] the next multiple of it.
+/// [`min_size`], or with `steps` past [`STEP`] the next multiple of it.
 fn made_size(size: u64, steps: bool) -> u64 {
-    let size = size.max(8 << 20);
+    made_size_from(size, steps, min_size())
+}
+
+fn made_size_from(size: u64, steps: bool, floor: u64) -> u64 {
+    let size = size.max(floor);
     if steps && size > STEP { size.div_ceil(STEP) * STEP } else { size.next_power_of_two() }
 }
 
@@ -861,7 +892,7 @@ mod tests {
     /// than asked. From trustno1-coder/VIctory-NVIDIA 1ecaa98a9f.
     #[test]
     fn parts_past_64_mib_are_made_in_steps_of_it() {
-        use super::made_size;
+        let made_size = |size, steps| super::made_size_from(size, steps, 8 << 20);
         const M: u64 = 1 << 20;
         for steps in [false, true] {
             assert_eq!(made_size(1, steps), 8 * M);
@@ -872,6 +903,20 @@ mod tests {
         assert_eq!(made_size(129 * M, true), 192 * M);
         assert_eq!(made_size(65 * M, true), 128 * M);
         assert_eq!(made_size(320 * M, true), 320 * M);
+    }
+
+    /// The smallest part: 8 MiB unless asked, 512 KiB with the prelude
+    /// batch, never under 64 KiB. From bymsec/victory-rx580 5108b97.
+    #[test]
+    fn smallest_part() {
+        use super::{made_size_from, min_size_for};
+        const K: u64 = 1 << 10;
+        assert_eq!(min_size_for(None, false), 8 << 20);
+        assert_eq!(min_size_for(None, true), 512 * K);
+        assert_eq!(min_size_for(Some(256), false), 256 * K);
+        assert_eq!(min_size_for(Some(1), true), 64 * K);
+        assert_eq!(made_size_from(380 * K, false, 512 * K), 512 * K);
+        assert_eq!(made_size_from(600 * K, true, 512 * K), 1024 * K);
     }
 
     /// One walk lays out the runs and counts each piece of work's words as

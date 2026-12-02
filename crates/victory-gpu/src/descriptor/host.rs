@@ -4485,6 +4485,38 @@ impl HostHeap {
         }
     }
 
+    /// [`HostHeap::release`] of each `(first, n)` of `ranges` under one
+    /// lock of the slots, if `id` is this heap's
+    /// (`VICTORY_BATCH_FREE=1`: a landing gives back the tables of all its
+    /// lists at once, the recording threads taking slots wait once).
+    /// From bymsec/victory-rx580 ed4af0b, from ITzNomadic/VIctory ce8f46eb
+    /// (GPL-3).
+    pub(crate) fn release_many_from(&self, id: u64, ranges: &[(u32, u32)]) {
+        if id != self.id || ranges.is_empty() {
+            return;
+        }
+        let blocks = crate::draw::table_block() > 0;
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = 0u32;
+        for &(first, n) in ranges {
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let start = at as usize;
+            let end = (at + n).min(self.dynamic) as usize;
+            if start <= end {
+                given += clear_and_count_bits(&mut guard.1, start, end);
+                // As in `release` (voidopcode/vilocity d52fdcb5f).
+                if blocks && start < end && end as u32 % self.dynamic.max(1) == guard.0 {
+                    guard.0 = start as u32;
+                }
+            }
+        }
+        self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+        self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        drop(guard);
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {

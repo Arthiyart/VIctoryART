@@ -239,8 +239,226 @@ pub(crate) fn landed(title: usize, bytes: u64) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Landings and card compares left out over write-combined title memory
+// (`VICTORY_SKIP_WC_LAND`, `VICTORY_SKIP_WC_COMPARE`). From
+// bymsec/victory-rx580 f06c9e4 / f2341cb (GPL-3), on this tree's registry
+// above (the fork kept one of its own, with the uncached bit 0x200 too).
+//
+// Where `VICTORY_WC_NO_BACK` decides when a range is declared (and keeps
+// ranges under 1 MiB coming back), these decide at the landing: a piece of
+// a declared range found changed is not put into title memory when it lies
+// wholly in write-combined memory, and with the compare switch the card does
+// not hash or compare such ranges at all.
+//
+// Does the title read write-combined memory the card wrote? On the console
+// such memory is the CPU's to write and the GPU's to read: a CPU read of it
+// is uncached (slow), not forbidden, so a title may still read small results
+// there. It does: the trustno1 fork's cutscenes went near black with every
+// write-combined range left on the card (the exposure, read back from ranges
+// of 64 to 256 bytes, see `min_range`). Hence [`skip_floor`]: declared
+// ranges shorter than it land as before (4 KiB unset; 0 is the fork's
+// behaviour, where every such range is left out). What stays at risk:
+// - a read by the title's CPU of a larger range the card wrote there gets
+//   the bytes from before;
+// - a refresh of a page the title's CPU wrote in sends the title's older
+//   bytes up over what the card wrote (copies in the card's memory send only
+//   the dwords the title changed once a range was left out,
+//   `Shadow::keep_stores`; a copy in the PC's memory, with
+//   `VICTORY_SKIP_WC_LAND=2`, has no such guard);
+// - another host copy of the same bytes (a texture placed there, a buffer
+//   copy done on the CPU from title memory) sees the older bytes.
+//
+// (The fork's landing check for copies in the PC's memory added the copy's
+// start to declared ranges that are already title addresses, so it never
+// left anything out there: what it measured is the card's side. Here that
+// side is `VICTORY_SKIP_WC_LAND=1`, the PC's copies `=2`, with the
+// addresses as they are.)
+// ---------------------------------------------------------------------------
+
+/// `VICTORY_SKIP_WC_LAND`: 0 (unset) lands everything; 1 leaves out pieces of
+/// copies in the card's memory wholly in write-combined memory; 2 also the
+/// spans of copies in the PC's memory looked through for the landing.
+pub(crate) fn skip_land() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_skip_land(std::env::var("VICTORY_SKIP_WC_LAND").ok().as_deref()))
+}
+
+fn parse_skip_land(v: Option<&str>) -> u8 {
+    match v.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
+/// `VICTORY_SKIP_WC_COMPARE=1` (with `VICTORY_SKIP_WC_LAND` 1 or 2): the
+/// declared ranges of copies in the card's memory whose 64 KiB pieces lie
+/// wholly in write-combined memory are not hashed and compared on the card
+/// (they would not be landed anyway). Off unset (on by default with the
+/// landing switch in the fork).
+pub(crate) fn skip_compare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    skip_land() >= 1 && *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_WC_COMPARE").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_SKIP_WC_MIN_BYTES` (4096 unset): declared ranges shorter than
+/// this land as before (the title reads small results back from such
+/// memory). 0: as in the fork, none.
+pub(crate) fn skip_floor() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_SKIP_WC_MIN_BYTES").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096)
+    })
+}
+
+/// Whether the counts below are kept: a switch is on, or `VICTORY_WC_STAT=1`
+/// (nothing is looked up otherwise).
+fn skip_counting() -> bool {
+    skip_land() != 0 || stat()
+}
+
+/// Since the last frame line, bytes: spans of copies in the PC's memory
+/// looked through for the landing, of them wholly write-combined, left out;
+/// pieces fetched from copies in the card's memory, of them wholly
+/// write-combined, left out; declared ranges whose card compare was left
+/// out. And the number of those ranges.
+static SKIP: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const SCAN: usize = 0;
+const SCAN_WC: usize = 1;
+const SCAN_LEFT: usize = 2;
+const FETCH: usize = 3;
+const FETCH_WC: usize = 4;
+const FETCH_LEFT: usize = 5;
+const COMPARE_LEFT: usize = 6;
+const COMPARE_RANGES: usize = 7;
+
+fn skip_count(which: usize, n: usize) {
+    SKIP[which].fetch_add(n as u64, Ordering::Relaxed);
+}
+
+/// Whether a span to land (`[from, to)`, title addresses, of a declared
+/// range or ranges joined, `len` bytes declared) lies wholly in
+/// write-combined memory and is left out with `mode` and `floor`.
+fn left_out(from: usize, to: usize, declared: usize, mode_on: bool, floor: usize) -> bool {
+    mode_on && to > from && declared >= floor && is_write_combined(from as u64, (to - from) as u64)
+}
+
+/// [`crate::host`]'s landing of a copy in the PC's memory: whether the span
+/// `[from, to)` (title addresses) is looked through and landed.
+pub(crate) fn land_pc_span(from: usize, to: usize) -> bool {
+    if !skip_counting() || to <= from {
+        return true;
+    }
+    let wc = is_write_combined(from as u64, (to - from) as u64);
+    skip_count(SCAN, to - from);
+    if wc {
+        skip_count(SCAN_WC, to - from);
+    }
+    if wc && left_out(from, to, to - from, skip_land() >= 2, skip_floor()) {
+        skip_count(SCAN_LEFT, to - from);
+        return false;
+    }
+    true
+}
+
+/// [`crate::host`]'s fetch from a copy in the card's memory: whether the
+/// piece `[title, title + len)` of a declared range of `declared` bytes is
+/// fetched and landed. One left out has the copy send up only the dwords the
+/// title changes from here on (`Shadow::keep_stores`): a whole page would
+/// take back what the card wrote beside them.
+pub(crate) fn land_card_piece(shadow: &crate::shadow::Shadow, title: usize, len: usize, declared: usize) -> bool {
+    if !skip_counting() || len == 0 {
+        return true;
+    }
+    let wc = is_write_combined(title as u64, len as u64);
+    skip_count(FETCH, len);
+    if wc {
+        skip_count(FETCH_WC, len);
+    }
+    if wc && left_out(title, title + len, declared, skip_land() >= 1, skip_floor()) {
+        skip_count(FETCH_LEFT, len);
+        shadow.keep_stores();
+        return false;
+    }
+    true
+}
+
+/// Whether every 64 KiB piece (title addresses, as the card's are) that the
+/// declared range `[from, to)` touches inside the copy `[start, start + len)`
+/// lies wholly in write-combined memory: then its bytes, piece-aligned.
+fn compare_left_span(start: usize, len: usize, from: usize, to: usize) -> Option<usize> {
+    const PIECE: usize = 1 << 16;
+    let end = start.saturating_add(len);
+    let (lo, hi) = (from.max(start), to.min(end));
+    if lo >= hi {
+        return None;
+    }
+    let p_lo = (lo & !(PIECE - 1)).max(start);
+    let p_hi = hi.next_multiple_of(PIECE).min(end);
+    is_write_combined(p_lo as u64, (p_hi - p_lo) as u64).then_some(p_hi - p_lo)
+}
+
+/// [`crate::host`]'s card compare: the declared ranges (title addresses) of
+/// copies in the card's memory, less those [`skip_compare`] leaves out.
+/// Copies left with no range go.
+pub(crate) fn compare_kept(declared: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>) {
+    if !skip_compare() {
+        return;
+    }
+    let floor = skip_floor();
+    for (shadow, ranges) in declared.iter_mut() {
+        let (start, len) = shadow.span();
+        let before = ranges.len();
+        ranges.retain(|&(from, to)| {
+            if to.saturating_sub(from) < floor {
+                return true;
+            }
+            match compare_left_span(start as usize, len as usize, from, to) {
+                Some(bytes) => {
+                    skip_count(COMPARE_LEFT, bytes);
+                    skip_count(COMPARE_RANGES, 1);
+                    false
+                }
+                None => true,
+            }
+        });
+        if ranges.len() != before {
+            shadow.keep_stores();
+        }
+    }
+    declared.retain(|(_, ranges)| !ranges.is_empty());
+}
+
+/// The frame line's part for the switches above.
+fn skip_line(frames: f64) {
+    let b: Vec<f64> = SKIP.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if b.iter().all(|&x| x == 0.0) {
+        return;
+    }
+    let mb = |x: f64| x / 1e6;
+    tracing::info!(
+        "write-combined title memory at the landing per frame (VICTORY_SKIP_WC_LAND={}, VICTORY_SKIP_WC_COMPARE={}, ranges under {} \
+         bytes kept): copies in the PC's memory looked through {:.2} MB, {:.2} MB of it write-combined, left out {:.2} MB; pieces \
+         fetched from copies in the card's memory {:.2} MB, {:.2} MB of it write-combined, left out {:.2} MB; card compares left out \
+         {:.2} MB in {:.1} ranges",
+        skip_land(),
+        u8::from(skip_compare()),
+        skip_floor(),
+        mb(b[SCAN]),
+        mb(b[SCAN_WC]),
+        mb(b[SCAN_LEFT]),
+        mb(b[FETCH]),
+        mb(b[FETCH_WC]),
+        mb(b[FETCH_LEFT]),
+        mb(b[COMPARE_LEFT]),
+        b[COMPARE_RANGES],
+    );
+}
+
 /// The frame line's part.
 pub(crate) fn line(frames: f64) {
+    skip_line(frames);
     let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / frames;
     let declared = [0, 1].map(|wc| [0, 1, 2, 3].map(|c| [take(&DECLARED[wc][c][0]), take(&DECLARED[wc][c][1]) / 1e6]));
     let landed = [0, 1].map(|wc| [take(&LANDED[wc][0]) / 1e6, take(&LANDED[wc][1])]);
@@ -316,6 +534,60 @@ pub(crate) fn line(frames: f64) {
         );
     }
     tracing::info!("VICTORY_WC_STAT: MiB of title memory with the most bytes landed per frame, of {}:{out}", most.len());
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::{compare_left_span, freed, left_out, parse_skip_land, title_memory_write_combined};
+
+    /// From bymsec/victory-rx580 f2341cb (GPL-3): a declared range is left
+    /// out of the compare only when every 64 KiB piece it touches in the
+    /// copy is write-combined.
+    #[test]
+    fn compare_left_out_only_over_whole_write_combined_pieces() {
+        // Addresses of their own: other tests share the registry.
+        let base = 0x7f10_0000_0000usize;
+        title_memory_write_combined(base, 0x2_0000);
+        // Wholly inside (a copy starting inside the region, not aligned):
+        // from the copy's start to the end of the piece, 0xff00 (the fork's
+        // test said 0x1_0000).
+        assert_eq!(compare_left_span(base + 0x100, 0x1_0000, base + 0x200, base + 0x5000), Some(0xff00));
+        // A piece reaching before the region is not left out.
+        assert_eq!(compare_left_span(base - 0x1_0000, 0x3_0000, base - 0x100, base + 0x1000), None);
+        // The write-combined piece of a mixed copy is.
+        assert_eq!(compare_left_span(base - 0x1_0000, 0x3_0000, base + 0x100, base + 0x2000), Some(0x1_0000));
+        // A range outside the copy says nothing.
+        assert_eq!(compare_left_span(base, 0x1000, base + 0x8000, base + 0x9000), None);
+        // A piece reaching past the region's end is not left out.
+        assert_eq!(compare_left_span(base, 0x4_0000, base + 0x1_0000, base + 0x2_0100), None);
+        freed(base, 0x2_0000);
+        assert_eq!(compare_left_span(base, 0x2_0000, base, base + 0x1000), None, "the region let go");
+    }
+
+    /// A landing is left out only with the switch, over write-combined
+    /// memory alone, for declared ranges of the floor and more.
+    #[test]
+    fn landing_left_out_with_switch_floor_and_memory() {
+        let base = 0x7f20_0000_0000usize;
+        title_memory_write_combined(base, 0x10_0000);
+        assert!(left_out(base, base + 0x1_0000, 0x1_0000, true, 4096));
+        assert!(!left_out(base, base + 0x1_0000, 0x1_0000, false, 4096), "switch off");
+        assert!(!left_out(base, base + 0x100, 0x100, true, 4096), "a small read-back lands");
+        assert!(left_out(base, base + 0x100, 0x100, true, 0), "the fork's floor of none");
+        assert!(!left_out(base + 0xf_8000, base + 0x10_8000, 0x1_0000, true, 0), "past the region");
+        assert!(!left_out(base - 0x1000, base + 0x1000, 0x2000, true, 0), "before the region");
+        assert!(!left_out(base, base, 0, true, 0), "empty");
+        freed(base, 0);
+    }
+
+    #[test]
+    fn skip_land_values() {
+        assert_eq!(parse_skip_land(None), 0);
+        assert_eq!(parse_skip_land(Some("0")), 0);
+        assert_eq!(parse_skip_land(Some("1")), 1);
+        assert_eq!(parse_skip_land(Some(" 2 ")), 2);
+        assert_eq!(parse_skip_land(Some("yes")), 0);
+    }
 }
 
 #[cfg(test)]

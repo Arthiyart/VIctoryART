@@ -1025,6 +1025,27 @@ impl State {
         self.tables_gone = true;
     }
 
+    /// [`State::tables_done`], the dynamic slots moved into `out` rather
+    /// than given back: a landing gives back those of all its lists at once
+    /// (`VICTORY_BATCH_FREE=1`, [`crate::descriptor::batch_free`]).
+    // From bymsec/victory-rx580 ed4af0b, from ITzNomadic/VIctory ce8f46eb (GPL-3)
+    pub(crate) fn drain_tables(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        if self.tables_gone && self.dynamic.is_empty() {
+            return;
+        }
+        if self.tables_gone {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
+        }
+        out.append(&mut self.dynamic);
+        self.block = None;
+        self.fresh_tables.clear();
+        self.recording = 0;
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.tables_gone = true;
+    }
+
     /// `n` consecutive dynamic slots of `host` (the host heap of the title
     /// heap at `heap`) for a table of this list, held with its others. With
     /// [`table_block`]: the next ones of the list's block, else the first of

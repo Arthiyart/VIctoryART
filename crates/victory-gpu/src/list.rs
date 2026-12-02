@@ -204,6 +204,24 @@ fn run_external(this: This, work: External) {
 /// keeps them: its state goes with its last part.
 #[cfg(windows)]
 pub(crate) fn tables_done(lists: &[This]) {
+    // From bymsec/victory-rx580 ed4af0b, from ITzNomadic/VIctory ce8f46eb
+    // (GPL-3): with `VICTORY_BATCH_FREE=1`, the slots of all the lists given
+    // back at once.
+    if crate::descriptor::batch_free() {
+        let mut released = Vec::new();
+        for &this in lists {
+            if this.is_null() {
+                continue;
+            }
+            // SAFETY: the title passes our lists.
+            let list = unsafe { &*this.cast::<List>() };
+            if list.earlier.is_empty() {
+                list.state.lock().unwrap_or_else(|e| e.into_inner()).drain_tables(&mut released);
+            }
+        }
+        crate::descriptor::release_dynamic_batch(&released);
+        return;
+    }
     for &this in lists {
         if this.is_null() {
             continue;
@@ -248,6 +266,13 @@ impl Detached {
     /// allocator delay: preventing dynamic slot exhaustion at ~10k draws/frame.
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
+    }
+
+    /// [`Self::release_tables`], the slots moved into `out` for a landing
+    /// to give back those of all its lists at once (`VICTORY_BATCH_FREE=1`).
+    // From bymsec/victory-rx580 ed4af0b, from ITzNomadic/VIctory ce8f46eb (GPL-3)
+    pub(crate) fn drain_tables(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        self._state.drain_tables(out);
     }
 
     /// Gives the list's scratch chunks to the next lists once its submission

@@ -765,6 +765,7 @@ pub(crate) fn sync_line(frames: f64) {
     crate::draw::in_place_indirect_line(frames);
     crate::draw::card_cut_line(frames);
     crate::lockstat::line(frames);
+    batch_free_line(frames);
     // (From ProjectLeonida/mandy 1bb188cf5: and those kept with a bias.)
     let [twins, moved, lost, biased] = [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
@@ -894,6 +895,10 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)]) {
     if ranges.is_empty() {
         return;
     }
+    if batch_free() {
+        release_dynamic_grouped(ranges);
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut last: (usize, Option<&host::HostHeap>) = (usize::MAX, None);
     for &(heap, id, first, n) in ranges {
@@ -910,6 +915,80 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)]) {
         if let Some(host) = last.1 {
             host.release_from(id, first, n);
         }
+    }
+}
+
+/// Whether dynamic descriptor tables are given back in batches
+/// (`VICTORY_BATCH_FREE=1`; off by default): a landing or a settle gathers
+/// the tables of all the lists it lands and gives them back with the heaps'
+/// lock taken once and each host heap's slots locked once
+/// ([`host::HostHeap::release_many_from`]), not once per table; so does a
+/// list given back alone. Off, as before: the slots' lock once per table.
+/// From bymsec/victory-rx580 ed4af0b, from ITzNomadic/VIctory ce8f46eb
+/// (GPL-3).
+#[cfg(windows)]
+pub(crate) fn batch_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BATCH_FREE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("dynamic descriptor tables given back in batches (VICTORY_BATCH_FREE=1)");
+        }
+        on
+    })
+}
+
+/// Since the last frame line, with [`batch_free`]: batches given back,
+/// tables in them, and locks of host heaps' slots taken for them.
+#[cfg(windows)]
+static BATCH_FREES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`release_dynamic_batch`] with [`batch_free`]: `ranges` grouped by host
+/// heap (title heap and id), each group given back under one lock of its
+/// slots. Nearly all tables are of the one view heap: a run of the same
+/// heap needs no search. The order of the ranges within a heap is kept.
+// From bymsec/victory-rx580 ed4af0b, from ITzNomadic/VIctory ce8f46eb (GPL-3)
+#[cfg(windows)]
+fn release_dynamic_grouped(ranges: &[(usize, u64, u32, u32)]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut groups: Vec<((usize, u64), Vec<(u32, u32)>)> = Vec::new();
+    for &(heap, id, first, n) in ranges {
+        match groups.iter_mut().rev().find(|(key, _)| *key == (heap, id)) {
+            Some((_, group)) => group.push((first, n)),
+            None => groups.push(((heap, id), vec![(first, n)])),
+        }
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut locks = 0;
+    for ((heap, id), group) in &groups {
+        if heaps.iter().any(|&(_, _, h)| h == *heap)
+            // SAFETY: registered heaps are live (removed when dropped), and
+            // stay so while the lock is held.
+            && let Some(Some(host)) = unsafe { &*(*heap as *const Heap) }.host.get()
+        {
+            host.release_many_from(*id, group);
+            locks += 1;
+        }
+    }
+    drop(heaps);
+    BATCH_FREES[0].fetch_add(1, Relaxed);
+    BATCH_FREES[1].fetch_add(ranges.len() as u64, Relaxed);
+    BATCH_FREES[2].fetch_add(locks, Relaxed);
+}
+
+/// With the frame line: [`BATCH_FREES`] per frame over `frames`. Nothing
+/// while none was given back that way.
+#[cfg(windows)]
+fn batch_free_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [batches, tables, locks] = BATCH_FREES.each_ref().map(|n| n.swap(0, Relaxed));
+    if batches > 0 {
+        tracing::info!(
+            "dynamic descriptor tables given back per frame (VICTORY_BATCH_FREE=1): {:.0} in {:.1} batches, {:.1} locks of heaps' slots",
+            tables as f64 / frames,
+            batches as f64 / frames,
+            locks as f64 / frames
+        );
     }
 }
 

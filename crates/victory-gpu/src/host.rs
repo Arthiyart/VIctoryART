@@ -858,6 +858,8 @@ fn sweep() {
         trim_batch_buffers();
         trim_preludes();
     });
+    // From bymsec/victory-rx580 4ff8206, from ITzNomadic/VIctory ce8f46eb (GPL-3)
+    crate::texback::trim_spare();
     // From ReTerryDavis/ReVIctory 30f351de5 (`VICTORY_VRAM_RESERVE`).
     if let Some(h) = host() {
         h.reserve_video_memory();
@@ -908,6 +910,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    reap::retired_one();
     retired().push_back((started, Retired::Any(Box::new(object))));
 }
 
@@ -921,6 +924,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    reap::retired_one();
     retired().push_back((started, Retired::Resource(object)));
 }
 
@@ -1015,9 +1019,20 @@ static EMERGENCIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
+    // With `VICTORY_BURY_ASYNC=1` the reaper thread does it ([`reap`]).
+    // From bymsec/victory-rx580 33699a5, from ITzNomadic/VIctory ce8f46eb (GPL-3).
+    if reap::defer(finished) {
+        return;
+    }
+    bury_now(finished, bury_aside());
+}
+
+/// [`bury`] here and now, the drops handed to `aside` if any; the objects
+/// taken out.
+fn bury_now(finished: u64, aside: Option<&BuryAside>) -> usize {
     let finished = finished.saturating_sub(bury_lag_now());
-    let aside = bury_aside();
     let mut all: Vec<(u64, Retired)> = Vec::new();
+    let mut taken = 0;
     for part in &RETIRED {
         let done: Vec<(u64, Retired)> = {
             let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
@@ -1027,6 +1042,7 @@ fn bury(finished: u64) {
             }
             retired.drain(..n).collect()
         };
+        taken += done.len();
         if aside.is_some() {
             all.extend(done);
         } else {
@@ -1038,6 +1054,8 @@ fn bury(finished: u64) {
     {
         aside.give(all);
     }
+    reap::taken(taken);
+    taken
 }
 
 /// The thread [`bury`] hands what it lets go of to, and the objects handed
@@ -2596,6 +2614,256 @@ fn record_preludes(jobs: Vec<Option<PreludeJob>>) -> Vec<Option<ID3D12CommandLis
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+}
+
+// Submission-scoped prelude allocators: from bymsec/victory-rx580 5108b97,
+// from ITzNomadic/VIctory ce8f46eb (GPL-3). Adapted: the batch goes back to
+// its pool when the submission is prepared (the pool's gate on
+// [`FINISHED`] and [`bury_lag`] is what makes a reuse safe, so neither the
+// sent submission nor its flight carries it), and with
+// [`prelude_off_line`] the preludes without uploads are recorded by the
+// sender into a batch of their own.
+
+/// Whether a submission's preludes are recorded one after another into lists
+/// of one command allocator taken for the submission, from a pool of at
+/// most [`PRELUDE_BATCH_MOST`] (`VICTORY_PRELUDE_BATCH=1`; off by default:
+/// each host list's own prelude, [`lazy_prelude`], [`prelude_off_line`] and
+/// [`allocator_pool`] as before). One allocator reset a submission instead
+/// of one per prelude, and no host list keeps a prelude of its own. Also
+/// lowers the smallest part of a submission's send memory from 8 MiB to
+/// 512 KiB (`send::min_size`). [`preludes_wide`] does nothing with it.
+/// Not measured here.
+pub(super) fn prelude_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PRELUDE_BATCH").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("preludes recorded per submission into pooled allocators (VICTORY_PRELUDE_BATCH=1)");
+        }
+        on
+    })
+}
+
+/// A list's prelude as [`HostList::settle_prelude`] settled it, to record.
+struct PreludePlan {
+    aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    uploads: Vec<crate::texture::PreludeUpload>,
+    /// The host list it is of (its address), which its uploads read.
+    of: usize,
+}
+
+// SAFETY: as `PreludeJob`: barriers that name live textures by borrowed
+// pointers (held by the list's states and twins until its reset, after its
+// submission ran), host textures and staging buffers shared behind their
+// counts, and the address of the list it is of, read only by uploads, which
+// the submitting thread records before the submission goes on.
+unsafe impl Send for PreludePlan {}
+
+impl PreludePlan {
+    /// Records it into `list`, open.
+    ///
+    /// # Safety
+    /// `list` is open; with uploads, the host list it is of is alive.
+    unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: an open list and live textures (see `PreludePlan`).
+        unsafe {
+            if !self.aliasing.is_empty() {
+                list.ResourceBarrier(&self.aliasing);
+            }
+            if !self.to_copy.is_empty() {
+                list.ResourceBarrier(&self.to_copy);
+            }
+            for (depth, twin, colour) in &self.syncs {
+                record_twin_copy(list, &depth.texture, twin, *colour);
+            }
+            if !self.uploads.is_empty() {
+                let of = &*(self.of as *const HostList);
+                for upload in &self.uploads {
+                    upload.record(of, list);
+                }
+            }
+            if !self.barriers.is_empty() {
+                list.ResourceBarrier(&self.barriers);
+            }
+        }
+    }
+}
+
+/// A command allocator and the lists a submission's preludes record into,
+/// one after another (only one open at a time).
+struct PreludeBatch {
+    allocator: ID3D12CommandAllocator,
+    lists: Vec<ID3D12GraphicsCommandList>,
+}
+
+// SAFETY: D3D12 objects (free-threaded), with one owner; a batch is reused
+// only past the pool's gate ([`take_prelude_batch`]).
+unsafe impl Send for PreludeBatch {}
+
+/// The most batches the pool keeps; past it one given back is retired.
+const PRELUDE_BATCH_MOST: usize = 48;
+
+/// Batches given back, each with the number of the submission that last
+/// recorded into it, oldest first.
+static PRELUDE_BATCHES: Mutex<std::collections::VecDeque<(u64, PreludeBatch)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// Whether a batch last recorded for submission `at` may record again:
+/// `at` finished [`bury_lag`] submissions ago.
+fn prelude_batch_free(at: u64, finished: u64, lag: u64) -> bool {
+    at <= finished.saturating_sub(lag)
+}
+
+/// A batch with at least `count` lists, all closed: the oldest of the pool
+/// if free ([`prelude_batch_free`]), else a new one.
+fn take_prelude_batch(device: &ID3D12Device, count: usize) -> windows::core::Result<PreludeBatch> {
+    let taken = {
+        let finished = FINISHED.load(Ordering::Acquire);
+        let mut spare = PRELUDE_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        match spare.front() {
+            Some(&(at, _)) if prelude_batch_free(at, finished, bury_lag()) => spare.pop_front().map(|(_, batch)| batch),
+            _ => None,
+        }
+    };
+    let mut batch = match taken {
+        Some(batch) => batch,
+        None => {
+            // SAFETY: plain object creation.
+            let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }?;
+            LISTS[1].fetch_add(1, Ordering::Relaxed);
+            PreludeBatch { allocator, lists: Vec::new() }
+        }
+    };
+    while batch.lists.len() < count {
+        // SAFETY: plain object creation; no list of the batch is open (each
+        // is closed when made or recorded), and this one is closed at once.
+        let list: ID3D12GraphicsCommandList = unsafe {
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &batch.allocator, None)?;
+            list.Close()?;
+            list
+        };
+        batch.lists.push(list);
+    }
+    Ok(batch)
+}
+
+/// `batch` back to the pool, last recorded for submission `at` (retired
+/// past [`PRELUDE_BATCH_MOST`]).
+fn give_prelude_batch(at: u64, batch: PreludeBatch) {
+    let mut spare = PRELUDE_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.len() < PRELUDE_BATCH_MOST {
+        spare.push_back((at, batch));
+    } else {
+        drop(spare);
+        retire(batch);
+    }
+}
+
+/// Records `plans` into the first of `batch`'s lists, one after another,
+/// the allocator reset first; a refusal for want of memory lets go of what
+/// can go and records them once more. Fails the run if they cannot be.
+fn record_prelude_batch(batch: &PreludeBatch, plans: &[PreludePlan]) {
+    let record = || -> windows::core::Result<()> {
+        // SAFETY: the batch's lists last ran at least `bury_lag` finished
+        // submissions ago, or never ([`take_prelude_batch`]); none is open
+        // when the allocator is reset, and one at a time after.
+        unsafe {
+            batch.allocator.Reset()?;
+            for (plan, list) in plans.iter().zip(&batch.lists) {
+                list.Reset(&batch.allocator, None)?;
+                plan.record(list);
+                list.Close()?;
+            }
+        }
+        Ok(())
+    };
+    let mut recorded = record();
+    // As a list's own prelude: from vix0e0e/VIctory-LITE bd392f0fa.
+    if let Err(e) = &recorded
+        && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        && oom_reclaim()
+    {
+        crate::residency::allocation_error(e);
+        emergency_reclaim(e);
+        crate::shadow::let_go_idle();
+        recorded = record();
+    }
+    if let Err(e) = recorded {
+        fail(format_args!("a submission's state preludes did not record ({e})"));
+    }
+}
+
+/// With [`prelude_batch`]: submission `number`'s preludes (`plans`, a list's
+/// each or none) recorded into a batch, and their lists, in the same places.
+/// `off_line` ([`prelude_off_line`], published): those without uploads go
+/// into a second batch that a job pushed on `later` records (the sender,
+/// before it sends the lists); their lists are placed already.
+fn batch_preludes(
+    device: &ID3D12Device,
+    plans: Vec<Option<PreludePlan>>,
+    off_line: bool,
+    number: u64,
+    later: &mut Vec<PreludeJob>,
+) -> Vec<Option<ID3D12CommandList>> {
+    let mut places: Vec<Option<ID3D12CommandList>> = vec![None; plans.len()];
+    let mut now = (Vec::new(), Vec::new());
+    let mut kept = (Vec::new(), Vec::new());
+    for (i, plan) in plans.into_iter().enumerate() {
+        let Some(plan) = plan else { continue };
+        let (at, group) = if off_line && plan.uploads.is_empty() { (&mut kept.0, &mut kept.1) } else { (&mut now.0, &mut now.1) };
+        at.push(i);
+        group.push(plan);
+    }
+    let take = |count: usize| {
+        take_prelude_batch(device, count)
+            .unwrap_or_else(|e| fail(format_args!("no command allocator for a submission's state preludes ({e})")))
+    };
+    if !now.1.is_empty() {
+        let batch = take(now.1.len());
+        record_prelude_batch(&batch, &now.1);
+        for (&i, list) in now.0.iter().zip(&batch.lists) {
+            places[i] = list.cast().ok();
+        }
+        // (Reused only once this submission finished, `bury_lag` ago.)
+        give_prelude_batch(number, batch);
+    }
+    if !kept.1.is_empty() {
+        let batch = take(kept.1.len());
+        for (&i, list) in kept.0.iter().zip(&batch.lists) {
+            places[i] = list.cast().ok();
+        }
+        let plans = kept.1;
+        later.push(PreludeJob {
+            record: Box::new(move || {
+                record_prelude_batch(&batch, &plans);
+                give_prelude_batch(number, batch);
+                None
+            }),
+            list: None,
+            uploads: false,
+        });
+    }
+    places
+}
+
+#[cfg(test)]
+mod prelude_batch_tests {
+    use super::prelude_batch_free;
+
+    /// A batch records again only once its submission finished, the lag
+    /// ago. From bymsec/victory-rx580 5108b97.
+    #[test]
+    fn a_batch_waits_for_its_submission_and_the_lag() {
+        assert!(!prelude_batch_free(10, 9, 0));
+        assert!(prelude_batch_free(10, 10, 0));
+        assert!(!prelude_batch_free(10, 25, 16));
+        assert!(prelude_batch_free(10, 26, 16));
+        assert!(!prelude_batch_free(1, 3, 16));
+    }
 }
 
 // Shared command allocators: from bymsec/victory-rx580 4eb021c (adapted to
@@ -7517,6 +7785,9 @@ fn relay_hand_back(back: &[Declared]) -> RelayBack {
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
         join_ranges(&mut spans, declared.iter().copied());
+        // Write-combined title memory: counted, left out with
+        // VICTORY_SKIP_WC_LAND=2 (`crate::wc`; bymsec/victory-rx580 f06c9e4 (GPL-3)).
+        spans.retain(|&(from, to)| crate::wc::land_pc_span(from, to));
         for &(from, to) in &spans {
             shadow.relay_compared(from, to - from);
         }
@@ -7792,6 +8063,8 @@ pub(crate) mod indirects;
 mod lazy;
 mod panel;
 pub(crate) mod place;
+// From bymsec/victory-rx580 6a174a4 / 33699a5, from ITzNomadic/VIctory ce8f46eb (GPL-3).
+mod reap;
 pub(crate) mod rec;
 // From zortos293/XSEmu ed58ff898d and a87bdabd8f: the refreshes' time split.
 pub(crate) mod refresh_split;
@@ -8019,6 +8292,35 @@ fn read_backs(list: &HostList) {
         }
     }
     spent(stat::RB_BUFFERS, textures_done);
+}
+
+/// With `VICTORY_TEXBACK_PARALLEL=1`: the texture read-backs of `lists`
+/// (that have run, in order) land together, on the landing threads, before
+/// [`read_backs`] of each, which then leaves them out
+/// ([`crate::texback::land_batch`]).
+// From bymsec/victory-rx580 4ff8206, from ITzNomadic/VIctory ce8f46eb (GPL-3)
+fn texture_backs_ahead<'a>(lists: impl IntoIterator<Item = &'a HostList>) {
+    if !crate::texback::parallel() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let deferred: Vec<_> = lists.into_iter().map(HostList::deferred).collect();
+    let backs: Vec<&crate::texback::Back> = deferred.iter().flat_map(|d| d.texture_backs.iter()).collect();
+    if backs.len() < 2 {
+        return;
+    }
+    // The lists' other writes into title memory: buffer read-backs, writes at
+    // the bottom of the pipe.
+    let others: Vec<(usize, usize)> = deferred
+        .iter()
+        .flat_map(|d| {
+            let buffers = d.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row));
+            buffers.chain(d.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)))
+        })
+        .collect();
+    if crate::texback::land_batch(&backs, &others) {
+        crate::land::spent(crate::land::stat::RB_TEXTURES, started);
+    }
 }
 
 /// After the card ran what declared `back`: what shaders wrote there goes
@@ -8518,7 +8820,12 @@ impl Host {
         }
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let mut declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        // Not compared over write-combined title memory with
+        // VICTORY_SKIP_WC_COMPARE=1 (`crate::wc`; bymsec/victory-rx580 f2341cb (GPL-3)).
+        if !upcheck::on() {
+            crate::wc::compare_kept(&mut declared);
+        }
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).cloned().collect();
@@ -9141,7 +9448,11 @@ impl Host {
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
         // SAFETY: plain object creation.
         // From ITzNomadic/VIctory ce8f46eb6: a compute queue instead of a
-        // copy queue with `VICTORY_RELAY_COPY=2`.
+        // copy queue with `VICTORY_RELAY_COPY=2`. The list's debug name from
+        // bymsec/victory-rx580 9a18944, from ITzNomadic/VIctory ce8f46eb
+        // (GPL-3). The fetch needs no wait on the drawing queue's fence:
+        // `relay_land` is given only flights the card has run, so what they
+        // wrote is in the card's memory before the fetch is sent.
         let mode = relay_copy_queue();
         let copying = relay_copy().then(|| unsafe {
             (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
@@ -9151,6 +9462,7 @@ impl Host {
                 };
                 let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
                 let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind, &allocator, None)?;
+                name(&list, || "victory card relay fetch".into());
                 list.Close()?;
                 let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: kind,
@@ -9409,6 +9721,13 @@ impl Host {
                                 if land::skip_on() && !land_capture() {
                                     continue;
                                 }
+                            }
+                            // Write-combined title memory: counted, left out with
+                            // VICTORY_SKIP_WC_LAND (`crate::wc`; bymsec/victory-rx580 f06c9e4 (GPL-3)).
+                            let title = r.shadow.span().0 as usize + lo;
+                            if !crate::wc::land_card_piece(&r.shadow, title, hi - lo, r.declared.1.saturating_sub(r.declared.0)) {
+                                seen.insert((copy, lo, hi));
+                                continue;
                             }
                             if upcheck::on() {
                                 upcheck::fetched(r.shadow.id(), lo);
@@ -9707,11 +10026,16 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
+        // From bymsec/victory-rx580 ed4af0b, from ITzNomadic/VIctory
+        // ce8f46eb (GPL-3): with `VICTORY_BATCH_FREE=1`, the tables of all
+        // the lists landed are given back at once, after the loop.
+        let mut released_tables = crate::descriptor::batch_free().then(Vec::new);
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    texture_backs_ahead(flight.order.iter().map(|&i| flight.lists[i].host()));
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
@@ -9726,7 +10050,10 @@ impl Host {
                     // Its dynamic descriptor slots go back now it has run
                     // (Belobug e942896), not when the lists are recycled.
                     for detached in &mut flight.lists {
-                        detached.release_tables();
+                        match &mut released_tables {
+                            Some(released) => detached.drain_tables(released),
+                            None => detached.release_tables(),
+                        }
                         // From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
                         detached.release_scratch();
                     }
@@ -9742,6 +10069,10 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
+        }
+        if let Some(released) = released_tables.filter(|r| !r.is_empty()) {
+            crate::descriptor::release_dynamic_batch(&released);
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
@@ -10448,10 +10779,13 @@ impl Host {
             // In the order given: what tells the title the card is done.
             let mut last = 0;
             let mut landed = Vec::new();
+            // As at a landing (bymsec/victory-rx580 ed4af0b).
+            let mut released_tables = crate::descriptor::batch_free().then(Vec::new);
             for item in items {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
+                        texture_backs_ahead(flight.order.iter().map(|&i| flight.lists[i].host()));
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
                         }
@@ -10459,7 +10793,10 @@ impl Host {
                             self.card_done(card);
                         }
                         for detached in &mut flight.lists {
-                            detached.release_tables();
+                            match &mut released_tables {
+                                Some(released) => detached.drain_tables(released),
+                                None => detached.release_tables(),
+                            }
                             // From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
                             detached.release_scratch();
                         }
@@ -10468,6 +10805,9 @@ impl Host {
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
                     Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
                 }
+            }
+            if let Some(released) = released_tables.filter(|r| !r.is_empty()) {
+                crate::descriptor::release_dynamic_batch(&released);
             }
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
@@ -10939,12 +11279,20 @@ impl Host {
         // (The preludes: their states settled list by list here, recorded
         // together after, `record_preludes`.)
         let mut preludes = Vec::with_capacity(runs.len());
+        // (`VICTORY_PRELUDE_BATCH=1`: settled alike, recorded into a batch
+        // of the submission's, `batch_preludes`.)
+        let batched = prelude_batch();
+        let mut plans = Vec::with_capacity(if batched { runs.len() } else { 0 });
         for list in runs {
             let mut _steps = crate::timeline::span("steps: a list's steps");
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             _steps.next("steps: a list's prelude");
             timed.next(clock::PRELUDE_PLAN);
-            preludes.push(list.prelude_plan(&uploads));
+            if batched {
+                plans.push(list.settle_prelude(&uploads));
+            } else {
+                preludes.push(list.prelude_plan(&uploads));
+            }
             timed.next(clock::STEPS);
         }
         timed.next(clock::PRELUDE_RECORD);
@@ -10954,7 +11302,10 @@ impl Host {
         // 240bb178f0).
         let mut later_preludes: Vec<PreludeJob> = Vec::new();
         let mut later_lists: Vec<Option<ID3D12CommandList>> = Vec::new();
-        if publish && prelude_off_line() {
+        if batched {
+            let _recorded = crate::timeline::span("steps: the preludes recorded");
+            later_lists = batch_preludes(&self.device, plans, publish && prelude_off_line(), this_submission, &mut later_preludes);
+        } else if publish && prelude_off_line() {
             later_lists = vec![None; preludes.len()];
             for (job, place) in preludes.iter_mut().zip(later_lists.iter_mut()) {
                 if let Some(job) = job.take_if(|job| !job.uploads && job.list.is_some()) {
@@ -10963,7 +11314,9 @@ impl Host {
                 }
             }
         }
-        let preludes = {
+        let preludes = if batched {
+            later_lists
+        } else {
             let _recorded = crate::timeline::span("steps: the preludes recorded");
             let mut recorded = record_preludes(preludes);
             for (made, later) in recorded.iter_mut().zip(later_lists) {
@@ -11416,6 +11769,7 @@ impl Host {
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+        texture_backs_ahead(runs.iter().copied());
         for list in runs {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
@@ -12587,6 +12941,17 @@ impl HostList {
     /// the card's driver, 4 ms a frame of the submitting thread for some 50
     /// lists in run tl3), on whichever thread ([`record_preludes`]).
     fn prelude_plan(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<PreludeJob> {
+        let PreludePlan { aliasing, to_copy, syncs, barriers, uploads, .. } = self.settle_prelude(uploads)?;
+        self.prelude_job(aliasing, to_copy, syncs, barriers, uploads)
+    }
+
+    /// [`HostList::prelude_plan`]'s first half: the textures' states and the
+    /// twins' sides settled, in the lists' order, and what the prelude
+    /// records gathered (`None`: it records nothing). With
+    /// [`prelude_batch`] the submission records it ([`record_prelude_batch`]).
+    // Split out for bymsec/victory-rx580 5108b97, from ITzNomadic/VIctory
+    // ce8f46eb (GPL-3).
+    fn settle_prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<PreludePlan> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -12685,6 +13050,26 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
+        Some(PreludePlan {
+            aliasing,
+            to_copy,
+            syncs,
+            barriers,
+            uploads: uploads.iter().map(|(upload, _)| upload.clone()).collect(),
+            of: std::ptr::from_ref(self) as usize,
+        })
+    }
+
+    /// [`HostList::prelude_plan`]'s second half: the list's own prelude
+    /// taken, and the job that records it.
+    fn prelude_job(
+        &self,
+        aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+        to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+        syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+        barriers: Vec<D3D12_RESOURCE_BARRIER>,
+        uploads: Vec<crate::texture::PreludeUpload>,
+    ) -> Option<PreludeJob> {
         let (allocator, list, fresh, slot) = {
             let mut held = self.prelude.0.lock().unwrap_or_else(|e| e.into_inner());
             if held.is_none() {
@@ -12717,7 +13102,6 @@ impl HostList {
                 }
             }
         };
-        let uploads: Vec<crate::texture::PreludeUpload> = uploads.iter().map(|(upload, _)| upload.clone()).collect();
         let has_uploads = !uploads.is_empty();
         let closed = list.cast::<ID3D12CommandList>().ok();
         let this = std::ptr::from_ref(self) as usize;
@@ -13066,8 +13450,14 @@ impl HostList {
         // this list (sent after it is made) names it: with
         // [`upload_no_map_wait`] no wait for its mapping (each streamed
         // texture copy waited for one). From ReTerryDavis/ReVIctory 3a43ef33d.
+        // With `VICTORY_UPLOAD_RESIDENT=1` too: resident at creation, no
+        // `MakeResident()` per upload. From bymsec/victory-rx580 6a174a4,
+        // from ITzNomadic/VIctory ce8f46eb (GPL-3).
         let (buffer, data) = if card_steps::stage() > 1 {
-            if upload_no_map_wait() { host.later_shared_buffer(size)? } else { host.shared_buffer(size)? }
+            if reap::upload_resident() {
+                reap::list_upload_made();
+            }
+            if upload_no_map_wait() || reap::upload_resident() { host.later_shared_buffer(size)? } else { host.shared_buffer(size)? }
         } else {
             host.upload_buffer(size)?
         };
@@ -16280,12 +16670,15 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        // `VICTORY_UPLOAD_RESIDENT=1`: resident at creation, no `MakeResident()`.
+        // From bymsec/victory-rx580 6a174a4, from ITzNomadic/VIctory ce8f46eb (GPL-3).
+        let direct = reap::upload_resident();
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    if direct { D3D12_HEAP_FLAG_NONE } else { not_resident() },
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -16293,7 +16686,11 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b, NewMemory::UploadBuffer)?;
+                    if direct {
+                        reap::upload_made();
+                    } else {
+                        resident(&self.device, b, NewMemory::UploadBuffer)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -16585,6 +16982,7 @@ impl Meter {
             crate::draw::constant_views_line(frames);
             crate::descriptor::sync_line(frames);
             late_line(frames);
+            reap::line(frames);
             overlap_line(frames);
             crate::queue::behind_line(frames);
             clock::line(frames);

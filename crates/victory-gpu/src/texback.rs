@@ -39,14 +39,38 @@
 //! memory still holds what it held when the list was prepared, or what our
 //! last landing there left: memory the title has taken for something else
 //! since is left alone ([`check`]).
+//!
+//! With `VICTORY_TEXBACK_PARALLEL=1` (off by default) the read-backs of a
+//! flight's lists land together on the landing threads ([`land_batch`]), the
+//! tiling buffers are kept per thread ([`Tiled`]), [`TICKETS`] is read-locked
+//! by landings, and the spare read-back buffers go under memory pressure
+//! ([`trim_spare`]). From bymsec/victory-rx580 4ff8206, from ITzNomadic/VIctory
+//! ce8f46eb (GPL-3); its own buffer pool is not taken, ours is used
+//! ([`read_back_buffer`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::object::This;
+
+/// Whether the texture read-backs of a flight land together on the landing
+/// threads ([`land_batch`]), with the tiling buffers kept per thread
+/// ([`Tiled`]) and the spare read-back buffers let go under memory pressure
+/// (`VICTORY_TEXBACK_PARALLEL=1`; off by default).
+// From bymsec/victory-rx580 4ff8206, from ITzNomadic/VIctory ce8f46eb (GPL-3)
+pub(crate) fn parallel() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_TEXBACK_PARALLEL");
+        if on {
+            tracing::info!("texture read-backs land together on the landing threads (VICTORY_TEXBACK_PARALLEL=1)");
+        }
+        on
+    })
+}
 
 /// The kinds copied back: (width, height, format).
 fn kinds() -> &'static [(u64, u32, u32)] {
@@ -102,12 +126,33 @@ struct Ticket {
     subs: AtomicU64,
 }
 
-static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
+/// The outstanding writes. Landings hold it while they look at their ticket
+/// and write: alone, or with [`parallel`] together (read), against the
+/// changes of mapping that invalidate tickets (write).
+static TICKETS: RwLock<Vec<Weak<Ticket>>> = RwLock::new(Vec::new());
+
+/// [`TICKETS`] as a landing holds it.
+enum TicketGuard<'a> {
+    #[allow(dead_code)]
+    Shared(std::sync::RwLockReadGuard<'a, Vec<Weak<Ticket>>>),
+    #[allow(dead_code)]
+    Alone(std::sync::RwLockWriteGuard<'a, Vec<Weak<Ticket>>>),
+}
+
+/// [`TICKETS`] for a landing: shared with the other landings with
+/// [`parallel`], else alone, as before.
+fn landing_guard() -> TicketGuard<'static> {
+    if parallel() {
+        TicketGuard::Shared(TICKETS.read().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        TicketGuard::Alone(TICKETS.write().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize, copy: bool, subs: u64) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true), copy, subs: AtomicU64::new(subs) });
-    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
@@ -118,7 +163,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
-    TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
+    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
@@ -251,6 +296,27 @@ const SPARE_MOST: (u64, u64) = (256 << 20, 16 << 20);
 /// Read-back buffers taken from the spare ones, and made, since the start.
 static SPARE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// With [`parallel`], under memory pressure (the card's or the commit's):
+/// the spare read-back buffers go (`crate::host`'s sweep). From
+/// bymsec/victory-rx580 4ff8206, from ITzNomadic/VIctory ce8f46eb (GPL-3).
+pub(crate) fn trim_spare() {
+    if !parallel() || !pressured() {
+        return;
+    }
+    let dropped = {
+        let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        all.1 = 0;
+        std::mem::take(&mut all.0)
+    };
+    // (Released outside the lock.)
+    drop(dropped);
+}
+
+/// Memory pressure, for [`trim_spare`] and [`Back`]'s drop.
+fn pressured() -> bool {
+    crate::residency::pressured() || crate::commit::pressed()
+}
+
 /// Whether read-back buffers are kept and used again (on unless
 /// `VICTORY_READBACK_POOL=0`: made for each copy and let go, as before).
 fn pool_on() -> bool {
@@ -314,6 +380,8 @@ pub(crate) struct Back {
     before: Arc<Vec<u8>>,
     /// Where the buffer stays mapped ([`keep_mapped`]; 0: not mapped).
     mapped: std::sync::atomic::AtomicUsize,
+    /// Landed already by [`land_batch`]: the next [`land`] is left out.
+    batched: AtomicBool,
 }
 
 /// A list keeps its copies back until it is reset, which is after its last
@@ -321,7 +389,8 @@ pub(crate) struct Back {
 /// the buffer is free for another list then.
 impl Drop for Back {
     fn drop(&mut self) {
-        if self.pooled != 0 {
+        // With [`parallel`], none is kept under pressure ([`trim_spare`]).
+        if self.pooled != 0 && !(parallel() && pressured()) {
             let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
             if all.1 + self.pooled <= spare_most() {
                 all.1 += self.pooled;
@@ -457,6 +526,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         ticket: target.ticket,
         before: Arc::new(target.before),
         mapped: std::sync::atomic::AtomicUsize::new(mapped),
+        batched: AtomicBool::new(false),
     })
 }
 
@@ -541,6 +611,9 @@ struct Landing {
 /// Once the list has run, tile its texels back into the same title allocation
 /// (on [`writer`]'s thread when [`asynchronous`]).
 pub(crate) fn land(back: &Back) {
+    if back.batched.swap(false, Ordering::AcqRel) {
+        return;
+    }
     let writer = if asynchronous() { writer() } else { None };
     let Some(writer) = writer else {
         // As before: tiled from the mapped buffer, where it lands.
@@ -650,7 +723,7 @@ enum Step {
 /// A read-back tiled and ready to go into title memory.
 struct Put {
     at: usize,
-    tiled: Vec<u8>,
+    tiled: Tiled,
     /// For a copy: the runs of pages that change; else the whole range.
     runs: Option<Vec<(usize, usize)>>,
     check: bool,
@@ -677,7 +750,7 @@ impl Put {
     }
 
     /// What follows a write that went: the checks', the counts.
-    fn done(self, working: std::time::Instant) {
+    fn done(mut self, working: std::time::Instant) {
         use crate::land::{count, spent, stat};
         static COPIED: AtomicU64 = AtomicU64::new(0);
         let size = self.tiled.len();
@@ -704,7 +777,12 @@ impl Put {
             if landed.len() >= LANDED_MOST && !landed.contains_key(&self.at) {
                 landed.clear();
             }
-            if landed.insert(self.at, self.tiled).is_none() && !copy {
+            let tiled = std::mem::take(&mut self.tiled.0);
+            let replaced = landed.insert(self.at, tiled);
+            let new = replaced.is_none();
+            // What it held before is this thread's next tiling buffer.
+            drop(replaced.map(Tiled));
+            if new && !copy {
                 tracing::info!(at = format_args!("{:#x}", self.at), bytes = size, "a texture read-back range");
             }
         }
@@ -747,7 +825,7 @@ fn write<'a>(
     let mapping = if no_wait() { crate::watch::title_memory_reading_now() } else { Some(crate::watch::title_memory_reading()) };
     let locked = mapping.is_some();
     let step = {
-        let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        let _ticket_guard = landing_guard();
         let working = spent(stat::TB_WAIT, asked);
         if !ticket.valid.load(Ordering::Acquire) {
             stale();
@@ -776,7 +854,7 @@ fn write<'a>(
     count(stat::TB_RELOCKED, 1);
     let again = std::time::Instant::now();
     let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ticket_guard = landing_guard();
     let working = spent(stat::TB_WAIT, again);
     if !ticket.valid.load(Ordering::Acquire) {
         stale();
@@ -814,7 +892,7 @@ fn land_once<'a>(
 ) -> Result<Put, Unput> {
     let (at, end) = (ticket.at, ticket.end);
     let size = end - at;
-    let mut tiled = vec![0u8; size];
+    let mut tiled = Tiled::new(size);
     // Keep title bytes the subresources do not cover. (Without the lock a
     // page away for the moment fails this; the caller tries again with it.)
     if !crate::host::read_into(at as *const u8, &mut tiled) {
@@ -845,7 +923,7 @@ fn land_once<'a>(
     // Only the subresources written, and for a copy only the pages that
     // change (vilocity ee93826c8): what title memory held, to compare.
     let subs = ticket.subs.load(Ordering::Relaxed);
-    let old = ticket.copy.then(|| tiled.clone());
+    let old = ticket.copy.then(|| tiled.0.clone());
     for (i, (footprint, &rows)) in footprints.iter().zip(rows).enumerate() {
         if !has(subs, i) {
             continue;
@@ -866,6 +944,93 @@ fn land_once<'a>(
     }
     let runs = old.map(|old| changed_pages(&old, &tiled));
     Ok(Put { at, tiled, runs, check })
+}
+
+/// A buffer texels are tiled into: with [`parallel`], each thread keeps the
+/// last one let go (up to [`Tiled::KEPT`]) for its next landing, rather than
+/// zeroing a new one each time. From bymsec/victory-rx580 4ff8206, from
+/// ITzNomadic/VIctory ce8f46eb (GPL-3).
+struct Tiled(Vec<u8>);
+
+thread_local! {
+    static TILED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Tiled {
+    /// The largest buffer a thread keeps.
+    const KEPT: usize = 4 << 20;
+
+    /// `size` bytes; with [`parallel`] what they hold is left over from a
+    /// landing before (the caller reads title memory over all of them).
+    fn new(size: usize) -> Self {
+        if !parallel() {
+            return Self(vec![0u8; size]);
+        }
+        let mut kept = TILED.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        kept.resize(size, 0);
+        Self(kept)
+    }
+}
+
+impl Drop for Tiled {
+    fn drop(&mut self) {
+        let mut v = std::mem::take(&mut self.0);
+        if !parallel() || v.capacity() == 0 || v.capacity() > Self::KEPT {
+            return;
+        }
+        // (A thread gone: let go.)
+        let _ = TILED.try_with(|t| {
+            let mut t = t.borrow_mut();
+            if t.capacity() < v.capacity() {
+                // (Its bytes stay: the next landing reads over them.)
+                *t = std::mem::take(&mut v);
+            }
+        });
+    }
+}
+
+impl std::ops::Deref for Tiled {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Tiled {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+
+/// Whether no two of `backs` overlap, nor any of them one of `others`
+/// (other writes of the same lists, which may overlap each other).
+fn disjoint(backs: &[(usize, usize)], others: &[(usize, usize)]) -> bool {
+    let overlap = |(a0, a1): (usize, usize), (b0, b1): (usize, usize)| a0 < b1 && b0 < a1;
+    backs.iter().enumerate().all(|(i, &a)| backs[i + 1..].iter().chain(others).all(|&b| !overlap(a, b)))
+}
+
+/// With [`parallel`]: lands `backs` (the texture read-backs of lists that
+/// have run, in order) together, on the landing threads, when no two of them
+/// overlap nor any one `others` (the lists' other writes into title memory:
+/// in whatever order they then go, each lands where nothing else of these
+/// lists writes); each [`land`] of them after is left out. Whether they were
+/// landed (if not, [`land`] lands each, in order, as before).
+///
+/// Not with [`asynchronous`] (they go to its thread in order).
+// From bymsec/victory-rx580 4ff8206, from ITzNomadic/VIctory ce8f46eb (GPL-3)
+pub(crate) fn land_batch(backs: &[&Back], others: &[(usize, usize)]) -> bool {
+    if !parallel() || asynchronous() || backs.len() < 2 {
+        return false;
+    }
+    let ranges: Vec<(usize, usize)> = backs.iter().map(|b| b.range()).collect();
+    if !disjoint(&ranges, others) {
+        return false;
+    }
+    crate::land::each(backs.len(), &|i| land(backs[i]));
+    for back in backs {
+        back.batched.store(true, Ordering::Release);
+    }
+    true
 }
 
 const PAGE: usize = 4096;
@@ -1098,6 +1263,17 @@ mod tests {
         assert!(!untouched(&now, &before, Some(&ours)));
         // No snapshot of the range's size: not landed.
         assert!(!untouched(&now, &[], Some(&ours)));
+    }
+
+    // From bymsec/victory-rx580 4ff8206.
+    #[test]
+    fn readbacks_land_together_only_where_nothing_else_writes() {
+        assert!(disjoint(&[(0x1000, 0x2000), (0x2000, 0x3000), (0x5000, 0x6000)], &[]));
+        assert!(!disjoint(&[(0x1000, 0x2000), (0x1800, 0x2800)], &[]));
+        assert!(!disjoint(&[(0x1000, 0x3000), (0x1200, 0x1400)], &[]));
+        // Other writes may overlap each other, not a read-back.
+        assert!(disjoint(&[(0x1000, 0x2000)], &[(0x3000, 0x3010), (0x3008, 0x3018)]));
+        assert!(!disjoint(&[(0x1000, 0x2000), (0x4000, 0x5000)], &[(0x4ff8, 0x5000)]));
     }
 
     #[test]
