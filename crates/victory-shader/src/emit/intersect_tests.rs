@@ -42,6 +42,11 @@ enum Descriptor {
     /// in 256-byte units and the box sorting bit); the size and the rest of
     /// the flags as the title sets them.
     Numbers(u32, u32),
+    /// Numbers over title memory as [`WHOLE`], dword 0 moved from four
+    /// dwords the program loads from its table at dword 16 (the structure's
+    /// view, as the title's shadow programs name it: the address the host
+    /// gives, `Lower::view_address`).
+    Loaded,
 }
 
 /// The descriptor the title builds for the 64-bit form: the whole address
@@ -84,6 +89,18 @@ fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
                 w.extend([0xBE99_03FF, word1]); // s_mov_b32 s25, word1
             }
             w.extend([
+                0xBE9A_03C1, // s_mov_b32 s26, -1
+                0xBE9B_03FF,
+                0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+            ]);
+            24
+        }
+        Descriptor::Loaded => {
+            w.extend([
+                0xF408_0702,
+                0xFA00_0040, // s_load_dwordx4 s[28:31], s[4:5], 0x40
+                0xBE98_031C, // s_mov_b32 s24, s28
+                0xBE99_0B81, // s_brev_b32 s25, 1
                 0xBE9A_03C1, // s_mov_b32 s26, -1
                 0xBE9B_03FF,
                 0x8900_03FF, // s_mov_b32 s27, 0x890003ff
@@ -146,7 +163,8 @@ fn native(words: &[u32]) -> NativeProgram {
                 slot: 1,
             },
         ],
-        used: vec![table(ResourceType::Srv, 0), table(ResourceType::Uav, 8)],
+        // (dword 16: the structure's view of `Descriptor::Loaded`)
+        used: vec![table(ResourceType::Srv, 0), table(ResourceType::Uav, 8), table(ResourceType::Srv, 16)],
         io: StageIo::Cs(ComputeIo {
             rsrc2: 5 << 1,
             threads: [THREADS, 1, 1],
@@ -524,7 +542,7 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
     assert_eq!(res.bvh.len(), 1);
     GROW.set(match descriptor {
         Descriptor::Numbers(_, word1) => bvh::box_grow(word1),
-        Descriptor::Table => 0,
+        Descriptor::Table | Descriptor::Loaded => 0,
     });
     let (scene, batches) = scene();
     // The reference must see a bit of everything, or the comparison
@@ -2585,4 +2603,56 @@ fn the_walk_counter_counts(looped: bool) {
         ran += 1;
     }
     assert!(ran > 0, "no SM 6.6 device available");
+}
+
+/// The shadow-ray answer where the hardware query was asked
+/// (`VICTORY_HW_RT_LIFT=shadows`), as the emitted code computes it. From
+/// readmet3xt-lab/foxhound 9280e07e2b and f7c1eb4404.
+#[test]
+fn a_shadow_rays_node_test_answers_from_the_hardware_query() {
+    use super::lower::intersect::{OCCLUDER_FOR_TESTS, lift_answer};
+    let stand_in_t = 7.5f32.to_bits();
+    let found = [1.0f32, 0.25, 0.25].map(f32::to_bits);
+    let miss = bvh::MISS.map(f32::to_bits);
+    // A box: one child, the synthetic triangle, where the query hit.
+    assert_eq!(lift_answer(true, false, true, stand_in_t), [OCCLUDER_FOR_TESTS, bvh::NONE, bvh::NONE, bvh::NONE]);
+    // The query missed: no children, so the walk ends with no hit.
+    assert_eq!(lift_answer(true, false, false, stand_in_t), [bvh::NONE; 4]);
+    // The synthetic triangle never traces: the stand-in's hit.
+    for hit in [true, false] {
+        assert_eq!(lift_answer(false, true, hit, stand_in_t), [stand_in_t, found[0], found[1], found[2]]);
+    }
+    // Instances and procedural nodes miss.
+    assert_eq!(lift_answer(false, false, true, stand_in_t), miss);
+}
+
+/// A shadow-ray program whose structure's descriptor comes from its table
+/// traces with the hardware query when the lift is on: it asks the host for
+/// the structure at that table's dword (`USER_STRUCTURE`) and the DXIL
+/// validates. Off, with a descriptor of constant numbers, over a buffer of
+/// the table, or in a program of other rays, it does not.
+#[test]
+fn a_shadow_ray_program_asks_for_the_hosts_structure_only_with_the_lift() {
+    use super::lower::intersect::OCCLUSION;
+    use super::walk::LIFT_TEST;
+    let asks = |lift: bool, shadow: bool, wide: bool, descriptor: Descriptor| {
+        OCCLUSION.set(shadow);
+        LIFT_TEST.set(Some(lift));
+        let built = build(wide, descriptor);
+        OCCLUSION.set(false);
+        LIFT_TEST.set(None);
+        let (shader, _) = built.expect("lowers");
+        shader
+            .user_data
+            .iter()
+            .find(|u| u.root == RootType::Other(super::USER_STRUCTURE))
+            .map(|u| (u.slot, u.dword))
+    };
+    for wide in [false, true] {
+        assert_eq!(asks(true, true, wide, Descriptor::Loaded), Some((1, 16)), "lifted: the table's dword 16");
+        assert_eq!(asks(false, true, wide, Descriptor::Loaded), None, "not lifted");
+        assert_eq!(asks(true, false, wide, Descriptor::Loaded), None, "not a shadow program");
+        assert_eq!(asks(true, true, wide, WHOLE), None, "a descriptor of constant numbers");
+        assert_eq!(asks(true, true, wide, Descriptor::Table), None, "a buffer of the table");
+    }
 }

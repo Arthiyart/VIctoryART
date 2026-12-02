@@ -3067,7 +3067,7 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::lockstat::lock(crate::lockstat::L::Dynamic, &self.next);
         let (next, taken) = &mut *guard;
         let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
         let too_long = self.too_long.load(std::sync::atomic::Ordering::Relaxed);
@@ -4468,7 +4468,7 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::lockstat::lock(crate::lockstat::L::Dynamic, &self.next);
         let start = at as usize;
         let end = (at + n).min(self.dynamic) as usize;
         if start <= end {
@@ -4496,7 +4496,7 @@ impl HostHeap {
             return;
         }
         let blocks = crate::draw::table_block() > 0;
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::lockstat::lock(crate::lockstat::L::Dynamic, &self.next);
         let mut given = 0u32;
         for &(first, n) in ranges {
             let Some(at) = first.checked_sub(self.count) else {

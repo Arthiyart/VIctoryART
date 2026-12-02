@@ -1009,6 +1009,9 @@ pub(crate) struct State {
     /// of an enhanced wait before a clamp pass
     /// ([`crate::indirect::enhanced_leads`]).
     since_wait: u8,
+    /// A draw of any kind was recorded since the last wait that covered
+    /// shader stages (`crate::title_waits`, `VICTORY_SCOPED_WAITS=1`).
+    drew_any: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -1842,7 +1845,8 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
+    // (`VICTORY_STREAM_BOUND`: a shader resource view up to the next texture.)
+    let shadow = if srv { crate::shadow::find_stream(address)? } else { crate::shadow::find(address, 1)? };
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -3314,7 +3318,8 @@ impl State {
             }
             index
         } else {
-            let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+            // (`VICTORY_STREAM_BOUND`: up to the next texture.)
+            let shadow = address.and_then(|a| crate::shadow::find_stream(a).map(|s| (a, s)));
             let Some(index) = self.take_slots(key.0, host, 1) else {
                 return false;
             };
@@ -6302,6 +6307,7 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
+        self.drew_any = true;
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
             self.end_lean(RUN_STORE);
@@ -6415,6 +6421,50 @@ impl State {
         let _ = list.first_use(Self::SINCE_USE);
         self.lead_clean = Some(std::ptr::from_ref(list) as usize);
         self.since_wait = 0;
+        self.drew_any = false;
+    }
+
+    /// What a full wait of the title's recorded now in `list` has to wait
+    /// for (`crate::title_waits`): the kinds of work that may have written
+    /// since the last wait that covered them, as for a clamp pass
+    /// ([`lead_for`]); with `any_draw`, any draw since counts as shader
+    /// work. A new recording: what came before it is not known.
+    pub(crate) fn title_wait_scope(&mut self, list: &HostList, any_draw: bool) -> crate::indirect::Lead {
+        use crate::indirect::Lead;
+        if list.first_use(Self::SINCE_USE) {
+            self.since_wait = OTHER_WRITE;
+            self.drew_any = true;
+        }
+        match lead_for(self.since_wait) {
+            Lead::Compute if any_draw && self.drew_any => Lead::Shading,
+            lead => lead,
+        }
+    }
+
+    /// A title wait narrower than what may have written was recorded
+    /// (`crate::title_waits`, `VICTORY_SCOPED_WAITS=3`): what it covers is
+    /// waited for, the rest stays to be.
+    pub(crate) fn narrow_wait_recorded(&mut self, lead: crate::indirect::Lead) {
+        use crate::indirect::Lead;
+        self.lead_clean = None;
+        match lead {
+            Lead::Shading => {
+                self.since_wait &= !DREW;
+                self.drew_any = false;
+            }
+            Lead::Everything | Lead::Every => {
+                self.since_wait = 0;
+                self.drew_any = false;
+            }
+            Lead::Compute | Lead::Nothing => {}
+        }
+    }
+
+    /// Work of ours recorded at a place in the list (`crate::list`'s
+    /// `external`) may have written anything (`crate::title_waits`).
+    pub(crate) fn external_wrote(&mut self) {
+        self.quiet = false;
+        self.dirty(OTHER_WRITE);
     }
 
     /// What a clamp pass recorded now in `list` waits for before it: nothing
@@ -6458,10 +6508,14 @@ impl State {
             Lead::Nothing => {
                 CARD_CUTS[0].fetch_add(1, Ordering::Relaxed);
             }
-            Lead::Every | Lead::Everything => self.since_wait = 0,
+            Lead::Every | Lead::Everything => {
+                self.since_wait = 0;
+                self.drew_any = false;
+            }
             Lead::Shading => {
                 CARD_CUTS[4].fetch_add(1, Ordering::Relaxed);
                 self.since_wait &= !DREW;
+                self.drew_any = false;
             }
             Lead::Compute => {
                 CARD_CUTS[4].fetch_add(1, Ordering::Relaxed);

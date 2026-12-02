@@ -173,8 +173,99 @@ fn lane_core() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
 }
 
-/// Threads that asked: a handle of each, and whether it is the submitting one.
-static ASKED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
+/// Per logical processor of group 0 (by its index): its efficiency class
+/// and its core; and the best class. Empty where nothing is known.
+fn processors() -> &'static (Vec<(u8, u8)>, u8) {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static ALL: std::sync::OnceLock<(Vec<(u8, u8)>, u8)> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut bytes = 0u32;
+        // SAFETY: as for `cpu_sets`.
+        unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+        let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+        // SAFETY: as for `cpu_sets`.
+        let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+        let mut by_index = Vec::new();
+        let mut at = 0usize;
+        while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+            // SAFETY: a record inside the buffer; each says its own size.
+            let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+            if info.Size == 0 {
+                break;
+            }
+            // SAFETY: the record's type is CpuSet (the only one there is).
+            let set = unsafe { &info.Anonymous.CpuSet };
+            if set.Group == 0 {
+                let i = set.LogicalProcessorIndex as usize;
+                if by_index.len() <= i {
+                    by_index.resize(i + 1, (u8::MAX, 0));
+                }
+                by_index[i] = (set.EfficiencyClass, set.CoreIndex);
+            }
+            at += info.Size as usize;
+        }
+        let best = by_index.iter().filter(|p| p.0 != u8::MAX).map(|p| p.0).max().unwrap_or(0);
+        (by_index, best)
+    })
+}
+
+/// Where the calling thread runs at this moment: whether on a slow core (of
+/// a class below the best, where there are two kinds), and that core's
+/// index (`None`: not known). For the pipeline's counters
+/// (`crate::host::pipe`): which of our threads ran on the efficient cores,
+/// where copies go at a half or a third of the speed.
+pub(crate) fn now() -> (bool, Option<u8>) {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessorNumber;
+    let (by_index, best) = processors();
+    // SAFETY: no arguments; the processor's number in the thread's group.
+    let i = unsafe { GetCurrentProcessorNumber() } as usize;
+    match by_index.get(i) {
+        Some(&(class, core)) if class != u8::MAX => (class < *best, Some(core)),
+        _ => (false, None),
+    }
+}
+
+/// Threads that asked: a handle of each, and what it is ([`Role`]).
+static ASKED: std::sync::Mutex<Vec<(usize, Role)>> = std::sync::Mutex::new(Vec::new());
+
+/// What a thread that asked is, for where it is put.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    /// The submitting thread.
+    Lane,
+    /// A thread the fast cores are asked for.
+    Fast,
+    /// A landing thread with [`land_slow`]: the slow cores.
+    Slow,
+}
+
+/// Whether the landing pool's threads (`victory-land`) are put on the slow
+/// cores, where the processor has two kinds (`VICTORY_LAND_SLOW_CORES=1`;
+/// off by default, to be measured with the pipeline's clock,
+/// `crate::host::pipe`).
+///
+/// Why: with `VICTORY_FAST_CORES` at its default the submitting thread, the
+/// wide pool (6, the refreshes the submitting thread waits for), the landing
+/// pool (6, beside it: 65 ms of its threads' time a frame in run f-base) and
+/// the asking thread all ask for the 16 processors of the 8 fast cores, two
+/// to a core, while the 12 slow cores stand by: the refreshes ran at 1-2 GB/s
+/// a thread, 3.9 threads busy of 7. The landings are not what the submitting
+/// thread waits for, but beside it (the relay); on the slow cores they leave
+/// the fast ones to the threads it does wait for. What could go wrong: a
+/// landing that a submission waits for (flights it reads, the frame limit)
+/// takes longer.
+fn land_slow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LAND_SLOW_CORES"))
+}
+
+/// The sets of the slower classes, if there are two kinds.
+fn slow_by_class(sets: &[(u32, u8, u8)]) -> Vec<u32> {
+    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    let slow: Vec<u32> = sets.iter().filter(|c| c.1 < best).map(|c| c.0).collect();
+    if slow.len() == sets.len() { Vec::new() } else { slow }
+}
 
 /// What the threads of the process, and those that asked, are told now
 /// ([`lane_core`], which may have changed).
@@ -197,9 +288,11 @@ pub(crate) fn settle() {
         Some((own, _)) => fast.iter().copied().filter(|id| !own.contains(id)).collect(),
         None => fast.clone(),
     };
-    for &(thread, lane) in ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        let sets = match &one {
-            Some((own, _)) if lane => own,
+    let slow = slow_by_class(&sets);
+    for &(thread, role) in ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let sets = match (&one, role) {
+            (Some((own, _)), Role::Lane) => own,
+            (_, Role::Slow) if !slow.is_empty() => &slow,
             _ => &helpers,
         };
         // SAFETY: a handle kept open, and the system's own set ids.
@@ -270,7 +363,12 @@ fn ask(what: &str, from: u32) {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
         return;
     }
-    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, what == "victory-submit"));
+    let role = match what {
+        "victory-submit" => Role::Lane,
+        "victory-land" if land_slow() => Role::Slow,
+        _ => Role::Fast,
+    };
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, role));
     settle();
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
 }
@@ -340,8 +438,13 @@ mod tests {
         let (own, others) = one_core(&eight).unwrap();
         assert_eq!((own, others.len()), (vec![14, 15], 22));
         assert!(fast_by_class(&[]).is_empty());
+        assert_eq!(slow_by_class(&[(256, 1, 0), (257, 1, 0), (258, 0, 2)]), [258]);
+        assert!(slow_by_class(&[(256, 0, 0), (257, 0, 1)]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+        // This machine's processors are known, and the one running us is one of them.
+        assert!(!processors().0.is_empty());
+        assert!(now().1.is_some());
     }
 
     const MB: u32 = 1 << 20;

@@ -764,6 +764,7 @@ pub(crate) fn sync_line(frames: f64) {
     crate::port_descriptors::line(frames);
     crate::draw::in_place_indirect_line(frames);
     crate::draw::card_cut_line(frames);
+    crate::title_waits::line(frames);
     crate::lockstat::line(frames);
     batch_free_line(frames);
     host::view_cache_line(frames);

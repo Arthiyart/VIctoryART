@@ -187,6 +187,9 @@ rem z-base/z-base2 against s-f2/s-ask: frame 49-51 -> 46.1 (two frames) -> 42.9 
 rem (with the asking spread), picture alike; copies spread too (VICTORY_COPY_SPREAD) were slower.
 if not defined VICTORY_FRAMES_IN_FLIGHT set "VICTORY_FRAMES_IN_FLIGHT=2"
 if not defined VICTORY_ASK_SPREAD set "VICTORY_ASK_SPREAD=1"
+rem Root views read up to the next texture in use, not to the end of their cell (from
+rem readmet3xt-lab/foxhound 0aab0c58fc): 2 Dec ABBA runs i-*, frame 45.2/44.4 -> 43.5/41.3 ms.
+if not defined VICTORY_STREAM_BOUND set "VICTORY_STREAM_BOUND=1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 rem Opt-in, off here (ours, A/B pending): the frame limit lets the next frame
 rem be prepared once the flights still on the card write nothing back into

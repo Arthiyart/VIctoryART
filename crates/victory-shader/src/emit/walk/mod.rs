@@ -68,6 +68,38 @@ fn selection() -> &'static (Vec<Family>, bool) {
     })
 }
 
+/// `VICTORY_HW_RT_LIFT=shadows` (off by default): the shadow-ray programs'
+/// node tests answered by the host's hardware ray query, a virtual one-node
+/// walk (`intersect.rs`, `Lower::lift_query`): the walk's first box test
+/// traces the test's own ray through the host's top level for the title's
+/// structure (`VICTORY_DXR_NATIVE`) and enters one synthetic triangle where
+/// it hit, no child where it missed; the synthetic triangle answers a hit.
+/// Where the host has no top level of its own for the structure, the walk is
+/// the title's, as without the switch. Needs ray tracing asked for
+/// ([`rt_asked`]) and the host's structures (`VICTORY_DXR_NATIVE`), and not
+/// `VICTORY_RT_MISS=1`. Part of the translation: the shader cache keys on it.
+/// From readmet3xt-lab/foxhound 9280e07e2b and f7c1eb4404 (there behind
+/// `VICTORY_HW_RT=1` with the title's builder off; here beside it).
+pub fn lift_shadows() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LIFT_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        rt_asked()
+            && native_asked()
+            && !crate::emit::rt_miss()
+            && std::env::var("VICTORY_HW_RT_LIFT").is_ok_and(|v| v.trim() == "shadows")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's [`lift_shadows`], for its thread only.
+    pub(crate) static LIFT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_BVH_BUILDER=1`: ray tracing asked for (the launcher's toggle).
 /// Every part of the host's own ray tracing (`VICTORY_DXR_NATIVE`,
 /// `VICTORY_RT_QUERY`) stays off without it.

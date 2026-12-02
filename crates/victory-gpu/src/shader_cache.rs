@@ -218,6 +218,22 @@ fn build() -> [u8; 32] {
                 bytes.push(0);
             }
         }
+        // The shadow-ray programs' node tests answered by the host's hardware
+        // query (`VICTORY_HW_RT_LIFT=shadows`, From readmet3xt-lab/foxhound
+        // 9280e07e2b), which acts only with `VICTORY_BVH_BUILDER=1` and
+        // `VICTORY_DXR_NATIVE`, and not with `VICTORY_RT_MISS=1`. Only when
+        // set, so the translations cached without it keep their key.
+        if std::env::var_os("VICTORY_HW_RT_LIFT").is_some() {
+            for name in ["VICTORY_HW_RT_LIFT", "VICTORY_DXR_NATIVE", "VICTORY_BVH_BUILDER", "VICTORY_RT_MISS"] {
+                bytes.extend_from_slice(b"lift:");
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                if let Some(value) = std::env::var_os(name) {
+                    bytes.extend_from_slice(value.as_encoded_bytes());
+                }
+                bytes.push(0);
+            }
+        }
         // Instance and procedural nodes answered as before (trustno1-coder/
         // VIctory-NVIDIA a26579867's switch): only when off, so the caches
         // made with it keep their key.

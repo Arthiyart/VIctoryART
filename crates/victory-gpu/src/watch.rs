@@ -34,6 +34,8 @@ mod seal;
 pub(crate) use seal::line as seal_line;
 mod unreset;
 pub(crate) use unreset::line as unreset_line;
+mod next;
+pub(crate) use next::{Installed, NextAsking, ask_next};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -1867,7 +1869,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     let mut spent = crate::timeline::span("asking: ahead");
-    ask_once_end();
+    ask_once_done();
     if empty_fast() && nothing_for_the_kernel(ranges) {
         clear_unkept_ahead();
         crate::host::clock::asking_skipped();
@@ -2122,7 +2124,10 @@ fn asker_run(job: AskJob) {
                     // SAFETY: this thread's own priority.
                     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
                 }
-                jobs.into_iter().for_each(|job| job())
+                jobs.into_iter().for_each(|job| {
+                    let _timed = crate::host::pipe::Timer::begin(crate::host::pipe::ASKER, None);
+                    job()
+                })
             })
             .ok()
             .map(|_| Mutex::new(send))
@@ -2495,9 +2500,17 @@ pub(crate) fn alone_line(frames: f64) {
     );
 }
 
-/// The submission's one asking stands no longer: its refreshes are done,
-/// or title memory was written in a way the journal was not told.
+/// The submission's one asking stands no longer: title memory was written
+/// in a way the journal was not told (counted first, for an asking made
+/// early, [`next`]), or its refreshes are done.
 pub(crate) fn ask_once_end() {
+    next::UNTOLD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ask_once_done();
+}
+
+/// [`ask_once_end`] where nothing was written that the journal was not told:
+/// the submission's refreshes are done, or another asking takes its place.
+pub(crate) fn ask_once_done() {
     // From trustno1-coder/VIctory-NVIDIA 5c604fec1: none standing, no lock.
     if !is_kept() {
         if port_journal() {
@@ -2616,6 +2629,12 @@ fn owner_note(first: usize, last: usize, at: usize, len: usize) {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    // (Nothing standing, an asking made early pending: noted all the same,
+    // `next::note_ours`.)
+    if len != 0 && !is_kept() && next::pending() {
+        next::note_ours(at, len);
+        return;
+    }
     // From trustno1-coder/VIctory-NVIDIA 5c604fec1: nothing standing, no lock.
     if len == 0 || !is_kept() {
         if port_journal() {
@@ -4428,6 +4447,12 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    // (An asking made early pending: counted, and noted after the guards
+    // are open, `next::note_ours`.)
+    let early = next::pending();
+    if early {
+        next::landed();
+    }
     unreset::landing(at, len);
     {
         let frame = crate::frame::current();
@@ -4443,6 +4468,9 @@ pub(crate) fn landing(at: usize, len: usize) {
         }
     }
     writing(at, len);
+    if early {
+        next::note_ours(at, len);
+    }
 }
 
 
@@ -5526,6 +5554,52 @@ fn fine_most() -> u32 {
     *MOST.get_or_init(|| std::env::var("VICTORY_GUARD_FINE_MOST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6).clamp(1, 16))
 }
 
+/// How long a block opened whole by a fine fault (it had [`fine_most`] parts
+/// open) has its next faults open it whole at once, with no part opened
+/// alone (`VICTORY_GUARD_FINE_HOT_MS=<ms>`; 0, off, unless set; with
+/// [`guard_fine`]).
+///
+/// Why: a block the title fills every frame paid up to [`fine_most`] + 1
+/// faults of the title's thread (a part each, then the whole) at each
+/// asking where one did. What is the same: such a fault is what one past
+/// [`fine_most`] parts is, the block opened whole by [`open_faulted`] and
+/// told written whole; a block sharing a slot of [`FINE_HOT`] with a hot one
+/// goes the whole way too, which costs only the 4 KiB parts not told apart.
+// From readmet3xt-lab/foxhound 23a60571b3 (`VICTORY_GUARD_PAGES_HOT_MS`), on
+// our fine faults.
+fn fine_hot_ms() -> u32 {
+    static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        if cfg!(test) {
+            return 0;
+        }
+        std::env::var("VICTORY_GUARD_FINE_HOT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
+}
+
+/// Until when (milliseconds of [`fine_clock`]) blocks are hot
+/// ([`fine_hot_ms`]), by a few bits of their number.
+static FINE_HOT: [std::sync::atomic::AtomicU32; 1 << 13] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << 13];
+
+/// Milliseconds since the first look ([`FINE_HOT`]'s clock).
+fn fine_clock() -> u32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32
+}
+
+/// `block` was opened whole by a fine fault: hot for [`fine_hot_ms`].
+fn fine_heat(block: usize) {
+    let ms = fine_hot_ms();
+    if ms != 0 {
+        FINE_HOT[block % FINE_HOT.len()].store(fine_clock().saturating_add(ms).max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether `block` is hot ([`fine_heat`]): its fault opens it whole.
+fn fine_is_hot(block: usize) -> bool {
+    fine_hot_ms() != 0 && fine_clock() < FINE_HOT[block % FINE_HOT.len()].load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What fine faults ([`guard_fine`]) know of a guarded block.
 #[derive(Clone, Copy, Default)]
 struct Fine {
@@ -5560,8 +5634,9 @@ fn fine_used() -> bool {
 /// share of parts, blocks told in parts while they rest, blocks made
 /// read-only whole again after being open in parts.
 /// (Then, with [`fine_batch`]: runs of neighbours made read-only whole in one
-/// change, and their blocks.)
-static FINE_COUNTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// change, and their blocks; then faults that opened a hot block whole,
+/// [`fine_hot_ms`].)
+static FINE_COUNTS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 const FC_BLOCKS: usize = 0;
 const FC_PARTS: usize = 1;
 const FC_FAULTS: usize = 2;
@@ -5570,6 +5645,7 @@ const FC_RESTED: usize = 4;
 const FC_CLOSED: usize = 5;
 const FC_RUNS: usize = 6;
 const FC_RUN_BLOCKS: usize = 7;
+const FC_HOT: usize = 8;
 
 fn fine_count(what: usize, n: u64) {
     FINE_COUNTS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -5579,12 +5655,12 @@ fn fine_count(what: usize, n: u64) {
 /// they told written as 64 KiB blocks and as the parts told, and the faults.
 pub(crate) fn guard_fine_line(frames: u64) -> String {
     let take = |what: usize| FINE_COUNTS[what].swap(0, std::sync::atomic::Ordering::Relaxed);
-    let [blocks, parts, faults, whole, rested, closed, runs, run_blocks] = [0, 1, 2, 3, 4, 5, 6, 7].map(take);
+    let [blocks, parts, faults, whole, rested, closed, runs, run_blocks, hot] = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(take);
     let f = frames.max(1) as f64;
     format!(
         "volume guards (VICTORY_GUARD_FINE={}) per frame: told written {:.1} MB as blocks ({:.0}), {:.1} MB as parts told ({:.0}); \
          part faults {:.0}, opened whole at {} parts {:.1}, told open while resting {:.1}, read-only whole again {:.1} \
-         ({:.1} of them in {:.1} runs of neighbours, one change each: VICTORY_GUARD_FINE_BATCH={})",
+         ({:.1} of them in {:.1} runs of neighbours, one change each: VICTORY_GUARD_FINE_BATCH={}); hot blocks opened whole at once {:.1} (VICTORY_GUARD_FINE_HOT_MS={})",
         u8::from(guard_fine()),
         (blocks * BLOCK as u64) as f64 / 1e6 / f,
         blocks as f64 / f,
@@ -5598,6 +5674,8 @@ pub(crate) fn guard_fine_line(frames: u64) -> String {
         run_blocks as f64 / f,
         runs as f64 / f,
         u8::from(fine_batch()),
+        hot as f64 / f,
+        fine_hot_ms(),
     )
 }
 
@@ -5804,6 +5882,11 @@ fn fine_take_resting(block: usize, beside: bool) -> u16 {
 /// while their states change.
 fn open_fine(at: usize) -> Option<(usize, std::time::Duration)> {
     let block = at / BLOCK;
+    // (A hot block, `VICTORY_GUARD_FINE_HOT_MS`: whole, nothing done here.)
+    if fine_is_hot(block) {
+        fine_count(FC_HOT, 1);
+        return None;
+    }
     let began = std::time::Instant::now();
     let views_of = |g: &Guards| -> Vec<usize> {
         let mut views: Vec<usize> = if g.aliased.contains(block) {
@@ -5866,6 +5949,7 @@ fn open_fine_held(g: &Guards, at: usize, views: &[usize]) -> Option<usize> {
     }
     if (open | bit).count_ones() > fine_most() {
         fine_count(FC_WHOLE, 1);
+        fine_heat(block);
         return None;
     }
     FINE_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -6490,6 +6574,9 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // (`VICTORY_STREAM_BOUND`: a texture whose memory was mapped anew ends no
+    // stream. From readmet3xt-lab/foxhound 9210cdf2f8.)
+    crate::texture::live_freed(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
@@ -6500,6 +6587,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    crate::texture::live_freed(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -6530,6 +6618,13 @@ pub fn title_memory_freed(at: usize, len: usize) {
     seal::freed(at, len);
     crate::wc::freed(at, len);
     crate::shadow::protection_freed(at, len);
+    // (`VICTORY_STREAM_BOUND`: textures whose memory went end no stream; a
+    // whole allocation, no length, to the end found before it goes. From
+    // readmet3xt-lab/foxhound 9210cdf2f8, ee4c7142dd.)
+    if crate::shadow::stream_bound() {
+        let n = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        crate::texture::live_freed(at, n);
+    }
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

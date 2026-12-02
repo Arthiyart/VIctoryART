@@ -25,7 +25,7 @@
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
 //! box node, 16 for a 16-bit one, 10 for a triangle.
 
-use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
+use super::{Attr, Bin, Fields, Inst, Lower, NULL, Operand, Reg, RootType, Term, V, Value, Why, flags, pred};
 use crate::bvh;
 use crate::resource::BvhNodes;
 
@@ -110,6 +110,40 @@ const OCCLUDER: u32 = 8;
 /// Where along the ray the stand-in triangle is hit: just short of the ray's
 /// end, so past its start, and never at infinity.
 const OCCLUDER_AT: f32 = 0.996;
+
+/// [`OCCLUDER`], for the tests.
+#[cfg(test)]
+pub(in crate::emit) const OCCLUDER_FOR_TESTS: u32 = OCCLUDER;
+
+/// The lifted shadow ray's query flags ([`Lower::lift_query`]):
+/// `RAY_FLAG_FORCE_OPAQUE` (1: the query judges no candidate, every triangle
+/// counts) and `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` (4: a shadow ray
+/// needs any hit, not the nearest). From readmet3xt-lab/foxhound 9280e07e2b
+/// (which gives 4 alone).
+const LIFT_RAY_FLAGS: u32 = 0x1 | 0x4;
+
+/// A shadow-ray program's node-test answer where the hardware query could be
+/// asked ([`Lower::lift_query`]'s rule, for the tests; the emitted code
+/// computes the same): a box (`is_box`) enters one child, the synthetic
+/// triangle ([`OCCLUDER`]), where the query hit and none where it missed (the
+/// walk then ends with no hit); the synthetic triangle, reached only after a
+/// box whose query hit, answers the stand-in's hit (`stand_in_t`, just short
+/// of the ray's end: any hit is the occlusion answer). Instances and
+/// procedural nodes miss. Where the query could not be asked (the host has
+/// no top level of its own for the walk's structure) the title's node test
+/// answers. From readmet3xt-lab/foxhound f7c1eb4404.
+#[cfg(test)]
+pub(in crate::emit) fn lift_answer(is_box: bool, is_triangle: bool, hit: bool, stand_in_t: u32) -> [u32; 4] {
+    let none = bvh::NONE;
+    if is_box {
+        return [if hit { OCCLUDER } else { none }, none, none, none];
+    }
+    if !is_triangle {
+        return bvh::MISS.map(f32::to_bits);
+    }
+    let found = [1.0f32, 0.25, 0.25].map(f32::to_bits);
+    [stand_in_t, found[0], found[1], found[2]]
+}
 
 /// `VICTORY_BVH_MISS=1` (off by default; from rorodev6/victory-nvidia-megafork
 /// 24a479d3): the node test misses every node. While the structure builder is
@@ -290,6 +324,12 @@ impl<'a> Lower<'a> {
         // forms with it.)
         let one_fetch = super::super::bvh_one_fetch();
         let mut later = None;
+        // `VICTORY_HW_RT_LIFT=shadows` ([`Lower::lift_query`]): where the host
+        // has a top level of its own for the walk's structure (`asked`), the
+        // virtual walk's answers; the title's node test, its look in the
+        // directory included, only where not.
+        let mut lift: Option<(V, [V; 4])> = None;
+        let mut look_guard = guard;
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self
@@ -315,6 +355,20 @@ impl<'a> Lower<'a> {
                         .ok_or("an unread operand")?;
                     *w = self.i32_of(v)?;
                 }
+                if OCCLUSION.get()
+                    && crate::emit::walk::lift_shadows()
+                    && let Some((slot, dword)) = self.lift_view(inst, code)
+                {
+                    let (asked, answers) = self.lift_query(slot, dword, pointer, &ray, guard);
+                    let c = self.cur;
+                    let on = self.s.m.bool(true);
+                    let not_asked = self.s.m.bin(c, Bin::Xor, asked, on);
+                    look_guard = Some(match guard {
+                        Some(g) => self.s.m.bin(c, Bin::And, g, not_asked),
+                        None => not_asked,
+                    });
+                    lift = Some((asked, answers));
+                }
                 if one_fetch {
                     later = Some(words);
                     None
@@ -323,7 +377,7 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, guard, Some(true));
+                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, look_guard, Some(true));
                 Some(NodeAt::Memory {
                     handle,
                     byte,
@@ -359,6 +413,22 @@ impl<'a> Lower<'a> {
                     Some(g) => self.s.m.bin(c, Bin::And, g, go),
                     None => go,
                 };
+                (Some(gate_on), outside)
+            }
+        };
+        // The lifted walk's answers where they were asked: the title's test is
+        // not made there (From readmet3xt-lab/foxhound 9280e07e2b).
+        let (gate_on, outside) = match lift {
+            None => (gate_on, outside),
+            Some((asked, answers)) => {
+                let c = self.cur;
+                let on = self.s.m.bool(true);
+                let not_asked = self.s.m.bin(c, Bin::Xor, asked, on);
+                let gate_on = match gate_on {
+                    Some(g) => self.s.m.bin(c, Bin::And, g, not_asked),
+                    None => not_asked,
+                };
+                let outside: [V; 4] = std::array::from_fn(|k| self.s.m.select(c, asked, answers[k], outside[k]));
                 (Some(gate_on), outside)
             }
         };
@@ -435,6 +505,129 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())
+    }
+
+    /// Where a shadow-ray program's node test finds the title's structure
+    /// (`VICTORY_HW_RT_LIFT=shadows`): the root slot of the descriptor table
+    /// and the dword in it of the structure's view, when dword 0 or 1 of the
+    /// test's descriptor (SGPRs from `code`) is made from a scalar load of
+    /// four or eight dwords at a fixed place of a table, through the moves
+    /// and masks that take its address apart (as the walk census finds it,
+    /// `walk/recognize.rs`). `None`: not so found (the title's test stands).
+    fn lift_view(&self, inst: &Inst, code: u8) -> Option<(u8, u32)> {
+        let p = self.x.p;
+        let def = |v: Value| {
+            p.blocks.iter().enumerate().find_map(|(b, block)| {
+                block.insts.iter().position(|x| x.writes.iter().any(|w| w.1 == v)).map(|i| (b, i))
+            })
+        };
+        for k in 0..2u8 {
+            let Some(mut v) = inst.read(Reg::S(code + k)) else { continue };
+            for _ in 0..4 {
+                let Some((b, i)) = def(v) else { break };
+                let d = &p.blocks[b].insts[i];
+                match d.name() {
+                    "s_load_dwordx4" | "s_load_dwordx8" => {
+                        let a = self.scalar.get(&(b, i))?;
+                        let rp = self.x.native.layout.get(a.param)?;
+                        if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 4 != 0 {
+                            return None;
+                        }
+                        return Some((rp.slot, a.offset / 4));
+                    }
+                    "s_and_b32" | "s_or_b32" | "s_mov_b32" | "s_lshr_b64" | "s_lshl_b64" | "s_bfe_u32" | "s_lshr_b32" => {
+                        let Fields::Sop { src, .. } = &d.fields else { break };
+                        let next = src.iter().find_map(|s| match *s {
+                            Operand::Scalar { code, .. } if code != NULL => d.read(Reg::S(code)),
+                            _ => None,
+                        });
+                        match next {
+                            Some(w) => v = w,
+                            None => break,
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        None
+    }
+
+    /// The hardware query of a shadow-ray program's node test, the virtual
+    /// one-node walk (`VICTORY_HW_RT_LIFT=shadows`, [`crate::emit::walk::lift_shadows`]).
+    /// The host binds its own top level for the title's structure at the
+    /// view `slot`/`dword` names as the root SRV `t<SLOT_STRUCTURE>`
+    /// (`victory_gpu::dxr::query`), and sets the user-data word
+    /// `USER_STRUCTURE` to 1 when it did, 0 when it bound the empty one:
+    /// `asked` is that word, never a trace without the host's own structure.
+    /// At a box node, for the lanes that run (`guard`) and only where asked,
+    /// the test's own ray (origin, direction, its extent as the end; opaque,
+    /// any hit) is traced; once a walk, since the box's only child is the
+    /// synthetic triangle. The answers where asked are [`lift_answer`]'s.
+    /// Starts in the current block and leaves `self.cur` at the block after
+    /// it. From readmet3xt-lab/foxhound 9280e07e2b and f7c1eb4404 (there the
+    /// top level is compared with the descriptor's address at run time; here
+    /// the host binds the one for the view the descriptor is loaded from).
+    fn lift_query(&mut self, slot: u8, dword: u32, pointer: V, ray: &Ray, guard: Option<V>) -> (V, [V; 4]) {
+        use super::super::rayquery::{COMMITTED_NOTHING, COMMITTED_TRIANGLE_HIT, InlineRay, State};
+        use super::super::shader::{SLOT_STRUCTURE, USER_STRUCTURE};
+        let word = self.host_word(RootType::Other(USER_STRUCTURE), slot, dword);
+        let structure = self.s.structure_handle(SLOT_STRUCTURE);
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let asked = self.s.m.cmp(c, pred::NE, word, zero);
+        let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
+        let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+        let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+        let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+        let at_box = self.s.m.bin(c, Bin::And, asked, is_box);
+        let run = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, at_box),
+            None => at_box,
+        };
+        let gate = self.begin_guarded(Some(run));
+        let head = self.cur;
+        let query = self.s.ray_query(head, LIFT_RAY_FLAGS);
+        let (mask, t_min) = (self.s.m.i32(0xff), self.s.m.f32(0.0f32.to_bits()));
+        let inline = InlineRay {
+            flags: zero,
+            mask,
+            origin: ray.origin,
+            t_min,
+            direction: ray.direction,
+            t_max: ray.extent,
+        };
+        self.s.trace_ray_inline(head, query, structure, &inline);
+        let (walk, after) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::Br(walk));
+        let more = self.s.ray_query_proceed(walk, query);
+        self.s.m.terminate(walk, Term::CondBr(more, walk, after));
+        self.cur = after;
+        let status = self.s.ray_query_state(after, query, State::CommittedStatus);
+        let nothing = self.s.m.i32(COMMITTED_NOTHING);
+        let status = self.end_guarded(gate, &[(status, nothing)])[0];
+        let c = self.cur;
+        let triangle_hit = self.s.m.i32(COMMITTED_TRIANGLE_HIT);
+        let found = self.s.m.cmp(c, pred::EQ, status, triangle_hit);
+        // The synthetic triangle's hit, as the stand-in's ([`OCCLUSION`]).
+        let at = self.s.m.f32(OCCLUDER_AT.to_bits());
+        let t = self.s.m.bin(c, Bin::Mul, ray.extent, at);
+        let far = self.s.m.f32(1e38f32.to_bits());
+        let near = self.s.m.cmp(c, pred::OLT, t, far);
+        let t = self.s.m.select(c, near, t, far);
+        let t = self.as_int(t);
+        let hit = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+        let (none, occluder) = (self.s.m.i32(bvh::NONE), self.s.m.i32(OCCLUDER));
+        let child = self.s.m.select(c, found, occluder, none);
+        let boxes = [child, none, none, none];
+        let triangle = [t, hit[0], hit[1], hit[2]];
+        let answers = std::array::from_fn(|k| {
+            let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+            let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
+            self.s.m.select(c, is_box, boxes[k], leaf)
+        });
+        (asked, answers)
     }
 
     /// `results` of the node test, or for an inactive ray ([`inactive_rays`],

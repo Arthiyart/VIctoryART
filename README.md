@@ -148,9 +148,10 @@ gave ideas only, re-implemented here.
 | [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory), [zeex64/ReVIctory](https://github.com/zeex64/ReVIctory) | Renderer, memory and runtime work |
 | [voidopcode/vilocity](https://github.com/voidopcode/vilocity) | Stretch remedies, mesh shader fixes |
 | [edsuuu/VI-BR-PORT](https://github.com/edsuuu/VI-BR-PORT), [edsuuu/VIctory](https://github.com/edsuuu/VIctory) | Picture fixes |
-| [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | Renderer fixes |
+| [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | Renderer fixes; root views read up to the next texture in use (`VICTORY_STREAM_BOUND`: 0aab0c58fc, 9210cdf2f8, ee4c7142dd, after SandBar-developer/VIctory-SandBar e4142045); builder calls skipped with ray tracing off (`VICTORY_BVH_STUB`, 467bbf63ab, PR #418 by wellisrite); the read-only skip's guard (`VICTORY_GPU_RO_GUARD`: 20ee694171, 1cbf91b05e, 146119b173, 0ad96e4956, d060d17dbc); hot guarded blocks opened whole (`VICTORY_GUARD_FINE_HOT_MS`, 23a60571b3); dynamic slot lock waits (dd2f75f955); shadow rays from the hardware query (`VICTORY_HW_RT_LIFT`, 9280e07e2b, f7c1eb4404, off: slower here) |
+| [monte-alt/vesper](https://github.com/monte-alt/vesper) | Flights' writes looked at by the sub-ranges refreshed (`VICTORY_STALE_SPANS`, 606b788bb5) |
 | [vix0e0e/VIctory-LITE](https://github.com/vix0e0e/VIctory-LITE) | Low-memory modes |
-| [eikkapine/victory-amd](https://github.com/eikkapine/victory-amd) | AMD fixes, keyboard and mouse, the startup video skipped (VICTORY_SKIP_INTRO, 803a301c47) |
+| [eikkapine/victory-amd](https://github.com/eikkapine/victory-amd) | AMD fixes, keyboard and mouse, the startup video skipped (VICTORY_SKIP_INTRO, 803a301c47), stale placed textures let go (`VICTORY_STALE_TEXTURES`, a60ac13880) |
 | [ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort), [letstalkaboutdune/ScarlettPort](https://github.com/letstalkaboutdune/ScarlettPort), [DexNom/ScarlettPort](https://github.com/DexNom/ScarlettPort) | Fixes from its `engine/` (GPL-3.0-or-later); nothing from its `runtime/xcl/` (GPL-2.0-only) |
 | [tshadofr/Leila](https://github.com/tshadofr/Leila) | Ray tracing and HDR fixes |
 | [ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory) | Fixes |

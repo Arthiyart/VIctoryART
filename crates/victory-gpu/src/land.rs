@@ -394,6 +394,7 @@ impl Pool {
                 }
             };
             let mut panicked = false;
+            let timed = crate::host::pipe::Timer::begin(crate::host::pipe::LAND, None);
             loop {
                 let i = self.next.fetch_add(1, Ordering::Relaxed);
                 if i >= count {
@@ -405,6 +406,7 @@ impl Pool {
                 working.end();
                 priority.keep();
             }
+            drop(timed);
             if panicked {
                 self.panicked.store(true, Ordering::Release);
             }

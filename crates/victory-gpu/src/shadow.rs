@@ -481,6 +481,11 @@ pub(crate) struct Shadow {
     /// Its counters for `crate::volume` (`VICTORY_VOLUME`), made when first
     /// counted.
     volume: std::sync::OnceLock<Arc<crate::volume::Entry>>,
+    /// For a window in card memory the CPU maps (`mapped`), fingerprints of
+    /// what its refreshes stored (`VICTORY_BAR_PRINTS`, `crate::prints`):
+    /// made the first time a refresh of it meets a flight's reads, `None`
+    /// inside if the window is too big for them.
+    prints: std::sync::OnceLock<Option<crate::prints::Prints>>,
 }
 
 /// Whether a refresh of a title buffer committed in a default heap (memory
@@ -3114,7 +3119,9 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
+                    let timed = crate::host::pipe::Timer::begin(crate::host::pipe::WIDE, Some(i));
                     job();
+                    drop(timed);
                     latch.complete();
                 }
             });
@@ -3146,6 +3153,20 @@ fn wide(jobs: Vec<Job>) {
 /// for [`copy_all_beside`], after ProjectLeonida/mandy 7b907de52.)
 fn wide_queue(workers: &'static Workers, jobs: Vec<Job>, wake: usize) -> Arc<Latch> {
     let left = Arc::new(Latch::new(jobs.len()));
+    // (The pipeline's clock: how long each waited to begin, `crate::host::pipe`.)
+    let jobs: Vec<Job> = if crate::host::pipe::clocked() {
+        let at = std::time::Instant::now();
+        jobs.into_iter()
+            .map(|job| {
+                Box::new(move || {
+                    crate::host::pipe::queued(at.elapsed().as_nanos() as u64);
+                    job();
+                }) as Job
+            })
+            .collect()
+    } else {
+        jobs
+    };
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
@@ -5261,9 +5282,124 @@ pub(crate) fn gpu_ro_check() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_RO_CHECK").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_GPU_RO_GUARD=1` (off by default; only with [`gpu_ro_skip`]): a
+/// sampled check that turns the skip off for the rest of the run if it ever
+/// finds a shader write in GPU-read-only memory. One declared range in
+/// [`GUARD_EVERY`] that the skip would cut is kept whole instead, and what
+/// follows its submission is looked at as [`gpu_ro_check`] looks at it: the
+/// card's compare of copies in the card's memory (64 KiB pieces) and the
+/// merges of GPU-written bytes into title memory (exact bytes). A changed
+/// piece, or merged bytes, wholly inside GPU-read-only memory trips it
+/// ([`gpu_ro_guard_trip`], one warning): ranges the skip cut never declare
+/// such memory, so only a range kept whole (or a copy on the card, whose
+/// destination is any memory) can have put bytes there. Changes that
+/// straddle read-only and writable memory are only counted: the writable
+/// part may be what changed. Submissions recorded before a trip keep what
+/// they left out: the guard bounds the loss, it cannot undo it. Costs one
+/// range in 64 kept whole (snapshot, compare, copy back), so it is off by
+/// default here (foxhound turns it on with the skip). Read once.
+// From readmet3xt-lab/foxhound 20ee69417, 1cbf91b05, 146119b17, 0ad96e495, d060d17db
+pub(crate) fn gpu_ro_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gpu_ro_skip() && std::env::var_os("VICTORY_GPU_RO_GUARD").is_some_and(|v| v == "1"))
+}
+
+/// [`gpu_ro_guard`]: one range in this many is kept whole.
+const GUARD_EVERY: u64 = 64;
+
+/// [`gpu_ro_guard`] found a write in GPU-read-only memory: the skip is off
+/// for the rest of the run.
+static GUARD_TRIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the start: ranges touching GPU-read-only memory seen by
+/// [`gpu_ro_guard`], those of them kept whole (checked), the guard's trips
+/// (0 or 1), and changes that straddle read-only and writable memory (not
+/// trips).
+pub(crate) static GUARD_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether the skip acts now: [`gpu_ro_skip`], and not turned off by
+/// [`gpu_ro_guard`].
+fn gpu_ro_skip_now() -> bool {
+    gpu_ro_skip() && !GUARD_TRIPPED.load(Ordering::Relaxed)
+}
+
+/// Whether what follows a submission is looked at for writes in
+/// GPU-read-only memory: [`gpu_ro_check`], or [`gpu_ro_guard`] until it
+/// trips.
+pub(crate) fn gpu_ro_looked_at() -> bool {
+    gpu_ro_check() || gpu_ro_guard() && !GUARD_TRIPPED.load(Ordering::Relaxed)
+}
+
+/// [`gpu_ro_guard`] looks at a change at `[start, start + len)` that
+/// overlaps GPU-read-only memory: wholly inside it trips the guard (true
+/// the first time: the caller warns once), straddling its edge is counted.
+pub(crate) fn gpu_ro_guard_saw(start: u64, len: u64) -> bool {
+    if gpu_ro_check() || !gpu_ro_guard() {
+        return false;
+    }
+    if !within_gpu_readonly(start, len) {
+        GUARD_STATS[3].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let first = !GUARD_TRIPPED.swap(true, Ordering::Relaxed);
+    if first {
+        GUARD_STATS[2].fetch_add(1, Ordering::Relaxed);
+    }
+    first
+}
+
+/// [`gpu_ro_guard`]'s choice for a declared range the skip would cut: true
+/// for one in [`GUARD_EVERY`] (kept whole).
+fn guard_keeps_whole() -> bool {
+    if !gpu_ro_guard() {
+        return false;
+    }
+    let seen = GUARD_STATS[0].fetch_add(1, Ordering::Relaxed);
+    let keep = guard_picks(seen);
+    if keep {
+        GUARD_STATS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    keep
+}
+
+/// Whether the `seen`-th range (from 0) is one [`gpu_ro_guard`] keeps whole.
+fn guard_picks(seen: u64) -> bool {
+    seen.is_multiple_of(GUARD_EVERY)
+}
+
+/// Whether all of `[start, start + len)` lies in GPU-read-only memory
+/// ([`gpu_ro_guard`]'s trip: what no range the skip cut declares).
+pub(crate) fn within_gpu_readonly(start: u64, len: u64) -> bool {
+    writable_subranges(start, len).is_some_and(|parts| parts.is_empty())
+}
+
 /// Bytes of shader write declarations left out as GPU-read-only since the
 /// last frame-rate line.
 pub(crate) static GPU_RO_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_GPU_RO_SKIP_PLACE=1` (off by default; only with
+/// [`gpu_ro_skip_now`]): what shaders are declared to write in a copy at its
+/// place whose writes are noted ([`Shadow::notes_writes`]) leaves out
+/// GPU-read-only memory too. [`gpu_ro_skip`] cuts only copies that are not
+/// at their place; since the 32-bit heap's buffers went in place, it leaves
+/// out 0 MB a frame (runs h-base2, h-hot2), while the in-place
+/// declarations still cover the heap's GPU-read-only parts (its 27 MB
+/// constant ring among them) and make the title's CPU writes there wait
+/// for the flights that declared them. readmet3xt-lab/foxhound d060d17db
+/// measured that wait at 13-18 ms a frame indoors, gone with the skip (its
+/// tree had those buffers not in place). Safe on the skip's premise
+/// (shaders cannot store to GPU-read-only pages on the console); no compare
+/// sees these copies, so [`gpu_ro_guard`] cannot watch this cut. Read once.
+pub(crate) fn gpu_ro_skip_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gpu_ro_skip() && std::env::var_os("VICTORY_GPU_RO_SKIP_PLACE").is_some_and(|v| v == "1"))
+        && !GUARD_TRIPPED.load(Ordering::Relaxed)
+}
+
+/// Since the last frame-rate line, bytes of in-place shader write
+/// declarations over GPU-read-only memory: `[kept (switch off), left out
+/// (`VICTORY_GPU_RO_SKIP_PLACE=1`)]`.
+pub(crate) static GPU_RO_PLACE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The title asked for `[at, at + len)` GPU-read-only.
 pub fn title_memory_gpu_readonly(at: usize, len: usize) {
@@ -6908,12 +7044,59 @@ impl Shadow {
             return;
         }
         let start = self.start as usize;
+        let (mut last, mut bytes) = (0, 0);
+        // A window in card memory the CPU maps that no shader writes: its
+        // bytes are known by the prints of what refreshes stored there
+        // (`VICTORY_BAR_PRINTS`); only the parts they cannot answer are read.
+        let hits = match self.printed() {
+            Some(prints) => {
+                let at = std::time::Instant::now();
+                let mut rest = Vec::new();
+                for (a, b, fence) in hits {
+                    let level = crate::prints::level();
+                    match self.judge_printed(prints, a - start, b - start) {
+                        crate::prints::Verdict::Same => crate::prints::answered(b - a, true),
+                        crate::prints::Verdict::Differs => {
+                            crate::prints::answered(b - a, false);
+                            last = last.max(fence);
+                            bytes += b - a;
+                        }
+                        verdict => {
+                            // An edge: only the pieces in the first and last
+                            // line are in doubt; a line not known: all of it.
+                            let doubt = if verdict == crate::prints::Verdict::Edge {
+                                prints.edges(a - start, b - start).into_iter().map(|(x, y)| (x + start, y + start)).collect()
+                            } else {
+                                vec![(a, b)]
+                            };
+                            for (x, y) in doubt {
+                                crate::prints::unanswered(y - x, level == 1);
+                                if level == 1 {
+                                    rest.push((x, y, fence));
+                                } else {
+                                    last = last.max(fence);
+                                    bytes += y - x;
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::prints::judged_since(at);
+                rest
+            }
+            None => hits,
+        };
+        if hits.is_empty() {
+            if last > 0 {
+                crate::host::flightreads::hold(last, bytes);
+            }
+            return;
+        }
         let looked = hits.iter().map(|h| h.1 - h.0).sum::<usize>();
         // Bytes compared at most in memory the CPU maps from the card (slow
         // to read); past that, a part read is taken as changed.
         let compare = !self.mapped || looked <= mapped_compared_most();
         let timed = (self.mapped && compare).then(std::time::Instant::now);
-        let (mut last, mut bytes) = (0, 0);
         let mut title = Vec::new();
         for (a, b, fence) in hits {
             let changed = !compare || {
@@ -6943,6 +7126,68 @@ impl Shadow {
         if last > 0 {
             crate::host::flightreads::hold(last, bytes);
         }
+    }
+
+    /// The prints of this window (`crate::prints`), made now if need be: a
+    /// window in card memory the CPU maps, with `VICTORY_BAR_PRINTS` on, that
+    /// no shader was ever declared to write (shaders write such a window
+    /// behind the CPU's back); `None` otherwise or if it is too big.
+    fn printed(&self) -> Option<&crate::prints::Prints> {
+        if !self.mapped || crate::prints::level() == 0 || self.written() {
+            return None;
+        }
+        self.prints.get_or_init(|| crate::prints::Prints::new(self.len as usize)).as_ref()
+    }
+
+    /// What the prints say of the part `[from, to)` (offsets) of the window
+    /// against title memory now: the lines around it read from title memory
+    /// alone. A part of them not there reads as zeros, taken as changed as
+    /// the old compare takes it.
+    fn judge_printed(&self, prints: &crate::prints::Prints, from: usize, to: usize) -> crate::prints::Verdict {
+        thread_local! {
+            static LINES: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (lo, hi) = prints.span(from, to);
+        if lo >= hi {
+            return crate::prints::Verdict::Unknown;
+        }
+        LINES.with_borrow_mut(|lines| {
+            lines.resize(hi - lo, 0);
+            if !crate::host::read_into((self.start as usize + lo) as *const u8, lines) {
+                return crate::prints::Verdict::Differs;
+            }
+            prints.judge(from, to, lines)
+        })
+    }
+
+    /// [`Shadow::copy`] of title memory `[from, to)` (inside the window) into
+    /// a window with prints: read into memory of ours first, printed from
+    /// there and stored from there, so that the prints are of the very bytes
+    /// stored (title memory may change between two reads of it). In parts of
+    /// a megabyte.
+    fn copy_printed(&self, prints: &crate::prints::Prints, from: usize, to: usize) {
+        const PART: usize = 1 << 20;
+        thread_local! {
+            static PART_READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        // (Forgotten before the bytes go in, known again after.)
+        prints.forget(from - start, to - start);
+        PART_READ.with_borrow_mut(|part| {
+            let mut at = from;
+            while at < to {
+                let n = PART.min(to - at);
+                part.resize(n, 0);
+                // (Pages not there read as zeros, as `copy_mapped` stores them.)
+                crate::host::read_into(at as *const u8, part);
+                // SAFETY: inside the copy's mapping (`at + n` is within the
+                // window); the window is written, not read.
+                unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), self.data.add(at - start), n) };
+                prints.record(at - start, part);
+                at += n;
+            }
+        });
+        crate::prints::recorded(to - from);
     }
 
     /// Whether it is a window of title memory outside buffers.
@@ -7078,6 +7323,7 @@ impl Shadow {
             place_shared: false,
             place_view: None,
             volume: std::sync::OnceLock::new(),
+            prints: std::sync::OnceLock::new(),
         }
     }
 
@@ -7283,6 +7529,21 @@ impl Shadow {
         let _ = pipeline;
         if self.place.is_some() {
             if self.notes_writes {
+                // `VICTORY_GPU_RO_SKIP_PLACE`: GPU-read-only parts left out here too.
+                if address >= self.start
+                    && len <= self.left(address)
+                    && let Some(ranges) = writable_subranges(address, len)
+                {
+                    let left_out = len - ranges.iter().map(|&(a, b)| b - a).sum::<u64>();
+                    if gpu_ro_skip_place() {
+                        GPU_RO_PLACE[1].fetch_add(left_out, Ordering::Relaxed);
+                        for (a, b) in ranges {
+                            self.declare_in_place(list, a, b - a);
+                        }
+                        return;
+                    }
+                    GPU_RO_PLACE[0].fetch_add(left_out, Ordering::Relaxed);
+                }
                 self.declare_in_place(list, address, len);
             }
             return;
@@ -7292,9 +7553,10 @@ impl Shadow {
             return;
         }
         // (With `VICTORY_UNIFIED_BACK` GPU-read-only pieces are a class.)
-        if gpu_ro_skip()
+        if gpu_ro_skip_now()
             && unified_back().is_none()
             && let Some(ranges) = writable_subranges(address, len)
+            && !guard_keeps_whole()
         {
             let left_out = len - ranges.iter().map(|&(a, b)| b - a).sum::<u64>();
             GPU_RO_LEFT.fetch_add(left_out, Ordering::Relaxed);
@@ -8135,6 +8397,12 @@ impl Shadow {
                 }
                 if last > 0 {
                     crate::host::flightreads::hold(last, bytes);
+                }
+            }
+            // (Stores no refresh prints: what they touch is no longer known.)
+            if let Some(prints) = self.prints.get().and_then(Option::as_ref) {
+                for &(r, m) in &runs {
+                    prints.forget(at + r, at + r + m);
                 }
             }
             for &(r, m) in &runs {
@@ -9414,6 +9682,8 @@ impl Shadow {
                 crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+        } else if let Some(prints) = self.prints.get().and_then(Option::as_ref).filter(|_| self.mapped && from < to) {
+            self.copy_printed(prints, from, to);
         } else if !self.mapped && to - from >= refresh_stream_least() {
             crate::host::copy_mapped_streamed(at, from as *const u8, to - from);
         } else {
@@ -9994,8 +10264,23 @@ impl Shadow {
 
     /// [`gpu_ro_check`]: warns when what shaders wrote, merged into title
     /// memory at `[title_at, title_at + len)`, lies in GPU-read-only memory.
+    ///
+    /// [`gpu_ro_guard`]: merged bytes wholly inside such memory turn the skip
+    /// off for the run (one warning).
     fn check_gpu_ro_merge(&self, title_at: usize, len: usize, path: &'static str) {
-        if !gpu_ro_check() || !overlaps_gpu_readonly(title_at as u64, len as u64) {
+        if !gpu_ro_looked_at() || !overlaps_gpu_readonly(title_at as u64, len as u64) {
+            return;
+        }
+        if !gpu_ro_check() {
+            if gpu_ro_guard_saw(title_at as u64, len as u64) {
+                tracing::warn!(
+                    path,
+                    range = format_args!("{title_at:#x}..{:#x}", title_at + len),
+                    shadow = format_args!("{:#x}+{:#x}", self.start, self.len),
+                    "VICTORY_GPU_RO_GUARD: GPU-written bytes merged into memory with a read-only GPU protection: \
+                     the skip of such memory is off for the rest of the run"
+                );
+            }
             return;
         }
         static WARNED: AtomicU64 = AtomicU64::new(0);
@@ -10219,6 +10504,70 @@ mod land_title_tests {
         // `b` as a copy of the first 12 KiB only: the page it lacks is not its.
         let half = 0x3000;
         assert!(unsafe { holds_after_landing(block / PAGE, taken_b, now, block, block + half, b.as_ptr()) });
+    }
+}
+
+#[cfg(test)]
+mod print_tests {
+    use super::Shadow;
+    use crate::prints::{LEVEL_TEST, Verdict};
+
+    /// A window "in card memory the CPU maps" (here a shared buffer, mapped
+    /// the same way) over `title`, `len` bytes.
+    fn window_of(title: &[u8]) -> Option<Shadow> {
+        let len = title.len();
+        let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
+        let mut shadow = Shadow::new(buffer, data, 0, title.as_ptr() as u64, len as u64);
+        shadow.window = true;
+        shadow.mapped = true;
+        Some(shadow)
+    }
+
+    /// With `VICTORY_BAR_PRINTS` a refresh stores the title's bytes and
+    /// prints them; the compare is then answered from title memory alone.
+    #[test]
+    fn a_printed_window_is_compared_without_reading_it() {
+        LEVEL_TEST.set(Some(1));
+        let mut title: Vec<u8> = (0..8192u32).map(|i| (i * 7) as u8).collect();
+        let base = title.as_ptr() as usize;
+        let Some(shadow) = window_of(&title) else {
+            LEVEL_TEST.set(None);
+            return; // no host GPU
+        };
+        let prints = shadow.printed().expect("a small mapped window gets prints");
+        assert_eq!(shadow.judge_printed(prints, 100, 900), Verdict::Unknown, "nothing stored since");
+        shadow.copy(base, base + 8192);
+        // SAFETY: the window's mapping, 8192 bytes.
+        assert_eq!(unsafe { std::slice::from_raw_parts(shadow.data, 8192) }, &title[..], "the bytes went in");
+        let prints = shadow.printed().unwrap();
+        assert_eq!(shadow.judge_printed(prints, 100, 900), Verdict::Same);
+        title[500] ^= 0xff;
+        assert_eq!(shadow.judge_printed(prints, 100, 900), Verdict::Differs);
+        title[500] ^= 0xff;
+        title[70] ^= 0xff;
+        assert_eq!(shadow.judge_printed(prints, 100, 900), Verdict::Edge, "outside the part, in its first line");
+        // A refresh of part of a line forgets it.
+        shadow.copy(base + 70, base + 75);
+        assert_eq!(shadow.judge_printed(prints, 100, 900), Verdict::Unknown);
+        shadow.copy(base, base + 128);
+        assert_eq!(shadow.judge_printed(prints, 100, 900), Verdict::Same);
+        LEVEL_TEST.set(None);
+    }
+
+    /// Off, or once shaders are declared to write the window, no prints.
+    #[test]
+    fn no_prints_when_off_or_shader_written() {
+        let title = vec![0u8; 4096];
+        LEVEL_TEST.set(Some(0));
+        let Some(shadow) = window_of(&title) else {
+            LEVEL_TEST.set(None);
+            return; // no host GPU
+        };
+        assert!(shadow.printed().is_none());
+        LEVEL_TEST.set(Some(2));
+        shadow.written.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(shadow.printed().is_none());
+        LEVEL_TEST.set(None);
     }
 }
 
@@ -10606,6 +10955,83 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
+}
+
+// From readmet3xt-lab/foxhound 0aab0c58fc, 9210cdf2f8 (port of
+// SandBar-developer/VIctory-SandBar e4142045)
+/// `VICTORY_STREAM_BOUND=1` (off): a root shader resource view, which gives
+/// no length and through which mesh programs read their vertex streams
+/// ([`find_stream`]), is taken as reaching up to the next texture in use
+/// that starts within its 4 MiB cell, not to the end of the cell. The title
+/// streams a model's vertices in beside its textures, one after the other:
+/// in SandBar's measurement half of 8,107 stream addresses lay 85 KB or less
+/// below the next texture, all of them together 692 MB against 2.8 GB of
+/// whole windows. Such an ask then has a length, and its window is cut on
+/// the finer grid ([`window`], 256 KiB by default on a 16 GB PC) instead of
+/// the cell's tail: less to refresh and guard each frame, less card memory.
+/// Pays nothing on the 4 MiB grid (`VICTORY_WINDOW_KB=4096`). The texture
+/// index behind it ([`crate::texture::next_texture_after`]) is kept only
+/// with the switch; a texture leaves it when the title releases it, or
+/// frees, decommits, remaps or unmaps its memory.
+///
+/// The risk: a stream that really reaches past a texture's start (memory the
+/// title reuses for vertices while the texture resource lives on, a texture
+/// placed over a buffer, a change the index does not hear of) gets a window
+/// that ends early, and a shader reading past it reads zeros: collapsed or
+/// exploded geometry. A drive with the switch on watches characters and
+/// vehicles for broken meshes. Read once.
+pub(crate) fn stream_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_BOUND").is_some_and(|v| v == "1"))
+}
+
+/// Root shader resource views bound up to a texture (`VICTORY_STREAM_BOUND`)
+/// and their bytes, since the start; and those left without a length.
+static STREAMS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For a line: root shader resource views bound up to the next texture,
+/// their bytes, and those with no texture after them in their cell.
+pub(crate) fn streams() -> [u64; 3] {
+    STREAMS.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
+
+/// [`find`] for a root shader resource view at `address`, which gives no
+/// length: with [`stream_bound`], up to the next texture in use when one
+/// starts within the ask's 4 MiB cell (64 KiB at least); else an ask
+/// without a length, as before.
+pub(crate) fn find_stream(address: u64) -> Option<Arc<Shadow>> {
+    if !stream_bound() {
+        return find(address, 1);
+    }
+    match stream_len(address, |a, limit| crate::texture::next_texture_after(a as usize, limit as usize).map(|n| n as u64)) {
+        Some(len) => {
+            let n = STREAMS[0].fetch_add(1, Ordering::Relaxed) + 1;
+            STREAMS[1].fetch_add(len, Ordering::Relaxed);
+            if n == 1 || n.is_multiple_of(1 << 18) {
+                let [bound, bytes, open] = streams();
+                tracing::info!(
+                    bound,
+                    mb = bytes >> 20,
+                    open,
+                    "stream bound: root views up to the next texture (VICTORY_STREAM_BOUND)"
+                );
+            }
+            find(address, len)
+        }
+        None => {
+            STREAMS[2].fetch_add(1, Ordering::Relaxed);
+            find(address, 1)
+        }
+    }
+}
+
+/// The length [`find_stream`] takes at `address`: to the next texture
+/// `next(address, limit)` finds below the end of the ask's cell, 64 KiB at
+/// least and not past that end; `None` with none there.
+fn stream_len(address: u64, next: impl Fn(u64, u64) -> Option<u64>) -> Option<u64> {
+    let limit = (address & !(WINDOW - 1)).checked_add(WINDOW)?;
+    let next = next(address, limit)?;
+    Some((next - address).max(64 << 10).min(limit - address))
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -11621,7 +12047,37 @@ pub(crate) fn exact_line(frames: f64) {
 
 #[cfg(test)]
 mod gpu_readonly_tests {
-    use super::{gpu_readonly_freed, overlaps_gpu_readonly, title_memory_gpu_readonly, title_memory_gpu_writable, writable_subranges};
+    use super::{
+        GUARD_EVERY, gpu_readonly_freed, guard_picks, overlaps_gpu_readonly, title_memory_gpu_readonly, title_memory_gpu_writable,
+        within_gpu_readonly, writable_subranges,
+    };
+
+    /// The guard keeps one range in 64 whole, the first among them, and no
+    /// two in a row. From readmet3xt-lab/foxhound 20ee69417.
+    #[test]
+    fn the_guard_keeps_one_range_in_sixty_four() {
+        let kept: Vec<u64> = (0..256).filter(|&n| guard_picks(n)).collect();
+        assert_eq!(kept, vec![0, 64, 128, 192]);
+        assert_eq!(GUARD_EVERY, 64);
+    }
+
+    /// The guard's trip rule: a piece wholly inside read-only memory is
+    /// within it; one that straddles its edge, or lies beside it, is not.
+    /// From readmet3xt-lab/foxhound 1cbf91b05.
+    #[test]
+    fn only_a_piece_wholly_inside_read_only_memory_is_within_it() {
+        let base = 0x7e40_0000_0000usize;
+        title_memory_gpu_readonly(base + 0x1_0000, 0x3_0000);
+        let b = base as u64;
+        assert!(within_gpu_readonly(b + 0x2_0000, 0x1_0000), "inside");
+        assert!(within_gpu_readonly(b + 0x1_0000, 0x3_0000), "the whole interval");
+        assert!(!within_gpu_readonly(b + 0x8000, 0x1_0000), "straddles the start");
+        assert!(!within_gpu_readonly(b + 0x3_8000, 0x1_0000), "straddles the end");
+        assert!(!within_gpu_readonly(b, 0x1_0000), "beside it");
+        assert!(overlaps_gpu_readonly(b + 0x8000, 0x1_0000), "a straddle still overlaps (the check's rule)");
+        gpu_readonly_freed(base + 0x1_0000, 0x3_0000);
+        assert!(!overlaps_gpu_readonly(b, 0x5_0000));
+    }
 
     /// One placed buffer over a GPU-read-only constant ring and GPU-written
     /// pools after it: only the pools stay declared.
@@ -11991,5 +12447,30 @@ mod plain_tests {
         assert_eq!(bytes[0], 9);
         assert_eq!(bytes[2 * 4096], 0xff);
         assert!(bytes.iter().enumerate().all(|(i, &b)| b == 0 || i == 0 || i == 2 * 4096));
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::{WINDOW, stream_len};
+
+    /// A stream reaches to the next texture, 64 KiB at least and never past
+    /// its cell; with no texture there it is an ask without a length
+    /// (`VICTORY_STREAM_BOUND`).
+    #[test]
+    fn a_stream_reaches_to_the_next_texture() {
+        let at = 5 * WINDOW + 0x3000;
+        let limit = 6 * WINDOW;
+        let next = |n: Option<u64>| {
+            move |a: u64, l: u64| {
+                assert_eq!((a, l), (at, limit));
+                n
+            }
+        };
+        assert_eq!(stream_len(at, next(Some(at + 0x2_0000))), Some(0x2_0000));
+        assert_eq!(stream_len(at, next(Some(at + 0x100))), Some(64 << 10), "64 KiB at least");
+        assert_eq!(stream_len(at, next(None)), None);
+        let near = 6 * WINDOW - 0x1000;
+        assert_eq!(stream_len(near, |_, l| Some(l - 0x800)), Some(0x1000), "not past the cell");
     }
 }

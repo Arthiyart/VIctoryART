@@ -36,11 +36,16 @@ pub(crate) enum L {
     Loose,
     /// `shadow::EXACT` (views' own copies).
     Exact,
+    /// `descriptor::host::HostHeap`'s dynamic slots (taken once a table, or
+    /// a block of tables, by the recording threads; given back by landings).
+    // From readmet3xt-lab/foxhound dd2f75f955 (`VICTORY_DYNAMIC_WAIT_COUNT`),
+    // counted here with the other hot locks.
+    Dynamic,
 }
 
-const COUNT: usize = 9;
+const COUNT: usize = 10;
 const NAMES: [&str; COUNT] =
-    ["TARGETS_AT", "TEXTURES", "PAINTED_AT", "IN_PLACE_RANGES", "ARGUMENT_COPIES", "HOST_WRITTEN", "STAGING", "LOOSE", "EXACT"];
+    ["TARGETS_AT", "TEXTURES", "PAINTED_AT", "IN_PLACE_RANGES", "ARGUMENT_COPIES", "HOST_WRITTEN", "STAGING", "LOOSE", "EXACT", "DYNAMIC"];
 
 /// Since the last line, per lock: acquisitions, those that waited, and
 /// nanoseconds waited.

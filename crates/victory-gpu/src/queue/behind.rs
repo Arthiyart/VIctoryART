@@ -425,7 +425,9 @@ impl<W: Work> Lane<W> {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
         }
+        RUNNING.store(entry.number + 1, Relaxed);
         entry.what.go(forced);
+        RUNNING.store(0, Relaxed);
         {
             let mut state = self.lock();
             state.running = None;
@@ -684,6 +686,60 @@ impl Work for Job {
 }
 
 static LANE: Lane<Job> = Lane::new();
+
+/// The number of the entry being done, plus one (0: none). Only the line's
+/// thread sets it, around each entry it does.
+static RUNNING: AtomicU64 = AtomicU64::new(0);
+
+/// The number of the entry the line's thread is doing (`crate::host::pipe`).
+pub(super) fn running() -> Option<u64> {
+    RUNNING.load(Relaxed).checked_sub(1)
+}
+
+impl Lane<Job> {
+    /// [`peek`], on this line.
+    fn peek(&self, most: usize, f: &mut dyn FnMut(u64, &[&crate::host::HostList])) {
+        let mut state = self.lock();
+        let mut seen = 0;
+        let mut at = 0;
+        while at < state.items.len() && seen < most {
+            match &state.items[at].what {
+                Job::Run(_, lists, order) => {
+                    let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| lists[i].host()).collect();
+                    if !runs.is_empty() {
+                        f(state.items[at].number, &runs);
+                    }
+                    seen += 1;
+                }
+                // Translated: its parts take its place, as when it is the
+                // first of its queue (`Lane::step`); not yet: what follows
+                // is not known.
+                Job::Lists(..) => {
+                    if !state.items[at].what.ask().is_none_or(|ask| Job::met(&ask)) {
+                        break;
+                    }
+                    let Some(entry) = state.items.remove(at) else {
+                        break;
+                    };
+                    Self::unfold(&mut state, at, entry);
+                    continue;
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+    }
+}
+
+/// The next submissions in the line, with it held: `f` with each one's
+/// number and its lists in their order, at most `most` of them; a
+/// submission whose lists are being translated, and what follows it, are
+/// not looked at. (The lists are the line's until its thread takes them: it
+/// is the thread that asks, and takes nothing out meanwhile; others only add
+/// to the end, with the line held.)
+pub(super) fn peek(most: usize, f: &mut dyn FnMut(u64, &[&crate::host::HostList])) {
+    LANE.peek(most, f);
+}
 
 /// Submissions and presents in the line that have not been given to the host
 /// yet.

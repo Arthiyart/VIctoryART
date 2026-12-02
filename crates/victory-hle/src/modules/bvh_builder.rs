@@ -151,6 +151,20 @@ fn say_switches() {
 
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        // `VICTORY_BVH_STUB=1` (off): the builds and their kin bound to ones
+        // that do nothing, only while nothing uses what they make ([`stub`]).
+        if stub() && dll.eq_ignore_ascii_case(BUILDER_DLL) {
+            let found = self.inner.resolve(dll, symbol);
+            if let (Resolution::Found { .. }, ImportSymbol::Name { name, .. }) = (&found, symbol)
+                && let Some(ours) = stub_for(name)
+            {
+                return Resolution::Found {
+                    address: ours,
+                    provenance: Provenance::Hle,
+                };
+            }
+            return found;
+        }
         if !interposed() {
             return self.inner.resolve(dll, symbol);
         }
@@ -209,6 +223,172 @@ fn interpose(name: &str, original: usize) -> Option<usize> {
 
 fn original(i: usize) -> *const () {
     ORIGINALS[i].load(Relaxed) as *const ()
+}
+
+// From readmet3xt-lab/foxhound 467bbf63ab (PR #418 by wellisrite)
+/// Whether the builder's builds, copies, rehydrations and validations are
+/// skipped (`VICTORY_BVH_STUB=1`; off by default; `0` or unset: they run):
+/// only while nothing of ours or the title's uses what they make, so never
+/// with ray tracing (`VICTORY_BVH_BUILDER=1`, the launcher's `-RayTracing`),
+/// nor with the imports going through ours ([`interposed`]: the listening
+/// post, the host's own structures, the builder barriers' marks).
+///
+/// Why (PR #418 by wellisrite): with ray tracing off the builder's own
+/// stages are dropped at their dispatch (`victory_gpu` `draw.rs`) and no ray
+/// walks the structures, while the builder still records them, asking for
+/// upload memory and descriptors on the CPU each frame (some 320-357
+/// dispatches a frame in the city, all dropped). The PR saw "Failed to
+/// allocate upload buffer" at load on a 12 GB card and a null write in heavy
+/// scenes, both gone with the calls skipped. The prebuild information stays
+/// the title's builder's: the title sizes its memory by it.
+///
+/// What may differ: a copy of a skipped build copies nothing (logged once a
+/// run, to show whether the title copies its structures). Read once.
+fn stub() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_BVH_STUB").is_some_and(|v| v == "1");
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        let on = asked && !builder && !interposed();
+        if asked && !on {
+            tracing::warn!(
+                builder,
+                interposed = interposed(),
+                "VICTORY_BVH_STUB=1 left off: ray tracing (VICTORY_BVH_BUILDER=1) or the builder's imports through ours use what it builds"
+            );
+        }
+        on
+    })
+}
+
+/// The exports skipped with [`stub`]: those that make or change a structure
+/// (not the prebuild information, the constructor, the destructor or the
+/// Morton setting), and the two validations. The title imports three of
+/// them ([`NAMES`]); the others are there for builds that import more.
+const STUBBED: [(&str, Stub); 8] = [
+    (
+        "?BuildRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@IPEBUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC@@@Z",
+        Stub::Build,
+    ),
+    (NAMES[BUILD], Stub::Batched),
+    (NAMES[COPY], Stub::Copy),
+    (NAMES[REHYDRATE], Stub::Rehydrate),
+    (
+        "?RehydrateRaytracingAccelerationStructureBatchedX@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+        Stub::Rehydrate,
+    ),
+    (
+        "?RehydrateRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJPEAUID3D12Device11@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+        Stub::Rehydrate,
+    ),
+    (
+        "?CpuValidateResultX@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+        Stub::Nothing,
+    ),
+    (
+        "?ValidateRehydrateAccelerationStructureBuildDesc@XboxBvhBuilder@@QEAAJPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+        Stub::Valid,
+    ),
+];
+
+/// What a skipped export does instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stub {
+    /// Nothing (the single build; its post-build information unwritten).
+    Build,
+    /// Nothing.
+    Batched,
+    /// Nothing; the first noted ([`stub_copy`]).
+    Copy,
+    /// `S_OK`.
+    Rehydrate,
+    /// Nothing.
+    Nothing,
+    /// `S_OK`.
+    Valid,
+}
+
+/// Calls skipped since the start: builds (both kinds), copies,
+/// rehydrations, validations.
+static SKIPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Calls skipped with [`stub`]: builds, copies, rehydrations, validations.
+pub fn skipped() -> [u64; 4] {
+    SKIPPED.each_ref().map(|n| n.load(Relaxed))
+}
+
+/// Our function for a skipped export, if `name` is one.
+fn stub_for(name: &str) -> Option<usize> {
+    let (_, kind) = STUBBED.iter().find(|(n, _)| *n == name)?;
+    let ours = match kind {
+        Stub::Build => stub_build as *const () as usize,
+        Stub::Batched => stub_batched as *const () as usize,
+        Stub::Copy => stub_copy as *const () as usize,
+        Stub::Rehydrate => stub_rehydrate as *const () as usize,
+        Stub::Nothing => stub_nothing as *const () as usize,
+        Stub::Valid => stub_valid as *const () as usize,
+    };
+    tracing::info!(
+        name,
+        "acceleration-structure builder: skipped (VICTORY_BVH_STUB=1; its structures are not used)"
+    );
+    Some(ours)
+}
+
+/// Counts a skipped call of `kind`: the first is logged, then one in every
+/// 65,536, with the count.
+fn skip(kind: usize, what: &str) {
+    let n = SKIPPED[kind].fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(65536) {
+        tracing::info!(n, what, "acceleration-structure builder: calls skipped (VICTORY_BVH_STUB)");
+    }
+}
+
+extern "system" fn stub_build(
+    _this: *mut c_void,
+    _list: *mut c_void,
+    _desc: *const c_void,
+    _posts: u32,
+    _post: *const c_void,
+) {
+    skip(0, "builds");
+}
+
+extern "system" fn stub_batched(_this: *mut c_void, _list: *mut c_void, _count: u32, _descs: *const u8) {
+    skip(0, "builds");
+}
+
+extern "system" fn stub_copy(_this: *mut c_void, _list: *mut c_void, dest: u64, source: u64, mode: i32) {
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        tracing::warn!(
+            dest = format_args!("{dest:#x}"),
+            source = format_args!("{source:#x}"),
+            mode,
+            "acceleration-structure builder: a copy of a skipped build copies nothing (VICTORY_BVH_STUB; once a run)"
+        );
+    });
+    skip(1, "copies");
+}
+
+extern "system" fn stub_rehydrate(
+    _this: *mut c_void,
+    _list: *mut c_void,
+    _count: u64,
+    _descs: *const c_void,
+    _addresses: *const c_void,
+) -> i32 {
+    skip(2, "rehydrations");
+    0
+}
+
+extern "system" fn stub_nothing(_this: *mut c_void, _list: *mut c_void, _desc: *const c_void) {
+    skip(3, "validations");
+}
+
+extern "system" fn stub_valid(_this: *mut c_void, _desc: *const c_void) -> i32 {
+    skip(3, "validations");
+    0
 }
 
 /// The process's own memory, read only where it is committed and readable
@@ -1443,6 +1623,29 @@ mod tests {
                 Resolution::Missing
             }
         }
+    }
+
+    /// The skipped exports (`VICTORY_BVH_STUB`): every name once, the
+    /// prebuild information, constructor, destructor and Morton setting not
+    /// among them, the title's three builds, copies and unpackings among them.
+    #[test]
+    fn the_skipped_exports_are_the_builds_copies_rehydrations_and_validations() {
+        let names: Vec<&str> = STUBBED.iter().map(|(n, _)| *n).collect();
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len());
+        for kept in [CONSTRUCT, DESTROY, PREBUILD, MORTON] {
+            assert!(!names.contains(&NAMES[kept]), "{} stays the title's", KINDS[kept]);
+            assert!(stub_for(NAMES[kept]).is_none());
+        }
+        for skipped in [BUILD, COPY, REHYDRATE] {
+            assert!(stub_for(NAMES[skipped]).is_some(), "{} is skipped", KINDS[skipped]);
+        }
+        assert_eq!(STUBBED.iter().filter(|(_, k)| *k == Stub::Rehydrate).count(), 3);
+        assert!(STUBBED.iter().any(|(n, k)| *n == NAMES[COPY] && *k == Stub::Copy));
+        // The tests run without VICTORY_BVH_STUB: bound as before.
+        assert!(!stub());
     }
 
     #[test]

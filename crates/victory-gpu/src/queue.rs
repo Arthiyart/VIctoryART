@@ -553,6 +553,21 @@ pub(crate) fn queued() -> u64 {
 
 /// For the frame-rate line.
 #[cfg(windows)]
+/// The number of the line's entry being done now, if the line's thread is
+/// doing one (`crate::host::pipe`).
+pub(crate) fn behind_running() -> Option<u64> {
+    behind::running()
+}
+
+/// The next submissions in the line, with it held: `f` is called with each
+/// one's number and its lists in the order they run, at most `most` of them
+/// (`crate::host::pipe`). Nothing if the line is not used.
+pub(crate) fn behind_peek(most: usize, f: &mut dyn FnMut(u64, &[&crate::host::HostList])) {
+    if behind::on() {
+        behind::peek(most, f);
+    }
+}
+
 pub(crate) fn behind_line(frames: f64) {
     if behind::on() {
         crate::list::thin::line(frames);
@@ -661,6 +676,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if !this.is_null() {
+            crate::title_waits::submitted(queue(this).kind, lists.len());
+        }
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;

@@ -124,7 +124,11 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod prints;
+#[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
+mod title_waits;
 pub mod signature;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -155,6 +159,9 @@ mod water;
 mod wc;
 #[cfg(windows)]
 mod wset;
+// What memory pressure costs, and our memory by category (`VICTORY_MEM_LINE`).
+#[cfg(windows)]
+mod memline;
 #[cfg(windows)]
 pub use wc::{title_memory_is_write_combined, title_memory_write_combined};
 

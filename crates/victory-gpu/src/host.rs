@@ -4793,10 +4793,16 @@ impl CardPlan {
 
     /// `VICTORY_GPU_RO_CHECK=1`: warns when a compared 64 KiB piece the
     /// card found changed lies in GPU-read-only title memory.
+    ///
+    /// With `VICTORY_GPU_RO_GUARD=1` (and the skip): the same look, and a
+    /// changed piece wholly inside such memory turns the skip off for the
+    /// run (`shadow::gpu_ro_guard_saw`, one warning); one straddling its
+    /// edge is counted. From readmet3xt-lab/foxhound 20ee69417, 1cbf91b05.
     fn check_gpu_ro(&self, differs: &[u32]) {
-        if !crate::shadow::gpu_ro_check() {
+        if !crate::shadow::gpu_ro_looked_at() {
             return;
         }
+        let checking = crate::shadow::gpu_ro_check();
         static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
             let (base, shadow_len) = r.shadow.span();
@@ -4807,6 +4813,19 @@ impl CardPlan {
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
                 let (at, len) = (base + lo as u64, (hi - lo) as u64);
                 if crate::shadow::overlaps_gpu_readonly(at, len) {
+                    if !checking {
+                        if crate::shadow::gpu_ro_guard_saw(at, len) {
+                            tracing::warn!(
+                                piece = format_args!("{at:#x}..{:#x}", at + len),
+                                declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
+                                shadow = format_args!("{base:#x}+{shadow_len:#x}"),
+                                "VICTORY_GPU_RO_GUARD: the card's compare found changed bytes in memory with a read-only GPU \
+                                 protection: the skip of such memory is off for the rest of the run"
+                            );
+                            return;
+                        }
+                        continue;
+                    }
                     let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
                     if n <= 16 || n.is_power_of_two() {
                         tracing::warn!(
@@ -7063,6 +7082,9 @@ static UNDER_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// the title's bytes there would reach the card a submission late.
 fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::Arc;
+    if let Some(gap) = stale_gap() {
+        return stale_under_flights_parts(runs, gap);
+    }
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
@@ -7087,6 +7109,111 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
         }
     }
     stale_of(spans, scanning)
+}
+
+/// Whether what flights may be writing is looked at in the sub-ranges a
+/// submission refreshes of each copy, not in the span from their lowest
+/// byte to their highest (`VICTORY_STALE_SPANS=1`; off by default): the gap
+/// under which two are joined. `None`: off, one span per copy, as before.
+///
+/// Why: a copy refreshed at both ends whose middle a flight's shaders are
+/// writing was found stale ([`stale_under_flights`]) though the submission
+/// refreshes none of what they write: the flights were waited for (or
+/// their writes merged beside the title's) for nothing. With the switch
+/// each copy's refreshes are kept as sub-ranges, those closer than the gap
+/// joined: `VICTORY_REFRESH_SPANS`'s gap when that is on (and then, with
+/// `VICTORY_BATCH_KEEP=1`, the submission's asking is of the same
+/// sub-ranges, as it is without the batch kept), else a 64 KiB block.
+/// Every refresh's bytes lie in one sub-range, so nothing it refreshes is
+/// looked at less; what is stale is told per sub-range, and the wait that
+/// follows is for those.
+// From monte-alt/vesper 606b788bb5 (`RefreshRanges`), on our `sub_spans::Span`.
+fn stale_gap() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(forced) = STALE_GAP_IN_TEST.get() {
+        return forced;
+    }
+    static GAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        if !crate::switch::on("VICTORY_STALE_SPANS") {
+            return None;
+        }
+        let gap = sub_spans::gap().unwrap_or(crate::watch::PAGE);
+        tracing::info!(kib = gap >> 10, "what flights may be writing looked at by the sub-ranges refreshed (VICTORY_STALE_SPANS)");
+        Some(gap)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`stale_gap`], for this thread's tests (None: as set).
+    static STALE_GAP_IN_TEST: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`stale_under_flights`] with [`stale_gap`]: per copy shaders may be
+/// writing, the sub-ranges its refreshes make (`gap` apart at least).
+fn stale_under_flights_parts(runs: &[&HostList], gap: usize) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    use std::sync::Arc;
+    let mut spans: Vec<(Arc<crate::shadow::Shadow>, sub_spans::Span)> = Vec::new();
+    let mut places: ByCopy<Option<usize>> = ByCopy::default();
+    let scanning = std::time::Instant::now();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, address, len) = step {
+                let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                    shadow.writes_pending().then(|| {
+                        spans.push((shadow.clone(), sub_spans::Span::NONE));
+                        spans.len() - 1
+                    })
+                });
+                if let Some(i) = *place {
+                    spans[i].1.widen(*address, *address + *len, Some(gap));
+                }
+            }
+        }
+    }
+    stale_of(stale_parts(spans.iter().map(|(shadow, span)| (shadow, span))), scanning)
+}
+
+/// Each sub-range of each copy's [`sub_spans::Span`] as a range of its own
+/// (at most `sub_spans::MOST` a copy), in order.
+fn stale_parts<'a>(
+    spans: impl Iterator<Item = (&'a std::sync::Arc<crate::shadow::Shadow>, &'a sub_spans::Span)>,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    let mut out = Vec::new();
+    for (shadow, span) in spans {
+        span.each(|from, to| out.push((shadow.clone(), from, to)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod stale_spans_tests {
+    use super::{stale_parts, sub_spans::Span};
+    use crate::watch::PAGE;
+
+    #[test]
+    fn far_refreshes_of_a_copy_are_looked_at_apart() {
+        // From monte-alt/vesper 606b788bb5: a hole of a block or more between
+        // two refreshes is not looked at; nearer ones are one range.
+        let data = Box::leak(vec![0u8; 16 * PAGE].into_boxed_slice()).as_mut_ptr();
+        let shadow = crate::shadow::Shadow::unbacked(0x1000_0000, data, (16 * PAGE) as u64, false);
+        let base = 0x1000_0000usize;
+        let mut span = Span::NONE;
+        for (from, to) in [(base + 8 * PAGE, base + 8 * PAGE + 1), (base, base + 100), (base + 50, base + PAGE + 10), (base + 4, base + 4)] {
+            span.widen(from, to, Some(PAGE));
+        }
+        let parts = stale_parts(std::iter::once((&shadow, &span)));
+        let ranges: Vec<(usize, usize)> = parts.iter().map(|p| (p.1, p.2)).collect();
+        assert_eq!(ranges, [(base, base + PAGE + 10), (base + 8 * PAGE, base + 8 * PAGE + 1)]);
+        assert!(parts.iter().all(|p| std::sync::Arc::ptr_eq(&p.0, &shadow)));
+        // Off, as before: the one span from the lowest byte to the highest.
+        let mut whole = Span::NONE;
+        whole.widen(base + 8 * PAGE, base + 8 * PAGE + 1, None);
+        whole.widen(base, base + 100, None);
+        let parts = stale_parts(std::iter::once((&shadow, &whole)));
+        assert_eq!(parts.iter().map(|p| (p.1, p.2)).collect::<Vec<_>>(), [(base, base + 8 * PAGE + 1)]);
+    }
 }
 
 /// Of `spans` (a copy shaders may be writing, and the span of what a
@@ -7967,6 +8094,9 @@ fn late_line(frames: f64) {
                  {unread:.1} took it as changed unread, {unread_kb:.1} KB"
             );
         }
+        if let Some(line) = crate::prints::line(frames) {
+            tracing::info!("{line}");
+        }
         tracing::info!("{} (per frame)", frameholds::line_part(frames));
         // From ScarlettPort f400db19f (= trustno1-coder/VIctory-NVIDIA afe65856b)
         let idle = RELAY_IDLE_WAITS.load(Ordering::Relaxed);
@@ -8076,6 +8206,7 @@ pub(crate) mod awake;
 mod card_split;
 mod card_steps;
 pub(crate) mod clock;
+pub(crate) mod pipe;
 mod cross;
 mod flight_limit;
 pub(crate) mod flightreads;
@@ -10707,6 +10838,9 @@ impl Host {
         if !late() {
             return;
         }
+        // (An asking made ahead is made again: what flights land is title
+        // memory written, `pipe`.)
+        pipe::settled();
         if relay() {
             // Nothing is settled here: the thread that lands flights does
             // it, in order, and this waits until nothing is in the air and
@@ -10924,6 +11058,8 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut timed = clock::Clock::begin();
+        // (The submitting thread's time and cores, `pipe`.)
+        let _threads = pipe::Timer::begin(pipe::SUBMIT, None);
         // `VICTORY_ASK_PRE`: the ranges its lists refresh asked about once
         // already, beside the waits for the lock, the flights and the frame
         // limit; the submission's own asking (`VICTORY_ASK_FIRST`, below)
@@ -11072,7 +11208,11 @@ impl Host {
         // thread of its own, beside the planning and the look at flights
         // below; it is waited for where it was made before.
         // From readmet3xt-lab/foxhound 1af17abf3 (trustno1-coder/VIctory-NVIDIA edbf86e8).
-        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| crate::watch::ask_first(asked_ranges(runs)));
+        // `VICTORY_PIPE_ASK`: made ahead, while the submission before was
+        // prepared, if it was (`pipe`); then nothing is begun here.
+        let asked_ahead = if late && !upcheck::on() { pipe::take() } else { None };
+        let asked_first = (asked_ahead.is_none() && late && crate::watch::first() && !upcheck::on())
+            .then(|| crate::watch::ask_first(asked_ranges(runs)));
         // `VICTORY_GUARD_EARLY`: the view memory the lists refresh guarded
         // now too, on a thread of its own; waited for where it was guarded.
         let guarded_early =
@@ -11272,7 +11412,12 @@ impl Host {
                     }
                 }
             }
-            let ranges: Vec<(usize, usize)> = if kept {
+            let ranges: Vec<(usize, usize)> = if kept && gap.is_some() && stale_gap().is_some() && batch.subs.len() == batch.spans.len() {
+                // (`VICTORY_STALE_SPANS` with `VICTORY_REFRESH_SPANS`: the
+                // batch kept asks of the sub-ranges too.)
+                let asked = batch.spans.iter().zip(&batch.subs).filter(|(s, _)| s.0.asked_ahead()).map(|(_, span)| span);
+                asking_of(asked, made)
+            } else if kept {
                 batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect()
             } else {
                 asking_of(spans.values(), made)
@@ -11300,7 +11445,20 @@ impl Host {
                         clock::first_after(false, after.elapsed().as_nanos() as u64);
                     }
                 }
-                None => crate::watch::ask_once(&ranges),
+                None => match asked_ahead {
+                    // Made ahead (`VICTORY_PIPE_ASK`): it stands now, unless
+                    // something came between that it does not hold; then,
+                    // or after flights were waited for, made again whole.
+                    // Else what it does not hold is asked, as above.
+                    Some(ahead) => {
+                        if waited_for_flights || !pipe::install(ahead) {
+                            crate::watch::ask_once(&ranges);
+                        } else {
+                            crate::watch::ask_more(&ranges);
+                        }
+                    }
+                    None => crate::watch::ask_once(&ranges),
+                },
             }
             // The view memory its lists refresh, guarded in one go
             // (`crate::watch::guard_ahead`): the refreshes then find it
@@ -11325,6 +11483,10 @@ impl Host {
                     _ => guarding = Some(beside::guard(runs)),
                 },
             }
+            // `VICTORY_PIPE_ASK`: its asking made and its view memory
+            // guarded, the next submissions' askings are begun, to run
+            // beside its refreshes, steps and sending (`pipe`).
+            pipe::begin();
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -11449,7 +11611,7 @@ impl Host {
         stage.next("submit: the last refreshes");
         timed.next(clock::LAST);
         batch.flush();
-        crate::watch::ask_once_end();
+        crate::watch::ask_once_done();
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
@@ -14692,6 +14854,9 @@ struct Batch {
     /// copy (by address) is in it.
     spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     spans_at: ByCopy<usize>,
+    /// With [`stale_gap`] (`VICTORY_STALE_SPANS`): beside `spans`, each
+    /// copy's refreshes as sub-ranges, in the same order.
+    subs: Vec<sub_spans::Span>,
     /// With stamps ([`crate::watch::stamps_on`]): the submission's standing
     /// asking, by which a refresh its copy's stamp holds is left out
     /// ([`crate::shadow::Shadow::fresh`]); set by [`Batch::refresh_front`].
@@ -14835,6 +15000,7 @@ impl Drop for Batch {
             kept.front = false;
             kept.spans.clear();
             kept.spans_at.clear();
+            kept.subs.clear();
             kept.fresh = None;
             kept.guarding = None;
             spare.set(Some(kept));
@@ -15589,6 +15755,8 @@ impl Batch {
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
+        self.subs.clear();
+        let gap = stale_gap();
         // (Most come several times on end.)
         let mut last = (0, 0);
         for list in runs {
@@ -15606,6 +15774,9 @@ impl Batch {
                         std::collections::hash_map::Entry::Vacant(place) => {
                             place.insert(self.spans.len());
                             self.spans.push((shadow.clone(), from, to));
+                            if gap.is_some() {
+                                self.subs.push(sub_spans::Span::NONE);
+                            }
                             self.spans.len() - 1
                         }
                     }
@@ -15613,6 +15784,9 @@ impl Batch {
                 last = (key, at);
                 let span = &mut self.spans[at];
                 (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                if gap.is_some() {
+                    self.subs[at].widen(from, to, gap);
+                }
             }
         }
     }
@@ -15622,6 +15796,11 @@ impl Batch {
     /// order they first come, with the span of all their refreshes.
     fn stale_under_flights(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
         let scanning = std::time::Instant::now();
+        // (`VICTORY_STALE_SPANS`: by the sub-ranges.)
+        if stale_gap().is_some() && self.subs.len() == self.spans.len() {
+            let pending = self.spans.iter().zip(&self.subs).filter(|(s, _)| s.0.writes_pending());
+            return stale_of(stale_parts(pending.map(|(s, span)| (&s.0, span))), scanning);
+        }
         stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect(), scanning)
     }
 
@@ -17402,6 +17581,7 @@ impl Meter {
             frame_ranges::line(frames);
             crate::queue::behind_line(frames);
             clock::line(frames);
+            pipe::line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);
             rec::line(frames);
@@ -17438,6 +17618,14 @@ impl Meter {
                 let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 let [compared, compared_copies] = [0, 1].map(|i| COMPARE_PIECES[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 let gpu_ro_left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+                let [ro_place_kept, ro_place_left] =
+                    [0, 1].map(|i| crate::shadow::GPU_RO_PLACE[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+                if ro_place_kept + ro_place_left > 0.0 {
+                    tracing::info!(
+                        "shader writes declared per frame over GPU-read-only memory in copies at their place: {ro_place_kept:.1} MB kept, {ro_place_left:.1} MB left out (VICTORY_GPU_RO_SKIP_PLACE=1 leaves them out: now {})",
+                        if crate::shadow::gpu_ro_skip_place() { "on" } else { "off" },
+                    );
+                }
                 if passes + compares + gpu_ro_left > 0.0 {
                     tracing::info!(
                         "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
@@ -17447,6 +17635,23 @@ impl Meter {
                         if rehash_runs() { "on" } else { "off" },
                         compared / 16.0,
                     );
+                }
+                // `VICTORY_GPU_RO_GUARD`, once a minute: that it ran, and whether it tripped.
+                // From readmet3xt-lab/foxhound 20ee69417, 1cbf91b05.
+                if crate::shadow::gpu_ro_guard() {
+                    static AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+                    let mut at = AT.lock().unwrap_or_else(|e| e.into_inner());
+                    if at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+                        *at = Some(std::time::Instant::now());
+                        let [seen, kept, trips, straddles] =
+                            crate::shadow::GUARD_STATS.each_ref().map(|a| a.load(Ordering::Relaxed));
+                        tracing::info!(
+                            "the GPU-read-only skip's guard since the start (VICTORY_GPU_RO_GUARD): {seen} declared ranges the skip \
+                             would cut, {kept} of them kept whole and checked, tripped {trips} times (the skip is {} now); straddles \
+                             changed: {straddles} (changes partly in read-only memory: no trip)",
+                            if trips > 0 { "off" } else { "on" }
+                        );
+                    }
                 }
             }
             {
@@ -17687,6 +17892,9 @@ impl Meter {
                 // process's page faults (`VICTORY_FAULT_COUNT=1`).
                 crate::shadow::one_pass_line(frames);
                 crate::shadow::fault_line(frames);
+                // Hard and soft faults, by kind, and our memory by category
+                // (`VICTORY_MEM_LINE=1`).
+                crate::memline::line(frames);
                 // In every build (the diagnostics' traffic line tells it there):
                 // what refreshes found to be a landing's echo and left
                 // (`VICTORY_LAND_ECHO`). The copy census and the frame line

@@ -39,9 +39,13 @@ use super::table::{Reading, Shape};
 use victory_shader::RootType;
 use victory_shader::emit::{HostShader, USER_STRUCTURE};
 
-/// Whether translation can replace a walk with an inline ray query.
+/// Whether translation can replace a walk with an inline ray query, or
+/// answer the shadow-ray programs' node tests with one
+/// (`VICTORY_HW_RT_LIFT=shadows`, `victory_shader::emit::walk::lift_shadows`;
+/// From readmet3xt-lab/foxhound 9280e07e2b): both bind here.
 pub(super) fn enabled() -> bool {
-    !victory_shader::emit::walk::families().is_empty() && !victory_shader::emit::rt_miss()
+    (!victory_shader::emit::walk::families().is_empty() || victory_shader::emit::walk::lift_shadows())
+        && !victory_shader::emit::rt_miss()
 }
 
 /// The title's structure a shader asks the host for: the root slot of the
@@ -319,7 +323,7 @@ pub(crate) fn line() {
     let empty =
         per(Q::NoView) + per(Q::Unknown) + per(Q::Bottom) + per(Q::Pending) + per(Q::NativeOff);
     tracing::info!(
-        "host ray queries a frame (VICTORY_RT_QUERY): {:.1} draws and dispatches of programs that ask for the host's structure; \
+        "host ray queries a frame (VICTORY_RT_QUERY, VICTORY_HW_RT_LIFT): {:.1} draws and dispatches of programs that ask for the host's structure; \
          {own:.1} got the host's top level ({:.1} built before them in the same list, {:.1} submitted before, {:.1} the one before \
          a newer build not submitted yet); {empty:.1} got the empty one ({:.1} no view at the word, {:.1} no host structure at the \
          view, {:.1} a bottom level at the view, {:.1} only a build not submitted yet, {:.1} VICTORY_DXR_NATIVE off); {:.1} dropped \

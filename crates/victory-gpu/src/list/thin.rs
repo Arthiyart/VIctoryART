@@ -850,8 +850,36 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     };
     #[cfg(not(windows))]
     let (need, _) = (super::BarrierNeed::Global, groups);
-    front(this).put(BARRIER_GROUPS, &[u64::from(count), need.word()]);
+    // (And the scope they declare, `crate::title_waits`: 1 + the lead's
+    // width in the second byte, 0 for none.)
+    #[cfg(windows)]
+    let declared = if count > 0 && crate::title_waits::reads_declared() { super::barrier_groups_declared(count, groups) } else { None };
+    #[cfg(not(windows))]
+    let declared = None;
+    front(this).put(BARRIER_GROUPS, &[u64::from(count), need.word() | (declared_word(declared) << 8)]);
 }
+/// A barrier group's declared scope as a byte of its stream word.
+fn declared_word(declared: Option<crate::indirect::Lead>) -> u64 {
+    use crate::indirect::Lead;
+    match declared {
+        None => 0,
+        Some(Lead::Compute) => 1,
+        Some(Lead::Shading) => 2,
+        Some(_) => 3,
+    }
+}
+
+/// [`declared_word`] back.
+fn declared_of_word(word: u64) -> Option<crate::indirect::Lead> {
+    use crate::indirect::Lead;
+    match word {
+        1 => Some(Lead::Compute),
+        2 => Some(Lead::Shading),
+        3 => Some(Lead::Everything),
+        _ => None,
+    }
+}
+
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
     front(this).put_with(VIEWPORTS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
@@ -1031,7 +1059,15 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups_with_need(list, n as u32, super::BarrierNeed::from_word(w.get(1))),
+            BARRIER_GROUPS => {
+                let word = w.get(1).copied().unwrap_or(0);
+                super::barrier_groups_with_need(
+                    list,
+                    n as u32,
+                    super::BarrierNeed::from_word(Some(&(word & 0xff))),
+                    declared_of_word((word >> 8) & 0xff),
+                );
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

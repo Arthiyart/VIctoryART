@@ -3313,7 +3313,7 @@ fn card_census(video: Option<[u64; 4]>, unmapped_mb: u64) {
     // and list is counted nowhere above), and the texture sweep's looks.
     let [looks, us, longest] = SWEPT_US.each_ref().map(|a| a.load(Relaxed));
     tracing::info!(
-        "lists census: host lists alive {} ({} idle, {} never reset), made {}; preludes alive {} (VICTORY_PRELUDE_POOL), made {};          texture sweep looks {}, {:.2} ms each, the longest {:.1} ms; slots held back grey for want of room (VICTORY_HELD_GREY) {}; allocators taken anew (VICTORY_ALLOCATOR_TRIM) {} of lists, {} of preludes, idle lists let go {}, spare scratch trimmed {} MB",
+        "lists census: host lists alive {} ({} idle, {} never reset), made {}; preludes alive {} (VICTORY_PRELUDE_POOL), made {};          texture sweep looks {}, {:.2} ms each, the longest {:.1} ms; slots held back grey for want of room (VICTORY_HELD_GREY) {}; allocators taken anew (VICTORY_ALLOCATOR_TRIM) {} of lists, {} of preludes, idle lists let go {}, spare scratch trimmed {} MB; stale textures let go (VICTORY_STALE_TEXTURES) {} ({} MB)",
         alive(0),
         crate::list::idle_lists(),
         crate::host::LISTS[3].load(Relaxed),
@@ -3328,6 +3328,8 @@ fn card_census(video: Option<[u64; 4]>, unmapped_mb: u64) {
         crate::host::ALLOCATOR_TRIMS[1].load(Relaxed),
         crate::list::TRIMMED_LISTS.load(Relaxed),
         mb(crate::host::SPARE_TRIMMED.load(Relaxed)),
+        STALE_GONE[0].load(Relaxed),
+        mb(STALE_GONE[1].load(Relaxed)),
     );
 }
 
@@ -3493,6 +3495,8 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
+    let stale_on = stale_textures();
+    let mut stale_checks = 0usize;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
@@ -3507,13 +3511,32 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        // `VICTORY_STALE_TEXTURES=1`: a placed texture whose title memory is
+        // gone (its first page, where the smallest levels lie, is not
+        // committed any more) is not drawn again as it is: its copy goes
+        // after `STALE_MS`, not the minutes an idle one is kept while the
+        // card has room. From eikkapine/victory-amd a60ac13880
+        let stale = stale_on
+            && idle_ms > STALE_MS
+            && stale_checks < STALE_CHECKS
+            && r.host.placed.load(Relaxed)
+            && crate::host::long_ago(used, STALE_MS, IDLE_FRAMES)
+            && !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+            && {
+                stale_checks += 1;
+                !crate::texture::committed(r.data().cast_const(), 1)
+            };
+        let idle_here = if stale { STALE_MS } else { idle_ms };
+        if !crate::host::long_ago(used, idle_here, IDLE_FRAMES) {
             continue;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -3534,6 +3557,10 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            if stale {
+                STALE_GONE[0].fetch_add(1, Relaxed);
+                STALE_GONE[1].fetch_add(host.bytes, Relaxed);
+            }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -3578,6 +3605,28 @@ fn sweep_skips_gone() -> bool {
 /// longest one's.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `VICTORY_STALE_TEXTURES=1` (off by default): [`let_go_idle`] lets the
+/// host copy of a placed texture whose title memory was decommitted go after
+/// [`STALE_MS`] unused, not after the idle time of a texture still mapped
+/// (minutes while the card has room). Each such copy is video memory and as
+/// much commit (in the fork's run, ~600 MB at one save). At most
+/// [`STALE_CHECKS`] `VirtualQuery`s per sweep. From eikkapine/victory-amd
+/// a60ac13880
+fn stale_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STALE_TEXTURES").is_some_and(|v| v == "1"))
+}
+
+/// How long a placed texture whose title memory is gone is kept unused
+/// ([`stale_textures`]).
+const STALE_MS: u64 = 5_000;
+/// The most such textures whose memory is asked about per sweep (one
+/// `VirtualQuery` each).
+const STALE_CHECKS: usize = 1024;
+/// Since the start: placed textures let go because their title memory went,
+/// and their bytes ([`stale_textures`]; on the "lists census" line).
+pub(crate) static STALE_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// For the memory line: the host copies the sweep never lets go
 /// ([`let_go_idle`] takes only copies of textures the title fills that the

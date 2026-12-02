@@ -195,6 +195,11 @@ fn run_external(this: This, work: External) {
         let mark = state.structures_mark();
         if crate::dxr::in_recording(mark, || work(host)) {
             state.replay(host);
+            // (What it wrote is waited for by the title's next wait, which
+            // `VICTORY_SCOPED_WAITS` scopes by what wrote.)
+            if crate::title_waits::on() {
+                state.external_wrote();
+            }
         }
     });
 }
@@ -2294,24 +2299,62 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
-            if wait_needed(this) {
-                // SAFETY: the same layout; no resource named.
-                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-                // SAFETY: an open list.
-                unsafe { list.list.barriers(&[barrier]) };
-                // A wait on every resource, as a title barrier's that
-                // `full_wait_noted` notes: the clamp passes after it may
-                // lean on it (`VICTORY_CLAMP_LEAD_QUIET`,
-                // `VICTORY_CLAMP_ENHANCED`). The title's waits after its
-                // compute passes are mostly these: noted only at barriers,
-                // no clamp pass ever found one (0.0 a frame in game).
-                if crate::draw::clamp_lead_quiet() || crate::indirect::enhanced_leads() {
-                    with_state(this, |list, state| state.full_wait_recorded(list));
+            crate::title_waits::sync_seen(flags, control);
+            if crate::title_waits::dropped() {
+                crate::title_waits::add(crate::title_waits::C::LeftOut);
+            } else if wait_needed(this) {
+                crate::title_waits::add(crate::title_waits::C::SyncsWaited);
+                if !scoped_title_wait(this, list, None) {
+                    // SAFETY: the same layout; no resource named.
+                    let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                    // SAFETY: an open list.
+                    unsafe { list.list.barriers(&[barrier]) };
+                    // A wait on every resource, as a title barrier's that
+                    // `full_wait_noted` notes: the clamp passes after it may
+                    // lean on it (`VICTORY_CLAMP_LEAD_QUIET`,
+                    // `VICTORY_CLAMP_ENHANCED`). The title's waits after its
+                    // compute passes are mostly these: noted only at barriers,
+                    // no clamp pass ever found one (0.0 a frame in game).
+                    if crate::draw::clamp_lead_quiet() || crate::indirect::enhanced_leads() {
+                        with_state(this, |list, state| state.full_wait_recorded(list));
+                    }
                 }
+            } else {
+                crate::title_waits::add(crate::title_waits::C::LeftOut);
             }
         }
     }
     let _ = (this, flags, control, address, size);
+}
+
+/// A full wait of the title's (a pipeline sync, or a barrier group call
+/// that needs one) in the host list `list` of `this`, `declared` the scope
+/// the group's records declare (`None` for syncs, or groups not read):
+/// counted by the scope it needs (`crate::title_waits`), and, with
+/// `VICTORY_SCOPED_WAITS`, recorded as a global enhanced barrier of that
+/// scope. False when the caller records the barrier on every resource, as
+/// before.
+#[cfg(windows)]
+fn scoped_title_wait(this: This, list: &crate::host::HostList, declared: Option<crate::indirect::Lead>) -> bool {
+    use crate::title_waits::{self as tw, Mode};
+    let mode = tw::mode();
+    let mut pending = crate::indirect::Lead::Every;
+    with_state(this, |l, s| pending = s.title_wait_scope(l, mode == Mode::AnyDraw));
+    tw::needed(pending);
+    let (narrow, narrower) = tw::narrowed(pending, declared);
+    if narrower {
+        tw::add(tw::C::DeclNarrower);
+    }
+    if mode == Mode::Off {
+        return false;
+    }
+    let (lead, partial) = if mode == Mode::Declared && narrower { (narrow, true) } else { (pending, false) };
+    // SAFETY: an open list (what the list holds back goes first: `Rec`).
+    unsafe { tw::record(&list.list, lead) };
+    // A wait for all that may have written is a full wait for the clamp
+    // passes after it (sync after: all).
+    with_state(this, |l, s| if partial { s.narrow_wait_recorded(lead) } else { s.full_wait_recorded(l) });
+    true
 }
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
@@ -3021,8 +3064,73 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     };
     #[cfg(not(windows))]
     let (need, _) = (BarrierNeed::Global, groups);
-    barrier_groups_with_need(this, count, need);
+    #[cfg(windows)]
+    let declared = if count > 0 && crate::title_waits::reads_declared() { barrier_groups_declared(count, groups) } else { None };
+    #[cfg(not(windows))]
+    let declared = None;
+    barrier_groups_with_need(this, count, need, declared);
 }
+
+/// The scope of earlier work the title's barrier groups `groups[0..count]`
+/// declare they wait for (`crate::title_waits::declared_kinds` of their
+/// records' sync before, those that wait for something); `None` if they
+/// cannot be read, or wait for nothing. Counted for the census.
+#[cfg(windows)]
+pub(super) fn barrier_groups_declared(count: u32, groups: *const u8) -> Option<crate::indirect::Lead> {
+    let declared = groups_declared_kinds(count, groups).filter(|&k| k != 0).map(crate::title_waits::lead_of);
+    crate::title_waits::declared(declared);
+    declared
+}
+
+/// [`barrier_groups_declared`]'s kinds, `None` if not readable.
+#[cfg(windows)]
+fn groups_declared_kinds(count: u32, groups: *const u8) -> Option<u8> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
+        D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    };
+    const ADDRESSES: std::ops::Range<usize> = 0x10000..0x0001_0000_0000_0000;
+    if groups.is_null() || !ADDRESSES.contains(&(groups as usize)) {
+        return None;
+    }
+    let mut kinds = 0u8;
+    for i in 0..count as usize {
+        // SAFETY: the title's live array of `count` barrier groups.
+        let g = unsafe { groups.cast::<RawBarrierGroup>().add(i).read_unaligned() };
+        if g.num_barriers == 0 {
+            continue;
+        }
+        if !ADDRESSES.contains(&g.ptr) {
+            return None;
+        }
+        let stride = match g.ty {
+            t if t == D3D12_BARRIER_TYPE_TEXTURE.0 => size_of::<D3D12_TEXTURE_BARRIER>(),
+            t if t == D3D12_BARRIER_TYPE_BUFFER.0 => size_of::<D3D12_BUFFER_BARRIER>(),
+            t if t == D3D12_BARRIER_TYPE_GLOBAL.0 => size_of::<D3D12_GLOBAL_BARRIER>(),
+            _ => return None,
+        };
+        for j in 0..g.num_barriers as usize {
+            // SAFETY: `g.ptr` holds `g.num_barriers` records of the group's
+            // type; sync before is their first word, access before their
+            // third (as `barrier_groups_need` reads them).
+            let (sync_before, access_before) = unsafe {
+                let entry = (g.ptr as *const u8).add(j * stride);
+                (entry.cast::<i32>().read_unaligned(), entry.add(8).cast::<i32>().read_unaligned())
+            };
+            if access_before == D3D12_BARRIER_ACCESS_NO_ACCESS.0 {
+                continue;
+            }
+            kinds |= crate::title_waits::declared_kinds(sync_before);
+        }
+    }
+    Some(kinds)
+}
+
+/// The scope a barrier group call declares (`crate::title_waits`).
+#[cfg(windows)]
+pub(super) type Declared = Option<crate::indirect::Lead>;
+#[cfg(not(windows))]
+pub(super) type Declared = Option<()>;
 
 /// Whether [`barrier_groups`] leaves out the card-wide barrier for groups
 /// that order no shader or copy write ([`barrier_groups_need`]):
@@ -3162,7 +3270,7 @@ pub(super) fn barrier_groups_need(count: u32, groups: *const u8) -> BarrierNeed 
 }
 
 /// [`barrier_groups`] once it is known what the call needs.
-pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed) {
+pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed, declared: Declared) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -3179,14 +3287,21 @@ pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed
         with_state(this, |_, state| state.synced());
         // ([`barrier_filter`]: the title still waits, as far as our own
         // batching knows, but nothing card-wide is recorded.)
+        crate::title_waits::add(crate::title_waits::C::Groups);
         if need == BarrierNeed::None {
+            crate::title_waits::add(crate::title_waits::C::LeftOut);
             static FILTERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if FILTERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
                 tracing::info!("enhanced barriers that order no write are left out (VICTORY_BARRIER_FILTER)");
             }
             return;
         }
-        if !wait_needed(this) {
+        if crate::title_waits::dropped() || !wait_needed(this) {
+            crate::title_waits::add(crate::title_waits::C::LeftOut);
+            return;
+        }
+        crate::title_waits::add(crate::title_waits::C::GroupsWaited);
+        if scoped_title_wait(this, list, declared) {
             return;
         }
         // SAFETY: the same layout; no resource named.
@@ -3195,7 +3310,7 @@ pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed
         unsafe { list.list.barriers(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count, need);
+    let _ = (this, count, need, declared);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
