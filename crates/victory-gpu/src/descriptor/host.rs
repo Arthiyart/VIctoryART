@@ -5367,6 +5367,19 @@ impl HostHeap {
         self.made.get(index).unwrap_or(0) == 0
     }
 
+    /// The record key (generation << 32 | entry) slot `index` is made from
+    /// and stays so, as [`HostHeap::mirror`]'s quick answer goes by it; `None`
+    /// without that answer (`VICTORY_QUICK_MIRROR=0`) or past the heap. While
+    /// it is the key of the record the title has at the slot, and that record
+    /// still names a view, `mirror` of it does nothing but return the view
+    /// (`crate::draw`'s tables memo).
+    pub(crate) fn quick_key(&self, index: u32) -> Option<u64> {
+        if !quick_mirror() {
+            return None;
+        }
+        self.quick.get(index as usize).map(|k| k.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Slot `index` is made from record `key` and stays so (0: not). Under
     /// the lock of `made`.
     fn quick_is(&self, index: u32, key: u64) {

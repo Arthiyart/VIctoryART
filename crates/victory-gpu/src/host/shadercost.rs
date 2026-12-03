@@ -511,10 +511,10 @@ fn write_out(out: &Path, total: &Window, pipes: &HashMap<String, PipeDesc>, tick
         let Some(shader) = shader else { continue };
         let entry = crate::shader_cache::entry_path(shader.container(), masked);
         let mut file = None;
-        if dump && let Some(t) = shader.translated() {
+        if dump && let Some(code) = shader.dxil() {
             let stem = format!("{hash}{}.{}", if masked { "-mask" } else { "" }, shader.stage);
             let path = dir.join(format!("{stem}.dxil"));
-            if std::fs::write(&path, &t.host.dxil).is_ok() {
+            if std::fs::write(&path, &*code).is_ok() {
                 let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), shader.container());
                 file = Some(path);
             }

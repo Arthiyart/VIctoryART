@@ -144,6 +144,30 @@ pub(crate) fn write<T>(which: L, l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     }
 }
 
+/// [`read`] of a lock whose readers are spread (`crate::sharded`): it has no
+/// try, so with the stats on an acquisition that took 2 us or more counts as
+/// waited for, with its time.
+pub(crate) fn read_sharded<T>(which: L, l: &crate::sharded::Sharded<T>) -> crate::sharded::ReadGuard<'_, T> {
+    if !on() {
+        return l.read();
+    }
+    let began = std::time::Instant::now();
+    let g = l.read();
+    note(which, (began.elapsed().as_nanos() >= 2000).then_some(began));
+    g
+}
+
+/// [`write`] of a lock whose readers are spread, as [`read_sharded`].
+pub(crate) fn write_sharded<T>(which: L, l: &crate::sharded::Sharded<T>) -> crate::sharded::WriteGuard<'_, T> {
+    if !on() {
+        return l.write();
+    }
+    let began = std::time::Instant::now();
+    let g = l.write();
+    note(which, (began.elapsed().as_nanos() >= 2000).then_some(began));
+    g
+}
+
 /// The counts since the last call, per lock: name, acquisitions, waits,
 /// nanoseconds waited; zeroed.
 fn take() -> Vec<(&'static str, [u64; 3])> {

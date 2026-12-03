@@ -238,8 +238,7 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
-            WORK.notify_one();
+            schedule_run(recording);
         }
     }
 
@@ -253,10 +252,79 @@ impl Front {
     }
 }
 
+/// Puts `recording` among those with words to translate: among the
+/// submitted ones with [`order`] if it was submitted.
+fn schedule_run(recording: &Arc<Recording>) {
+    if order() && recording.urgent.load(Acquire) {
+        held(&READY).urgent.push_back(recording.clone());
+    } else {
+        held(&READY).push_back(recording.clone());
+    }
+    WORK.notify_one();
+}
+
+/// Whether the lists of submissions are translated first, in the order they
+/// were submitted (`VICTORY_THIN_ORDER=1`; off by default: one line of
+/// recordings, in the order their words were handed over).
+///
+/// Why: the line's thread goes on with a submission only once all its lists
+/// are translated, and it stood at "lists being translated" (run t56: the
+/// frame period follows that wait, r = 0.89). A submitted list's last words
+/// are handed over at its close or submission, behind every piece handed
+/// over before it, also the first pieces of lists the title is still
+/// recording, which nothing waits for yet. With the switch a submitted
+/// recording goes ahead of those, and one already waiting with earlier words
+/// is moved ahead when it is submitted. What is translated is the same, list
+/// by list in its own order; only which list a thread takes next changes.
+fn order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_THIN_ORDER"))
+}
+
+/// The recordings with words to translate: the submitted ones first with
+/// [`order`].
+struct Ready {
+    urgent: VecDeque<Arc<Recording>>,
+    rest: VecDeque<Arc<Recording>>,
+}
+
+impl Ready {
+    const fn new() -> Self {
+        Ready { urgent: VecDeque::new(), rest: VecDeque::new() }
+    }
+
+    fn push_back(&mut self, r: Arc<Recording>) {
+        self.rest.push_back(r);
+    }
+
+    fn pop_front(&mut self) -> Option<Arc<Recording>> {
+        self.urgent.pop_front().or_else(|| self.rest.pop_front())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // (the tests' worker waits on it)
+    fn is_empty(&self) -> bool {
+        self.urgent.is_empty() && self.rest.is_empty()
+    }
+
+    /// `r` was submitted: ahead with the submitted ones, if it waits among
+    /// the rest.
+    fn hurry(&mut self, r: &Arc<Recording>) {
+        if let Some(at) = self.rest.iter().position(|x| Arc::ptr_eq(x, r)) {
+            if let Some(r) = self.rest.remove(at) {
+                self.urgent.push_back(r);
+                HURRIED.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+/// Since the last line: recordings moved ahead when submitted ([`order`]).
+static HURRIED: AtomicU64 = AtomicU64::new(0);
+
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+static READY: Mutex<Ready> = Mutex::new(Ready::new());
 static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
@@ -271,6 +339,59 @@ static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Since the last line: waits for a recording to be translated to its end
 /// ([`Recording::wait`], the lanes that submit), and their microseconds.
 static WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the last line: the line's thread standing with lists being
+/// translated at the head of the line (the oldest head), and at another
+/// head only: stands and microseconds each ([`line_stood`]).
+static LINE_STOOD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Since the last line: the translating threads' own processor time in
+/// pieces (ticks of the time stamp counter, `QueryThreadCycleTime`), the
+/// pieces begun on a slow core (where there are two kinds) and all pieces.
+static OWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The line's thread stood for `took` at lists being translated, at its
+/// oldest head (`head`) or at another one (`crate::queue::behind`, which
+/// waits in its own stand, not in [`Recording::wait`]).
+pub(crate) fn line_stood(head: bool, took: std::time::Duration) {
+    let at = if head { 0 } else { 2 };
+    LINE_STOOD[at].fetch_add(1, Relaxed);
+    LINE_STOOD[at + 1].fetch_add(took.as_micros() as u64, Relaxed);
+}
+
+/// The calling thread's processor time so far, in ticks.
+#[cfg(windows)]
+fn own_ticks() -> u64 {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    // (kernel32's; not among the crate's windows-sys features.)
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: windows_sys::Win32::Foundation::HANDLE, cycles: *mut u64) -> i32;
+    }
+    let mut c = 0u64;
+    // SAFETY: the calling thread's pseudo handle.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+    c
+}
+#[cfg(not(windows))]
+fn own_ticks() -> u64 {
+    0
+}
+
+/// Ticks of [`own_ticks`] per microsecond (the time stamp counter's rate,
+/// measured once on a thread of ours; 0 until then).
+static TICKS_PER_US: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_arch = "x86_64")]
+fn measure_ticks() {
+    // SAFETY: a read of the time stamp counter.
+    let (t, w) = (unsafe { std::arch::x86_64::_rdtsc() }, std::time::Instant::now());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // SAFETY: as above.
+    let ticks = unsafe { std::arch::x86_64::_rdtsc() } - t;
+    let us = w.elapsed().as_micros().max(1) as u64;
+    TICKS_PER_US.store((ticks / us).max(1), Relaxed);
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn measure_ticks() {}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -285,6 +406,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Submitted ([`order`]).
+    urgent: AtomicBool,
 }
 
 #[derive(Default)]
@@ -316,6 +439,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            urgent: AtomicBool::new(false),
         }
     }
 
@@ -393,12 +517,28 @@ impl Recording {
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
         let began = std::time::Instant::now();
+        let ticks = own_ticks();
+        #[cfg(windows)]
+        let slow = crate::cores::now().0;
+        #[cfg(not(windows))]
+        let slow = false;
+        // (`VICTORY_THIN_LEAN`: counts of the calls added once a piece.)
+        let lean = super::lean();
+        if lean {
+            super::batch_counts(true);
+        }
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
+        if lean {
+            super::batch_counts(false);
+        }
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        OWN[0].fetch_add(own_ticks().saturating_sub(ticks), Relaxed);
+        OWN[1].fetch_add(u64::from(slow), Relaxed);
+        OWN[2].fetch_add(1, Relaxed);
         closed
     }
 
@@ -505,6 +645,12 @@ fn start() {
     let threads = thread_count();
     for i in 0..threads {
         let worker = move || {
+            if i == 0 {
+                measure_ticks();
+            }
+            #[cfg(windows)]
+            crate::cores::keep_list_thread(i);
+            #[cfg(not(windows))]
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             loop {
@@ -517,6 +663,8 @@ fn start() {
                         }
                     }
                 };
+                // (`VICTORY_CPU_CLOCK`: the translation on a processor.)
+                let _cpu = crate::cpuclock::Piece::begin(crate::cpuclock::THIN);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
@@ -538,6 +686,13 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .filter_map(|&l| {
             // SAFETY: the title passes its lists, which nobody records into now.
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
+            if order()
+                && let Some(r) = &front.recording
+                && !r.urgent.swap(true, AcqRel)
+            {
+                // (Before its last words go: they go ahead.)
+                held(&READY).hurry(r);
+            }
             front.close();
             front.submitted = true;
             front.recording.clone()
@@ -551,6 +706,26 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let stood: Vec<f64> = LINE_STOOD.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let own: Vec<u64> = OWN.iter().map(|s| s.swap(0, Relaxed)).collect();
+    let per_us = TICKS_PER_US.load(Relaxed);
+    let own_ms = if per_us > 0 { own[0] as f64 / per_us as f64 / 1000.0 / frames } else { 0.0 };
+    let slow_share = if own[2] > 0 { 100.0 * own[1] as f64 / own[2] as f64 } else { 0.0 };
+    tracing::info!(
+        "list translation: the line's thread stood at lists being translated {:.2} ms a frame in {:.1} stands with them          its oldest head, {:.2} ms in {:.1} with them another head; the threads' own processor time {:.1} ms a frame          (wall {:.1}: the rest not running), {:.1} us a call; {:.0}% of pieces begun on a slow core; {:.1} lists moved          ahead when submitted (VICTORY_THIN_ORDER={}, VICTORY_THIN_CORES={}, VICTORY_THIN_LEAN={})",
+        stood[1] / 1000.0,
+        stood[0],
+        stood[3] / 1000.0,
+        stood[2],
+        own_ms,
+        s[1] / 1000.0,
+        if s[0] > 0.0 { own_ms * 1000.0 / s[0] } else { 0.0 },
+        slow_share,
+        HURRIED.swap(0, Relaxed) as f64 / frames,
+        u8::from(order()),
+        crate::cores::list_cores(),
+        u8::from(crate::list::lean()),
+    );
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={}); submissions waited for translation {:.1} times, {:.2} ms a frame (VICTORY_THIN_THREADS={})",
         s[0],
@@ -1297,6 +1472,43 @@ mod tests {
         assert!(log[3..].contains(&(4, false)) && log[3..].contains(&(5, false)));
         stop.store(true, Release);
         worker.join().unwrap();
+    }
+
+    /// A submitted recording waiting among the rest goes ahead of them
+    /// (`VICTORY_THIN_ORDER`); the rest keep their order.
+    #[test]
+    fn a_submitted_recording_goes_ahead_of_the_rest() {
+        let mut ready = Ready::new();
+        let (a, b, c) = (Arc::new(Recording::new(0)), Arc::new(Recording::new(0)), Arc::new(Recording::new(0)));
+        ready.push_back(a.clone());
+        ready.push_back(b.clone());
+        ready.push_back(c.clone());
+        ready.hurry(&c);
+        ready.hurry(&Arc::new(Recording::new(0)));
+        let order: Vec<Arc<Recording>> = std::iter::from_fn(|| ready.pop_front()).collect();
+        assert_eq!(order.len(), 3);
+        assert!(Arc::ptr_eq(&order[0], &c) && Arc::ptr_eq(&order[1], &a) && Arc::ptr_eq(&order[2], &b));
+        assert!(ready.is_empty());
+    }
+
+    /// Counts kept back on a thread (`VICTORY_THIN_LEAN`) are all added
+    /// when the piece ends, and at once otherwise.
+    #[test]
+    fn counts_kept_back_are_all_added() {
+        static A: AtomicU64 = AtomicU64::new(0);
+        static B: AtomicU64 = AtomicU64::new(0);
+        super::super::bump(&A);
+        assert_eq!(A.load(Relaxed), 1);
+        super::super::batch_counts(true);
+        for _ in 0..5 {
+            super::super::bump(&A);
+            super::super::bump(&B);
+        }
+        assert_eq!((A.load(Relaxed), B.load(Relaxed)), (1, 0));
+        super::super::batch_counts(false);
+        assert_eq!((A.load(Relaxed), B.load(Relaxed)), (6, 5));
+        super::super::bump(&B);
+        assert_eq!(B.load(Relaxed), 6);
     }
 
     /// Every method of the tables that records is written down too: what is

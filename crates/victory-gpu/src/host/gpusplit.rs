@@ -228,6 +228,9 @@ pub(crate) struct Input {
     pub(crate) compare: u64,
     pub(crate) card_sync: u64,
     pub(crate) fetch: u64,
+    /// The preludes' own stamps (inside `submissions`), and how many.
+    pub(crate) preludes: u64,
+    pub(crate) prelude_count: u64,
     /// The host lists' own spans.
     pub(crate) lists: u64,
     /// Rows of `=2`: (label name, part, ticks, calls).
@@ -295,6 +298,28 @@ pub(crate) fn report(input: &Input, span: u64, ticks_per_ms: f64, frames: f64) -
         input.dead,
         input.skipped,
     )];
+    // Ours on the card by kind, the preludes and gaps given in two by the
+    // preludes' own stamps (the line above keeps them as one).
+    let gaps_t = input.submissions.saturating_sub(input.lists);
+    let preludes_t = input.preludes.min(gaps_t);
+    let boundaries = input.list_count + input.prelude_count;
+    lines.push(format!(
+        "GPU split, ours by kind, ms/frame: preludes' own time (transitions, depth twin copies, texture uploads) {:.2} in {:.0} preludes ({:.1} us each); gaps between a submission's lists {:.2} over {:.0} lists and preludes ({:.1} us a list); card compare {:.2}; card sync {:.2}; indirect clamps {:.2}; texture copies/uploads {:.2}; list close (depth twins, read-backs) {:.2}; card steps {:.2}; copy-back fetches on the drawing queue {:.2}; FSR 4 and present {:.2}",
+        ms(preludes_t),
+        per(input.prelude_count),
+        if input.prelude_count > 0 { preludes_t as f64 / ticks_per_ms * 1000.0 / input.prelude_count as f64 } else { 0.0 },
+        ms(gaps_t - preludes_t),
+        per(boundaries),
+        if boundaries > 0 { (gaps_t - preludes_t) as f64 / ticks_per_ms * 1000.0 / boundaries as f64 } else { 0.0 },
+        parts[Part::Compare.index()],
+        parts[Part::CardSync.index()],
+        parts[Part::Clamp.index()],
+        parts[Part::Textures.index()],
+        parts[Part::Close.index()],
+        parts[Part::CardSteps.index()],
+        parts[Part::Fetch.index()],
+        parts[Part::Upscaler.index()] + parts[Part::Present.index()],
+    ));
     if lvl >= 2 && !input.singles.is_empty() {
         let mut rows = input.singles.clone();
         rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
@@ -366,5 +391,25 @@ mod tests {
         assert!(lines[0].contains("preludes+gaps (uploads, refresh copies) 3.00"), "{}", lines[0]);
         assert!(lines[0].contains("card compare 2.00"), "{}", lines[0]);
         assert!(lines[0].contains("not in any group 0.00"), "{}", lines[0]);
+        // No preludes stamped: the gaps are the whole 3 ms, over 0 lists.
+        assert!(lines[1].contains("preludes' own time (transitions, depth twin copies, texture uploads) 0.00 in 0 preludes"), "{}", lines[1]);
+        assert!(lines[1].contains("gaps between a submission's lists 3.00"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn the_preludes_own_stamps_split_the_gaps() {
+        let mut input = Input::default();
+        // 1 tick = 1 us here (1000 ticks a ms), one frame.
+        input.lists = 30_000;
+        input.submissions = 34_000;
+        input.list_count = 100;
+        input.preludes = 1_000;
+        input.prelude_count = 100;
+        input.compare = 1_500;
+        let lines = report(&input, 40_000, 1000.0, 1.0);
+        assert!(lines[0].contains("preludes+gaps (uploads, refresh copies) 4.00"), "{}", lines[0]);
+        assert!(lines[1].contains("1.00 in 100 preludes (10.0 us each)"), "{}", lines[1]);
+        assert!(lines[1].contains("gaps between a submission's lists 3.00 over 200 lists and preludes (15.0 us a list)"), "{}", lines[1]);
+        assert!(lines[1].contains("card compare 1.50"), "{}", lines[1]);
     }
 }

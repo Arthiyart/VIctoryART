@@ -627,8 +627,12 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::with_capacity(all);
+    // (`VICTORY_PLACED_FEEDS`: a fill fed by a copy at its place ahead of it
+    // is not held up by flights; it stays on the CPU, behind that copy.)
+    let mut feeds = place::feeds_on().then(place::Feeds::<()>::default);
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
+            let fed = feeds.as_mut().is_some_and(|f| f.step(step, written));
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -636,12 +640,18 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     len,
                     asked: copy_blocked(written, dst, src, len).is_some(),
                 },
-                Step::Fill(_, src, len, to) => Does::Fill {
-                    src: *src,
-                    len: *len,
-                    asked: read_blocked(written, *src, *len),
-                    to: to.is_some(),
-                },
+                Step::Fill(_, src, len, to) => {
+                    let held = read_blocked(written, *src, *len);
+                    if fed {
+                        place::fed_held(held);
+                    }
+                    Does::Fill {
+                        src: *src,
+                        len: *len,
+                        asked: held && !fed,
+                        to: to.is_some(),
+                    }
+                }
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
                     Does::Read {
@@ -1181,6 +1191,74 @@ pub(super) fn waited(waited: bool) {
     }
 }
 
+/// Why [`Host::card_steps`] took nothing though the submission is in the way
+/// of flights: no step that flights stop is a copy or a fill (what holds it
+/// up is a copy at its place, read behind it on the CPU).
+const NOTHING_CHOSEN: &str = "no copy or fill to do on the card (what holds it up is elsewhere)";
+
+/// Whether the waits for flights a submission's preparing makes are counted
+/// by why its steps were not done on the card and what read first holds it
+/// up (`VICTORY_CARD_STEPS_WHY=1`; off by default: nothing is counted). In
+/// diagnostics builds the blame lines say more; this is for release runs:
+/// the submit clock's "flights it reads from" (30-45 ms each when it comes,
+/// 0.1-0.4 a frame in walking) split by its causes.
+pub(super) fn why_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_WHY"))
+}
+
+std::thread_local! {
+    /// [`why_on`]: why the last [`Host::card_steps`] on this thread took
+    /// nothing ("" if it took steps or nothing was in the way).
+    static WHY_NOT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    /// What read of the submission was first found held up by flights
+    /// (`blocked_by`), on this thread.
+    pub(super) static BLOCKED_KIND: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// [`why_on`]: the waits since the last frame-rate line by (why not on the
+/// card, what read held it up): how many, and µs.
+static WHY_WAITS: Mutex<Vec<(&'static str, &'static str, u64, u64)>> = Mutex::new(Vec::new());
+
+/// A submission's preparing waited `us` for flights, after
+/// [`Host::card_steps`] on this thread ([`why_on`]).
+pub(super) fn waited_why(us: u64) {
+    if !why_on() {
+        return;
+    }
+    let (why, kind) = (WHY_NOT.get(), BLOCKED_KIND.get());
+    let mut all = WHY_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter_mut().find(|w| w.0 == why && w.1 == kind) {
+        Some(w) => (w.2, w.3) = (w.2 + 1, w.3 + us),
+        None => all.push((why, kind, 1, us)),
+    }
+}
+
+/// For the frame-rate line ([`why_on`]).
+pub(super) fn why_line(frames: f64) {
+    if !why_on() {
+        return;
+    }
+    let mut all = std::mem::take(&mut *WHY_WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+    all.sort_unstable_by_key(|w| std::cmp::Reverse(w.3));
+    let parts: Vec<String> = all
+        .iter()
+        .map(|(why, kind, n, us)| {
+            format!(
+                "{:.2} ms in {:.3} waits for {}, not on the card: {}",
+                *us as f64 / 1e3 / frames,
+                *n as f64 / frames,
+                if kind.is_empty() { "?" } else { kind },
+                if why.is_empty() { "?" } else { why }
+            )
+        })
+        .collect();
+    tracing::info!(
+        "waits for flights a submission reads from, per frame, by what read held it up and why it was not done on the card          (VICTORY_CARD_STEPS_WHY): {}",
+        if parts.is_empty() { "none".to_string() } else { parts.join("; ") }
+    );
+}
+
 /// Why a submission is refused for [`late`].
 const WRITTEN_LATE: &str = "a fill reads a place the title was found writing after sending";
 
@@ -1284,18 +1362,32 @@ impl Host {
     /// the slots it fills are not written here but kept in it
     /// ([`Taken::slots`]).
     pub(super) fn card_steps(&self, runs: &[&HostList], later: bool) -> Option<Taken> {
+        let taken = self.card_steps_why(runs, later);
+        if why_on() {
+            WHY_NOT.set(match &taken {
+                Ok(_) => "",
+                Err(why) => why,
+            });
+        }
+        taken.unwrap_or(None)
+    }
+
+    /// [`Host::card_steps`], or why not ([`why_on`]).
+    fn card_steps_why(&self, runs: &[&HostList], later: bool) -> Result<Option<Taken>, &'static str> {
         if stage() == 0 || !relay_exact() {
-            return None;
+            return Err("steps on the card are off");
         }
         let (written, copies) = {
             let line = line();
             if line.blocking().is_empty() {
-                return None;
+                return Ok(None);
             }
             (line.blocking().clone(), copies(&line))
         };
         let looked = crate::timeline::span("steps on the card: whether in the way");
-        blocked_by(&written, runs, false)?;
+        if blocked_by(&written, runs, false).is_none() {
+            return Ok(None);
+        }
         let read = copied_read(&copies, runs);
         looked.end();
         let taken = if read {
@@ -1304,13 +1396,13 @@ impl Host {
             self.take_steps(&written, runs, later)
         };
         match taken {
-            Ok(taken) => taken,
+            Ok(None) => Err(NOTHING_CHOSEN),
+            Ok(taken) => Ok(taken),
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
-                None
+                Err(why)
             }
         }
     }
@@ -2425,5 +2517,117 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+
+    /// `VICTORY_PLACED_FEEDS`, the whole way, in a process of its own:
+    /// `VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 VICTORY_PLACED_FEEDS=1 cargo
+    /// test -p victory-gpu --lib placed_copy_feeds -- --ignored
+    /// --test-threads=1`. A flight declares a whole title buffer written (as
+    /// the skinning passes do the heap) and writes part of it; the next
+    /// submission copies title bytes into that buffer at the copy's place in a
+    /// list and fills upload memory from what it put there. The fill is given
+    /// the copy's bytes without a wait for the flight; a fill outside the copy,
+    /// or behind a title copy over it, still waits. Title memory ends as on
+    /// the CPU.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 VICTORY_PLACED_FEEDS=1 and a process of its own"]
+    fn placed_copy_feeds_the_fill_behind_it() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 4 << 20;
+        const HALF: usize = LEN / 2;
+        let Some(host) = host() else {
+            return;
+        };
+        assert!(relay_exact() && stage() == 2 && place::feeds_on(), "set VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 VICTORY_PLACED_FEEDS=1");
+        let (title, start) = {
+            // SAFETY: memory of our own, never freed.
+            let base =
+                unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) }.cast::<u8>();
+            assert!(!base.is_null());
+            // SAFETY: `LEN` bytes just committed.
+            (unsafe { std::slice::from_raw_parts_mut(base, LEN) }, base as usize)
+        };
+        // The first half has a host copy; the second is the title's own
+        // memory the copies take their bytes from.
+        crate::shadow::register(0x4444, start as u64, HALF as u64, false);
+        let first = crate::shadow::find(start as u64, 64).unwrap();
+        let (slow_from, slow_to) = (host.uav_buffer(64 << 20).unwrap(), host.uav_buffer(64 << 20).unwrap());
+        const RING: usize = 0x2000;
+        const SRC: usize = HALF + 0x1000;
+        let mut lists = Vec::new();
+        let mut uploads = Vec::new();
+        let (fed_before, avoided_before) = (place::FEEDS[0].load(Ordering::Relaxed), place::FEEDS[2].load(Ordering::Relaxed));
+        for round in 0..6usize {
+            let seed = |i: usize| (i * 11 + round * 29 + 3) as u8;
+            // A flight: the whole first half declared written, 300 bytes of
+            // it written (away from the ring), behind some work.
+            let (upload, data) = host.upload_buffer(4096).unwrap();
+            for i in 0..300 {
+                // SAFETY: inside the mapping.
+                unsafe { data.add(i).write(0x80 | (round * 7 + i) as u8) };
+            }
+            let a = host.new_list().unwrap();
+            first.refresh(&a, start as u64, HALF as u64);
+            first.gpu_writes(&a, start as u64, HALF as u64);
+            // SAFETY: an open list; live buffers.
+            unsafe {
+                for _ in 0..24 {
+                    a.list.CopyBufferRegion(&slow_to, 0, &slow_from, 0, 64 << 20);
+                }
+                a.list.CopyBufferRegion(&first.buffer, 4500, &upload, 0, 300);
+                a.list
+                    .ResourceBarrier(&[transition(&first.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            a.close();
+            let flight = host.execute_own(&a);
+            // The title's constants, in its own memory.
+            for (i, b) in title[SRC..SRC + 512].iter_mut().enumerate() {
+                *b = seed(i);
+            }
+            // Into the ring at the copy's place, and a fill of what it put.
+            let b = host.new_list().unwrap();
+            assert!(b.place_copy(start + RING, start + SRC, 256), "a copy at its place");
+            let (staging, staged) = b.upload(host, 4096).unwrap();
+            b.defer_fill_buffer(&staging, staged, (start + RING + 16) as *const u8, 200);
+            b.close();
+            host.execute_own(&b);
+            // Behind no wait: the flight still flies.
+            let flew = FINISHED.load(Ordering::Acquire) < flight;
+            // SAFETY: the list's upload memory, filled at its submission.
+            let got = unsafe { std::slice::from_raw_parts(staged, 200) };
+            let wanted: Vec<u8> = (16..216).map(seed).collect();
+            assert!(got == &wanted[..], "the fill behind the copy, round {round}");
+            // A title copy over the ring behind the copy at its place, then a
+            // fill: not fed, it waits, and reads the title copy's bytes.
+            let c = host.new_list().unwrap();
+            assert!(c.place_copy(start + RING + 0x1000, start + SRC, 256));
+            c.defer_copy((start + RING + 0x1000) as *mut u8, (start + SRC + 256) as *const u8, 64);
+            let (staging2, staged2) = c.upload(host, 4096).unwrap();
+            c.defer_fill_buffer(&staging2, staged2, (start + RING + 0x1000) as *const u8, 128);
+            c.close();
+            let number = host.execute_own(&c);
+            settle_now(WHY_SYNC);
+            assert!(FINISHED.load(Ordering::Acquire) >= number);
+            // SAFETY: as above.
+            let got2 = unsafe { std::slice::from_raw_parts(staged2, 128) };
+            let mut wanted2: Vec<u8> = (256..320).map(seed).collect();
+            wanted2.extend((64..128).map(seed));
+            assert!(got2 == &wanted2[..], "the fill behind a title copy, round {round}");
+            // Title memory: the flight's bytes, the copies'.
+            assert!(title[RING..RING + 256].iter().enumerate().all(|(i, &x)| x == seed(i)), "the ring, round {round}");
+            assert!(
+                title[4500..4800].iter().enumerate().all(|(i, &x)| x == 0x80 | (round * 7 + i) as u8),
+                "what the flight wrote, round {round}"
+            );
+            eprintln!("round {round}: the flight was {} in the air when the fill was done", if flew { "still" } else { "no longer" });
+            a.keep(&upload);
+            uploads.push(upload);
+            lists.extend([a, b, c]);
+        }
+        assert_eq!(host.log_messages(), None);
+        let fed = place::FEEDS[0].load(Ordering::Relaxed) - fed_before;
+        let avoided = place::FEEDS[2].load(Ordering::Relaxed) - avoided_before;
+        eprintln!("{fed} fills fed by a copy at its place, {avoided} waits for flights avoided");
+        assert!(fed >= 3, "only {fed} fills were fed");
     }
 }

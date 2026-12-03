@@ -49,6 +49,9 @@ mod faultbook;
 // The copies' census (`VICTORY_COPY_CENSUS`).
 #[cfg(windows)]
 mod census;
+// Where the card reads title buffers from (`VICTORY_CARD_READS`).
+#[cfg(windows)]
+mod card_reads;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
@@ -94,6 +97,15 @@ mod port_journal;
 #[cfg(windows)]
 mod join;
 #[cfg(windows)]
+mod widehot;
+#[cfg(windows)]
+mod balance;
+#[cfg(all(windows, test))]
+mod card_bench;
+#[cfg(all(windows, test))]
+mod thin_bench;
+mod sharded;
+#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;
@@ -134,6 +146,8 @@ mod shadow;
 #[cfg(windows)]
 mod prints;
 #[cfg(windows)]
+mod bar_mirror;
+#[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
 mod title_waits;
@@ -170,6 +184,9 @@ mod wset;
 // What memory pressure costs, and our memory by category (`VICTORY_MEM_LINE`).
 #[cfg(windows)]
 mod memline;
+// Threads' time on a processor beside wall time (`VICTORY_CPU_CLOCK`).
+#[cfg(windows)]
+mod cpuclock;
 #[cfg(windows)]
 pub use wc::{title_memory_is_write_combined, title_memory_write_combined};
 

@@ -54,6 +54,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Reporting<A> {
         let at = unsafe { self.0.alloc(layout) };
         if at.is_null() {
             report(layout.size());
+        } else {
+            count::add(layout.size(), 1);
         }
         at
     }
@@ -63,6 +65,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Reporting<A> {
         let at = unsafe { self.0.alloc_zeroed(layout) };
         if at.is_null() {
             report(layout.size());
+        } else {
+            count::add(layout.size(), 1);
         }
         at
     }
@@ -70,6 +74,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Reporting<A> {
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.0.dealloc(at, layout) };
+        count::add(layout.size(), -1);
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
@@ -77,8 +82,119 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Reporting<A> {
         let moved = unsafe { self.0.realloc(at, layout, size) };
         if moved.is_null() {
             report(size);
+        } else {
+            count::add(layout.size(), -1);
+            count::add(size, 1);
         }
         moved
+    }
+}
+
+/// Our own heap allocations, counted (`VICTORY_HEAP_COUNT=1`, off by
+/// default; read once, without allocating): the bytes of blocks under
+/// [`crate::bigalloc::BIG`] alive (those the process heap holds, beside
+/// the driver's and the C runtime's allocations in the same heap; bigger
+/// ones go to the system's virtual memory with `VICTORY_BIG_DIRECT`), and
+/// their count. Per-thread stripes of a cache line each keep the count off
+/// one contended line; a block let go on another thread than the one that
+/// made it moves bytes between stripes, which the sum does not mind.
+/// Without the switch: one relaxed load per call.
+pub mod count {
+    use std::sync::atomic::{AtomicI64, AtomicU8, Ordering::Relaxed};
+
+    const STRIPES: usize = 64;
+
+    #[repr(align(64))]
+    struct Stripe {
+        bytes: AtomicI64,
+        blocks: AtomicI64,
+    }
+
+    static STRIPE: [Stripe; STRIPES] = [const { Stripe { bytes: AtomicI64::new(0), blocks: AtomicI64::new(0) } }; STRIPES];
+    /// 0: not read yet; 1: on; 2: off.
+    static ON: AtomicU8 = AtomicU8::new(0);
+
+    fn on() -> bool {
+        match ON.load(Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                let on = switched_on();
+                let _ = ON.compare_exchange(0, if on { 1 } else { 2 }, Relaxed, Relaxed);
+                ON.load(Relaxed) == 1
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn switched_on() -> bool {
+        use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+        const NAME: &str = "VICTORY_HEAP_COUNT";
+        let mut name = [0u16; NAME.len() + 1];
+        for (to, from) in name.iter_mut().zip(NAME.encode_utf16()) {
+            *to = from;
+        }
+        let mut value = [0u16; 8];
+        // SAFETY: a terminated name and a buffer of the size given.
+        let n = unsafe { GetEnvironmentVariableW(name.as_ptr(), value.as_mut_ptr(), value.len() as u32) };
+        n == 1 && value[0] == u16::from(b'1')
+    }
+
+    #[cfg(not(windows))]
+    fn switched_on() -> bool {
+        false
+    }
+
+    #[cfg(windows)]
+    fn stripe_of(stripes: &[Stripe]) -> &Stripe {
+        // SAFETY: plain call (a read of the thread's own block).
+        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as usize;
+        &stripes[(id >> 2) % stripes.len()]
+    }
+
+    #[cfg(not(windows))]
+    fn stripe_of(stripes: &[Stripe]) -> &Stripe {
+        &stripes[0]
+    }
+
+    /// A block of `size` bytes made (`sign` 1) or let go (-1).
+    #[inline]
+    pub(super) fn add(size: usize, sign: i64) {
+        if on() {
+            add_to(&STRIPE, size, sign);
+        }
+    }
+
+    /// [`add`] into `stripes`.
+    #[inline]
+    fn add_to(stripes: &[Stripe], size: usize, sign: i64) {
+        if size >= crate::bigalloc::BIG {
+            return;
+        }
+        let s = stripe_of(stripes);
+        s.bytes.fetch_add(sign * size as i64, Relaxed);
+        s.blocks.fetch_add(sign, Relaxed);
+    }
+
+    fn sum(stripes: &[Stripe]) -> (i64, i64) {
+        stripes.iter().fold((0, 0), |(b, n), s| (b + s.bytes.load(Relaxed), n + s.blocks.load(Relaxed)))
+    }
+
+    /// Blocks under the big line are counted made and let go, on any
+    /// thread; big ones are not.
+    #[test]
+    fn blocks_are_counted_and_uncounted() {
+        static MINE: [Stripe; STRIPES] = [const { Stripe { bytes: AtomicI64::new(0), blocks: AtomicI64::new(0) } }; STRIPES];
+        add_to(&MINE, 100, 1);
+        std::thread::spawn(|| add_to(&MINE, 100, -1)).join().unwrap();
+        add_to(&MINE, crate::bigalloc::BIG, 1);
+        add_to(&MINE, 40, 1);
+        assert_eq!(sum(&MINE), (40, 1));
+    }
+
+    /// The bytes and blocks alive, `None` without the switch.
+    pub fn alive() -> Option<(i64, i64)> {
+        on().then(|| sum(&STRIPE))
     }
 }
 
@@ -431,3 +547,4 @@ mod tests {
         assert_eq!(written.load(Relaxed), 2);
     }
 }
+

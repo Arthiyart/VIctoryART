@@ -28,6 +28,25 @@
 //! (`victory_core::bigalloc`: alive, kept for reuse, made and reused per
 //! frame with the first-touch faults the made ones cost at most), the
 //! card's memory and the PC's shared with it, and the host lists alive.
+//!
+//! A third line, "memory by subsystem", splits what the two above leave
+//! whole: the process heaps one by one (the process's own heap holds our
+//! allocations and the C runtime's of the driver's DLLs; others are the
+//! driver's and the system's), the shader containers and their
+//! translations' host code (held, let go and read again with
+//! `VICTORY_DXIL_DROP`), the host pipelines made and loaded, what
+//! `VICTORY_HEAP_TRIM` gave back, and a sample of the plain CPU sides'
+//! pages: in the working set, and of those all zeros (what a side holds of
+//! title memory the title never wrote).
+//!
+//! `VICTORY_HEAP_TRIM=<seconds>` (off by default; 0 off): every that many
+//! seconds, on the meter's thread, the heaps' free memory is given back to
+//! the system: `HeapSetInformation(HeapOptimizeResources)` for every heap
+//! with a low-fragmentation front (their caches emptied, free pages
+//! decommitted) and `HeapCompact` of the process heap. Heaps of others made
+//! without serialisation are left alone (they cannot have that front, and
+//! only the process heap is compacted). Each trim takes the heaps' locks
+//! for its time: said on the line with the MB given back.
 
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -185,6 +204,162 @@ fn heaps() -> (u64, u64, u64) {
     (got as u64, committed, allocated)
 }
 
+/// The process heaps: for each, whether it is the process heap, bytes
+/// committed and allocated; the biggest committed first.
+fn heap_list() -> Vec<(bool, u64, u64)> {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
+    // SAFETY: asks for the count only.
+    let n = unsafe { GetProcessHeaps(0, std::ptr::null_mut()) } as usize;
+    let mut handles = vec![std::ptr::null_mut(); n + 16];
+    // SAFETY: room for the handles given.
+    let got = (unsafe { GetProcessHeaps(handles.len() as u32, handles.as_mut_ptr()) } as usize).min(handles.len());
+    // SAFETY: plain call.
+    let process = unsafe { GetProcessHeap() };
+    let mut out: Vec<(bool, u64, u64)> = handles[..got]
+        .iter()
+        .filter_map(|&heap| {
+            let mut s = HEAP_SUMMARY { cb: size_of::<HEAP_SUMMARY>() as u32, ..Default::default() };
+            // SAFETY: a heap of the process; a sized structure.
+            (unsafe { HeapSummary(heap, 0, &mut s) } != 0).then_some((heap == process, s.cbCommitted as u64, s.cbAllocated as u64))
+        })
+        .collect();
+    out.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    out
+}
+
+/// `VICTORY_HEAP_TRIM`'s seconds (see the file), `None` off.
+fn heap_trim_s() -> Option<u64> {
+    static S: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let s = std::env::var("VICTORY_HEAP_TRIM").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&s| s > 0);
+        if let Some(s) = s {
+            tracing::info!("VICTORY_HEAP_TRIM={s}: the heaps' free memory is given back every {s} s");
+        }
+        s
+    })
+}
+
+/// Of [`heap_trim`] since the start: trims, bytes of commit given back,
+/// microseconds.
+static TRIMS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// With `VICTORY_HEAP_TRIM`: the trim if it is due (called each second on
+/// the meter's thread).
+pub(crate) fn heap_trim() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let Some(secs) = heap_trim_s() else {
+        return;
+    };
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if last != 0 && now < last + secs * 1000 {
+        return;
+    }
+    LAST.store(now.max(1), Relaxed);
+    let (before, after, us) = trim_now();
+    TRIMS[0].fetch_add(1, Relaxed);
+    TRIMS[1].fetch_add(before.saturating_sub(after), Relaxed);
+    TRIMS[2].fetch_add(us, Relaxed);
+    tracing::info!(
+        "heaps trimmed (VICTORY_HEAP_TRIM): the process's private commit {} -> {} MB in {:.1} ms",
+        before >> 20,
+        after >> 20,
+        us as f64 / 1000.0
+    );
+}
+
+/// The process's private commit (bytes).
+fn private_commit() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    c.PagefileUsage as u64
+}
+
+/// One trim (see the file): the private commit before and after, and its
+/// microseconds.
+fn trim_now() -> (u64, u64, u64) {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact, HeapOptimizeResources, HeapSetInformation};
+    /// `HEAP_OPTIMIZE_RESOURCES_INFORMATION`.
+    #[repr(C)]
+    struct Optimize {
+        version: u32,
+        flags: u32,
+    }
+    let before = private_commit();
+    let at = std::time::Instant::now();
+    let info = Optimize { version: 1, flags: 0 };
+    // SAFETY: every heap with a low-fragmentation front (the null handle);
+    // a sized structure of the documented layout.
+    unsafe { HeapSetInformation(std::ptr::null_mut(), HeapOptimizeResources, (&raw const info).cast(), size_of::<Optimize>()) };
+    // SAFETY: the process heap, serialised, alive as long as the process.
+    unsafe { HeapCompact(GetProcessHeap(), 0) };
+    let us = at.elapsed().as_micros() as u64;
+    (before, private_commit(), us)
+}
+
+/// The third line: memory by subsystem (see the file).
+fn subsystem_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let heaps = heap_list();
+    let heap_text = heaps
+        .iter()
+        .take(6)
+        .map(|&(process, c, a)| format!("{}{:.0}/{:.0}", if process { "process heap " } else { "" }, mb(c), mb(a)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let kept = crate::pipeline::kept();
+    let dxil = crate::pipeline::DXIL.each_ref().map(|n| n.load(Relaxed));
+    let [made, loaded, distinct] = crate::pipeline::host_pipeline_counts();
+    let [sampled, valid, zero, side_bytes] = crate::wset::plain_zero_sample(2048);
+    let pct = |n: u64, of: u64| if of == 0 { 0.0 } else { n as f64 * 100.0 / of as f64 };
+    let trims = TRIMS.each_ref().map(|n| n.load(Relaxed));
+    // `VICTORY_SIDE_ZEROS` (`crate::shadow::side_zeros`): what it kept out.
+    let zeros = if crate::shadow::side_zeros() != 0 {
+        let (clear, [copies, left, sent, misses, marked]) = crate::shadow::side_zero_counts();
+        format!(
+            "; VICTORY_SIDE_ZEROS={}: pages never stored {:.0} (kept out of memory unless read), since the last line pages left out              {left} (by whole copies {copies}), sent up as zeros {:.1}, pages marked stored {marked}, check misses {misses}",
+            crate::shadow::side_zeros(),
+            mb(clear),
+            mb(sent),
+        )
+    } else {
+        String::new()
+    };
+    let ours = victory_core::oom::count::alive()
+        .map_or("not counted (VICTORY_HEAP_COUNT=1 counts it)".to_owned(), |(b, n)| format!("{:.0} in {n} blocks", b as f64 / (1 << 20) as f64));
+    tracing::info!(
+        "memory by subsystem (MB, VICTORY_MEM_LINE): heaps committed/allocated, biggest first: {heap_text} ({} heaps); our own \
+         blocks under 1 MiB in the heap {ours}; shader containers {} {:.0}, translations {} {:.0} (host code held now {:.0}; \
+         VICTORY_DXIL_DROP: let go {} {:.0}, read again {} {:.0} in {:.0} ms, differing or failed {}); host pipelines compiled \
+         {made}, loaded from the library {loaded}, title graphics pipelines {distinct}; VICTORY_HEAP_TRIM: {} trims gave back {:.0} \
+         in {:.0} ms; plain CPU sides {:.0}: of {sampled} pages sampled {:.1}% in the working set, {:.1}% of those all zeros (~{:.0} MB){zeros}",
+        heaps.len(),
+        kept[0],
+        mb(kept[1]),
+        kept[2],
+        mb(kept[3]),
+        mb(dxil[0]),
+        dxil[1],
+        mb(dxil[2]),
+        dxil[3],
+        mb(dxil[4]),
+        dxil[5] as f64 / 1e6,
+        dxil[6],
+        trims[0],
+        mb(trims[1]),
+        trims[2] as f64 / 1e3,
+        mb(side_bytes),
+        pct(valid, sampled),
+        pct(zero, valid),
+        mb(side_bytes) * pct(valid, sampled) / 100.0 * pct(zero, valid) / 100.0,
+    );
+}
+
 /// What the last line saw, for the differences per frame.
 #[derive(Default)]
 struct Last {
@@ -299,6 +474,11 @@ pub(crate) fn line(frames: f64) {
         mb(video[3]),
         alive(0),
     );
+    // Every fifth line: the third (it samples sides' pages and walks the heaps).
+    static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) % 5 == 0 {
+        subsystem_line();
+    }
     last.process = process.or(last.process);
     last.system = system.or(last.system);
     last.times = times.or(last.times);
@@ -367,5 +547,53 @@ mod tests {
         let (n, committed, allocated) = heaps();
         assert!(n >= 1);
         assert!(committed >= allocated && committed > 0);
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    /// The heaps are listed with the process heap among them, biggest first.
+    #[test]
+    fn heaps_are_listed_with_the_process_heap() {
+        let list = heap_list();
+        assert!(list.iter().any(|h| h.0), "the process heap is listed");
+        assert!(list.windows(2).all(|w| w[0].1 >= w[1].1));
+        assert!(list.iter().all(|h| h.1 >= h.2));
+    }
+
+    /// A trim gives back what blocks let go left committed in the process
+    /// heap (measured: the numbers are printed with `--nocapture`).
+    #[test]
+    fn a_trim_gives_back_freed_heap_memory() {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapAlloc, HeapFree};
+        // SAFETY: plain call.
+        let heap = unsafe { GetProcessHeap() };
+        const N: usize = 60_000;
+        const SIZE: usize = 3000;
+        // SAFETY: blocks of the process heap, written and freed here.
+        let blocks: Vec<usize> = (0..N)
+            .map(|_| unsafe {
+                let p = HeapAlloc(heap, 0, SIZE) as *mut u8;
+                assert!(!p.is_null());
+                p.write_bytes(1, SIZE);
+                p as usize
+            })
+            .collect();
+        let held = private_commit();
+        for p in blocks {
+            // SAFETY: a block of ours from that heap.
+            unsafe { HeapFree(heap, 0, p as *const _) };
+        }
+        let (before, after, us) = trim_now();
+        println!(
+            "heap trim: {} MB committed with the blocks, {} MB after their release, {} MB after the trim, {:.2} ms",
+            held >> 20,
+            before >> 20,
+            after >> 20,
+            us as f64 / 1000.0
+        );
+        assert!(after <= before + (8 << 20));
     }
 }

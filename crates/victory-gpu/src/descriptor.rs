@@ -1339,7 +1339,9 @@ type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry)
 /// and a released resource take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+/// (`VICTORY_THIN_LEAN`: its readers on locks of their own,
+/// `crate::sharded`.)
+static VIEWS: crate::sharded::Sharded<Views> = crate::sharded::Sharded::new(Views {
     list: Vec::new(),
     index: FastMap::with_hasher(std::hash::BuildHasherDefault::new()),
     by_resource: FastMap::with_hasher(std::hash::BuildHasherDefault::new()),
@@ -1358,7 +1360,9 @@ struct ViewShapes {
     shape_index: FastMap<u64, u32>,
 }
 
-static VIEW_SHAPES: std::sync::RwLock<ViewShapes> = std::sync::RwLock::new(ViewShapes {
+/// (`VICTORY_THIN_LEAN`: its readers on locks of their own,
+/// `crate::sharded`.)
+static VIEW_SHAPES: crate::sharded::Sharded<ViewShapes> = crate::sharded::Sharded::new(ViewShapes {
     shapes: Vec::new(),
     shape_index: FastMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
@@ -1610,6 +1614,7 @@ impl Views {
             return;
         }
         self.index.remove(&view);
+        views_changed();
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
     }
@@ -1677,20 +1682,20 @@ fn words_for(view: View) -> [u32; 2] {
     views_write().entry(view)
 }
 
-fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+fn views_read() -> crate::sharded::ReadGuard<'static, Views> {
+    VIEWS.read()
 }
 
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+fn views_write() -> crate::sharded::WriteGuard<'static, Views> {
+    VIEWS.write()
 }
 
-fn shapes_read() -> std::sync::RwLockReadGuard<'static, ViewShapes> {
-    VIEW_SHAPES.read().unwrap_or_else(|e| e.into_inner())
+fn shapes_read() -> crate::sharded::ReadGuard<'static, ViewShapes> {
+    VIEW_SHAPES.read()
 }
 
-fn shapes_write() -> std::sync::RwLockWriteGuard<'static, ViewShapes> {
-    VIEW_SHAPES.write().unwrap_or_else(|e| e.into_inner())
+fn shapes_write() -> crate::sharded::WriteGuard<'static, ViewShapes> {
+    VIEW_SHAPES.write()
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1960,12 +1965,29 @@ pub(crate) fn forget(resource: usize) {
             continue;
         }
         views.index.remove(&view);
+        views_changed();
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
     }
+}
+
+/// How often an entry of [`Views`] was freed (its generation moved on, so
+/// that records naming it name no view any more): while this stands still,
+/// a record that named a view still names the same one
+/// (`crate::draw`'s tables memo, `VICTORY_TABLES_MEMO`).
+static VIEWS_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// An entry is freed: under the writer's lock, before its generation moves.
+fn views_changed() {
+    VIEWS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// See [`VIEWS_CHANGED`].
+pub(crate) fn views_changes() -> u64 {
+    VIEWS_CHANGED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -2748,7 +2770,7 @@ mod tests {
         let resource = |g: u32| -> [u32; 14] { [3, g, 0, 0, 7877, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, g] };
         let shader = |g: u32, level: u32| -> [u32; 16] { [98, 4, 0x1688, g, level, 5, 0, 0, g, g, 0x1000, 13, g, g, g, g] };
         let unordered = |g: u32| -> [u32; 16] { [28, 4, 1, 0, g, g, g, g, g, g, 0x1000, 13, g, g, g, g] };
-        let shapes = || VIEW_SHAPES.read().unwrap().shapes.iter().filter(|s| s.1[4] == 7877).count();
+        let shapes = || VIEW_SHAPES.read().shapes.iter().filter(|s| s.1[4] == 7877).count();
         for g in 1..5_000 {
             create_placed_srv(null, &resource(g), &shader(g, 0), at);
             create_placed_uav(null, &resource(g), &unordered(g), at);
@@ -2849,8 +2871,8 @@ mod tests {
             View::Placed(_, r, _) => *r == resource,
             _ => false,
         };
-        let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEW_SHAPES.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let entries = || VIEWS.read().list.iter().filter(|(v, _)| mine(v)).count();
+        let shapes = || VIEW_SHAPES.read().shapes.iter().filter(|s| s.1 == resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -2893,7 +2915,9 @@ mod tests {
         let resource = 0x7777_0000usize as This;
         create_srv(null, resource, std::ptr::null(), a);
         assert_eq!(view(a), Some(View::Shader(0x7777_0000, None)));
+        let changes = views_changes();
         forget(0x7777_0000);
+        assert!(views_changes() > changes, "a freed entry is counted (tables memo)");
         assert_eq!(view(a), None, "stale after release");
         create_srv(null, resource, std::ptr::null(), b);
         assert_eq!(view(b), Some(View::Shader(0x7777_0000, None)));

@@ -270,6 +270,16 @@ pub(crate) fn now() -> (bool, Option<u8>) {
     }
 }
 
+/// Logical processor `lp` of group 0: its core's index, and whether it is a
+/// slow core (`None`: not known). For `crate::cpuclock`.
+pub(crate) fn place_of(lp: usize) -> Option<(u8, bool)> {
+    let (by_index, best) = processors();
+    match by_index.get(lp) {
+        Some(&(class, core)) if class != u8::MAX => Some((core, class < *best)),
+        _ => None,
+    }
+}
+
 /// Threads that asked: a handle of each, and what it is ([`Role`]).
 static ASKED: std::sync::Mutex<Vec<(usize, Role)>> = std::sync::Mutex::new(Vec::new());
 
@@ -285,6 +295,23 @@ enum Role {
     /// A thread named by `VICTORY_SIBLING` ([`sibling_of`]): the second
     /// logical processor of the submitting thread's core too, or only.
     Sibling(bool),
+    /// The wide pool's thread of this number with `VICTORY_WIDE_HOT_CORES`
+    /// ([`keep_wide_on_own_core`]): one fast core's logical processors.
+    Own(usize),
+}
+
+/// The fast sets core by core (each core's logical processors, cores in
+/// order), the submitting thread's own core (`own`) left out.
+fn fast_cores(sets: &[(u32, u8, u8)], fast: &[u32], own: &[u32]) -> Vec<Vec<u32>> {
+    let mut cores: Vec<(u8, Vec<u32>)> = Vec::new();
+    for &(id, _, core) in sets.iter().filter(|s| fast.contains(&s.0) && !own.contains(&s.0)) {
+        match cores.iter_mut().find(|c| c.0 == core) {
+            Some(c) => c.1.push(id),
+            None => cores.push((core, vec![id])),
+        }
+    }
+    cores.sort_by_key(|c| c.0);
+    cores.into_iter().map(|c| c.1).collect()
 }
 
 /// Whether the landing pool's threads (`victory-land`) are put on the slow
@@ -336,6 +363,8 @@ pub(crate) fn settle() {
         None => fast.clone(),
     };
     let slow = slow_by_class(&sets);
+    // (`VICTORY_WIDE_HOT_CORES`: a core to each of the wide pool's threads.)
+    let own_cores = fast_cores(&sets, &fast, one.as_ref().map_or(&[], |o| &o.0));
     // With `VICTORY_ISOLATE_SUBMIT`: the core's first logical processor for
     // the submitting thread, its second for the threads `VICTORY_SIBLING`
     // names (with the others, or alone).
@@ -355,6 +384,7 @@ pub(crate) fn settle() {
                     &beside
                 }
             }
+            (_, Role::Own(i)) if !own_cores.is_empty() => &own_cores[i % own_cores.len()],
             _ => &helpers,
         };
         // SAFETY: a handle kept open, and the system's own set ids.
@@ -410,7 +440,70 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// [`keep_helper_on_fast_cores`] for the wide pool's thread number `i`
+/// with `VICTORY_WIDE_HOT_CORES=1` (`crate::widehot`): the logical
+/// processors of one fast core, a different one for each thread as far as
+/// there are (the submitting thread's own core left out where it has one,
+/// `VICTORY_LANE_CORE`). Two threads of ours on one core share its units: 28%
+/// of the wide pool's pieces ran so (run t38-base-2).
+pub(crate) fn keep_wide_on_own_core(i: usize) {
+    ask_as("victory-wide", 2, Some(Role::Own(i)));
+}
+
+/// Where the threads that translate lists run (`VICTORY_THIN_CORES`; 0 when
+/// unset): 0, as [`keep_many_on_fast_cores`] has it (by default nothing is
+/// asked: any core, fast or slow, beside the title's threads and ours); 1,
+/// the slow cores only, where the processor has two kinds; 2, the fast
+/// cores, as the helpers (without the submitting thread's core where
+/// `VICTORY_LANE_CORE` or `VICTORY_ISOLATE_SUBMIT` gives it one), whatever
+/// `VICTORY_FAST_CORES` says.
+///
+/// Why: their per-call time grew with their number (run t56: 4.8 us a call
+/// on 8 threads, 6.2 on 16, against 3.5 at the title's call), partly the
+/// threads sharing cores: with 16 of them, the submitting thread, its pools
+/// and the title's threads on 28 logical processors some ran on slow cores
+/// and on the second logical processor of a fast core beside the
+/// submitting thread or one it waits for. 1 leaves the fast cores to the
+/// submitting thread and the title, at the cost of slower translation
+/// (the frame line `list translation` tells which share of pieces ran on a
+/// slow core and the threads' own processor time against their wall
+/// time); 2 keeps translation fast but beside the rest on the fast cores.
+pub(crate) fn list_cores() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_THIN_CORES").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Asks for the cores of a thread that translates lists ([`list_cores`]).
+pub(crate) fn keep_list_thread(_i: usize) {
+    match list_cores() {
+        1 => ask_forced("victory-list", Role::Slow),
+        2 => ask_forced("victory-list", Role::Fast),
+        _ => keep_many_on_fast_cores("victory-list"),
+    }
+}
+
 fn ask(what: &str, from: u32) {
+    ask_as(what, from, None);
+}
+
+/// [`ask_as`] with `role`, whatever the stage of `VICTORY_FAST_CORES`
+/// (as one of many threads ahead of the frame for the priority tiers).
+fn ask_forced(what: &str, role: Role) {
+    FORCED.set(true);
+    ask_as(what, 3, Some(role));
+    FORCED.set(false);
+}
+
+thread_local! {
+    /// In [`ask_forced`].
+    static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn ask_as(what: &str, from: u32, role: Option<Role>) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,
     };
@@ -425,7 +518,7 @@ fn ask(what: &str, from: u32) {
     }
     // (A thread `VICTORY_SIBLING` names asks whatever the stage.)
     let sibling = if isolate() { sibling_of(what) } else { None };
-    if stage() < from && sibling.is_none() {
+    if stage() < from && sibling.is_none() && !FORCED.get() {
         return;
     }
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
@@ -446,6 +539,7 @@ fn ask(what: &str, from: u32) {
         return;
     }
     let role = match what {
+        _ if role.is_some() && sibling.is_none() => role.unwrap_or(Role::Fast),
         "victory-submit" => Role::Lane,
         _ if sibling.is_some() => Role::Sibling(sibling == Some(true)),
         "victory-land" if land_slow() => Role::Slow,
@@ -616,6 +710,20 @@ impl Priority {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wide_pools_cores_are_the_fast_ones_one_by_one_but_the_lanes() {
+        let sets: Vec<(u32, u8, u8)> = (0..16).map(|n| (n, 1, n as u8 / 2 * 2)).chain((16..20).map(|n| (n, 0, n as u8))).collect();
+        let fast = fast_by_class(&sets);
+        let cores = fast_cores(&sets, &fast, &[]);
+        assert_eq!(cores.len(), 8);
+        assert_eq!(cores[0], [0, 1]);
+        assert_eq!(cores[7], [14, 15]);
+        let (own, _) = one_core(&sets).unwrap();
+        let cores = fast_cores(&sets, &fast, &own);
+        assert_eq!(cores.len(), 7);
+        assert!(cores.iter().all(|c| !c.contains(&14) && !c.contains(&15)));
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {

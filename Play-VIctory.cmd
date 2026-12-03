@@ -72,7 +72,9 @@ if not defined VICTORY_TEXBACK_NO_WAIT set "VICTORY_TEXBACK_NO_WAIT=1"
 if not defined VICTORY_TEXSPK_PASS_MS set "VICTORY_TEXSPK_PASS_MS=8"
 if not defined VICTORY_KEEP_OTHER set "VICTORY_KEEP_OTHER=1"
 if not defined VICTORY_THIN set "VICTORY_THIN=1"
-if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
+rem 16 parts and 96 lists joined at most: 3 Dec ABBA walking runs t52-*, 41.5 -> 39.3 ms, 3 pairs of 3.
+if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=16"
+if not defined VICTORY_JOIN_LISTS set "VICTORY_JOIN_LISTS=96"
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
 rem No levels on demand: textures waited without their levels and showed black
 rem walls, ceilings and faces on Series X (runs x7 against x8, 30 Nov); held
@@ -218,6 +220,34 @@ rem out past the frame's budget anyway), at most 60 ms a pipeline (johncitizen/V
 rem 2 Dec ABBA walking runs t37-*, median 44.8 -> 41.6 ms, frames over 50 ms 263 -> 113 a minute.
 if not defined VICTORY_PIPELINE_SKIP_COMPILES set "VICTORY_PIPELINE_SKIP_COMPILES=1"
 if not defined VICTORY_PIPELINE_WAIT_EACH_MS set "VICTORY_PIPELINE_WAIT_EACH_MS=60"
+rem Mapped card windows compared in a mirror in RAM instead of read over PCIe (50 MB/s), guard
+rem closes in runs over read-only gaps, landings' write-watch askings combined across threads
+rem (ours): 3 Dec ABBA walking runs t41-*, median 46.0 -> 39.4 ms, frames +18%, all 3 pairs won.
+if not defined VICTORY_BAR_MIRROR set "VICTORY_BAR_MIRROR=1"
+if not defined VICTORY_GUARD_CLOSE_GAPS set "VICTORY_GUARD_CLOSE_GAPS=2"
+if not defined VICTORY_LAND_ASK_COMBINE set "VICTORY_LAND_ASK_COMBINE=1"
+rem Arenas of title memory by address left out of the kernel's askings (memory.rs tells its own
+rem writes; check run t45-check: 0 untold), the first fine fault opening the parts last told,
+rem our writes opening guards under the shared lock (ours): 3 Dec ABBA walking runs t44-*, t45-*,
+rem median 45.9 -> 37.7 ms (t45), frames +12%.
+if not defined VICTORY_MEMORY_OWNED set "VICTORY_MEMORY_OWNED=1"
+if not defined VICTORY_GUARD_FINE_GUESS set "VICTORY_GUARD_FINE_GUESS=1"
+if not defined VICTORY_GUARD_OPEN_SHARED set "VICTORY_GUARD_OPEN_SHARED=1"
+rem The fine faults' map split in 64 and no map held across a protection change, faults opening
+rem the parts seen faulting before (ours): 3 Dec runs t47-*, the handler's time on the title's
+rem threads 21 -> 9 ms a frame (the fine faults' lock 10.3 -> 0.1 ms); frame median unchanged.
+if not defined VICTORY_GUARD_FINE_SHARDS set "VICTORY_GUARD_FINE_SHARDS=1"
+if not defined VICTORY_GUARD_FINE_PREDICT set "VICTORY_GUARD_FINE_PREDICT=1"
+rem The line's thread: heads told without a wait first, joined write ranges kept, the sweep riding
+rem up to 6 s for a moment with nothing in the air, fence waits going once their signal is behind
+rem flights sent; one call to the queue around the card compare, clamp scratch enhanced barriers
+rem (ours): 3 Dec ABBA walking runs t48-*, median 40.8 -> 37.9 ms (lane) and 38.0 ms (call).
+if not defined VICTORY_LANE_LEAN set "VICTORY_LANE_LEAN=1"
+if not defined VICTORY_JOIN_KEPT set "VICTORY_JOIN_KEPT=1"
+if not defined VICTORY_SWEEP_RIDE set "VICTORY_SWEEP_RIDE=6000"
+if not defined VICTORY_WAITS_AHEAD set "VICTORY_WAITS_AHEAD=1"
+if not defined VICTORY_ONE_CALL set "VICTORY_ONE_CALL=1"
+if not defined VICTORY_CLAMP_SCRATCH_ENHANCED set "VICTORY_CLAMP_SCRATCH_ENHANCED=1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 rem Opt-in, off here (ours, A/B pending): the frame limit lets the next frame
 rem be prepared once the flights still on the card write nothing back into

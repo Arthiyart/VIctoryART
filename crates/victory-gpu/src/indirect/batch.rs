@@ -14,8 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, Lead, lead_barriers};
-use crate::host::transition;
+use super::{Clamp, Lead, scratch_after, scratch_lead};
 
 /// The jobs of one pass.
 pub(crate) const JOBS: u32 = 256;
@@ -347,15 +346,12 @@ pub(super) fn record_groups_lead(
     groups: u32,
     lead: Lead,
 ) {
-    let after = transition(
-        dst,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-    );
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
+    // (`super::enhanced_scratch`: the scratch buffer's two state changes
+    // may be enhanced buffer barriers.)
     unsafe {
-        lead_barriers(l, lead, transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        scratch_lead(l, lead, dst, before);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -367,6 +363,6 @@ pub(super) fn record_groups_lead(
         l.Dispatch(groups, 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
-        l.ResourceBarrier(&[after]);
+        scratch_after(l, dst);
     }
 }

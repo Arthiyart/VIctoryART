@@ -783,7 +783,27 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for (i, ((shadow, ranges), copy)) in dirty.iter().zip(&copies).enumerate() {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, p, to, n)| (from + a, memory.0[p].data + to as usize, n)));
+        for &(a, p, to, n) in &copy.runs {
+            let dst = memory.0[p].data + to as usize;
+            // With `VICTORY_SIDE_ZEROS`: pages of the CPU side never stored
+            // hold zeros, written here instead of read from the side (which
+            // would bring them into memory).
+            match shadow.side_zero_runs(a, n) {
+                None => moves.push((from + a, dst, n)),
+                Some(parts) => {
+                    for (x, y, zero) in parts {
+                        if zero {
+                            // SAFETY: inside the memory, which has room for
+                            // the run where it was placed.
+                            unsafe { std::ptr::write_bytes((dst + x) as *mut u8, 0, y - x) };
+                            crate::shadow::ZERO_STATS[2].fetch_add((y - x) as u64, Ordering::Relaxed);
+                        } else {
+                            moves.push((from + a + x, dst + x, y - x));
+                        }
+                    }
+                }
+            }
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.0[copy.pairs.0].data + copy.pairs.1 as usize;
         for (j, ranges) in ranges.chunks(RUNS_AT_A_TIME).enumerate() {
@@ -797,6 +817,15 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     }
+    // (`VICTORY_BESIDE_OWN`: the long copies begun before the words are
+    // scattered, beside them: the runs and the pairs go to places of their
+    // own in the memory, and both only read the CPU sides.)
+    let mode = take_beside();
+    let early = (mode == 1 && crate::shadow::beside_own()).then(|| {
+        STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+        STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+        crate::shadow::copy_all_beside(std::mem::take(&mut moves))
+    });
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
@@ -815,13 +844,16 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    if early.is_none() {
+        STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+        STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    }
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.2)).sum(), Ordering::Relaxed);
     // From ProjectLeonida/mandy 7b907de52 (VICTORY_SEND_TAKE_BESIDE).
-    let mode = take_beside();
     let moved = if mode == 2 { moves.clone() } else { Vec::new() };
-    let beside = if mode == 0 {
+    let beside = if let Some(early) = early {
+        Some(early)
+    } else if mode == 0 {
         crate::shadow::copy_all(moves);
         None
     } else {

@@ -113,17 +113,36 @@ pub(crate) static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 const MOST_MS: u32 = 500;
 
 /// `reads` sorted by copy and address, touching ranges of a copy joined.
-fn normalized(mut reads: Vec<(u64, usize, usize)>) -> Vec<(u64, usize, usize)> {
+pub(super) fn normalized(mut reads: Vec<(u64, usize, usize)>) -> Vec<(u64, usize, usize)> {
     reads.retain(|r| r.1 < r.2);
     reads.sort_unstable();
-    let mut out: Vec<(u64, usize, usize)> = Vec::with_capacity(reads.len());
-    for r in reads {
-        match out.last_mut() {
+    joined_sorted(reads)
+}
+
+/// [`normalized`] sorted by copy and start only (`VICTORY_LINE_REUSE`): the
+/// same ranges, since two of a copy with the same start are joined whatever
+/// their order (`crate::host::line_reuse`).
+pub(super) fn normalized_by_key(mut reads: Vec<(u64, usize, usize)>) -> Vec<(u64, usize, usize)> {
+    reads.retain(|r| r.1 < r.2);
+    reads.sort_unstable_by_key(|r| (r.0, r.1));
+    joined_sorted(reads)
+}
+
+/// Sorted `reads` with touching ranges of a copy joined (in place).
+fn joined_sorted(mut reads: Vec<(u64, usize, usize)>) -> Vec<(u64, usize, usize)> {
+    let mut kept = 0usize;
+    for i in 0..reads.len() {
+        let r = reads[i];
+        match kept.checked_sub(1).map(|k| &mut reads[k]) {
             Some(last) if last.0 == r.0 && r.1 <= last.2 => last.2 = last.2.max(r.2),
-            _ => out.push(r),
+            _ => {
+                reads[kept] = r;
+                kept += 1;
+            }
         }
     }
-    out
+    reads.truncate(kept);
+    reads
 }
 
 /// The card's fence as far as known, asked again.
@@ -136,7 +155,7 @@ fn done_now() -> u64 {
 /// ranges its refreshes took of copies with one side (copy id, title
 /// address, end). Under the submission lock.
 pub(crate) fn flown(fence: u64, reads: Vec<(u64, usize, usize)>) {
-    let reads = normalized(reads);
+    let reads = if super::line_reuse::on() { normalized_by_key(reads) } else { normalized(reads) };
     let frame = FRAME.load(Ordering::Acquire);
     let done = done_now();
     let mut log = LOG.write().unwrap_or_else(|e| e.into_inner());

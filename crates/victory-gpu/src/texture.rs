@@ -921,12 +921,14 @@ pub(crate) fn let_go_idle() {
 /// the host, not in title memory, which stays as it was.
 /// (Asked for every texture slot brought up to date: behind a
 /// reader-writer lock.)
-static HOST_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<usize>>> = std::sync::RwLock::new(None);
+/// (`VICTORY_THIN_LEAN`: its readers on locks of their own, `crate::sharded`:
+/// every shader view of a texture on every draw looks.)
+static HOST_WRITTEN: crate::sharded::Sharded<Option<std::collections::HashSet<usize>>> = crate::sharded::Sharded::new(None);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
-        let mut set = crate::lockstat::write(crate::lockstat::L::HostWritten, &HOST_WRITTEN);
+        let mut set = crate::lockstat::write_sharded(crate::lockstat::L::HostWritten, &HOST_WRITTEN);
         set.get_or_insert_with(Default::default).insert(resource as usize)
     };
     // Diagnostics (run 177): where its title memory is, for placed views
@@ -967,6 +969,20 @@ pub(crate) fn gpu_write_inherit() -> bool {
 /// with its description ([`made_over`]), whose host copy has not taken that
 /// one's texels yet: the old texture and the address, by the new texture.
 static HEIRS: Mutex<Option<HashMap<usize, (usize, u64)>>> = Mutex::new(None);
+
+/// Whether [`HEIRS`] may hold an entry: set (with the table held) before one
+/// goes in, cleared (with it held) when it is found empty. With
+/// `VICTORY_THIN_LEAN` ([`crate::list::lean`]) a look for a texture is not
+/// made, nor the table's lock taken, while it is clear: the table is empty
+/// nearly always, and every shader view of a texture on every draw looked.
+/// Exact: a texture goes in when it is made ([`made_over`]), before any list
+/// can name it, so a look that finds the flag clear finds no entry of its.
+static HEIRS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a look in [`HEIRS`] can find nothing, without taking its lock.
+fn no_heirs() -> bool {
+    crate::list::lean() && !HEIRS_ANY.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Since the start: textures made over one the host copied into
 /// ([`made_over`]), of them those that took its texels ([`inherit`]), and
@@ -1011,11 +1027,9 @@ pub(crate) fn made_over(resource: usize, address: u64, words: &[u32; 14]) {
     let Some(old) = old else { return };
     let inherit = gpu_write_inherit();
     if inherit {
-        HEIRS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(HashMap::new)
-            .insert(resource, (old, address));
+        let mut heirs = HEIRS.lock().unwrap_or_else(|e| e.into_inner());
+        HEIRS_ANY.store(true, std::sync::atomic::Ordering::Release);
+        heirs.get_or_insert_with(HashMap::new).insert(resource, (old, address));
     }
     let n = INHERITED[0].fetch_add(1, Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {
@@ -1040,6 +1054,9 @@ pub(crate) fn made_over(resource: usize, address: u64, words: &[u32; 14]) {
 /// Whether `resource` waits to take the texels of a texture the host copied
 /// into ([`made_over`]).
 pub(crate) fn heir(resource: usize) -> bool {
+    if no_heirs() {
+        return false;
+    }
     HEIRS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1058,9 +1075,16 @@ fn inherit(list: &HostList, resource: This) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
+    if no_heirs() {
+        return false;
+    }
     let taken = {
         let mut heirs = HEIRS.lock().unwrap_or_else(|e| e.into_inner());
-        heirs.as_mut().filter(|h| !h.is_empty()).and_then(|h| h.remove(&(resource as usize)))
+        let taken = heirs.as_mut().filter(|h| !h.is_empty()).and_then(|h| h.remove(&(resource as usize)));
+        if heirs.as_ref().is_none_or(HashMap::is_empty) {
+            HEIRS_ANY.store(false, std::sync::atomic::Ordering::Release);
+        }
+        taken
     };
     let Some((old, address)) = taken else {
         return false;
@@ -1206,7 +1230,7 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
-    crate::lockstat::read(crate::lockstat::L::HostWritten, &HOST_WRITTEN)
+    crate::lockstat::read_sharded(crate::lockstat::L::HostWritten, &HOST_WRITTEN)
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
 }
@@ -1286,7 +1310,7 @@ pub(crate) fn forget(resource: usize) {
         map.remove(&resource);
     }
     // (Held to the end, as before.)
-    let mut set = crate::lockstat::write(crate::lockstat::L::HostWritten, &HOST_WRITTEN);
+    let mut set = crate::lockstat::write_sharded(crate::lockstat::L::HostWritten, &HOST_WRITTEN);
     let was_written = set.as_mut().is_some_and(|set| set.remove(&resource));
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
@@ -1297,10 +1321,16 @@ pub(crate) fn forget(resource: usize) {
         HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
     }
     // Neither an heir any more, nor anything to inherit from ([`made_over`]).
-    if let Some(heirs) = HEIRS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        && !heirs.is_empty()
     {
-        heirs.retain(|&heir, &mut (old, _)| heir != resource && old != resource);
+        let mut guard = HEIRS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(heirs) = guard.as_mut()
+            && !heirs.is_empty()
+        {
+            heirs.retain(|&heir, &mut (old, _)| heir != resource && old != resource);
+        }
+        if guard.as_ref().is_none_or(HashMap::is_empty) {
+            HEIRS_ANY.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
@@ -1488,7 +1518,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if inherit(list, resource) {
         return;
     }
-    let host_written = crate::lockstat::read(crate::lockstat::L::HostWritten, &HOST_WRITTEN)
+    let host_written = crate::lockstat::read_sharded(crate::lockstat::L::HostWritten, &HOST_WRITTEN)
         .as_ref()
         .is_some_and(|set| set.contains(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents

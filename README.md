@@ -17,22 +17,28 @@ with 16 GB of RAM. The default mode, in the launcher and in every test, is:
 Xbox Series X profile, ray tracing on, AMD FSR 4 in performance mode, no frame
 generation, output at the screen's size (1080p here).
 
-## Where it stands (1 December 2026)
+## Where it stands (4 December 2026)
 
 Measured on one PC: Windows 11, Intel CPU, AMD RX 9070 XT (16 GB), 16 GB of
-RAM, in the open world, default mode, 1080p.
+RAM, in the open world, default mode, 1080p. Since 3 December every test
+walks: the character gets out of the car, walks forward and turns the camera.
+Each change is compared in ABBA pairs of 160 s runs.
 
 | | fps |
 |---|---|
 | Start of 30 November (ray tracing on) | 10-15 |
-| Morning of 30 November, default mode | about 14 |
-| Now, default mode | **about 19-20** |
-| With 2 frames in flight (`VICTORY_FRAMES_IN_FLIGHT=2`, not the default) | about 22 |
+| 1 December, default mode | about 19-20 |
+| Start of 3 December, walking | about 22 (46 ms a frame) |
+| Now, walking | **about 27** (median 36-38 ms a frame, best runs 34-35 ms) |
 
-What sets the frame rate now is the CPU. The thread that prepares the card's
-work takes about 46 ms a frame: memory refreshes 14-17 ms, write-watch queries
-and guards about 9 ms, copies in the card's memory about 7 ms. The card's own
-work is about 30 ms a frame, of which the title's is about 23 ms.
+30 fps stable (33.3 ms a frame) is the next step. The title caps itself at
+30 fps, so 33.3 ms is also the floor until that cap is lifted.
+
+What sets the frame rate now is our thread that prepares the card's work. It
+works about 33 ms a frame, of which about 7-9 ms are waits: on write-watch
+queries (about 3 ms), on the threads that translate the title's list calls
+(1-14 ms, the main source of slow seconds) and on the copy pool. The card is
+busy about 30 ms a frame, of which the title's own work is about 22 ms.
 
 What is known to be wrong:
 

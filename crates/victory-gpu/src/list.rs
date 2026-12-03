@@ -2665,9 +2665,60 @@ mod state {
     pub(super) use super::ignored_state as viewports;
 }
 
+/// Whether the threads that translate lists (`crate::list::thin`) share less
+/// per call (`VICTORY_THIN_LEAN=1`; off by default): what each call wrote to
+/// lines of memory every such thread writes (counts of draws and the like)
+/// is counted per thread and added up once a piece, and locks of tables that
+/// are empty nearly always are not taken when they are. What is recorded is
+/// the same.
+///
+/// Why: the same ~60k calls a frame took 289 ms of the threads' time on 8
+/// threads, 320 on 12 and 385 on 16 (run t56): a cost per call that grows
+/// with the threads is what calls pay for lines of memory they all write.
+pub(crate) fn lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_THIN_LEAN"))
+}
+
+thread_local! {
+    /// [`batch_counts`] is on for this thread.
+    static BATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The counts [`bump`] kept back, by counter.
+    static PENDING: std::cell::RefCell<Vec<(&'static std::sync::atomic::AtomicU64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Adds one to `counter`: at once, or kept back on this thread until
+/// [`batch_counts`] ends ([`lean`]). Counts only (lines of the log, the
+/// panel): none is read to decide what is recorded.
+#[inline]
+pub(crate) fn bump(counter: &'static std::sync::atomic::AtomicU64) {
+    if BATCHED.get() {
+        PENDING.with_borrow_mut(|p| match p.iter_mut().find(|e| std::ptr::eq(e.0, counter)) {
+            Some(e) => e.1 += 1,
+            None => p.push((counter, 1)),
+        });
+    } else {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// [`bump`]s on this thread are kept back from now on (`on`), or added now
+/// and no longer kept back.
+pub(crate) fn batch_counts(on: bool) {
+    BATCHED.set(on);
+    if !on {
+        PENDING.with_borrow_mut(|p| {
+            for (counter, n) in p.drain(..) {
+                counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
+}
+
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    TOTALS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    bump(&DRAWS);
+    bump(&TOTALS[0]);
 }
 
 /// Since the start, never reset (`crate::popwatch` takes the difference
@@ -2746,7 +2797,7 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     count_draw();
-    TOTALS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    bump(&TOTALS[2]);
     let Some((stride, args)) = crate::signature::layout(signature) else {
         #[cfg(windows)]
         if let Some(list) = host_list(this) {
@@ -2821,8 +2872,8 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    TOTALS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    bump(&DISPATCHES);
+    bump(&TOTALS[1]);
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {

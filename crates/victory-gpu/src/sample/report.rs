@@ -202,6 +202,84 @@ pub fn report(profile: &Profile, top: usize, name: &mut dyn FnMut(u64) -> String
     out
 }
 
+/// Who calls the functions named like `pattern` (a part of the name): per
+/// thread whose name holds `thread` (all when empty), the samples whose leaf
+/// (or, with `inclusive`, any frame) is such a function, grouped by the chain
+/// of up to `depth` distinct callers above it, the `top` chains first. Names
+/// of system modules are their nearest exports, so an unexported function
+/// shows as a neighbour: its callers say what it really is.
+pub fn callers(
+    profile: &Profile,
+    pattern: &str,
+    thread: &str,
+    depth: usize,
+    inclusive: bool,
+    top: usize,
+    name: &mut dyn FnMut(u64) -> String,
+) -> String {
+    let mut out = String::new();
+    let per_frame = (profile.frames > 0).then(|| profile.window_ms / profile.frames as f64);
+    let whole = per_frame.unwrap_or(1000.0);
+    let unit = if per_frame.is_some() { "ms/frame" } else { "ms/s" };
+    let mut names: HashMap<u64, String> = HashMap::new();
+    let mut named = |a: u64| names.entry(a).or_insert_with(|| name(a)).clone();
+    for (slot, t) in profile.threads.iter().enumerate() {
+        if !thread.is_empty() && !t.name.contains(thread) {
+            continue;
+        }
+        let total: u64 = profile.stacks.iter().filter(|s| s.thread == slot).map(|s| s.count).sum();
+        if total == 0 {
+            continue;
+        }
+        let mut chains: HashMap<String, u64> = HashMap::new();
+        let mut matched = 0u64;
+        for s in profile.stacks.iter().filter(|s| s.thread == slot) {
+            let frames: Vec<String> = s.frames.iter().enumerate().map(|(d, &f)| named(site(f, d))).collect();
+            let at = if inclusive {
+                frames.iter().position(|n| n.contains(pattern))
+            } else {
+                frames.first().filter(|n| n.contains(pattern)).map(|_| 0)
+            };
+            let Some(at) = at else { continue };
+            matched += s.count;
+            let mut chain: Vec<&str> = vec![frames[at].as_str()];
+            for n in &frames[at + 1..] {
+                if chain.len() > depth {
+                    break;
+                }
+                if chain.last() != Some(&n.as_str()) {
+                    chain.push(n);
+                }
+            }
+            *chains.entry(chain.join("
+      <- ")).or_default() += s.count;
+        }
+        let _ = writeln!(
+            out,
+            "
+thread {} \"{}\": `{pattern}` in {matched} of {total} samples ({:.3} {unit})",
+            t.id,
+            t.name,
+            matched as f64 / total as f64 * whole
+        );
+        let mut rows: Vec<(String, u64)> = chains.into_iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (chain, c) in rows.into_iter().take(top) {
+            let _ = writeln!(out, "  {:7.3} {unit}  {chain}", c as f64 / total as f64 * whole);
+        }
+    }
+    out
+}
+
+/// [`callers`] of a sampler's file, named as [`analyse`] names them.
+pub fn analyse_callers(file: &Path, pattern: &str, thread: &str, depth: usize, inclusive: bool, top: usize) -> Result<String, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut profile = Profile::parse(&text)?;
+    profile.modules.sort_by_key(|m| m.base);
+    let mut symbols = Symbols::new(&profile.modules);
+    Ok(callers(&profile, pattern, thread, depth, inclusive, top, &mut |a| symbols.name(a)))
+}
+
 /// Reads a sampler's file and prints its [`report`], the addresses named by
 /// the symbol files of the modules (dbghelp, from the system folder).
 pub fn analyse(file: &Path, top: usize) -> Result<String, String> {

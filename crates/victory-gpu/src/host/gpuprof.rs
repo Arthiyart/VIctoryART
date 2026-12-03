@@ -40,7 +40,7 @@ const CHUNK: u32 = 32;
 const CHUNKS: u32 = LIST_STAMPS / CHUNK;
 /// One-stamp lists for the brackets around whole lists ([`Seg`]), after
 /// the list stamps in the heap.
-const SLOTS: u32 = 2048;
+const SLOTS: u32 = 4096;
 /// A bracket slot whose list is waited for by the thread that sent it: it
 /// is read and freed by [`Waited::done`], never by a fence.
 const SYNC: u64 = u64::MAX - 1;
@@ -264,9 +264,14 @@ pub(crate) enum Seg {
     CardSync,
     /// A fetch of what shaders wrote to the card copies (copy-back).
     Fetch,
+    /// A host list's prelude (state transitions, depth twin copies, texture
+    /// uploads), stamped inside the prelude list itself: it lies inside its
+    /// submission's bracket, so it is not added to the card's busy time
+    /// again; it splits the submissions' "preludes and gaps" in two.
+    Prelude,
 }
 
-const SEGS: usize = 4;
+const SEGS: usize = 5;
 
 impl Seg {
     fn index(self) -> usize {
@@ -935,6 +940,46 @@ impl Waited {
     }
 }
 
+/// Two stamps written inside a host list's prelude ([`Seg::Prelude`]):
+/// at its start and at its end, each resolved into the read-back buffer by
+/// the prelude itself. Reserved as [`Host::prof_bracket`]'s are (guarded by
+/// a fence value some submissions on).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreludeStamp {
+    slots: [u32; 2],
+}
+
+impl PreludeStamp {
+    /// Records the stamp of the start (`end` false) or of the end into
+    /// `list`, open, and its resolve.
+    ///
+    /// # Safety
+    /// `list` is an open drawing-queue list.
+    pub(crate) unsafe fn record(&self, list: &ID3D12GraphicsCommandList, end: bool) {
+        let Some(dev) = dev() else { return };
+        let at = LIST_STAMPS + self.slots[usize::from(end)];
+        // SAFETY: the caller's; our heap and read-back buffer, a slot
+        // reserved for this prelude.
+        unsafe {
+            list.EndQuery(&dev.heap, D3D12_QUERY_TYPE_TIMESTAMP, at);
+            list.ResolveQueryData(&dev.heap, D3D12_QUERY_TYPE_TIMESTAMP, at, 1, &dev.back, u64::from(at) * 8);
+        }
+    }
+}
+
+/// The stamps of a prelude about to be recorded, in a timed frame
+/// (`None`: off, not timed now, or no slot free).
+pub(crate) fn prelude_stamp() -> Option<PreludeStamp> {
+    if !on() || !sampled_now() {
+        return None;
+    }
+    let host = super::host()?;
+    let target = NEXT_SIGNAL.load(Ordering::Relaxed).checked_add(8)?;
+    let (slots, _) = reserve(host, target, 2)?;
+    state().as_mut()?.pending.push(Pending { begin: slots[0], end: slots[1], seg: Seg::Prelude, target });
+    Some(PreludeStamp { slots: [slots[0], slots[1]] })
+}
+
 /// The next submission signals `value` at least (called under the
 /// submission lock).
 pub(super) fn next_signal(value: u64) {
@@ -1056,6 +1101,8 @@ fn split_input(agg: &Agg, labels: &[Label]) -> super::gpusplit::Input {
         compare: agg.segs[Seg::Compare.index()],
         card_sync: agg.segs[Seg::CardSync.index()],
         fetch: agg.segs[Seg::Fetch.index()],
+        preludes: agg.segs[Seg::Prelude.index()],
+        prelude_count: agg.seg_count[Seg::Prelude.index()],
         lists: agg.lists,
         list_count: agg.list_count,
         submission_count: agg.seg_count[Seg::Submission.index()],
@@ -1116,8 +1163,11 @@ fn report(agg: &Agg, labels: &[Label], ticks_per_ms: f64, scale: f64, every: u64
             Some((ms(e.ticks), l.name.clone(), l.cat, l.rt, l.builder, *e))
         })
         .collect();
+    // (The preludes' own stamps, inside the gaps: the gaps given in two.)
+    let preludes = seg(Seg::Prelude).min(gaps);
     for (name, value) in [
-        ("ours: preludes (copies, transitions) and gaps between lists", gaps),
+        ("ours: preludes, their own time (transitions, depth twin copies, texture uploads)", preludes),
+        ("ours: gaps between lists (the card between a submission's lists, and preludes not stamped)", gaps - preludes),
         ("ours: card compare", seg(Seg::Compare)),
         ("ours: card sync (sends to card copies, hash passes)", seg(Seg::CardSync)),
         ("ours: copy-back fetches (direct queue)", seg(Seg::Fetch)),
@@ -1222,8 +1272,8 @@ mod tests {
         a.add_seg(Seg::Compare, 1500, 1600);
         a.add_seg(Seg::Fetch, 0, 50);
         a.add_seg(Seg::CardSync, 70, 60);
-        assert_eq!(a.segs, [500, 100, 0, 0]);
-        assert_eq!(a.seg_count, [1, 1, 0, 0]);
+        assert_eq!(a.segs, [500, 100, 0, 0, 0]);
+        assert_eq!(a.seg_count, [1, 1, 0, 0, 0]);
         assert_eq!(a.unread, 2);
     }
 

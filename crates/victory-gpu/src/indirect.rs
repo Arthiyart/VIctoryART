@@ -644,9 +644,23 @@ fn record_clamp_lead(
     if !lead {
         LEAN_CLAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    // `enhanced_scratch`: the scratch buffer's own state changes as enhanced
+    // buffer barriers (the waits for every shader write stay as they are).
+    let enhanced = enhanced_scratch();
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip_first..]);
+        if enhanced && before == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT {
+            if skip_first == 0 {
+                l.ResourceBarrier(&first[..1]);
+            }
+            if enhanced_groups(l, None, scratch_barrier(dst, false)) {
+                SCRATCH_ENHANCED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                l.ResourceBarrier(&first[1..]);
+            }
+        } else {
+            l.ResourceBarrier(&first[skip_first..]);
+        }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -657,7 +671,14 @@ fn record_clamp_lead(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip_after..]);
+        if enhanced {
+            if skip_after == 0 {
+                l.ResourceBarrier(&second[..1]);
+            }
+            scratch_after(l, dst);
+        } else {
+            l.ResourceBarrier(&second[skip_after..]);
+        }
     }
     true
 }
@@ -847,6 +868,151 @@ pub(crate) fn enhanced_leads() -> bool {
     })
 }
 
+/// `VICTORY_CLAMP_SCRATCH_ENHANCED=1` (off by default; only on a card with
+/// enhanced barriers): the clamp scratch buffer's own two state changes
+/// around a clamp pass are enhanced buffer barriers that wait for exactly
+/// what touched the buffer, not legacy transitions.
+///
+/// Why: a legacy transition out of `UNORDERED_ACCESS` cannot say which
+/// stage wrote, so the driver waits for every shader stage of everything
+/// before it (AMD: a pixel and a compute partial flush, the graphics pipe
+/// drained) before the executions that read the clamped records may start.
+/// The clamp pass is one compute group; the draws in flight before it
+/// (another run's) had nothing to do with it, yet every one of the ~360 clamp
+/// passes a walking frame drained them. `VICTORY_CLAMP_ENHANCED` narrowed
+/// the wait *before* a pass, but left both transitions legacy, so the drain
+/// after it stayed.
+///
+/// With it:
+///
+/// - after the pass (`UNORDERED_ACCESS` to `INDIRECT_ARGUMENT`): sync
+///   compute shading, unordered access -> execute indirect, indirect
+///   argument. Only the compute work is waited for (the clamp pass, and
+///   any dispatch before it, which on one queue are done in order anyway);
+///   draws in flight go on.
+/// - before the pass, from `INDIRECT_ARGUMENT` (the buffer as the last pass
+///   left it): execute indirect, indirect argument -> compute shading,
+///   unordered access: the earlier executions' argument fetches are done
+///   (the command processor did them when it reached them), nothing else.
+///   From `COMMON` (the first pass of a list) it stays the legacy
+///   transition. A wait for earlier shader writes (the title's argument
+///   passes, [`Lead`]) is recorded beside it as before.
+///
+/// The list's own idea of the buffer's state (`HostList::indirect_state`)
+/// is unchanged: a buffer has no layout, and the legacy transitions that
+/// still name it (at close, from `COMMON`) say the access it really is in.
+pub(crate) fn enhanced_scratch() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SCRATCH_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !crate::switch::on("VICTORY_CLAMP_SCRATCH_ENHANCED") {
+            return false;
+        }
+        let supported = host().is_some_and(|h| {
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            // SAFETY: a feature structure of its size.
+            let known = unsafe {
+                h.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut o).cast(),
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+                )
+            };
+            known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+        });
+        if supported {
+            tracing::info!(
+                "the clamp scratch buffer's state changes are enhanced buffer barriers: compute alone waited for after a clamp pass (VICTORY_CLAMP_SCRATCH_ENHANCED=1)"
+            );
+        } else {
+            tracing::warn!("VICTORY_CLAMP_SCRATCH_ENHANCED=1: the card has no enhanced barriers; legacy transitions as before");
+        }
+        supported
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`enhanced_scratch`] as set here (`None`: the switch).
+    pub(crate) static SCRATCH_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Clamp scratch state changes recorded as enhanced buffer barriers
+/// ([`enhanced_scratch`]): after passes, before passes; since the last
+/// frame-rate line.
+pub(crate) static SCRATCH_ENHANCED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The enhanced buffer barrier of the scratch buffer `dst`: `to_args`, after
+/// a clamp pass (its compute writes -> the executions' argument fetches);
+/// else before one (the earlier fetches -> the pass's writes).
+fn scratch_barrier(dst: &ID3D12Resource, to_args: bool) -> D3D12_BUFFER_BARRIER {
+    let pass = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    let fetch = (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
+    let (before, after) = if to_args { (pass, fetch) } else { (fetch, pass) };
+    D3D12_BUFFER_BARRIER {
+        SyncBefore: before.0,
+        SyncAfter: after.0,
+        AccessBefore: before.1,
+        AccessAfter: after.1,
+        // SAFETY: a borrowed pointer; the barrier never releases it (as
+        // `crate::host::transition`).
+        pResource: unsafe { std::mem::transmute_copy(dst) },
+        Offset: 0,
+        Size: u64::MAX,
+    }
+}
+
+/// Records `buffer` (and `global` first, if any) as one enhanced barrier
+/// call. False, with nothing recorded, if the list has no enhanced
+/// barriers.
+fn enhanced_groups(l: &ID3D12GraphicsCommandList, global: Option<D3D12_GLOBAL_BARRIER>, buffer: D3D12_BUFFER_BARRIER) -> bool {
+    use windows::core::Interface;
+    let Ok(l7) = l.cast::<ID3D12GraphicsCommandList7>() else {
+        return false;
+    };
+    let buffer_group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &buffer },
+    };
+    // SAFETY: an open list; the barriers live across the call.
+    unsafe {
+        match global {
+            Some(global) => l7.Barrier(&[
+                D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+                },
+                buffer_group,
+            ]),
+            None => l7.Barrier(&[buffer_group]),
+        }
+    }
+    true
+}
+
+/// The scratch buffer `dst` after a clamp pass, readable as indirect
+/// arguments: the enhanced buffer barrier ([`enhanced_scratch`]) or the
+/// legacy transition.
+///
+/// # Safety
+///
+/// An open list; `dst` was moved to `UNORDERED_ACCESS` before the pass.
+pub(crate) unsafe fn scratch_after(l: &ID3D12GraphicsCommandList, dst: &ID3D12Resource) {
+    if enhanced_scratch() && enhanced_groups(l, None, scratch_barrier(dst, true)) {
+        SCRATCH_ENHANCED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    // SAFETY: the caller's.
+    unsafe {
+        l.ResourceBarrier(&[transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+    }
+}
+
 /// The global enhanced barrier of `lead` ([`Lead::Compute`],
 /// [`Lead::Shading`], [`Lead::Everything`]); `None` for the others.
 fn enhanced_lead(lead: Lead) -> Option<D3D12_GLOBAL_BARRIER> {
@@ -902,6 +1068,49 @@ pub(crate) unsafe fn lead_barriers(l: &ID3D12GraphicsCommandList, lead: Lead, ds
             },
         }
     }
+}
+
+/// [`lead_barriers`] for the scratch buffer `dst` in state `before`, moved
+/// to `UNORDERED_ACCESS` for a clamp pass: with [`enhanced_scratch`] and
+/// `before` `INDIRECT_ARGUMENT`, the move is an enhanced buffer barrier,
+/// recorded in one call with the lead's global barrier where it has one
+/// ([`Lead::Every`] keeps its unordered access barrier on every resource,
+/// recorded first). Otherwise exactly [`lead_barriers`].
+///
+/// # Safety
+///
+/// An open list; `dst` is in `before`.
+pub(crate) unsafe fn scratch_lead(l: &ID3D12GraphicsCommandList, lead: Lead, dst: &ID3D12Resource, before: D3D12_RESOURCE_STATES) {
+    if enhanced_scratch() && before == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT {
+        let global = match lead {
+            Lead::Nothing => Some(None),
+            Lead::Every => None,
+            // (As `lead_barriers`: the caller gives these only where the
+            // leads are enhanced.)
+            _ => Some(enhanced_lead(lead)),
+        };
+        match global {
+            Some(global) => {
+                if enhanced_groups(l, global, scratch_barrier(dst, false)) {
+                    SCRATCH_ENHANCED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+            }
+            None => {
+                // SAFETY: an open list; a barrier that names no resource.
+                unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+                if enhanced_groups(l, None, scratch_barrier(dst, false)) {
+                    SCRATCH_ENHANCED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    // SAFETY: the caller's.
+                    unsafe { l.ResourceBarrier(&[transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]) };
+                }
+                return;
+            }
+        }
+    }
+    // SAFETY: the caller's.
+    unsafe { lead_barriers(l, lead, transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) };
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -3976,9 +4185,12 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 .is_ok()
                 && o.EnhancedBarriersSupported.as_bool()
         };
-        let mut leads = vec![Lead::Every, Lead::Nothing];
+        let mut leads = vec![(Lead::Every, false), (Lead::Nothing, false)];
         if enhanced {
-            leads.extend([Lead::Compute, Lead::Shading, Lead::Everything]);
+            leads.extend([(Lead::Compute, false), (Lead::Shading, false), (Lead::Everything, false)]);
+            // The scratch buffer's state changes as enhanced buffer barriers
+            // (`VICTORY_CLAMP_SCRATCH_ENHANCED`), with every lead.
+            leads.extend([Lead::Every, Lead::Nothing, Lead::Compute, Lead::Shading, Lead::Everything].map(|l| (l, true)));
         }
         let jobs = 64u32;
         let (_src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
@@ -3994,7 +4206,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let dst = warp.default_uav(64 << 10);
         let (_tables, tables_ptr, tables_gpu) = warp.shared_buffer(2 * batch::TABLE.next_multiple_of(256));
         let mut seen = Vec::new();
-        for &lead in &leads {
+        for &(lead, scratch) in &leads {
+            SCRATCH_TEST.set(Some(scratch));
             // SAFETY: mapped buffers; nothing runs.
             unsafe {
                 std::ptr::write_bytes(budget_ptr, 0, 256);
@@ -4028,6 +4241,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let budget: Vec<u32> = (0..5).map(|k| unsafe { budget_ptr.cast::<u32>().add(k).read_volatile() }).collect();
             seen.push((out, budget));
         }
+        SCRATCH_TEST.set(None);
         let every = &seen[0];
         assert!(every.1[3] > 0, "the records run the budget out part of the way: {:?}", every.1);
         for (lead, got) in leads.iter().zip(&seen).skip(1) {

@@ -85,7 +85,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_SUSPEND_RESUME, WaitForSingleObject,
 };
 
-pub use report::{Profile, ProfileModule, ProfileStack, ProfileThread, analyse, report};
+pub use report::{Profile, ProfileModule, ProfileStack, ProfileThread, analyse, analyse_callers, callers, report};
 
 /// The most frames kept of one stack.
 pub const DEPTH: usize = 32;

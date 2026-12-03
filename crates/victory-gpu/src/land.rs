@@ -166,6 +166,7 @@ pub(crate) fn spent(which: usize, from: std::time::Instant) -> std::time::Instan
 pub(crate) fn log(frames: f64) {
     crate::watch::unreset_line(frames);
     crate::watch::seal_line(frames);
+    crate::watch::combine_line(frames);
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if t[0] > 0.0 {
         tracing::info!(
@@ -192,6 +193,21 @@ pub(crate) fn log(frames: f64) {
             d[4],
             d[5],
             d[6] / 1000.0,
+        );
+    }
+    let late: Vec<f64> = LATE.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if ask_late() && late[0] > 0.0 {
+        tracing::info!(
+            "blocks landed through the title's address asked about once the landing's jobs were done per frame \
+             (VICTORY_LAND_ASK_LATE=1, gaps up to {} KiB): {:.0} blocks in {:.1} kernel askings for {:.1} landings, {:.0} blocks \
+             between them asked about too; {:.2} ms on the landing's thread, {:.2} ms on all threads (asking and checking)",
+            ask_gap() * BLOCK >> 10,
+            late[1],
+            late[2],
+            late[0],
+            late[3],
+            late[4] / 1000.0,
+            late[5] / 1000.0,
         );
     }
     let sh: Vec<f64> = SHARED.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -647,6 +663,151 @@ pub(crate) struct Notes {
     /// Blocks of 32 bytes the pieces held that were new to the copy's CPU
     /// side, counted up by every piece (for `crate::volume`).
     pub(crate) new_blocks: u64,
+    /// Where [`Notes::flush`] leaves `direct` for the landing's caller to
+    /// note once all its jobs are done ([`Late`], `VICTORY_LAND_ASK_LATE`);
+    /// `None`: noted by the job itself.
+    late: Option<std::ptr::NonNull<Late>>,
+}
+
+/// Whether the blocks a landing's jobs put through the title's own address
+/// are asked about and noted once all its jobs are done, by spans of blocks
+/// with small gaps between them, instead of by each job at its end
+/// (`VICTORY_LAND_ASK_LATE=1`; off by default, to be measured). Only with
+/// `VICTORY_LAND_TAKEN_TITLE`, whose notes these are.
+///
+/// Why: run t38-base-2 made 487 kernel askings a frame on the landing's
+/// threads, 12.7 ms, one per 64 KiB block (each job asks about its own
+/// blocks), while the submissions' askings made 1,150 more and the asking
+/// begun ahead was waited for 5.3 ms a frame on the submitting thread. Apart
+/// from the game (`GetWriteWatch` with its reset, one thread) an asking of
+/// 64 KiB costs 0.5 us, one of 1 MiB 1.8 us, of 4 MiB 4.3 us: walking the
+/// range is cheap; with six threads asking at once each call took 14.6 us,
+/// the kernel letting one in at a time. So the many small askings mostly
+/// wait for one another and for the big ones, and fewer askings of a little
+/// more memory cost the kernel less in all.
+///
+/// What is the same: each block a job wrote through the title's address is
+/// asked about after its bytes are in (later, once the other jobs are done
+/// too, before the title is told anything), and each of its copies is noted
+/// as up to date with it only if title memory and the copy's CPU side are
+/// the same in every 4 KiB written since the copy took it
+/// ([`crate::shadow::Shadow::landed_title`]), as before. A span holds the
+/// blocks between those landed in ([`crate::watch::land_spans`]: at most
+/// `VICTORY_LAND_ASK_GAP_KB` of them, 1024 unset, all memory the kernel
+/// watches): what the title wrote there is noted as any asking notes it.
+/// The spans are asked about and their blocks checked on the landing's
+/// threads, a span to a job.
+pub(crate) fn ask_late() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LAND_ASK_LATE") && taken_title())
+}
+
+/// `VICTORY_LAND_ASK_GAP_KB` ([`ask_late`]) in blocks.
+fn ask_gap() -> usize {
+    static GAP: OnceLock<usize> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        let kb = std::env::var("VICTORY_LAND_ASK_GAP_KB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1024);
+        (kb << 10) / BLOCK
+    })
+}
+
+/// Since the last frame-rate line, for [`ask_late`]: landings noted late,
+/// blocks asked about, kernel askings (spans), blocks in the spans between
+/// those landed in, microseconds on the caller's thread (from the last job's
+/// end to the last note), and on all threads.
+static LATE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`ask_late`]: what a landing's jobs wrote through the title's address,
+/// noted by [`Late::finish`] once they are all done.
+#[derive(Default)]
+pub(crate) struct Late(Mutex<Vec<(usize, usize, *const crate::shadow::Shadow)>>);
+
+// SAFETY: the pointers are copies the landing's caller holds until `finish`
+// is done with them, and `Shadow` is used from any thread.
+unsafe impl Send for Late {}
+unsafe impl Sync for Late {}
+
+impl Late {
+    /// A collector if [`ask_late`] is on.
+    pub(crate) fn new() -> Option<Late> {
+        ask_late().then(Late::default)
+    }
+
+    /// Once every job of the landing is done (their bytes in), and while
+    /// the caller still holds every copy they landed through: each block is
+    /// asked about and noted as [`Notes::flush_direct`] notes it. Not from
+    /// a job of the landing's threads (it hands them work).
+    pub(crate) fn finish(self) {
+        let mut direct = self.0.into_inner().unwrap_or_else(|e| e.into_inner());
+        if direct.is_empty() {
+            return;
+        }
+        let noting = std::time::Instant::now();
+        LATE[0].fetch_add(1, Ordering::Relaxed);
+        TITLE[0].fetch_add(direct.len() as u64, Ordering::Relaxed);
+        TITLE[1].fetch_add(direct.iter().map(|d| d.1 as u64).sum(), Ordering::Relaxed);
+        // (All pieces of a block are of one job: a stable sort keeps them
+        // as the job had them.)
+        direct.sort_by_key(|d| d.0);
+        // The blocks to be asked about, with their copies, as
+        // `flush_direct` picks them.
+        let mut blocks: Vec<usize> = Vec::new();
+        // (By address: the jobs below are handed them.)
+        let mut copies: Vec<Vec<usize>> = Vec::new();
+        for group in direct.chunk_by(|a, b| a.0 == b.0) {
+            if group.iter().any(|d| d.2.is_null()) {
+                continue;
+            }
+            let several = group.iter().any(|d| d.2 != group[0].2);
+            if several {
+                SHARED[0].fetch_add(1, Ordering::Relaxed);
+                if !taken_shared() {
+                    continue;
+                }
+            }
+            TITLE[2].fetch_add(1, Ordering::Relaxed);
+            let mut of: Vec<usize> = group.iter().map(|d| d.2 as usize).collect();
+            of.sort_unstable();
+            of.dedup();
+            blocks.push(group[0].0);
+            copies.push(of);
+        }
+        let spans = crate::watch::land_spans(&blocks, ask_gap());
+        LATE[1].fetch_add(blocks.len() as u64, Ordering::Relaxed);
+        LATE[2].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        LATE[3].fetch_add(spans.iter().map(|s| (blocks[s.end - 1] + 1 - blocks[s.start] - s.len()) as u64).sum(), Ordering::Relaxed);
+        let all = AtomicU64::new(0);
+        each(spans.len(), &|s| {
+            let working = std::time::Instant::now();
+            let _landing = crate::host::clock::Landing::begin();
+            let span = spans[s].clone();
+            let nows = crate::watch::landed_title_span(&blocks[span.clone()]);
+            for ((&block, of), now) in blocks[span.clone()].iter().zip(&copies[span]).zip(nows) {
+                let Some(now) = now else {
+                    TITLE[5].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                let several = of.len() > 1;
+                for &copy in of {
+                    // SAFETY: the caller holds the landing's copies until
+                    // this is done.
+                    let copy = unsafe { &*(copy as *const crate::shadow::Shadow) };
+                    let held = copy.landed_title(block, now);
+                    TITLE[if held { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
+                    if several {
+                        SHARED[1].fetch_add(1, Ordering::Relaxed);
+                        SHARED[2].fetch_add(u64::from(held), Ordering::Relaxed);
+                    }
+                }
+            }
+            all.fetch_add(working.elapsed().as_micros() as u64, Ordering::Relaxed);
+        });
+        let all = all.into_inner();
+        LATE[4].fetch_add(noting.elapsed().as_micros() as u64, Ordering::Relaxed);
+        LATE[5].fetch_add(all, Ordering::Relaxed);
+        TITLE[6].fetch_add(all, Ordering::Relaxed);
+        count(stat::NOTES, all);
+    }
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
@@ -784,10 +945,21 @@ pub(crate) fn note_merged(copy: &crate::shadow::Shadow, title: usize, len: usize
 static TITLE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 impl Notes {
+    /// Notes made with `late` ([`ask_late`]; `None`: as before) leave what
+    /// the job put through the title's own address to [`Late::finish`]. The
+    /// caller keeps `late` until this job's [`Notes::flush`] is done.
+    pub(crate) fn with_late(late: Option<&Late>) -> Notes {
+        Notes { late: late.map(std::ptr::NonNull::from), ..Notes::default() }
+    }
+
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
         if !self.direct.is_empty() {
-            self.flush_direct();
+            match self.late {
+                // SAFETY: `Notes::late`'s caller keeps it until the job is done.
+                Some(late) => unsafe { late.as_ref() }.0.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.direct),
+                None => self.flush_direct(),
+            }
         }
         if self.pages.is_empty() {
             return;
@@ -826,13 +998,14 @@ impl Notes {
         direct.sort_by_key(|d| d.0);
         // `VICTORY_LAND_ASK_RUNS`: the blocks to be asked about, as below,
         // asked first, neighbours together; then each noted as below.
-        let mut asked: Option<std::collections::HashMap<usize, Option<u64>>> = crate::watch::land_ask_runs().then(|| {
+        // (`VICTORY_LAND_ASK_COMBINE`: with other landing threads' blocks.)
+        let mut asked: Option<std::collections::HashMap<usize, Option<u64>>> = crate::watch::land_ask_batched().then(|| {
             let blocks: Vec<usize> = direct
                 .chunk_by(|a, b| a.0 == b.0)
                 .filter(|group| !group.iter().any(|d| d.2.is_null()) && (taken_shared() || !group.iter().any(|d| d.2 != group[0].2)))
                 .map(|group| group[0].0)
                 .collect();
-            let nows = crate::watch::landed_title_runs(&blocks);
+            let nows = crate::watch::landed_title_batch(&blocks);
             blocks.into_iter().zip(nows).collect()
         });
         let mut copies: Vec<*const crate::shadow::Shadow> = Vec::new();

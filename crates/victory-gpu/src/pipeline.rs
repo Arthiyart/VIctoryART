@@ -60,7 +60,9 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    /// Shared with its sample-mask twin ([`Shader::masked`]), which held a
+    /// copy of its own before.
+    container: Arc<[u8]>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -119,6 +121,14 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// Host pipelines compiled and loaded from the library since the start,
+/// and distinct graphics pipelines of the title (for the memory line).
+#[cfg(windows)]
+pub(crate) fn host_pipeline_counts() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [library::MADE.load(Relaxed), library::LOADED.load(Relaxed), DISTINCT_GRAPHICS.load(Relaxed) as u64]
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -142,7 +152,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: Arc::from(bytes),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -200,6 +210,115 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// With [`dxil_drop`]: the host code, taken out of `host.dxil` (left
+    /// empty), let go while unused and read again from the shader cache.
+    dxil: DxilSlot,
+}
+
+/// Whether the host code of translated shaders (their DXIL) is let go once
+/// no pipeline was made from it for `VICTORY_DXIL_DROP=<seconds>` (off by
+/// default; 0 off), and read again from the shader cache when a pipeline
+/// needs it (translated again where there is no cache).
+///
+/// The host code is needed only while a host pipeline is being made: the
+/// driver keeps its own compiled form, and the pipeline library its own
+/// copy. Yet every translation kept its code for the whole run, in the
+/// process heap (`KEPT[3]`; the shader cache holds some 150,000 entries
+/// of 53 KB on average). A reread is the cache entry's file (a hit: the
+/// same bytes the first time served, checked by their BLAKE3; a mismatch is
+/// said and counted, and that shader's code is never let go again).
+/// `VICTORY_MEM_LINE=1` says the code held, let go and read again.
+#[cfg(windows)]
+pub(crate) fn dxil_drop() -> Option<u64> {
+    static S: OnceLock<Option<u64>> = OnceLock::new();
+    *S.get_or_init(|| {
+        let s = std::env::var("VICTORY_DXIL_DROP").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&s| s > 0);
+        if let Some(s) = s {
+            tracing::info!("VICTORY_DXIL_DROP={s}: translated shaders' host code is let go after {s} s unused and read again from the shader cache");
+        }
+        s
+    })
+}
+
+/// Of [`dxil_drop`], since the start: host code bytes held now; codes let
+/// go and their bytes; codes read again, their bytes and nanoseconds; reads
+/// that came out different (or failed).
+#[cfg(windows)]
+pub(crate) static DXIL: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// See [`Translated::dxil`].
+#[cfg(windows)]
+struct DxilSlot {
+    held: Mutex<Option<Arc<Vec<u8>>>>,
+    /// The BLAKE3 of the code first made (zero without [`dxil_drop`]).
+    print: [u8; 32],
+    /// When a pipeline last asked for it ([`crate::host::now_ms`]).
+    used_ms: std::sync::atomic::AtomicU64,
+    /// A reread came out different: kept from then on.
+    pinned: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(windows)]
+impl DxilSlot {
+    /// Takes `host`'s code with [`dxil_drop`]; holds nothing without.
+    fn new(host: &mut victory_shader::emit::HostShader) -> DxilSlot {
+        let (held, print) = if dxil_drop().is_some() && !host.dxil.is_empty() {
+            let code = std::mem::take(&mut host.dxil);
+            DXIL[0].fetch_add(code.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let print = *blake3::hash(&code).as_bytes();
+            (Some(Arc::new(code)), print)
+        } else {
+            (None, [0; 32])
+        };
+        DxilSlot {
+            held: Mutex::new(held),
+            print,
+            used_ms: std::sync::atomic::AtomicU64::new(crate::host::now_ms()),
+            pinned: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Lets the code go if unused since `before` (ms) and nobody holds it
+    /// now; the bytes let go.
+    fn drop_if_idle(&self, before: u64) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.pinned.load(Relaxed) || self.used_ms.load(Relaxed) >= before {
+            return 0;
+        }
+        let Ok(mut held) = self.held.try_lock() else {
+            return 0;
+        };
+        match held.as_ref() {
+            Some(code) if Arc::strong_count(code) == 1 => {
+                let n = code.len() as u64;
+                *held = None;
+                DXIL[0].fetch_sub(n, Relaxed);
+                DXIL[1].fetch_add(1, Relaxed);
+                DXIL[2].fetch_add(n, Relaxed);
+                n
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// A translation's host code: in the translation, or held apart
+/// ([`dxil_drop`]).
+#[cfg(windows)]
+pub(crate) enum Dxil<'a> {
+    Kept(&'a [u8]),
+    Held(Arc<Vec<u8>>),
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for Dxil<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Dxil::Kept(code) => code,
+            Dxil::Held(code) => code,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -221,12 +340,14 @@ impl Shader {
                     let stem = format!("{}{}.{}", self.hash, if self.masked { "-mask" } else { "" }, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        let code = t.dxil.held.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), code.as_deref().map_or(&t.host.dxil[..], |c| &c[..]));
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let len = t.dxil.held.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(t.host.dxil.len(), |c| c.len());
+                    KEPT[3].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -267,7 +388,7 @@ impl Shader {
                 Arc::new(Shader {
                     stage: self.stage,
                     hash: self.hash.clone(),
-                    container: self.container.clone(),
+                    container: Arc::clone(&self.container),
                     ambient: self.ambient,
                     probe: self.probe,
                     bakes: self.bakes,
@@ -286,6 +407,99 @@ impl Shader {
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
+
+    /// The translation's host code (`None`: it does not translate). With
+    /// [`dxil_drop`], noted used, and read again from the shader cache if it
+    /// was let go.
+    pub(crate) fn dxil(&self) -> Option<Dxil<'_>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = self.translated()?;
+        if dxil_drop().is_none() || !t.host.dxil.is_empty() {
+            return Some(Dxil::Kept(&t.host.dxil));
+        }
+        t.dxil.used_ms.store(crate::host::now_ms(), Relaxed);
+        let mut held = t.dxil.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(code) = held.as_ref() {
+            return Some(Dxil::Held(code.clone()));
+        }
+        let _span = crate::timeline::span("pipeline: read a shader's host code again");
+        let at = std::time::Instant::now();
+        let again = self.translate_again();
+        DXIL[5].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+        let code = match again {
+            Ok(code) => code,
+            Err(e) => {
+                DXIL[6].fetch_add(1, Relaxed);
+                tracing::warn!(stage = self.stage, hash = %self.hash, error = %e, "VICTORY_DXIL_DROP: a shader's host code could not be read again");
+                return None;
+            }
+        };
+        if *blake3::hash(&code).as_bytes() != t.dxil.print {
+            DXIL[6].fetch_add(1, Relaxed);
+            t.dxil.pinned.store(true, Relaxed);
+            tracing::warn!(stage = self.stage, hash = %self.hash, "VICTORY_DXIL_DROP: a shader's host code read again differs from the first; it is kept from now on");
+        }
+        DXIL[3].fetch_add(1, Relaxed);
+        DXIL[4].fetch_add(code.len() as u64, Relaxed);
+        DXIL[0].fetch_add(code.len() as u64, Relaxed);
+        let code = Arc::new(code);
+        *held = Some(code.clone());
+        Some(Dxil::Held(code))
+    }
+
+    /// The host code made again as [`translate`] made it (from the shader
+    /// cache when there is one).
+    fn translate_again(&self) -> Result<Vec<u8>, String> {
+        use victory_shader::{Container, FourCC};
+        let host = if self.masked {
+            crate::shader_cache::host_shader_masked(&self.container)?
+        } else {
+            let c = Container::parse(&self.container).map_err(|e| e.to_string())?;
+            let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+                Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+                None => Vec::new(),
+            };
+            crate::shader_cache::host_shader(&self.container, &programs)?
+        };
+        Ok(host.dxil)
+    }
+}
+
+/// With [`dxil_drop`], at most once a second (the meter's thread): lets go
+/// of the host code of translations no pipeline asked for in that many
+/// seconds, at most 64 MB at a time.
+#[cfg(windows)]
+pub(crate) fn dxil_sweep() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let Some(secs) = dxil_drop() else {
+        return;
+    };
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < LAST.load(Relaxed) + 1000 {
+        return;
+    }
+    LAST.store(now, Relaxed);
+    let before = now.saturating_sub(secs * 1000);
+    const MOST: u64 = 64 << 20;
+    let shaders: Vec<Arc<Shader>> = {
+        let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shaders) = shaders.as_ref() else {
+            return;
+        };
+        shaders.values().filter(|s| s.translated.get().is_some_and(Option::is_some) || s.masked_twin.get().is_some()).cloned().collect()
+    };
+    let mut freed = 0u64;
+    for s in &shaders {
+        for s in std::iter::once(&**s).chain(s.masked_twin.get().map(|m| &**m)) {
+            if let Some(Some(t)) = s.translated.get() {
+                freed += t.dxil.drop_if_idle(before);
+            }
+        }
+        if freed >= MOST {
+            break;
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -298,11 +512,12 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if masked {
+    let mut host = if masked {
         crate::shader_cache::host_shader_masked(container)?
     } else {
         crate::shader_cache::host_shader(container, &programs)?
     };
+    let dxil = DxilSlot::new(&mut host);
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -330,6 +545,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         stores_by_address,
         writes,
         picks: Default::default(),
+        dxil,
     })
 }
 
@@ -1427,7 +1643,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container.to_vec()))
             .collect()
     }
 
@@ -1584,5 +1800,49 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod dxil_drop_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    fn slot(code: Vec<u8>, used_ms: u64) -> DxilSlot {
+        DxilSlot {
+            print: *blake3::hash(&code).as_bytes(),
+            held: Mutex::new(Some(Arc::new(code))),
+            used_ms: AtomicU64::new(used_ms),
+            pinned: AtomicBool::new(false),
+        }
+    }
+
+    /// Host code goes only once unused since the bound, held by nobody else,
+    /// and not pinned.
+    #[test]
+    fn host_code_goes_only_when_idle_and_unheld() {
+        let s = slot(vec![5; 1000], 100);
+        // Used after the bound: kept.
+        assert_eq!(s.drop_if_idle(50), 0);
+        // Held by a pipeline being made: kept.
+        let held = s.held.lock().unwrap().clone().unwrap();
+        assert_eq!(s.drop_if_idle(200), 0);
+        drop(held);
+        // Pinned: kept.
+        s.pinned.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(s.drop_if_idle(200), 0);
+        s.pinned.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(s.drop_if_idle(200), 1000);
+        assert!(s.held.lock().unwrap().is_none());
+        // Gone already: nothing more.
+        assert_eq!(s.drop_if_idle(200), 0);
+    }
+
+    /// Code held apart reads as the bytes it holds.
+    #[test]
+    fn held_code_derefs_to_its_bytes() {
+        let code = Arc::new(vec![1u8, 2, 3]);
+        assert_eq!(&*Dxil::Held(code), &[1, 2, 3]);
+        assert_eq!(&*Dxil::Kept(&[4, 5]), &[4, 5]);
     }
 }

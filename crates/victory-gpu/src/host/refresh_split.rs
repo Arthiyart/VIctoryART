@@ -153,6 +153,9 @@ pub(super) struct Call(Option<(Instant, usize)>);
 
 impl Call {
     pub(super) fn begin() -> Call {
+        // A refresh call spreads its copies over the wide pool soon: its
+        // threads are woken now (`VICTORY_WIDE_HOT`; nothing without it).
+        crate::widehot::prime();
         if !on() || DEPTH.with(|d| d.replace(d.get() + 1)) != 0 {
             return Call(None);
         }

@@ -795,6 +795,7 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
+        let _who = crate::host::clock::Who::of(crate::host::clock::who::MEMORY);
         let ours = crate::texture::committed(at as *const u8, PAGE as usize)
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
@@ -1176,7 +1177,10 @@ impl Memory {
             return;
         }
         let started = std::time::Instant::now();
-        let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        let answer = {
+            let _who = crate::host::clock::Who::of(crate::host::clock::who::MEMORY);
+            crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true)
+        };
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -1761,6 +1765,63 @@ pub(crate) fn home(address: u64) -> Option<(ID3D12Resource, u64, bool)> {
         // pool's buffer, chunk and all.
         None => Some((m.views[n].0.clone(), offset + address % PAGE, true)),
     }
+}
+
+/// `VICTORY_MEMORY_OWNED_CHECK=1`, diagnostics: what the memory of ours at
+/// `at` (a 4 KiB page of the directory or of an arena) is to this module,
+/// for the check's warning of a write nobody told. Never waits for the
+/// mutex: "busy" then.
+pub(crate) fn describe_owned(at: usize) -> String {
+    let Ok(guard) = MEMORY.try_lock() else {
+        return "title memory by address busy".into();
+    };
+    let Some(m) = guard.as_ref() else {
+        return "no title memory by address".into();
+    };
+    let page4 = at & !4095;
+    let directory = m.directory.0 as usize;
+    let directory_len = MEMORY_PAGES as usize * 8;
+    if (directory..directory + directory_len).contains(&page4) {
+        // 512 entries of 8 bytes: 32 MiB of title address space.
+        let first = (page4 - directory) / 8;
+        let filled = (first..first + 512)
+            .filter(|&e| {
+                // SAFETY: inside the directory (the page is whole in it); it
+                // was found written, so it is in memory: read, never written.
+                let number = unsafe { m.directory.0.add(e * 2).read_volatile() };
+                number != 0
+            })
+            .count();
+        return format!(
+            "directory +{:#x}: entries of title {:#x}..{:#x}, {filled} of 512 filled",
+            page4 - directory,
+            first as u64 * PAGE,
+            (first as u64 + 512) * PAGE
+        );
+    }
+    for (i, &(_, arena)) in m.arenas.iter().enumerate() {
+        if !(arena..arena + ARENA as usize).contains(&page4) {
+            continue;
+        }
+        let place = page4 & !(PAGE as usize - 1);
+        let piece = page4 - place;
+        return match m.pages.iter().find(|(_, h)| h.at == place) {
+            Some((page, h)) => format!(
+                "arena {i} +{:#x} (piece +{piece:#x} of title page {:#x}): taken after asking {}, came in frame {}, looked at in \
+                 frame {}, {} packed owners{}, frame now {}",
+                page4 - arena,
+                page * PAGE,
+                h.taken,
+                h.born,
+                h.looked,
+                h.owners,
+                if h.theirs { " (held for them)" } else { "" },
+                m.frame
+            ),
+            None => format!("arena {i} +{:#x}: a free place (no title page held there)", page4 - arena),
+        };
+    }
+    "not title memory by address's".into()
 }
 
 /// [`fill`] of a page stores by address do not reach.

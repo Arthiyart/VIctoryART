@@ -913,12 +913,18 @@ impl HostPipeline {
                 return None;
             }
         };
+        // The stages' host code, held while the pipeline is made (read
+        // again from the shader cache if it was let go, `VICTORY_DXIL_DROP`).
+        let codes: Vec<Option<super::Dxil<'_>>> = stages.iter().map(|(s, _)| s.dxil()).collect();
+        if codes.iter().any(Option::is_none) {
+            return refuse("a stage's host code could not be read again (VICTORY_DXIL_DROP)", shaders);
+        }
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+            codes.get(i).and_then(Option::as_ref).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |d| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: d.as_ptr().cast(),
+                    BytecodeLength: d.len(),
                 },
             )
         };
@@ -1020,9 +1026,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let vs = codes[0].as_deref()?;
+            match victory_shader::emit::rect_list_gs(vs, codes.get(1).and_then(Option::as_deref)) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }

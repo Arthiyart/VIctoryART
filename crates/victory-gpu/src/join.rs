@@ -58,6 +58,12 @@ impl Drop for Counted {
     }
 }
 
+/// Whether this thread's joins count as the submitting thread's now
+/// ([`Counted`]): for `crate::widehot`, whose batches from it go first.
+pub(crate) fn counted_here() -> bool {
+    COUNTED_HERE.with(std::cell::Cell::get)
+}
+
 /// How long a joining thread waits awake ([`self`]); `None`: not at all.
 pub(crate) fn spin_most() -> Option<Duration> {
     #[cfg(windows)]

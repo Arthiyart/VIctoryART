@@ -197,6 +197,19 @@ enum Command {
         /// Functions shown per list.
         #[arg(long, default_value_t = 40)]
         top: usize,
+        /// Instead, who calls the functions whose names hold this text
+        /// (as the leaf, or anywhere with `--inclusive`).
+        #[arg(long)]
+        callers: Option<String>,
+        /// With `--callers`: only threads whose names hold this text.
+        #[arg(long, default_value = "")]
+        thread: String,
+        /// With `--callers`: callers shown above the function.
+        #[arg(long, default_value_t = 6)]
+        depth: usize,
+        /// With `--callers`: the function anywhere in the stack, not only the leaf.
+        #[arg(long)]
+        inclusive: bool,
     },
     /// Show the resolved configuration and check it.
     Config,
@@ -279,8 +292,12 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         #[cfg(windows)]
-        Command::Samples { file, top } => {
-            print!("{}", victory_hle::sample::analyse(&file, top).map_err(anyhow::Error::msg)?);
+        Command::Samples { file, top, callers, thread, depth, inclusive } => {
+            let text = match callers {
+                Some(pattern) => victory_hle::sample::analyse_callers(&file, &pattern, &thread, depth, inclusive, top),
+                None => victory_hle::sample::analyse(&file, top),
+            };
+            print!("{}", text.map_err(anyhow::Error::msg)?);
             Ok(())
         }
         Command::Config => show_config(),

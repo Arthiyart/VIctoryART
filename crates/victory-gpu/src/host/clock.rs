@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// The stages, in the order a submission goes through them.
-pub(super) const STAGES: [&str; 24] = [
+pub(super) const STAGES: [&str; 33] = [
     "the lock and the frame limit",
     "steps given to the card",
     "flights it reads from",
@@ -52,6 +52,17 @@ pub(super) const STAGES: [&str; 24] = [
     "sending",
     "after sending",
     "copying back (waited for)",
+    // Finer parts of the stages above (marked from inside them; each is left
+    // out of the stage it splits). See [`GIVEN`].
+    "the lock and the frame limit: the heaps' refreshes put in",
+    "the lock and the frame limit: the asking begun ahead's ranges",
+    "gathering what to ask about: lists' steps gone through",
+    "guarding view memory ahead: the ranges gathered",
+    "guarding view memory ahead: gaps closed",
+    "guarding view memory ahead: blocks guarded",
+    "guarding view memory ahead: noted and published",
+    "title bytes under flights' writes: copies found",
+    "title bytes under flights' writes: kept spans",
 ];
 
 pub(super) const LOCK: usize = 0;
@@ -60,8 +71,8 @@ pub(super) const FLIGHTS: usize = 2;
 pub(super) const SWEEP: usize = 3;
 pub(super) const GATHER: usize = 4;
 pub(super) const ASK: usize = 5;
-pub(super) const GUARD_AHEAD: usize = 6;
-pub(super) const UNDER: usize = 7;
+pub(crate) const GUARD_AHEAD: usize = 6;
+pub(crate) const UNDER: usize = 7;
 pub(super) const AHEAD_PLAN: usize = 8;
 pub(super) const AHEAD: usize = 9;
 pub(super) const STEPS: usize = 10;
@@ -83,6 +94,33 @@ pub(super) const HEAPS: usize = 20;
 pub(super) const SENDING: usize = 21;
 pub(super) const AFTER: usize = 22;
 pub(super) const BACK: usize = 23;
+/// The finer parts (always on with the clock: two clock readings each), so
+/// that what was left unexplained between the known costs is told apart:
+/// - [`GIVEN`], of the lock's stage: the refreshes a heap's pass gives the
+///   lists that pick from it put among their steps (`HostList::take_given`,
+///   `take_coming`, which waits for a pass still running);
+/// - [`ASK_RANGES`], of the lock's stage: the walk of the lists' steps for
+///   what the asking begun ahead asks about (`asked_ranges`), and its start;
+/// - [`GATHER_WALK`], of the gathering: lists gone through step by step on
+///   this thread (no fronts kept at their close: `fronts_of`, or the steps);
+/// - [`GUARD_RANGES`], [`GUARD_CLOSE`], [`GUARD_KNOWN`], [`GUARD_NOTED`], of
+///   the guarding ahead: the walk for the guarded refreshes' ranges, the
+///   blocks open in parts closed (`VICTORY_GUARD_CLOSE_GAPS`), the blocks
+///   guarded one by one, the pages noted in the journal and published; what
+///   is left in the stage is the ranges sifted (bits, journal, guards' lock);
+/// - [`UNDER_FIND`], of the title bytes under flights' writes: the walk of
+///   the lists' refreshes for copies shaders may be writing
+///   (`stale_under_flights`); [`UNDER_KEPT`] the same from the lists' kept
+///   fronts (`VICTORY_PICK_FRONTS`). What is left is the compare.
+pub(crate) const GIVEN: usize = 24;
+pub(crate) const ASK_RANGES: usize = 25;
+pub(crate) const GATHER_WALK: usize = 26;
+pub(crate) const GUARD_RANGES: usize = 27;
+pub(crate) const GUARD_CLOSE: usize = 28;
+pub(crate) const GUARD_KNOWN: usize = 29;
+pub(crate) const GUARD_NOTED: usize = 30;
+pub(crate) const UNDER_FIND: usize = 31;
+pub(crate) const UNDER_KEPT: usize = 32;
 
 /// Since the last line: nanoseconds per stage, then submissions timed.
 static CLOCK: [AtomicU64; STAGES.len() + 1] = [const { AtomicU64::new(0) }; STAGES.len() + 1];
@@ -95,6 +133,28 @@ thread_local! {
     /// The clock of the submission this thread prepares: since when it is in
     /// which stage. `None` on other threads (and with the clock off).
     static NOW: Cell<Option<(Instant, usize)>> = const { Cell::new(None) };
+    /// `VICTORY_CPU_CLOCK`: this thread's cycles on a processor at the last
+    /// mark.
+    static CYCLES_AT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// `VICTORY_CPU_CLOCK` (`crate::cpuclock`): since the last line, cycles on a
+/// processor per stage, beside [`CLOCK`]'s wall time.
+static CYCLES: [AtomicU64; STAGES.len()] = [const { AtomicU64::new(0) }; STAGES.len()];
+
+/// `VICTORY_CPU_CLOCK`: the cycles since the last mark go to stage `was`
+/// (`None`: only the count starts), and where this thread runs is sampled.
+#[inline]
+fn cycles_lap(was: Option<usize>) {
+    if !crate::cpuclock::on() {
+        return;
+    }
+    let now = crate::cpuclock::cycles();
+    let then = CYCLES_AT.with(|c| c.replace(now));
+    if let Some(was) = was {
+        CYCLES[was].fetch_add(now.saturating_sub(then), Ordering::Relaxed);
+    }
+    crate::cpuclock::sample_here();
 }
 
 /// One submission's clock. Dropped, the last stage ends. While it lives,
@@ -116,6 +176,7 @@ impl Clock {
             if let Some((at, was)) = outer {
                 CLOCK[was].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
+            cycles_lap(outer.map(|(_, was)| was));
             outer
         });
         Clock { outer, _joins: crate::join::Counted::here() }
@@ -139,20 +200,21 @@ fn mark(stage: usize, from: Option<usize>) {
             let now = Instant::now();
             CLOCK[was].fetch_add(now.duration_since(at).as_nanos() as u64, Ordering::Relaxed);
             n.set(Some((now, stage.min(STAGES.len() - 1))));
+            cycles_lap(Some(was));
         }
     });
 }
 
 /// From inside a submission's preparing: if this thread's submission is in
 /// stage `from`, it goes on to `stage`.
-pub(super) fn here_from(from: usize, stage: usize) {
+pub(crate) fn here_from(from: usize, stage: usize) {
     mark(stage, Some(from));
 }
 
 /// Dropped, however the scope ends: this thread's submission, if it is in
 /// one of `.1`, goes back to `.0` (the stage those were marked from inside
 /// of, [`here_from`]).
-pub(super) struct Back(pub(super) usize, pub(super) &'static [usize]);
+pub(crate) struct Back(pub(crate) usize, pub(crate) &'static [usize]);
 
 impl Drop for Back {
     fn drop(&mut self) {
@@ -170,6 +232,7 @@ impl Drop for Clock {
         NOW.with(|n| {
             if let Some((at, was)) = n.get() {
                 CLOCK[was].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                cycles_lap(Some(was));
             }
             n.set(outer.map(|(_, stage)| (Instant::now(), stage)));
         });
@@ -386,11 +449,156 @@ fn asker() -> bool {
     ASKER.with(Cell::get)
 }
 
+/// Who makes a kernel asking of the write watch, for the line's split by
+/// caller ([`Who`]): the code path that asked, on whatever thread.
+pub(crate) mod who {
+    /// Not told (none of those below).
+    pub(crate) const OTHER: u8 = 0;
+    /// A submission's asking (`crate::watch::ask_once`), its ranges close
+    /// together asked as runs (`ask_ahead`).
+    pub(crate) const SUB_RUNS: u8 = 1;
+    /// The same, its ranges that lie alone (`ask_rest`).
+    pub(crate) const SUB_ALONE: u8 = 2;
+    /// An asking before the lock (`VICTORY_ASK_PRE`).
+    pub(crate) const PRE: u8 = 3;
+    /// An asking made early for the next submission (`VICTORY_PIPE_ASK`).
+    pub(crate) const NEXT: u8 = 4;
+    /// A copy's refresh (`crate::shadow`, `writes`/`writes_with`).
+    pub(crate) const REFRESH: u8 = 5;
+    /// A texture's refresh (`writes_since`).
+    pub(crate) const TEXTURE: u8 = 6;
+    /// The title's memory records (`crate::memory`).
+    pub(crate) const MEMORY: u8 = 7;
+    /// A landing's blocks put through the title's address.
+    pub(crate) const LANDING: u8 = 8;
+    /// A block pulled back by the card (`crate::gpu_owned`).
+    pub(crate) const GPU_OWNED: u8 = 9;
+    /// `writes` of any other caller.
+    pub(crate) const WRITES: u8 = 10;
+    /// Several threads' `writes` asked together (`VICTORY_WRITES_COMBINE`).
+    pub(crate) const COMBINED: u8 = 11;
+    pub(crate) const COUNT: usize = 12;
+    pub(crate) const NAMES: [&str; COUNT] = [
+        "other",
+        "submissions' runs",
+        "submissions' ranges alone",
+        "before the lock",
+        "made early",
+        "copies' refreshes",
+        "textures",
+        "memory records",
+        "landings",
+        "card-owned blocks",
+        "other writes",
+        "writes combined",
+    ];
+}
+
+thread_local! {
+    /// Who this thread's kernel askings are made for now ([`Who`]).
+    static WHO: Cell<u8> = const { Cell::new(who::OTHER) };
+}
+
+/// Who this thread's kernel askings are made for now ([`who`]).
+pub(crate) fn who_now() -> u8 {
+    WHO.with(Cell::get)
+}
+
+/// While it lives, this thread's kernel askings are counted for a caller
+/// ([`who`]). [`Who::of`] keeps an outer caller's name (a texture's refresh
+/// that goes through `writes` stays a texture's); [`Who::now`] names it
+/// whatever was named before.
+pub(crate) struct Who(u8);
+
+impl Who {
+    pub(crate) fn of(caller: u8) -> Who {
+        Who(WHO.with(|w| {
+            let was = w.get();
+            if was == who::OTHER {
+                w.set(caller);
+            }
+            was
+        }))
+    }
+
+    pub(crate) fn now(caller: u8) -> Who {
+        Who(WHO.with(|w| w.replace(caller)))
+    }
+}
+
+impl Drop for Who {
+    fn drop(&mut self) {
+        WHO.with(|w| w.set(self.0));
+    }
+}
+
+/// Kernel askings by caller ([`who`]), since the last line: askings, of them
+/// on the submitting thread, nanoseconds, bytes walked, askings that found
+/// (and reset) a page written, 4 KiB pages found written.
+static BY_WHO: [[AtomicU64; WHO_COUNTS]; who::COUNT] = [const { [const { AtomicU64::new(0) }; WHO_COUNTS] }; who::COUNT];
+const WHO_COUNTS: usize = 6;
+const W_CALLS: usize = 0;
+const W_SUB: usize = 1;
+const W_NS: usize = 2;
+const W_BYTES: usize = 3;
+const W_RESETS: usize = 4;
+const W_PAGES: usize = 5;
+
+/// The split by caller per frame over `frames` (and it starts again), the
+/// costliest first; `None` with nothing counted.
+fn by_who_text(frames: f64) -> Option<String> {
+    let mut all: Vec<(usize, [f64; WHO_COUNTS])> = BY_WHO
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut v = [0.0; WHO_COUNTS];
+            for (v, c) in v.iter_mut().zip(c) {
+                *v = c.swap(0, Ordering::Relaxed) as f64 / frames;
+            }
+            (i, v)
+        })
+        .filter(|(_, v)| v[W_CALLS] > 0.0)
+        .collect();
+    if all.is_empty() || frames <= 0.0 {
+        return None;
+    }
+    all.sort_by(|a, b| b.1[W_NS].total_cmp(&a.1[W_NS]));
+    Some(by_who_join(&all))
+}
+
+fn by_who_join(all: &[(usize, [f64; WHO_COUNTS])]) -> String {
+    let parts: Vec<String> = all
+        .iter()
+        .map(|(i, v)| {
+            format!(
+                "{} {:.1} ({:.1} on the submitting thread) {:.2} ms over {:.0} MB, {:.1} resetting {:.0} pages",
+                who::NAMES[*i],
+                v[W_CALLS],
+                v[W_SUB],
+                v[W_NS] / 1e6,
+                v[W_BYTES] / 1e6,
+                v[W_RESETS],
+                v[W_PAGES]
+            )
+        })
+        .collect();
+    format!("kernel askings of the write watch by caller per frame (VICTORY_SUBMIT_CLOCK): {}", parts.join("; "))
+}
+
 /// A kernel asking of `bytes` took `ns`, found `pages` (of 4 KiB) written,
 /// or was refused.
 pub(crate) fn kernel_asked(bytes: usize, pages: usize, ns: u64, refused: bool) {
     if !on() {
         return;
+    }
+    {
+        let w = &BY_WHO[usize::from(WHO.with(Cell::get)).min(who::COUNT - 1)];
+        w[W_CALLS].fetch_add(1, Ordering::Relaxed);
+        w[W_SUB].fetch_add(u64::from(submitting()), Ordering::Relaxed);
+        w[W_NS].fetch_add(ns, Ordering::Relaxed);
+        w[W_BYTES].fetch_add(bytes as u64, Ordering::Relaxed);
+        w[W_RESETS].fetch_add(u64::from(pages > 0), Ordering::Relaxed);
+        w[W_PAGES].fetch_add(pages as u64, Ordering::Relaxed);
     }
     if LANDING.with(Cell::get) {
         add(L_CALLS, 1);
@@ -465,8 +673,17 @@ pub(crate) fn asking_skipped() {
     }
 }
 
+/// Tests: protection changes of view memory on any thread, and their ns.
+#[cfg(test)]
+pub(crate) static PROTECTED_IN_TEST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// A protection change of view memory took `ns`.
 pub(crate) fn protected(ns: u64) {
+    #[cfg(test)]
+    {
+        PROTECTED_IN_TEST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PROTECTED_IN_TEST[1].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    }
     if on() && submitting() {
         add(P_CALLS, 1);
         add(P_NS, ns);
@@ -508,6 +725,24 @@ fn text(ms: &[f64], submissions: f64) -> String {
     let parts: Vec<String> = STAGES.iter().zip(ms).filter(|(_, ms)| **ms >= 0.005).map(|(name, ms)| format!("{name} {ms:.2}")).collect();
     format!(
         "the submitting thread by stage, ms per frame (VICTORY_SUBMIT_CLOCK; settles inside the stage they come in): {all:.1} in {submissions:.1} submissions: {}",
+        parts.join(", ")
+    )
+}
+
+/// The text of the stages on a processor (`VICTORY_CPU_CLOCK`), from wall
+/// and on-processor ms per stage per frame.
+fn cpu_text(wall: &[f64], cpu: &[f64]) -> String {
+    let (all, all_cpu): (f64, f64) = (wall.iter().sum(), cpu.iter().sum());
+    let parts: Vec<String> = STAGES
+        .iter()
+        .zip(wall.iter().zip(cpu))
+        .filter(|(_, (w, _))| **w >= 0.05)
+        .map(|(name, (w, c))| format!("{name} {c:.2}/{w:.2}"))
+        .collect();
+    format!(
+        "the submitting thread by stage on a processor, ms per frame, on a processor/wall (VICTORY_CPU_CLOCK; a spin counts as on a          processor): {all_cpu:.1} of {all:.1} ({:.0}%), so {:.1} waiting: {}",
+        if all > 0.0 { 100.0 * all_cpu / all } else { 0.0 },
+        (all - all_cpu).max(0.0),
         parts.join(", ")
     )
 }
@@ -609,20 +844,41 @@ pub(super) fn line(frames: f64) {
     if let Some((ms, submissions)) = &taken {
         tracing::info!("{}", text(ms, *submissions));
     }
+    // `VICTORY_CPU_CLOCK`: the stages on a processor.
+    if crate::cpuclock::on() {
+        let cycles: Vec<f64> = CYCLES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64).collect();
+        if let (Some((ms, _)), Some(rate)) = (&taken, crate::cpuclock::cycles_per_ns()) {
+            let cpu: Vec<f64> = cycles.iter().map(|c| c / rate / 1e6 / frames).collect();
+            tracing::info!("{}", cpu_text(ms, &cpu));
+        }
+    }
     if let Some(asking) = asking_line(frames) {
         tracing::info!("{asking}");
     }
+    if let Some(by_who) = by_who_text(frames) {
+        tracing::info!("{by_who}");
+    }
+    // `VICTORY_WRITES_COMBINE`, `VICTORY_ASK_REST_ONE`.
+    crate::watch::combine_writes_line(frames);
     // What `VICTORY_REFRESH_SPANS` asks instead of the copies' spans.
     super::sub_spans::line(frames);
     // What "copies in the card's memory" is made of.
     super::card_split::line(frames);
     // The refreshes' stages split (`VICTORY_REFRESH_SPLIT`).
     super::refresh_split::line(frames, taken.as_ref().map(|(ms, _)| (ms[AHEAD], ms[LAST])));
+    // The refreshes balanced (`VICTORY_REFRESH_BALANCE`).
+    crate::balance::line(frames);
     // The lists' steps by kind (`VICTORY_STEPS_SPLIT`), the guarding beside
     // (`VICTORY_GUARD_BESIDE`).
     super::steps_split::line(frames);
+    super::steps_split::given_line(frames);
+    crate::shadow::beside_own_line(frames);
     super::beside::line(frames);
     tracing::info!("{}", crate::join::line(frames));
+    // The wide pool kept awake (`VICTORY_WIDE_HOT`).
+    if crate::widehot::on() {
+        tracing::info!("{}", crate::widehot::line(frames));
+    }
 }
 
 #[cfg(test)]
@@ -633,12 +889,13 @@ mod tests {
     fn every_stage_has_a_name_and_the_marks_are_in_range() {
         let marks = [
             LOCK, CARD_STEPS, FLIGHTS, SWEEP, GATHER, ASK, GUARD_AHEAD, UNDER, AHEAD_PLAN, AHEAD, STEPS, PRELUDE_PLAN, PRELUDE_RECORD, FILLS, LAST, SNAPSHOTS, CARD,
-            CARD_SENDS, CARD_COMPARE, CARD_JOIN, HEAPS, SENDING, AFTER, BACK,
+            CARD_SENDS, CARD_COMPARE, CARD_JOIN, HEAPS, SENDING, AFTER, BACK, GIVEN, ASK_RANGES, GATHER_WALK, GUARD_RANGES, GUARD_CLOSE, GUARD_KNOWN,
+            GUARD_NOTED, UNDER_FIND, UNDER_KEPT,
         ];
         for (i, stage) in marks.into_iter().enumerate() {
             assert_eq!(stage, i, "the marks follow the stages' order");
         }
-        assert_eq!(BACK, STAGES.len() - 1);
+        assert_eq!(UNDER_KEPT, STAGES.len() - 1);
     }
 
     #[test]
@@ -719,6 +976,30 @@ mod tests {
         let line = asking_text(&c);
         assert!(line.contains("the landings' kernel askings 600.0 6.00 ms over 39.3 MB, 5000 pages"), "{line}");
         assert!(line.contains("the asking thread's 120.0 (2.50 ms over 1500 MB), the landings' 90.0 (1.25 ms)"), "{line}");
+    }
+
+    #[test]
+    fn the_split_by_caller_names_each_caller() {
+        let mut a = [0.0; WHO_COUNTS];
+        a[W_CALLS] = 300.0;
+        a[W_SUB] = 2.0;
+        a[W_NS] = 10.2e6;
+        a[W_BYTES] = 120e6;
+        a[W_RESETS] = 250.0;
+        a[W_PAGES] = 900.0;
+        let line = by_who_join(&[(usize::from(who::REFRESH), a)]);
+        assert!(line.contains("copies' refreshes 300.0 (2.0 on the submitting thread) 10.20 ms over 120 MB, 250.0 resetting 900 pages"), "{line}");
+        assert_eq!(who::NAMES.len(), who::COUNT);
+        let outer = Who::of(who::TEXTURE);
+        {
+            let _inner = Who::of(who::WRITES);
+            assert_eq!(WHO.with(Cell::get), who::TEXTURE);
+            let _forced = Who::now(who::COMBINED);
+            assert_eq!(WHO.with(Cell::get), who::COMBINED);
+        }
+        assert_eq!(WHO.with(Cell::get), who::TEXTURE);
+        drop(outer);
+        assert_eq!(WHO.with(Cell::get), who::OTHER);
     }
 
     #[test]

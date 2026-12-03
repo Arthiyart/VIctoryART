@@ -136,7 +136,53 @@ fn lock_sides() -> bool {
 /// Whether sides are noted at all.
 fn tracking() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| fault_mode() >= 2 || lock_sides())
+    *ON.get_or_init(|| fault_mode() >= 2 || lock_sides() || crate::memline::on())
+}
+
+/// For the memory line (`VICTORY_MEM_LINE`): a sample of at most
+/// `most` pages of the plain CPU sides; of them, how many are in the
+/// working set, and how many of those hold zeros only (a side is a
+/// full-size copy of its title buffer: pages the title never wrote still
+/// take a page here once copied). Pages, pages in the working set, zero
+/// pages among them, the sides' bytes. The sides are held (not let go)
+/// while their pages are read; only pages in the working set are read,
+/// so the sample brings none in.
+pub(crate) fn plain_zero_sample(most: u64) -> [u64; 4] {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let sides = SIDES.lock().unwrap_or_else(|e| e.into_inner());
+    let ranges: Vec<(usize, u64)> = sides.iter().filter(|(_, s)| s.kind == Kind::Plain).map(|(&at, s)| (at, s.len)).collect();
+    let bytes: u64 = ranges.iter().map(|r| r.1).sum();
+    let pages: u64 = ranges.iter().map(|&(a, l)| page_span(a, l) / PAGE).sum();
+    let picked = sample_pages(&ranges, pages.div_ceil(most.max(1)));
+    let mut info: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = picked
+        .iter()
+        .map(|&p| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: p as *mut _, ..Default::default() })
+        .collect();
+    if info.is_empty() {
+        return [0, 0, 0, bytes];
+    }
+    let cb = (info.len() * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32;
+    // SAFETY: our own process; the array of the given size. Nothing is touched.
+    if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(), cb) } == 0 {
+        return [0, 0, 0, bytes];
+    }
+    let (mut valid, mut zero) = (0u64, 0u64);
+    for i in &info {
+        // SAFETY: the plain flags of the union.
+        if unsafe { i.VirtualAttributes.Flags } & 1 == 0 {
+            continue;
+        }
+        valid += 1;
+        let page = i.VirtualAddress as *const u64;
+        // SAFETY: a page of a plain side, committed and alive while `sides`
+        // is locked (a copy leaves the notes, `side_gone`, before its side is
+        // freed); read as volatile words, as other threads may be writing it.
+        let all_zero = (0..PAGE as usize / 8).all(|w| unsafe { page.add(w).read_volatile() } == 0);
+        zero += u64::from(all_zero);
+    }
+    drop(sides);
+    [info.len() as u64, valid, zero, bytes]
 }
 
 /// The PC's memory in MB, 0 if unknown.
@@ -1289,5 +1335,36 @@ mod tests {
             }
             VirtualFree(p.cast(), 0, MEM_RELEASE);
         }
+    }
+}
+
+#[cfg(test)]
+mod zero_sample_tests {
+    use super::*;
+
+    /// Pages of a plain side in the working set are told apart: written
+    /// with other bytes, written with zeros, never touched (not sampled as
+    /// in the working set, and not read).
+    #[test]
+    fn zero_pages_of_plain_sides_are_counted() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PAGES: usize = 16;
+        let len = PAGES * PAGE as usize;
+        // SAFETY: a plain allocation of our own, freed below.
+        let data = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert!(!data.is_null());
+        for page in 0..12 {
+            // SAFETY: within the allocation.
+            unsafe { data.add(page * PAGE as usize + 100).write_volatile(if page < 8 { 7 } else { 0 }) };
+        }
+        let at = data as usize;
+        SIDES.lock().unwrap().insert(at, Side { len: len as u64, title: 0, kind: Kind::Plain, locked: 0 });
+        let [sampled, valid, zero, bytes] = plain_zero_sample(1 << 20);
+        SIDES.lock().unwrap().remove(&at);
+        // SAFETY: ours, out of the notes.
+        unsafe { VirtualFree(data.cast(), 0, MEM_RELEASE) };
+        // (Other tests may note sides of their own meanwhile: at least ours.)
+        assert!(sampled >= PAGES as u64 && bytes >= len as u64, "{sampled} {bytes}");
+        assert!(valid >= 12 && zero >= 4, "valid {valid} zero {zero}");
     }
 }

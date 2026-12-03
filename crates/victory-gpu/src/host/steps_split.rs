@@ -66,6 +66,65 @@ pub(super) fn fills_first(host: bool) -> bool {
     !host || !fills_past_host()
 }
 
+/// Whether a range given to shaders (`Step::GpuWrite`) that the
+/// submission's steps gave already, the same copy, address and bytes, skips
+/// [`crate::shadow::Shadow::writing`] the second time
+/// (`VICTORY_GIVEN_ONCE=1`; off by default). The copy's pending refresh is
+/// still done first (`Batch::flush_one`), as every time.
+///
+/// Why it is exact: within one preparing, a second `writing` of a range
+/// changes nothing. It takes the copy's two locks, counts the range for the
+/// submission being prepared ([`crate::shadow::preparing`], set once before
+/// the steps), which a range counted for it already is not counted again,
+/// and finds the range among the pending ones (a scan of all of them) and
+/// returns. With the relay ([`crate::shadow::relay`], the only case this
+/// acts in) a range leaves the pending ones only when the last submission
+/// that counted it is landed (`Shadow::copy_back_done`, `Flights` in `shadow.rs`): this
+/// one has not even gone, so the range is still there. Each list declares a
+/// range once until it writes title memory (`HostList::defer_gpu_write`),
+/// but the ~11 lists of a submission declare the same ranges again, and a
+/// list again after each title write.
+pub(super) fn given_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GIVEN_ONCE").is_some_and(|v| v == "1")) && crate::shadow::relay()
+}
+
+/// Since the last line, with [`given_once`]: ranges given to shaders gone
+/// through by the steps, of them those given already in the submission
+/// (`Shadow::writing` left out), and the nanoseconds of the `writing` calls
+/// made (diagnostic of what one costs: timed only with [`on`]).
+static GIVEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// One list's ranges given to shaders: `all` gone through, `again` left
+/// out, `ns` in the `writing` calls made (0 when not timed).
+pub(super) fn given(all: u64, again: u64, ns: u64) {
+    if all > 0 {
+        GIVEN[0].fetch_add(all, Relaxed);
+        GIVEN[1].fetch_add(again, Relaxed);
+        GIVEN[2].fetch_add(ns, Relaxed);
+    }
+}
+
+/// [`given_once`]'s line over `frames` (and it starts again).
+pub(super) fn given_line(frames: f64) {
+    if !given_once() || frames <= 0.0 {
+        return;
+    }
+    let g: Vec<u64> = GIVEN.iter().map(|n| n.swap(0, Relaxed)).collect();
+    let made = g[0] - g[1];
+    tracing::info!(
+        "ranges given to shaders in the lists' steps per frame (VICTORY_GIVEN_ONCE=1): {:.0} gone through, {:.0} given already in the submission          (the copy's locks, count and scan of its pending ranges left out), {:.0} declared{}",
+        g[0] as f64 / frames,
+        g[1] as f64 / frames,
+        made as f64 / frames,
+        if g[2] > 0 && made > 0 {
+            format!(", {:.2} ms in them, {:.0} ns each (VICTORY_STEPS_SPLIT)", g[2] as f64 / frames / 1e6, g[2] as f64 / made as f64)
+        } else {
+            String::new()
+        },
+    );
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`fills_past_host`], for this thread's tests.

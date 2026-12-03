@@ -537,6 +537,15 @@ pub(crate) fn line_on() -> bool {
 #[cfg(windows)]
 pub(crate) fn line_moved() {
     behind::wake();
+    crate::host::pipe::line_grew();
+}
+
+/// Flights have landed (fences set, values written): the line looks at what
+/// its queues stand at without waiting for the helper thread
+/// (`VICTORY_WAITS_AHEAD=1`; never blocks).
+#[cfg(windows)]
+pub(crate) fn flights_landed() {
+    behind::landed();
 }
 
 /// This thread does work the line waits for: it does not wait for the line.
@@ -565,6 +574,29 @@ pub(crate) fn behind_running() -> Option<u64> {
 pub(crate) fn behind_peek(most: usize, f: &mut dyn FnMut(u64, &[&crate::host::HostList])) {
     if behind::on() {
         behind::peek(most, f);
+    }
+}
+
+/// The number the next entry put in the line will get: every list in it
+/// now was put in with a lower one (`crate::host::pipe`). 0 if the line is
+/// not used.
+pub(crate) fn behind_next() -> u64 {
+    if behind::on() { behind::next_number() } else { 0 }
+}
+
+/// The submissions in the line for an asking ahead that covers them
+/// (`crate::host::pipe`'s `VICTORY_LEAD_COVER`), from any thread: `f` with
+/// each one's number and its lists, at most `most` of them; with the number
+/// the next entry will get. Nothing if the line is not used.
+pub(crate) fn behind_peek_cover(most: usize, f: &mut dyn FnMut(u64, &[&crate::host::HostList])) -> Option<behind::Cover> {
+    behind::on().then(|| behind::peek_cover(most, f))
+}
+
+/// [`behind_peek`] that changes nothing in the line, for a thread other
+/// than the line's (`crate::host::pipe`).
+pub(crate) fn behind_peek_still(most: usize, f: &mut dyn FnMut(u64, &[&crate::host::HostList])) {
+    if behind::on() {
+        behind::peek_still(most, f);
     }
 }
 

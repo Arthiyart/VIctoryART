@@ -262,6 +262,22 @@ pub(crate) fn shown(views: Vec<(Arc<Shadow>, u64, u64)>, all: bool) {
 }
 
 /// A range of a copy: title address and bytes.
+/// Whether a submission may declare or look at copy `id` through picked
+/// views: the heap shows a view of it, or it was found written so
+/// (`crate::host`'s `early`, `VICTORY_REFRESH_EARLY`, leaves such copies
+/// out). `false` with the switch off.
+pub(crate) fn may_pick(id: u64) -> bool {
+    on() && STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.shown.contains_key(&id) || s.found.contains(&id))
+}
+
+/// Whether a submission may declare writes to copy `id` through picked
+/// views ([`declare`] declares those found written so; looks only compare).
+/// `crate::host`'s `double` (`VICTORY_REFRESH_DOUBLE`) leaves such copies
+/// out. `false` with the switch off.
+pub(crate) fn may_write(id: u64) -> bool {
+    on() && STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.found.contains(&id))
+}
+
 pub(crate) type Range = (Arc<Shadow>, usize, usize);
 
 /// What is done with a submission.

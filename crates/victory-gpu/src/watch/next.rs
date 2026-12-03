@@ -188,6 +188,7 @@ fn make(ranges: &[(usize, usize)]) -> Made {
             i = k;
         }
         for (a, w) in spread_each(runs.len(), |r| {
+            let _who = crate::host::clock::Who::of(crate::host::clock::who::NEXT);
             let (mut a, mut w) = (Vec::new(), Vec::new());
             ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
             (a, w)
@@ -200,7 +201,10 @@ fn make(ranges: &[(usize, usize)]) -> Made {
     let mut held = Ahead::new();
     held.set(asked.clone());
     let alone: Vec<(usize, usize)> = not_in_another(pieces.iter().copied().filter(|&(first, last)| !held.holds(first, last)).collect());
-    let answers = spread_each(alone.len(), |r| kernel_written(alone[r].0, alone[r].1));
+    let answers = spread_each(alone.len(), |r| {
+        let _who = crate::host::clock::Who::of(crate::host::clock::who::NEXT);
+        kernel_written(alone[r].0, alone[r].1)
+    });
     for (&(first, last), found) in alone.iter().zip(answers) {
         if let Some(pages) = found {
             written.extend(pages);
@@ -455,6 +459,107 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         title.join().unwrap();
         assert!(stood > 0, "no early asking ever stood");
+        free(p);
+    }
+
+    /// `VICTORY_ASK_LEAD`'s case: the title writes a page after a
+    /// submission's early asking was made and before its refresh copies;
+    /// that refresh, answered by the installed asking, need not take it (it
+    /// was written after the submission), but the next submission's asking,
+    /// early and installed or made whole, must note it newer than what the
+    /// copy took, so the next refresh copies it. (Tests beside end askings
+    /// at any time: tried until both stand.)
+    #[test]
+    fn a_write_between_an_early_asking_and_the_copy_is_caught_by_the_next_asking() {
+        let _one = SUBMITTING.lock().unwrap_or_else(|e| e.into_inner());
+        let p = fresh(2);
+        let range = (p, p + 2 * PAGE);
+        let page = p / PAGE + 1;
+        let mut checked = 0;
+        for round in 0..200u8 {
+            ask_once_end();
+            let first = ask_next(vec![range]);
+            first.wait();
+            // The title's write, after the asking was made, before the copy.
+            poke(p + PAGE + 32, round);
+            if first.install(false) != Installed::Stands {
+                continue;
+            }
+            let Some((taken, _)) = asked(range.0, range.1) else {
+                continue;
+            };
+            // (The copy takes the page as of `taken`.)
+            ask_once_done();
+            // The next submission: early and installed (the lead), else whole.
+            let early = round % 2 == 0;
+            let answer = if early {
+                let second = ask_next(vec![range]);
+                if second.install(false) != Installed::Stands {
+                    continue;
+                }
+                asked(range.0, range.1)
+            } else {
+                ask_once(&[range]);
+                asked(range.0, range.1)
+            };
+            let Some((now, notes)) = answer else {
+                continue;
+            };
+            let note = notes.iter().find(|n| n.0 == page).map_or(0, |n| n.1);
+            assert!(note > taken, "the write after the early asking ({note}) is not newer than what the copy took ({taken}), early {early}");
+            assert!(now >= note, "the standing number {now} is older than the note {note}");
+            ask_once_done();
+            checked += 1;
+            if checked >= 4 {
+                break;
+            }
+        }
+        assert!(checked > 0, "the next asking never stood");
+        free(p);
+    }
+
+    /// `VICTORY_ASK_LEAD`'s joined lists: a list put in the line after an
+    /// early asking was begun (joined to the submission that installs it)
+    /// reads what the title wrote before it submitted it, after the asking:
+    /// [`super::ask_more_exact`] asks its range whole although the
+    /// installed asking holds it, so the refresh takes that write; and of a
+    /// range the asking holds only in part, the pages it does not hold are
+    /// asked. (Tests beside end askings at any time: tried until it stands.)
+    #[test]
+    fn a_list_joined_after_an_early_asking_is_asked_whole() {
+        let _one = SUBMITTING.lock().unwrap_or_else(|e| e.into_inner());
+        let p = fresh(4);
+        let base = p / PAGE;
+        let mut checked = false;
+        for round in 0..200u8 {
+            ask_once_end();
+            let early = ask_next(vec![(p, p + 3 * PAGE)]);
+            early.wait();
+            // The title writes for a list it submits after the asking: in a
+            // page the asking holds, and in one it does not.
+            poke(p + PAGE + 16, round);
+            poke(p + 3 * PAGE + 16, round);
+            if early.install(false) != Installed::Stands {
+                continue;
+            }
+            let Some((stood, _)) = asked(p, p + 3 * PAGE) else {
+                continue;
+            };
+            // The submission refreshes all four pages; the joined list the
+            // second.
+            crate::watch::ask_more_exact(&[(p, p + 4 * PAGE)], &[(p + PAGE, p + 2 * PAGE)]);
+            let Some((now, notes)) = asked(p, p + 4 * PAGE) else {
+                continue;
+            };
+            let at = |page: usize| notes.iter().find(|n| n.0 == page).map_or(0, |n| n.1);
+            assert!(at(base + 1) > stood, "the joined list's page written after the early asking ({}) is not newer than it ({stood})", at(base + 1));
+            assert!(at(base + 3) > stood, "the page the early asking did not hold ({}) is not newer than it ({stood})", at(base + 3));
+            assert!(now >= at(base + 1) && now >= at(base + 3), "the standing number {now} is older than its notes");
+            ask_once_done();
+            checked = true;
+            break;
+        }
+        assert!(checked, "the early asking never stood");
         free(p);
     }
 
