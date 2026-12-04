@@ -346,7 +346,7 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size, fsr.is_some()) };
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size, fsr.is_some(), matches!(console, Console::SeriesS)) };
     }
     // The title's watchdog (on unless VICTORY_NO_WATCHDOG=0): it ends the
     // process after about 30 s without a step of the main thread, which a

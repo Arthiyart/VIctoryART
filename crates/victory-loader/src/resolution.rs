@@ -454,12 +454,17 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output. `output_only`: only `VICTORY_OUTPUT` (with FSR).
+/// `series_s`: the title runs as a Series S, whose render size its own
+/// upscaler's scale must keep: `VICTORY_RENDER_SCALE` and
+/// `VICTORY_DYNAMIC_RES` are left out there (said why). The scale patch is
+/// the Series X one; at 1.0 on a Series S the title stopped at its first
+/// frames on an `int3` of its own (4 Dec, launcher runs at a 1080p screen).
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize, output_only: bool) {
+pub unsafe fn apply_asked(base: usize, size: usize, output_only: bool, series_s: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
@@ -486,7 +491,13 @@ pub unsafe fn apply_asked(base: usize, size: usize, output_only: bool) {
     if !output_only {
         // From ProjectLeonida/mandy fc48622c2: the lowest scale of the
         // title's dynamic resolution, over VICTORY_RENDER_SCALE.
-        if let Some(s) = asked_dynamic_res() {
+        let scale_asked = std::env::var_os("VICTORY_RENDER_SCALE").is_some() || std::env::var_os("VICTORY_DYNAMIC_RES").is_some();
+        if series_s {
+            if scale_asked {
+                tracing::warn!("resolution: VICTORY_RENDER_SCALE / VICTORY_DYNAMIC_RES left out on a Series S (its render size stays the title's own)");
+                println!("resolution: render scale left out on a Series S (the title's own render size)");
+            }
+        } else if let Some(s) = asked_dynamic_res() {
             asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}, the title's dynamic resolution above it (VICTORY_DYNAMIC_RES)")));
         } else if let Some(s) = asked_render_scale() {
             asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));

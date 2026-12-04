@@ -826,7 +826,9 @@ mod gui {
             if std::env::var_os("VICTORY_OUTPUT").is_none() {
                 let (w, h) = output;
                 std::env::set_var("VICTORY_OUTPUT", format!("{w}x{h}"));
-                if !fsr_on && std::env::var_os("VICTORY_RENDER_SCALE").is_none() {
+                // Not on a Series S: the render scale patch is the Series X one, and
+                // at 1.0 a Series S title stops at its first frames.
+                if !fsr_on && st.series_x() && std::env::var_os("VICTORY_RENDER_SCALE").is_none() {
                     std::env::set_var("VICTORY_RENDER_SCALE", format!("{}", state::own_render_scale(h)));
                 }
             }
