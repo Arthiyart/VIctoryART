@@ -549,6 +549,10 @@ static BESIDE_CHECK: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
+    /// With `VICTORY_CARD_TAKE_ASYNC=2`: the pairs and the long copies, made
+    /// by the taking thread (first: dropped, it waits, before the memory
+    /// goes; `card_async`).
+    aside: Option<super::card_async::Aside>,
     /// The long copies into the memory, while they are not waited for
     /// ([`take_beside`]). (First: dropped, it waits, before the memory
     /// goes.) From ProjectLeonida/mandy 7b907de52.
@@ -560,6 +564,9 @@ pub(super) struct Own {
     copies: Vec<Copy>,
     /// Bytes used of each part.
     used: Vec<u64>,
+    /// With `VICTORY_CARD_TAKE_ASYNC_CHECK=1`: what the take read, hashed
+    /// when it was taken (`card_async::Expect`).
+    expect: Option<super::card_async::Expect>,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -817,10 +824,44 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     }
+    let mode = take_beside();
+    // (`VICTORY_CARD_TAKE_ASYNC`: a published submission's take, which the
+    // submitting thread leaves pending; its pairs, as the taking thread or
+    // the check reads them.)
+    let pairs_of = || -> Vec<(usize, Vec<(usize, usize)>, usize)> {
+        work.iter().map(|&(from, ranges, to)| (from, ranges.iter().copied().filter(short).collect(), to)).collect()
+    };
+    let aside = mode == 1 && super::card_async::aside_now();
+    let checked = super::card_async::check() && super::card_async::now();
+    let pairs = if aside || checked { pairs_of() } else { Vec::new() };
+    let expect = if checked {
+        let sides = dirty
+            .iter()
+            .map(|(shadow, _)| {
+                let (start, len) = shadow.span();
+                (shadow.card_data() as usize, len as usize, start)
+            })
+            .collect();
+        super::card_async::expect(&moves, &pairs, sides)
+    } else {
+        None
+    };
+    if aside {
+        // Laid out, its memory made, its triples and jobs written here: the
+        // pairs and the long copies, which only read the CPU sides, are made
+        // by the taking thread, waited for as the copies beside are
+        // ([`Own::settle`]).
+        STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+        STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+        STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.2)).sum(), Ordering::Relaxed);
+        let shadows = dirty.iter().map(|d| d.0.clone()).collect();
+        let aside = super::card_async::give(pairs, moves, shadows);
+        STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return Some(Own { aside: Some(aside), beside: None, moved: Vec::new(), memory, copies, used, expect });
+    }
     // (`VICTORY_BESIDE_OWN`: the long copies begun before the words are
     // scattered, beside them: the runs and the pairs go to places of their
     // own in the memory, and both only read the CPU sides.)
-    let mode = take_beside();
     let early = (mode == 1 && crate::shadow::beside_own()).then(|| {
         STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
         STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
@@ -860,7 +901,14 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         Some(crate::shadow::copy_all_beside(moves))
     };
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { beside, moved, memory, copies, used })
+    Some(Own { aside: None, beside, moved, memory, copies, used, expect })
+}
+
+/// Whether the long copies of [`take`] run beside and are waited for in
+/// [`Own::settle`] alone (`VICTORY_SEND_TAKE_BESIDE` unset or `1`), for
+/// `card_async`.
+pub(super) fn takes_beside() -> bool {
+    take_beside() == 1
 }
 
 impl Own {
@@ -869,6 +917,29 @@ impl Own {
     /// that sends them goes to the queue), and before the CPU sides they
     /// came from are written again. From ProjectLeonida/mandy 7b907de52.
     pub(super) fn settle(&self) {
+        // (`VICTORY_CARD_TAKE_ASYNC=2`: the taking thread's part first.)
+        if let Some(aside) = &self.aside {
+            let began = std::time::Instant::now();
+            aside.wait();
+            STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        self.settle_beside();
+        // (`VICTORY_CARD_TAKE_ASYNC_CHECK=1`: the bytes are all there.)
+        if let Some(expect) = &self.expect {
+            expect.verify();
+        }
+    }
+
+    /// With `VICTORY_CARD_TAKE_ASYNC`: what the submitting thread leaves
+    /// pending of this take, for its gate (`card_async::gate`).
+    pub(super) fn pending(&self) -> Option<super::card_async::Wait> {
+        if let Some(aside) = &self.aside {
+            return Some(super::card_async::Wait::Taking(aside.taking()));
+        }
+        self.beside.clone().map(super::card_async::Wait::Beside)
+    }
+
+    fn settle_beside(&self) {
         let Some(beside) = &self.beside else {
             return;
         };

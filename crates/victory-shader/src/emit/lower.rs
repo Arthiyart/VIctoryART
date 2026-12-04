@@ -4851,6 +4851,14 @@ impl<'a> Lower<'a> {
             &[directory, at, iu, both, align],
         );
         self.s.m.tag(entry, Tag::Directory);
+        // The directory is the host's copy on the card, which only the
+        // host's copies ahead of a submission change: an entry reads the same
+        // all through a draw or dispatch, whatever the program stores (the
+        // fault note below, for one, which else parts each look from the one
+        // before). With `VICTORY_SHADER_OPT` bit 131072 (`PURE_LOOKS`) the
+        // clean-up gives a later look of the same page the entry of one every
+        // path to it has run. From lobomfz/VIctory-xmem 36df108 (Erik, PR #166).
+        self.s.m.mark_pure(entry);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);

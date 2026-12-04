@@ -353,6 +353,16 @@ pub fn early_depth_counts() -> [u64; 3] {
     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// What the clean-up's opt-in passes of round 17 ([`shader_opt`] 16384,
+/// 32768, 65536, 131072) did in the programs translated so far: constant
+/// buffer rows moved out of loops (`LICM_CBUF`, `LICM_CBUF_ANY`), raw SRV
+/// reads given an earlier one's result (`DOM_LOADS`), directory looks given
+/// an earlier one's (`PURE_LOOKS`). (Translations served from the shader
+/// cache are not counted: they were cleaned up when translated.)
+pub fn shader_opt_counts() -> [u64; 4] {
+    bitcode::opt::counts()
+}
+
 /// Which of a translated program's group barriers wait for the whole
 /// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
 /// fence and lose the wait. A wait that some thread of the group never
@@ -685,8 +695,18 @@ pub(crate) fn with_builder() -> bool {
 ///   blocks every iteration runs); 2048 the same from blocks an iteration
 ///   may skip; 1024 a barrier left out where the one before already covers
 ///   it, or between group-shared reads with no write between.
-///   `63 + 512 + 1024 + 2048 + 4096 + 8192 = 15935` is every pass but 64;
-///   `15999` every pass.
+///   `63 + 512 + 1024 + 2048 + 4096 + 8192 = 15935` is every pass but 64
+///   and those below; `15999` those and 64.
+///   Round 17 (each off unless named): 16384 constant buffer rows at
+///   constant indices out of loops from blocks an iteration may skip, when
+///   every path to the loop read through the same handle (`LICM_CBUF`, from
+///   codefloe.com/TrustNo1/Darner 89889c2a4e, `DARNER_LICM_CBUF=1`); 32768
+///   the same for any handle, as upstream (`LICM_CBUF_ANY`); 65536 a raw SRV
+///   read reused in the blocks below it while no path writes buffer memory
+///   (`DOM_LOADS`, lobomfz/VIctory-xmem fd19a20614 with ReTerryDavis/ReVIctory
+///   40b5f9ccf7); 131072 the directory of title memory read once for one
+///   page on every path (`PURE_LOOKS`, lobomfz/VIctory-xmem 36df108; with 4).
+///   `0x3ffff` (262143) is every pass.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -1720,7 +1740,7 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(all, 15999, "every pass, the opt-in ones and WIDE");
+        assert_eq!(all, 262143 & !128 & !256, "every pass, the opt-in ones and WIDE");
         assert_eq!(parse_shader_opt(Some("127")), 127);
         assert_eq!(parse_shader_opt(Some("128")), 0, "LOCAL_DIMS is not the switch's");
         assert_eq!(parse_shader_opt(Some("256")), 0);
@@ -1729,8 +1749,13 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("512")), super::bitcode::opt::LICM);
         assert_eq!(parse_shader_opt(Some("1024")), super::bitcode::opt::BARRIERS);
         assert_eq!(parse_shader_opt(Some("2048")), super::bitcode::opt::SPEC_LICM);
-        assert_eq!(parse_shader_opt(Some("15935")), all & !super::bitcode::opt::WIDE);
-        assert_eq!(parse_shader_opt(Some("15999")), all);
+        assert_eq!(parse_shader_opt(Some("15935")), 15935);
+        assert_eq!(parse_shader_opt(Some("15999")), 15999);
+        assert_eq!(parse_shader_opt(Some("16447")), super::bitcode::opt::DEFAULT | super::bitcode::opt::LICM_CBUF);
+        assert_eq!(parse_shader_opt(Some("32831")), super::bitcode::opt::DEFAULT | super::bitcode::opt::LICM_CBUF_ANY);
+        assert_eq!(parse_shader_opt(Some("65599")), super::bitcode::opt::DEFAULT | super::bitcode::opt::DOM_LOADS);
+        assert_eq!(parse_shader_opt(Some("131135")), super::bitcode::opt::DEFAULT | super::bitcode::opt::PURE_LOOKS);
+        assert_eq!(parse_shader_opt(Some("262143")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

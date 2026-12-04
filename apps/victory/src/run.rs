@@ -237,6 +237,13 @@ pub fn run(
         // ReTerryDavis/ReVIctory 59143e23.
         // SAFETY: as above.
         unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
+        // The title's stores that change nothing looked at first, and its
+        // busiest SSE4a insertq replaced (VICTORY_QUIET_FLAGS,
+        // VICTORY_QUIET_STORES, VICTORY_PATCH_INSERTQ; each off without it),
+        // after the two above: a place one of them changed is left alone.
+        // From Knight-HD/Tamiami 434ac25974 (arthur).
+        // SAFETY: as above.
+        unsafe { victory_loader::title_quiet::apply_asked(image.base(), size) };
     }
     // The title's allocator and freer of GPU memory tell the layer each
     // allocation's CPU access (VICTORY_RECOMP_READBACK=1|2 or

@@ -5395,6 +5395,8 @@ struct Deferred {
     /// The last of `refreshed`, asked again by draw after draw: no hash.
     /// From ReTerryDavis/ReVIctory 925ac0a32.
     last_refresh: (usize, usize, usize),
+    /// What of `refreshed` covers later ranges (`VICTORY_COVERED_REFRESH`).
+    covered: covered::Noted,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -5494,6 +5496,7 @@ impl Deferred {
     fn title_written(&mut self) {
         self.last_refresh = (0, 0, 0);
         self.refreshed.clear();
+        self.covered.title_written();
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -5518,13 +5521,19 @@ impl Deferred {
         self.filled.clear();
         self.last_refresh = (0, 0, 0);
         if self.refreshed.is_empty() {
+            // (Nothing noted: nothing covers either.)
+            self.covered.title_written();
             return;
         }
         match written_places(at, len) {
-            Some(places) => self.forget_refreshed(&places),
+            Some(places) => {
+                self.forget_refreshed(&places);
+                self.covered.title_written_at(&places);
+            }
             None => {
                 WRITTEN_RANGE[3].fetch_add(1, Ordering::Relaxed);
                 self.refreshed.clear();
+                self.covered.title_written();
             }
         }
     }
@@ -5555,6 +5564,7 @@ impl Deferred {
             bound,
             refreshed,
             last_refresh,
+            covered,
             gpu_written,
             filled,
             textures,
@@ -5583,6 +5593,7 @@ impl Deferred {
         bound.clear();
         refreshed.clear();
         *last_refresh = (0, 0, 0);
+        covered.clear();
         gpu_written.clear();
         filled.clear();
         textures.clear();
@@ -9063,6 +9074,7 @@ fn late_line(frames: f64) {
                 t[3] / 1000.0,
             );
             send::run_pass_line(frames);
+            card_async::line(frames);
         }
         if crate::shadow::card_writes_held() {
             let n = send::HELD_WORDS.swap(0, Ordering::Relaxed) as f64 / frames;
@@ -9171,6 +9183,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod card_async;
 mod card_split;
 mod card_steps;
 pub(crate) mod clock;
@@ -9212,6 +9225,8 @@ mod sub_spans;
 pub(crate) mod made_ahead;
 mod steps_split;
 mod beside;
+// Refreshes left out within one noted (`VICTORY_COVERED_REFRESH`).
+mod covered;
 mod early;
 mod double;
 pub(crate) mod gpuprof;
@@ -11969,6 +11984,12 @@ impl Host {
         // (An asking made ahead is made again: what flights land is title
         // memory written, `pipe`.)
         pipe::settled();
+        // (`VICTORY_CARD_TAKE_ASYNC`: what lands here, on this thread and
+        // without the relay's numbers, waits for the takes left pending,
+        // `card_async`.)
+        if !relay() {
+            card_async::gate();
+        }
         if relay() {
             // Nothing is settled here: the thread that lands flights does
             // it, in order, and this waits until nothing is in the air and
@@ -12205,6 +12226,10 @@ impl Host {
         // one before waited for, and what it changed put on the notes of
         // this submission's take (`double`).
         double::settle();
+        // `VICTORY_CARD_TAKE_ASYNC`: the takes the submission before left
+        // pending, waited for before anything of this one writes CPU sides
+        // (`card_async`).
+        card_async::gate();
         if gpuprof::on() {
             gpuprof::next_signal(*submitted + 1);
         }
@@ -12966,18 +12991,32 @@ impl Host {
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
         // From trustno1/VIctory-NVIDIA ebcb7ce69.
+        // (`VICTORY_CARD_TAKE_ASYNC`: the take left pending, `card_async`.)
+        let take_async = publish && card_async::usable();
+        let take_began = take_async.then(std::time::Instant::now);
         let (card, take) = if publish {
             card_part.to(card_split::ORDER);
             let mut order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
             card_part.to(card_split::TAKE);
-            let take = self.card_take(&declared, &picked, Some(&mut *order), crossed);
+            let take = {
+                let _now = card_async::scope(take_async);
+                self.card_take(&declared, &picked, Some(&mut *order), crossed)
+            };
             drop(order);
             // Recorded later by the sender, while this thread writes the CPU
             // sides again (`placed_copy` below): the copies beside are waited
             // for here (`send::take_beside`, ProjectLeonida/mandy 7b907de52).
+            // (`VICTORY_CARD_TAKE_ASYNC`: left pending; the sender waits for
+            // them before its list is closed, this thread before the copies
+            // at their place if they write what was taken, and the next
+            // submission at its gate.)
             card_part.to(card_split::TAKE_WAIT);
             if let Some(own) = take.as_ref().and_then(|t| t.own.as_ref()) {
-                own.settle();
+                if take_async {
+                    card_async::leave(own);
+                } else {
+                    own.settle();
+                }
             }
             card_part.to(card_split::TAKE);
             if take.as_ref().is_some_and(CardTake::reads_cpu_sides) {
@@ -13010,10 +13049,16 @@ impl Host {
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         card_part.to(card_split::PLACED);
+        if take_async && let Some(take) = take.as_ref() {
+            card_async::before_placed(&batch.placed, &take.dirty);
+        }
         card_split::count(card_split::PLACED_COPIES, batch.placed.len() as u64);
         card_split::count(card_split::PLACED_BYTES, batch.placed.iter().map(|p| p.2.len() as u64).sum());
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
+        }
+        if let Some(began) = take_began {
+            card_async::STATS[card_async::LINE_NS].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         card_part.to(card_split::REST);
         // The compare recorded beside the copies above (`card_aside`): waited
@@ -15159,7 +15204,8 @@ impl HostList {
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
-    /// intervenes), keeping the copy alive until the list is reset.
+    /// intervenes; with `VICTORY_COVERED_REFRESH=1` nor a range within one,
+    /// [`covered`]), keeping the copy alive until the list is reset.
     pub(crate) fn defer_refresh(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
@@ -15172,7 +15218,7 @@ impl HostList {
             return;
         }
         deferred.last_refresh = key;
-        if deferred.refreshed.insert(key) {
+        if deferred.refreshed.insert(key) && !deferred.covered.leaves_out(key.0, address, address + len) {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
@@ -15217,6 +15263,9 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
+            // (`VICTORY_COVERED_REFRESH`: refreshes of the copy behind this
+            // step are not left out for one before it.)
+            deferred.covered.shaders_write(key.0);
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
             drop(deferred);
             if srv_cache() {
@@ -20160,6 +20209,9 @@ impl Meter {
             crate::watch::guard_keep_line(frames);
             // VICTORY_KEEP_GUARD_LOCK.
             crate::watch::keep_guard_line(frames);
+            // VICTORY_BESIDE_PARTS, VICTORY_COVERED_REFRESH.
+            crate::watch::beside_parts_line(frames);
+            covered::line(frames);
             crate::shadow::skip_check_line(frames);
             // VICTORY_GPU_RESIDENT.
             crate::gpu_owned::report(frames);

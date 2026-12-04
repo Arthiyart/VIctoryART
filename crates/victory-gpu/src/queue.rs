@@ -1244,6 +1244,18 @@ extern "system" fn present(
                     "pixel programs translated so far whose console code tests depth before them: given the host's early test, left with the late test (VICTORY_EARLY_DEPTH=0, or =views for those that write no views), left with it as they write depth, stencil or coverage"
                 );
             }
+            // `VICTORY_SHADER_OPT` 16384/32768/65536/131072 (round 17): what
+            // those passes did in the programs translated so far.
+            let [rows, rows_any, raw_reads, looks] = victory_shader::emit::shader_opt_counts();
+            if rows + rows_any + raw_reads + looks > 0 {
+                tracing::info!(
+                    rows,
+                    rows_any,
+                    raw_reads,
+                    looks,
+                    "shader clean-up in programs translated so far: constant rows moved out of loops (VICTORY_SHADER_OPT 16384, 32768), raw view reads reused across blocks (65536), directory looks reused (131072)"
+                );
+            }
         }
     }
     #[cfg(all(windows, feature = "diagnostics"))]

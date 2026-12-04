@@ -73,6 +73,28 @@ rem Four pure jobs made while the line waits for the asking begun ahead (t78+t79
 if not defined VICTORY_ASK_SHADE set "VICTORY_ASK_SHADE=1"
 rem Refresh calls' tails shared: claims and big copies' parts taken by idle threads and the line (t79: line wait 5.4 -> 0.9 ms).
 if not defined VICTORY_REFRESH_STEAL set "VICTORY_REFRESH_STEAL=1"
+rem Camera test t83 (3 pairs of 3, 38.7 -> 35.6 ms, frames over 50 ms 75 -> 33): windows of title memory made
+rem beside the shadow lock, the texture queue in 16 shards, and allocations over 256 MiB in 64 MiB sections
+rem (ReTerryDavis/ReVIctory 054bf1e925).
+if not defined VICTORY_LOOSE_MADE_ASIDE set "VICTORY_LOOSE_MADE_ASIDE=1"
+if not defined VICTORY_TEXTURE_SHARDS set "VICTORY_TEXTURE_SHARDS=16"
+if not defined VICTORY_SECTION_BIG set "VICTORY_SECTION_BIG=1"
+rem The title's stores that change nothing tested first and its busiest insertq replaced (hash-checked
+rem byte patches at load, Knight-HD/Tamiami 434ac25974): title guard faults 398-427 -> 142 a frame,
+rem handler time on its threads 5-8 -> 2.7 ms (t85); frame 3 of 5 pairs won, mean -0.5 ms (t84, t85).
+if not defined VICTORY_QUIET_FLAGS set "VICTORY_QUIET_FLAGS=1"
+if not defined VICTORY_QUIET_STORES set "VICTORY_QUIET_STORES=1"
+if not defined VICTORY_PATCH_INSERTQ set "VICTORY_PATCH_INSERTQ=1"
+rem Card time (t86, camera test, card ms per kind): aliased R32 views read as R9G9B9E5 copied texture to
+rem texture (Lesloo/longroad bd4446256a, d086e66a04): ours 6.7-7.0 -> 6.2 ms; the shadow tiles' RT cost
+rem program's loops limited to 1024 (TrustNo1/Darner 89889c2a4e): the title's compute 7.3-7.5 -> 6.7 ms.
+if not defined VICTORY_ALIAS_DIRECT set "VICTORY_ALIAS_DIRECT=1"
+if not defined VICTORY_SHADER_LOOP_LIMIT_OF set "VICTORY_SHADER_LOOP_LIMIT_OF=7b2c3c1db2298f44:1024"
+rem The title's stores put in beside the guard and such blocks told in their 4 KiB parts, not whole
+rem (Kiloutre/kilo-nvidia 9943cc7174, eb90b2bec4; check: 0 not explained): camera test t88+t89,
+rem 4 of 5 pairs won, 36.7 -> 35.6 ms, fewer frames over 50 ms.
+if not defined VICTORY_STORE_BESIDE set "VICTORY_STORE_BESIDE=1"
+if not defined VICTORY_BESIDE_PARTS set "VICTORY_BESIDE_PARTS=1"
 if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
 if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
 if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"

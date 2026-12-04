@@ -595,8 +595,11 @@ fn give_back_protection(va: usize, guarded: bool) {
 fn put_back(va: usize, bytes: &[u8], guarded: bool) -> bool {
     use windows_sys::Win32::System::Memory::PAGE_READWRITE;
     if let Some(alias) = crate::inplace::beside(va, BLOCK) {
+        // (For `VICTORY_BESIDE_PARTS=check`: written beside the guards.)
+        let writing = crate::watch::writing_beside(alias, BLOCK);
         // SAFETY: `beside` gives a live writable view of these `BLOCK` bytes.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), alias as *mut u8, BLOCK) };
+        drop(writing);
         give_back_protection(va, guarded);
         crate::watch::told(&[(va, BLOCK)]);
         return true;

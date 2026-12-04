@@ -1,7 +1,8 @@
 //! The title's writes into guarded view memory that do not go through a
 //! fault that opens the block (`crate::watch`): its bytes are put in through
 //! our own view of the same pages (`crate::inplace`), which no guard covers,
-//! and the block is told as written (`crate::watch::put_beside`). The block
+//! and the block is told as written (`crate::watch::put_beside_parts`; with
+//! `VICTORY_BESIDE_PARTS=1` in the 4 KiB parts written only). The block
 //! stays read-only, so neither this write nor the block's next taking changes
 //! a protection.
 //!
@@ -220,7 +221,9 @@ fn in_pieces(to: usize, n: usize, same: impl Fn(usize, usize, usize) -> bool, pu
                 offset += len;
                 continue;
             }
-            match crate::watch::put_beside(at / BLOCK, 1, |delta| put(at.wrapping_add(delta), offset, len)) {
+            // (Its 4 KiB parts, for `VICTORY_BESIDE_PARTS`.)
+            let parts = crate::watch::parts_of(at % BLOCK, len);
+            match crate::watch::put_beside_parts(at / BLOCK, parts, 1, |delta| put(at.wrapping_add(delta), offset, len)) {
                 Beside::Done => {
                     add(1);
                     offset += len;
@@ -397,7 +400,8 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
         return false;
     }
     let mut done = false;
-    let put = crate::watch::put_beside(store.at / BLOCK, A_STORE, |delta| {
+    let parts = crate::watch::parts_of(store.at % BLOCK, store.size);
+    let put = crate::watch::put_beside_parts(store.at / BLOCK, parts, A_STORE, |delta| {
         // SAFETY: the bytes the title is storing to, at our view of them.
         done = unsafe { store.run(context, store.at.wrapping_add(delta)) };
     });

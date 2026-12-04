@@ -237,6 +237,11 @@ pub(crate) struct Module {
     /// divisor's reciprocal (LLVM's `arcp` fast-math flag): see
     /// [`Module::fdiv_arcp`].
     arcp: HashSet<u32>,
+    /// Reads of memory no program writes while it runs (the directory of
+    /// title memory, `lower.rs` `memory_entry`): the clean-up takes them as
+    /// values without an effect only with [`opt::PURE_LOOKS`]
+    /// ([`Module::mark_pure`]).
+    pure_loads: HashSet<u32>,
     /// The forms the lowering wrote the legacy products in (`mul:plain`,
     /// `mad:one_test`, ...), counted by [`census`] (`legacy:<form>`) only.
     legacy: std::collections::BTreeMap<&'static str, u32>,
@@ -492,6 +497,17 @@ impl Module {
             && census::enabled()
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    /// Marks the read `v` as one of memory no program writes while it runs
+    /// ([`opt::PURE_LOOKS`]: then the clean-up's [`opt::REUSE`] gives a later
+    /// read of the same place the result of one every path to it has run,
+    /// whatever was stored between). From lobomfz/VIctory-xmem 36df108
+    /// (Erik, PR #166, "mark SLOT_MEMORY directory and records loads pure").
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_loads.insert(i);
         }
     }
 

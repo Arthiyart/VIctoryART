@@ -41,6 +41,14 @@
 //!   math intrinsics out of conditional (non-guaranteed) loop blocks, kept
 //!   separate from [`LICM`] because hoisting out of cold branches can raise
 //!   register pressure and lower occupancy.
+//! - [`LICM_CBUF`] / [`LICM_CBUF_ANY`]: opt-in hoisting of constant buffer
+//!   rows at constant indices out of loops, from blocks an iteration may
+//!   skip too.
+//! - [`DOM_LOADS`]: opt-in reuse of raw SRV reads across the blocks the
+//!   first read dominates, while no path between writes buffer memory.
+//! - [`PURE_LOOKS`]: opt-in: the reads the lowering marks as reads of memory
+//!   no program writes ([`Module::mark_pure`]: the directory of title memory)
+//!   are values without an effect for [`REUSE`].
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -109,11 +117,106 @@ pub const BARRIERS: u32 = 1024;
 /// register-limited GPUs. Kept separate from [`LICM`] so both can be measured
 /// independently.
 pub const SPEC_LICM: u32 = 2048;
+/// Opt-in (`VICTORY_SHADER_OPT` 16384): a constant buffer row at a constant
+/// index (`cbufferLoadLegacy` whose row is a constant, its handle made
+/// before the loop) leaves a loop for its preheader also from a block an
+/// iteration may skip, when every path to the loop has read through that
+/// same handle already (`cbufferLoadLegacy`, `rawBufferLoad` or `bufferLoad`
+/// in a block that dominates the loop's entry): the row reads the same in
+/// every iteration (no program writes a constant buffer), and the view is
+/// one the lanes that reach the loop have read before, so the read made
+/// where the program might not make it reads a view they use (a view of the
+/// heap is bounded by its size: a row past it reads 0, and is not used).
+/// Runs the loop pass for these rows alone when neither [`LICM`] nor
+/// [`SPEC_LICM`] is set.
+///
+/// From codefloe.com/TrustNo1/Darner 89889c2a4e (cafe, PR #76,
+/// `DARNER_LICM_CBUF=1`): on an RTX 2080 Ti, boat scene, it took 2.8 ms off
+/// the card's frame: the lighting gathers' ray march read 125 rows each step.
+/// Upstream moves the row whatever the handle ([`LICM_CBUF_ANY`]); this one
+/// asks the handle to be read before the loop too.
+pub const LICM_CBUF: u32 = 16384;
+/// Opt-in (`VICTORY_SHADER_OPT` 32768): [`LICM_CBUF`] as upstream has it, for
+/// any handle made before the loop, read through before or not. A handle
+/// made from a descriptor that only the skipped block's lanes would have
+/// used is then read speculatively (a garbage root view could fault).
+/// From codefloe.com/TrustNo1/Darner 89889c2a4e (cafe, `DARNER_LICM_CBUF=1`).
+pub const LICM_CBUF_ANY: u32 = 32768;
+/// Opt-in (`VICTORY_SHADER_OPT` 65536): a raw SRV read (`rawBufferLoad` of a
+/// handle annotated as a raw buffer SRV, kind 11 without the UAV or
+/// coherent bits) with the same operands as one in a block that dominates it
+/// gives that one's result, when no path between them writes buffer memory:
+/// a block's region is its predecessors' when they all agree, a back edge
+/// not yet walked or any store to a resource, atomic on one, or barrier
+/// with a UAV fence (or a call not known) starts a new one. Stores to
+/// group-shared or private memory, outputs, discards and group-shared-only
+/// barriers keep it (a raw SRV is none of those). Exactly [`LOADS`]'s rule
+/// across blocks. In a program with no such write at all, every read is in
+/// one region (cross-loop too). The title's views of its memory are UAVs:
+/// this takes the directory of title memory, the raw twins of constant
+/// buffers and the title's SRV buffers.
+///
+/// From lobomfz/VIctory-xmem fd19a20614 (lucalocastro, `DOM_LOADS`, 128
+/// there), with the global-buffer regions of ReTerryDavis/ReVIctory
+/// 40b5f9ccf7 (zeex64, `srv_memory_regions`), there without counting a
+/// texture store as a write: here a texture store parts regions (a texture
+/// of the title may lie in memory a buffer view reads).
+pub const DOM_LOADS: u32 = 65536;
+/// Opt-in (`VICTORY_SHADER_OPT` 131072): reads the lowering marked with
+/// [`Module::mark_pure`] (an entry of the directory of title memory, which
+/// only the host's copies ahead of a submission change) are values without
+/// an effect: [`REUSE`] gives a later read of the same entry the result of
+/// one every path to it has run, whatever is stored between (the lowering
+/// stores a missing page's note between two looks). For the ray walkers'
+/// looks by address. From lobomfz/VIctory-xmem 36df108 (Erik, PR #166,
+/// reused in MiniVI a697d3f157), there always on.
+pub const PURE_LOOKS: u32 = 131072;
 /// The passes over the module.
-pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | EXT_FOLD | MEM_FWD | LICM | BARRIERS | SPEC_LICM;
+pub const MODULE: u32 = DEAD
+    | FOLD
+    | REUSE
+    | FACTS
+    | LOADS
+    | EXT_FOLD
+    | MEM_FWD
+    | LICM
+    | BARRIERS
+    | SPEC_LICM
+    | LICM_CBUF
+    | LICM_CBUF_ANY
+    | DOM_LOADS
+    | PURE_LOOKS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
+
+/// What the opt-in passes of round 17 did in the programs translated so far
+/// ([`counts`]).
+static COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn count(which: usize) {
+    COUNTS[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Since the start: constant rows moved out of loops by [`LICM_CBUF`] and by
+/// [`LICM_CBUF_ANY`] (only those plain [`LICM`] / [`SPEC_LICM`] would not
+/// have moved), raw SRV reads given an earlier one's result by
+/// [`DOM_LOADS`], and marked reads given an earlier one's by [`PURE_LOOKS`].
+/// Only translations count (a shader the cache serves was cleaned up when
+/// it was translated).
+pub fn counts() -> [u64; 4] {
+    COUNTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Which constant buffer rows leave loops from blocks an iteration may skip
+/// ([`LICM_CBUF`], [`LICM_CBUF_ANY`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CbufRows {
+    No,
+    /// Rows of a handle every path to the loop has read through.
+    ReadBefore,
+    /// Rows of any handle made before the loop.
+    Any,
+}
 /// The passes that run when nothing says which: the original default passes
 /// (`63`), keeping default output bit-identical unless opt-in bits are set.
 pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIRST;
@@ -149,6 +252,8 @@ enum Key {
     Call(u32, Vec<V>),
     Gep(Ty, V, Vec<V>),
     Load(V),
+    /// [`DOM_LOADS`]: a raw SRV read in a memory region.
+    RawRead(usize, u32, Vec<V>),
 }
 
 /// The blocks reached from the entry, each after the blocks that dominate
@@ -587,7 +692,18 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         if passes
-            & (FOLD | REUSE | FACTS | LOADS | EXT_FOLD | MEM_FWD | LICM | BARRIERS | SPEC_LICM)
+            & (FOLD
+                | REUSE
+                | FACTS
+                | LOADS
+                | EXT_FOLD
+                | MEM_FWD
+                | LICM
+                | BARRIERS
+                | SPEC_LICM
+                | LICM_CBUF
+                | LICM_CBUF_ANY
+                | DOM_LOADS)
             != 0
         {
             // Values merged in one round can make two joins the same in
@@ -596,14 +712,21 @@ impl Module {
             // exposes hoisted pure values to REUSE/FOLD outside the loop.
             for _ in 0..4 {
                 let mut changed = false;
-                if passes & (FOLD | REUSE | FACTS | LOADS | EXT_FOLD | MEM_FWD | BARRIERS) != 0 {
+                if passes & (FOLD | REUSE | FACTS | LOADS | EXT_FOLD | MEM_FWD | BARRIERS | DOM_LOADS) != 0 {
                     changed |= self.merge(passes);
                 }
                 if passes & (FOLD | EXT_FOLD) != 0 {
                     changed |= self.prune();
                 }
-                if passes & (LICM | SPEC_LICM) != 0 {
-                    changed |= self.licm(passes & LICM != 0, passes & SPEC_LICM != 0);
+                if passes & (LICM | SPEC_LICM | LICM_CBUF | LICM_CBUF_ANY) != 0 {
+                    let rows = if passes & LICM_CBUF_ANY != 0 {
+                        CbufRows::Any
+                    } else if passes & LICM_CBUF != 0 {
+                        CbufRows::ReadBefore
+                    } else {
+                        CbufRows::No
+                    };
+                    changed |= self.licm(passes & LICM != 0, passes & SPEC_LICM != 0, rows);
                 }
                 if !changed {
                     break;
@@ -1807,6 +1930,116 @@ impl Module {
         })
     }
 
+    /// [`DOM_LOADS`]: whether instruction `i` may write the memory a raw SRV
+    /// reads, or order such writes of other threads: a store to a resource,
+    /// an atomic on one, a barrier with a UAV fence (mode bit 2 or 4, or a
+    /// mode not known), or any other call with an effect not known to be
+    /// harmless. Group-shared and private stores, outputs, discards and
+    /// group-shared-only barriers are not. (From ReTerryDavis/ReVIctory
+    /// 40b5f9ccf7's `is_global_buffer_write`, with texture stores counted.)
+    fn parts_raw_reads(&self, effects: &[Effect], i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            // (resources are written by calls: these are group-shared or
+            // private memory)
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+            Op::Call(f, args) => {
+                if effects[*f as usize] != Effect::Writes {
+                    return false;
+                }
+                let name = self.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                if [
+                    "storeOutput",
+                    "storePatchConstant",
+                    "storeVertexOutput",
+                    "storePrimitiveOutput",
+                    "setMeshOutputCounts",
+                    "emitIndices",
+                    "emitStream",
+                    "cutStream",
+                    "discard",
+                ]
+                .iter()
+                .any(|p| name.starts_with(p))
+                {
+                    return false;
+                }
+                if name == "barrier" {
+                    // Mode 1 joins the group, 8 fences group-shared memory;
+                    // 2 and 4 fence UAVs.
+                    return args.get(1).and_then(|v| self.int_k(*v)).is_none_or(|(_, m)| m & 6 != 0);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// [`DOM_LOADS`]: the memory region each block starts in. A block takes
+    /// its predecessors' region at their ends when they all agree; else (a
+    /// join of blocks that differ, a back edge not walked yet) it starts one
+    /// of its own (its number). A write ([`Self::parts_raw_reads`]) starts
+    /// the region `blocks + instruction`. With no such write in the program,
+    /// every block is in region 0.
+    fn raw_read_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let any = tree
+            .order
+            .iter()
+            .any(|&b| self.blocks[b].body.iter().any(|&i| self.parts_raw_reads(effects, i)));
+        if !any {
+            return vec![0; n];
+        }
+        let mut entry: Vec<usize> = (0..n).collect();
+        let mut exit: Vec<Option<usize>> = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[p]
+                && rest.iter().all(|&q| exit[q] == Some(region))
+            {
+                entry[b] = region;
+            }
+            exit[b] = Some(
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.parts_raw_reads(effects, i))
+                    .map_or(entry[b], |&i| n + i as usize),
+            );
+        }
+        entry
+    }
+
+    /// [`DOM_LOADS`]: the key of instruction `i` if it is a raw SRV read
+    /// (`rawBufferLoad` of a handle annotated kind 11, without the UAV
+    /// (0x1000) or globally-coherent (0x4000) bits) in region `region`.
+    fn raw_read_key(&self, i: u32, region: usize) -> Option<Key> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        (self.int_k(V::Const(*words.first()?)).map(|(_, k)| k) == Some(11))
+            .then(|| Key::RawRead(region, *f, args.clone()))
+    }
+
     /// [`FOLD`], [`EXT_FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`MEM_FWD`]
     /// and [`BARRIERS`]: one walk over the dominator tree. Returns whether
     /// anything changed.
@@ -1824,6 +2057,8 @@ impl Module {
         } else {
             Vec::new()
         };
+        // [`DOM_LOADS`]: the memory region each block starts in.
+        let regions = (passes & DOM_LOADS != 0).then(|| self.raw_read_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1934,6 +2169,7 @@ impl Module {
             };
             read.clear();
             dims.clear();
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
             let mut priv_vals = if mem_fwd {
                 read_mem.clear();
                 read_lanes.clear();
@@ -2019,7 +2255,12 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i, passes & (MEM_FWD | LICM | SPEC_LICM) != 0);
+                let marked = passes & PURE_LOOKS != 0 && self.pure_loads.contains(&i);
+                let class = if marked {
+                    Effect::Pure
+                } else {
+                    self.class(&effects, i, passes & (MEM_FWD | LICM | SPEC_LICM) != 0)
+                };
                 if passes & REUSE != 0
                     && class == Effect::Pure
                     && let Some(key) = self.key(i, ext_fold)
@@ -2029,11 +2270,33 @@ impl Module {
                     if let Some(&first) = seen.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
+                        if marked {
+                            count(3);
+                        }
                         continue;
                     }
                     seen.insert(key.clone(), V::Inst(i));
                     if !local {
                         added.push(key);
+                    }
+                }
+                // [`DOM_LOADS`]: a raw SRV read an earlier one in a block
+                // above, in the same memory region, made already.
+                if regions.is_some() {
+                    if class == Effect::Reads
+                        && let Some(key) = self.raw_read_key(i, region)
+                    {
+                        if let Some(&first) = known.get(&key) {
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            count(2);
+                            continue;
+                        }
+                        known.insert(key.clone(), V::Inst(i));
+                        added.push(key);
+                    }
+                    if self.parts_raw_reads(&effects, i) {
+                        region = self.blocks.len() + i as usize;
                     }
                 }
                 if !mem_fwd {
@@ -2555,6 +2818,56 @@ impl Module {
         }
     }
 
+    /// [`LICM_CBUF`]: the handle of instruction `i` if it is a constant
+    /// buffer row at a constant index (`cbufferLoadLegacy(op, handle, row)`
+    /// with a constant `row`), a read without an effect.
+    fn cbuf_row(&self, effects: &[Effect], i: u32) -> Option<V> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if effects[*f as usize] != Effect::Pure {
+            return None;
+        }
+        let name = self.funcs[*f as usize].name.as_str();
+        if !name.strip_prefix("dx.op.").unwrap_or(name).starts_with("cbufferLoadLegacy") {
+            return None;
+        }
+        match args.as_slice() {
+            [_, h, row] if self.int_k(*row).is_some() => Some(*h),
+            _ => None,
+        }
+    }
+
+    /// [`LICM_CBUF`]: the handles read through (`cbufferLoadLegacy`,
+    /// `rawBufferLoad`, `bufferLoad`) in block `from` and the blocks that
+    /// dominate it: every lane that leaves `from` has read through each.
+    fn handles_read_above(&self, from: usize, idom: &[usize]) -> std::collections::HashSet<V> {
+        let mut read = std::collections::HashSet::new();
+        let mut b = from;
+        for _ in 0..=self.blocks.len() {
+            for &i in &self.blocks[b].body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && let Some(&h) = args.get(1)
+                {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                    if ["cbufferLoadLegacy", "rawBufferLoad", "bufferLoad"]
+                        .iter()
+                        .any(|p| name.starts_with(p))
+                    {
+                        read.insert(h);
+                    }
+                }
+            }
+            let up = idom.get(b).copied().unwrap_or(usize::MAX);
+            if up == b || up == usize::MAX {
+                break;
+            }
+            b = up;
+        }
+        read
+    }
+
     /// Whether every operand of instruction `i` is defined outside the loop
     /// `in_loop` and dominates `dom_target`.
     fn operands_invariant(
@@ -2638,7 +2951,10 @@ impl Module {
     /// [`LICM`] and [`SPEC_LICM`]: hoists pure, non-trapping loop-invariant
     /// instructions out of natural loops (innermost first) to their dominating
     /// preheader.
-    fn licm(&mut self, hoist_guaranteed: bool, hoist_spec: bool) -> bool {
+    ///
+    /// With `rows` ([`LICM_CBUF`], [`LICM_CBUF_ANY`]): constant buffer rows at
+    /// constant indices too, from any block of the loop ([`Self::cbuf_row`]).
+    fn licm(&mut self, hoist_guaranteed: bool, hoist_spec: bool, rows: CbufRows) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -2754,6 +3070,13 @@ impl Module {
                 .copied()
                 .filter(|&b| loops[idx].in_loop[b])
                 .collect();
+            // [`LICM_CBUF`]: the handles every path to the loop has read
+            // through (in the loop's entry or a block above it).
+            let read_before = if rows == CbufRows::ReadBefore {
+                self.handles_read_above(entry_pred, &tree.idom)
+            } else {
+                std::collections::HashSet::new()
+            };
 
             loop {
                 let mut round_changed = false;
@@ -2769,7 +3092,14 @@ impl Module {
                             guaranteed = false;
                         }
                         let dom_target = preheader.unwrap_or(entry_pred);
-                        if self.can_hoist(&effects, i, guaranteed, hoist_guaranteed, hoist_spec)
+                        let plain = self.can_hoist(&effects, i, guaranteed, hoist_guaranteed, hoist_spec);
+                        let row = !plain
+                            && self.cbuf_row(&effects, i).is_some_and(|h| match rows {
+                                CbufRows::No => false,
+                                CbufRows::ReadBefore => read_before.contains(&h),
+                                CbufRows::Any => true,
+                            });
+                        if (plain || row)
                             && self.operands_invariant(
                                 i,
                                 &loops[idx].in_loop,
@@ -2794,6 +3124,9 @@ impl Module {
                             };
                             self.blocks[ph].body.push(i);
                             def_block[i as usize] = ph;
+                            if row {
+                                count(if rows == CbufRows::Any { 1 } else { 0 });
+                            }
                             round_changed = true;
                             any_changed = true;
                         } else {
@@ -4112,6 +4445,8 @@ mod tests {
                 FOLD | EXT_FOLD | FACTS,
                 LOADS | MEM_FWD | LICM | BARRIERS | SPEC_LICM,
                 FOLD | EXT_FOLD | REUSE | DEAD,
+                DEFAULT | LICM_CBUF,
+                DEFAULT | LICM_CBUF_ANY | DOM_LOADS | PURE_LOOKS,
                 ALL,
             ] {
                 let mut m = random_program(seed);
@@ -5690,6 +6025,311 @@ mod tests {
         }
     }
 
+    /// A loop whose body reads constant row 3 (and the row the loop's index
+    /// names) of a heap handle made in the entry, in a block an iteration
+    /// may skip; with `read_first`, the entry reads row 0 of that handle.
+    /// Returns the module, the block, the constant row and the moving row.
+    fn cbuf_loop(read_first: bool) -> (Module, usize, V, V) {
+        let mut k = kit();
+        let (i32t, i1t) = (k.m.int(32), k.m.int(1));
+        let hty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let heap = k.m.function("dx.op.createHandleFromHeap", hty, Some(Attr::ReadNone), false);
+        let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+        let (k0, k1, k3, k4, k59, k218) = (k.m.i32(0), k.m.i32(1), k.m.i32(3), k.m.i32(4), k.m.i32(59), k.m.i32(218));
+        let no = k.m.bool(false);
+        let cond_val = k.m.call(k.b, k.reads, vec![k1, k0]);
+        let handle = k.m.call(k.b, heap, vec![k218, k0, no, no]);
+        if read_first {
+            let first = k.m.call(k.b, cb, vec![k59, handle, k0]);
+            k.m.call(k.b, k.writes, vec![k4, first]);
+        }
+        let (head, guarded, latch, exit) = (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let has = k.m.cmp(head, pred::NE, cond_val, k0);
+        k.m.terminate(head, Term::CondBr(has, guarded, latch));
+        let row = k.m.call(guarded, cb, vec![k59, handle, k3]);
+        let moving = k.m.call(guarded, cb, vec![k59, handle, idx]);
+        let sum = k.m.bin(guarded, Bin::Add, row, moving);
+        k.m.call(guarded, k.writes, vec![idx, sum]);
+        k.m.terminate(guarded, Term::Br(latch));
+        let next = k.m.bin(latch, Bin::Add, idx, k1);
+        let more = k.m.cmp(latch, pred::IULT, next, k4);
+        k.m.terminate(latch, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, k.b), (next, latch)]);
+        k.m.terminate(exit, Term::Ret);
+        (k.m, guarded, row, moving)
+    }
+
+    #[test]
+    fn licm_cbuf_moves_a_constant_row_out_of_a_conditional_block_only_when_asked() {
+        // From codefloe.com/TrustNo1/Darner 89889c2a4e's test, with our
+        // two levels: 16384 asks the handle to be read before the loop,
+        // 32768 does not.
+        let inside = |m: &Module, b: usize, v: V| match v {
+            V::Inst(i) => m.blocks[b].body.contains(&i),
+            _ => panic!("an instruction"),
+        };
+        for (read_first, passes, moves) in [
+            (true, DEFAULT, false),
+            (true, DEFAULT | LICM, false),
+            (true, DEFAULT | LICM | SPEC_LICM, false),
+            (true, LICM_CBUF, true),
+            (true, DEFAULT | LICM_CBUF, true),
+            (true, LICM_CBUF_ANY, true),
+            (false, DEFAULT | LICM_CBUF, false),
+            (false, DEFAULT | LICM_CBUF_ANY, true),
+            (false, DEFAULT | LICM | SPEC_LICM, false),
+        ] {
+            let (mut m, guarded, row, moving) = cbuf_loop(read_first);
+            m.optimise(passes);
+            assert_eq!(!inside(&m, guarded, row), moves, "read first {read_first}, passes {passes}: the constant row");
+            assert!(inside(&m, guarded, moving), "read first {read_first}, passes {passes}: a row at the loop's index stays");
+            m.write();
+        }
+    }
+
+    #[test]
+    fn licm_cbuf_leaves_rows_read_only_in_another_branch_and_rows_of_handles_made_in_the_loop() {
+        // A read of the handle in one side of a branch before the loop is
+        // not on every path to it: 16384 leaves the row.
+        let mut k = kit();
+        let (i32t, i1t) = (k.m.int(32), k.m.int(1));
+        let hty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let heap = k.m.function("dx.op.createHandleFromHeap", hty, Some(Attr::ReadNone), false);
+        let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+        let (k0, k1, k3, k4, k59, k218) = (k.m.i32(0), k.m.i32(1), k.m.i32(3), k.m.i32(4), k.m.i32(59), k.m.i32(218));
+        let no = k.m.bool(false);
+        let c = k.m.call(k.b, k.reads, vec![k1, k0]);
+        let handle = k.m.call(k.b, heap, vec![k218, k0, no, no]);
+        let side = k.m.cmp(k.b, pred::NE, c, k0);
+        let (one_side, pre, head, guarded, latch, exit) =
+            (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(side, one_side, pre));
+        let first = k.m.call(one_side, cb, vec![k59, handle, k0]);
+        k.m.call(one_side, k.writes, vec![k4, first]);
+        k.m.terminate(one_side, Term::Br(pre));
+        k.m.terminate(pre, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let has = k.m.cmp(head, pred::NE, idx, k1);
+        k.m.terminate(head, Term::CondBr(has, guarded, latch));
+        let row = k.m.call(guarded, cb, vec![k59, handle, k3]);
+        // A handle made in the loop's skipped block: never invariant there.
+        let own = k.m.call(guarded, heap, vec![k218, idx, no, no]);
+        let own_row = k.m.call(guarded, cb, vec![k59, own, k3]);
+        let sum = k.m.bin(guarded, Bin::Add, row, own_row);
+        k.m.call(guarded, k.writes, vec![idx, sum]);
+        k.m.terminate(guarded, Term::Br(latch));
+        let next = k.m.bin(latch, Bin::Add, idx, k1);
+        let more = k.m.cmp(latch, pred::IULT, next, k4);
+        k.m.terminate(latch, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, pre), (next, latch)]);
+        k.m.terminate(exit, Term::Ret);
+        let id = |v: V| match v {
+            V::Inst(i) => i,
+            _ => unreachable!(),
+        };
+        let mut m = k.m;
+        m.optimise(DEFAULT | LICM_CBUF);
+        assert!(m.blocks[guarded].body.contains(&id(row)), "read on one side only: stays");
+        assert!(m.blocks[guarded].body.contains(&id(own_row)), "handle made in the loop: stays");
+        m.optimise(DEFAULT | LICM_CBUF_ANY);
+        assert!(!m.blocks[guarded].body.contains(&id(row)), "any handle: leaves");
+        assert!(m.blocks[guarded].body.contains(&id(own_row)), "handle made in the loop: stays");
+        m.write();
+    }
+
+    /// A raw buffer view handle (`annotateHandle` of `x` with kind `kind`),
+    /// and `rawBufferLoad`.
+    fn raw_view(m: &mut Module, b: usize, x: V, kind: u32) -> (V, V) {
+        let i32t = m.int(32);
+        let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ty = m.func_ty(i32t, vec![i32t, i32t, props]);
+        let annotate = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+        let ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let load = m.function("dx.op.rawBufferLoad.i32", ty, Some(Attr::ReadOnly), false);
+        let (op, zero) = (m.i32(216), m.i32(0));
+        let kind = m.i32(kind);
+        let desc = m.aggregate(props, &[kind, zero]);
+        (m.call(b, annotate, vec![op, x, desc]), load)
+    }
+
+    #[test]
+    fn dom_loads_reuse_needs_dominance_and_an_unbroken_memory_region() {
+        // From lobomfz/VIctory-xmem fd19a20614's test, with the regions of
+        // ReTerryDavis/ReVIctory 40b5f9ccf7 (group-shared stores and
+        // group-only barriers keep the region; a texture store parts it).
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Between {
+            Nothing,
+            BufferStore,
+            BackEdge,
+            Uav,
+            OtherOffset,
+            SharedStore,
+            GroupBarrier,
+            UavBarrier,
+            TextureStore,
+            NotAsked,
+        }
+        use Between::*;
+        for (between, same) in [
+            (Nothing, true),
+            (BufferStore, false),
+            (BackEdge, false),
+            (Uav, false),
+            (OtherOffset, false),
+            (SharedStore, true),
+            (GroupBarrier, true),
+            (UavBarrier, false),
+            (TextureStore, false),
+            (NotAsked, false),
+        ] {
+            let Diamond {
+                k: Kit { mut m, b, writes, .. },
+                then,
+                other,
+                join,
+                x,
+                y,
+                c,
+            } = diamond();
+            let (i32t, void) = (m.int(32), m.void());
+            let (h, load) = raw_view(&mut m, b, x, if between == Uav { 0x100b } else { 11 });
+            let op = m.i32(139);
+            let first = m.call(b, load, vec![op, h, x]);
+            match between {
+                BufferStore => {
+                    m.call(other, writes, vec![x, y]);
+                }
+                BackEdge => {
+                    let tail = m.new_block();
+                    m.terminate(join, Term::CondBr(c, then, tail));
+                    m.terminate(tail, Term::Ret);
+                    // The next turn sees this store before it reaches join.
+                    m.call(then, writes, vec![y, x]);
+                }
+                SharedStore => {
+                    let arr = m.array(4, i32t);
+                    let lds = m.global("s_g", arr, 3);
+                    let zero = m.i32(0);
+                    let p = m.element(other, lds, zero);
+                    m.store(other, p, y);
+                }
+                GroupBarrier | UavBarrier => {
+                    let bty = m.func_ty(void, vec![i32t, i32t]);
+                    let barrier = m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+                    let (k80, mode) = (m.i32(80), m.i32(if between == GroupBarrier { 9 } else { 3 }));
+                    m.call(other, barrier, vec![k80, mode]);
+                }
+                TextureStore => {
+                    let tty = m.func_ty(void, vec![i32t, i32t]);
+                    let store = m.function("dx.op.textureStore.i32", tty, Some(Attr::NoUnwind), false);
+                    m.call(other, store, vec![x, y]);
+                }
+                _ => {}
+            }
+            let second = m.call(join, load, vec![op, h, if between == OtherOffset { y } else { x }]);
+            m.call(join, writes, vec![first, second]);
+            m.optimise(if between == NotAsked { DEFAULT } else { DEFAULT | DOM_LOADS });
+            assert_eq!(stores(&m, join), [vec![first, if same { first } else { second }]], "{between:?}");
+            m.write();
+        }
+    }
+
+    #[test]
+    fn dom_loads_does_not_reuse_beside_its_block_and_reuses_in_a_loop_of_a_program_without_writes() {
+        // A read in one side of a branch is not reused in the other.
+        let Diamond {
+            k: Kit { mut m, writes, .. },
+            then,
+            other,
+            x,
+            ..
+        } = diamond();
+        let (h, load) = raw_view(&mut m, then, x, 11);
+        let op = m.i32(139);
+        let first = m.call(then, load, vec![op, h, x]);
+        m.call(then, writes, vec![x, first]);
+        let (h2, _) = raw_view(&mut m, other, x, 11);
+        let second = m.call(other, load, vec![op, h2, x]);
+        m.call(other, writes, vec![x, second]);
+        m.optimise(DEFAULT | DOM_LOADS);
+        assert_eq!(stores(&m, other), [vec![x, second]], "beside: kept");
+        m.write();
+
+        // A program whose only writes are outputs: one region, so a read in a
+        // loop takes the read before the loop.
+        let mut k = kit();
+        let (i32t, void) = (k.m.int(32), k.m.void());
+        let oty = k.m.func_ty(void, vec![i32t, i32t]);
+        let out = k.m.function("dx.op.storeOutput.i32", oty, Some(Attr::NoUnwind), false);
+        let (k0, k1, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(4));
+        let x = k.m.call(k.b, k.reads, vec![k0, k1]);
+        let (h, load) = raw_view(&mut k.m, k.b, x, 11);
+        let op = k.m.i32(139);
+        let before = k.m.call(k.b, load, vec![op, h, x]);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let again = k.m.call(head, load, vec![op, h, x]);
+        let sum = k.m.bin(head, Bin::Add, again, idx);
+        k.m.call(head, out, vec![idx, sum]);
+        let next = k.m.bin(head, Bin::Add, idx, k1);
+        let more = k.m.cmp(head, pred::IULT, next, k4);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, k.b), (next, head)]);
+        k.m.call(exit, out, vec![k4, before]);
+        k.m.terminate(exit, Term::Ret);
+        let mut m = k.m;
+        m.optimise(DEFAULT | DOM_LOADS);
+        let V::Inst(again) = again else { unreachable!() };
+        assert!(!m.blocks[head].body.contains(&again), "the loop's read takes the one before it");
+        m.write();
+    }
+
+    #[test]
+    fn pure_looks_reuse_a_marked_read_past_a_store_on_a_branch_only_when_asked() {
+        // From lobomfz/VIctory-xmem 36df108's test (Erik): the note of a
+        // page without a copy is a store on a branch between one look and
+        // the next, which parts reads that are not marked.
+        for (marked, passes, reused) in [
+            (true, DEFAULT | PURE_LOOKS, true),
+            (true, DEFAULT, false),
+            (false, DEFAULT | PURE_LOOKS, false),
+            (true, PURE_LOOKS, false),
+        ] {
+            let Diamond {
+                k: Kit { mut m, b, reads, writes, .. },
+                other,
+                join,
+                x,
+                y,
+                ..
+            } = diamond();
+            let first = m.call(b, reads, vec![x, y]);
+            m.call(other, writes, vec![x, y]);
+            let second = m.call(join, reads, vec![x, y]);
+            let elsewhere = m.call(join, reads, vec![y, x]);
+            if marked {
+                for v in [first, second, elsewhere] {
+                    m.mark_pure(v);
+                }
+            }
+            m.call(join, writes, vec![first, second]);
+            m.call(join, writes, vec![first, elsewhere]);
+            m.optimise(passes);
+            assert_eq!(
+                stores(&m, join),
+                [vec![first, if reused { first } else { second }], vec![first, elsewhere]],
+                "marked {marked}, passes {passes}"
+            );
+            m.write();
+        }
+    }
+
     #[test]
     fn spec_licm_hoists_conditional_pure_alu_and_math_only_when_bit_2048_is_set() {
         let inst_id = |v: V| match v {
@@ -5794,7 +6434,7 @@ mod tests {
     #[test]
     fn default_63_leaves_all_opt_in_passes_off() {
         assert_eq!(DEFAULT, 63);
-        let opt_all = ALL & !WIDE;
+        let opt_all = ALL & !WIDE & !(LICM_CBUF | LICM_CBUF_ANY | DOM_LOADS | PURE_LOOKS);
         assert_eq!(opt_all, 15935);
 
         // Single module combining triggers for EXT_FOLD, MEM_FWD, LICM, BARRIERS, and SPEC_LICM:
@@ -7216,7 +7856,7 @@ mod tests {
             let configs = [
                 ("opt=0 (none)", 0u32),
                 ("opt=DEFAULT (63)", DEFAULT),
-                ("opt=OPT_ALL (15935)", OPT_ALL),
+                ("opt=OPT_ALL (ALL & !WIDE)", OPT_ALL),
             ];
 
             println!("\n=== Benchmark 1: Loop + LICM + EXT_FOLD + Select/ZExt (4096 groups x 64 threads, 256 iters) ===");

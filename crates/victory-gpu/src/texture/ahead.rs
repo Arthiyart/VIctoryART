@@ -115,8 +115,9 @@ static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
 /// Since the start: uploads, bytes, microseconds from the asking until the
-/// copy had run, the longest; askings turned down; waits of lists.
-static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// copy had run, the longest; askings turned down; waits of lists; those that
+/// ran after a list had taken the staging buffer ([`mark_ran`]).
+static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
@@ -346,12 +347,24 @@ impl Job {
 /// marked, the host copy is the lists' (`LISTED`: a list's upload records
 /// it, and no other is taken here), and the slots that waited are due again
 /// (`HostHeap::texture_slot_show_ahead`).
+///
+/// Run, the staging buffer is marked uploaded and clean only while it is
+/// still this upload's alone (`once`), under its `last` lock. A list whose
+/// [`listed`] gave up waiting (a second) keeps the staging buffer
+/// (`once = false`) and refreshes it under that lock at its submission: a
+/// change detiled then (`dirty`) was wiped here when this upload ran later,
+/// and the lists took the host copy for up to date and skipped the newer
+/// texels until the title wrote the texture again. Exact, so not behind a
+/// switch: the marks are dropped only for a staging buffer a list has taken,
+/// where that list records its own upload and marks it at submission (at
+/// worst one upload more); `once` still set, no refresh has detiled since
+/// this upload's (a refresh with `once` set and a hash returns at once), and
+/// one after it waits for the lock and sets `dirty` after the marks.
+// From TrustNo1/Darner cc3a00d150 (tyr0nsur, PR #104) and ProjectLeonida/mandy
+// d7ffd88c37 (OreoFR, D3D12-AHEAD-KEEP-PENDING-REFRESH).
 fn finish(jobs: Vec<Arc<Job>>, ran: bool) {
     for job in &jobs {
-        if ran {
-            job.staging.uploaded.store(true, Relaxed);
-            job.staging.dirty.store(false, Relaxed);
-            job.staging.note_held();
+        if ran && mark_ran(&job.staging) {
             job.staging.count();
         }
         job.copy.ahead.store(if ran { DONE } else { LISTED }, Relaxed);
@@ -391,6 +404,27 @@ fn finish(jobs: Vec<Arc<Job>>, ran: bool) {
         }
     }
     crate::descriptor::host::flip_now();
+}
+
+/// Marks `staging` uploaded and clean, and the host copy holding what it was
+/// detiled from, if it is still an upload's alone ([`finish`]); whether it
+/// did. Counted when not (`STATS[6]`).
+fn mark_ran(staging: &Staging) -> bool {
+    let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+    if !staging.once.load(Relaxed) {
+        drop(last);
+        let n = STATS[6].fetch_add(1, Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(100) {
+            tracing::info!(
+                "uploads ahead that ran after a list had taken the texture (VICTORY_UPLOAD_AHEAD=1), since the start: {n}; the list's refresh kept, not marked clean"
+            );
+        }
+        return false;
+    }
+    staging.uploaded.store(true, Relaxed);
+    staging.dirty.store(false, Relaxed);
+    staging.note_held_with(&last);
+    true
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
@@ -538,5 +572,55 @@ mod tests {
         assert!(!job.staging.uploaded.load(Relaxed));
         assert!(!ON_THEIR_WAY.lock().unwrap().iter().any(|(serial, _)| *serial == copy.serial));
         assert!(claim(texture, 0, u64::MAX).is_none());
+    }
+
+    /// From TrustNo1/Darner cc3a00d150 / ProjectLeonida/mandy d7ffd88c37: an
+    /// upload ahead that is over only after a list gave up waiting for it,
+    /// took the staging buffer (`once` cleared) and detiled a newer change
+    /// (`dirty`), leaves that change to the list: neither uploaded nor clean.
+    /// One still the upload's alone is marked both.
+    #[test]
+    fn a_late_upload_ahead_keeps_a_lists_newer_refresh() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() {
+            return;
+        }
+        let mut jobs = Vec::new();
+        for fill in [5usize, 11] {
+            // 128x128 BC7, one level.
+            let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+            let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+            // SAFETY: memory of our own that stays.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+            // SAFETY: as above.
+            unsafe { (0..whole).for_each(|i| at.add(i).write((i * fill + 1) as u8)) };
+            let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+            crate::resource::want_level(texture, 0);
+            let copy = crate::resource::host_copy(texture).unwrap();
+            if !crate::pool::fresh(&copy.texture) {
+                return;
+            }
+            let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+            jobs.push(job);
+        }
+        let (taken, alone) = (jobs[0].clone(), jobs[1].clone());
+        // What a list does once `listed` gave up: keeps the staging buffer,
+        // and its refresh detiles a newer change (under the `last` lock).
+        taken.staging.once.store(false, Relaxed);
+        {
+            let _last = taken.staging.last.lock().unwrap();
+            taken.staging.dirty.store(true, Relaxed);
+        }
+        let seen = STATS[6].load(Relaxed);
+        finish(jobs, true);
+        assert!(taken.staging.dirty.load(Relaxed), "the list's newer refresh is kept");
+        assert!(!taken.staging.uploaded.load(Relaxed));
+        assert!(STATS[6].load(Relaxed) > seen);
+        assert!(alone.staging.uploaded.load(Relaxed) && !alone.staging.dirty.load(Relaxed));
+        // Both copies ran: the textures are there, and the waiters told so.
+        let (told, heard) = std::sync::mpsc::channel();
+        taken.then(move |ran| told.send(ran).unwrap());
+        assert_eq!(heard.try_recv(), Ok(true));
+        assert_eq!(taken.copy.ahead.load(Relaxed), DONE);
     }
 }

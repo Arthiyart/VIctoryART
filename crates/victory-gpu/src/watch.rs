@@ -46,6 +46,8 @@ mod fault_bench;
 mod ask_bench;
 mod faults;
 pub(crate) use faults::line as fault_clock_line;
+mod beside_parts;
+pub(crate) use beside_parts::{line as beside_parts_line, parts_of, writing_beside};
 pub(crate) use owned_check::line as owned_line;
 pub(crate) use next::{Installed, NextAsking, ask_next};
 
@@ -4348,7 +4350,15 @@ pub(crate) fn guards_any(at: usize, len: usize) -> bool {
 /// The title's bytes for a guarded block, put in by `put` at our own view of
 /// the same page: it is given what to add to an address of the block (as by
 /// `wrapping_add`). `weight`: how much of the block's share it is.
+#[cfg(test)]
 pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> Beside {
+    put_beside_parts(block, WHOLE, weight, put)
+}
+
+/// [`put_beside`] of bytes that lie in the 4 KiB parts `parts` of the block
+/// ([`parts_of`]; [`WHOLE`] when not known), told so with
+/// `VICTORY_BESIDE_PARTS` ([`beside_parts`]).
+pub(crate) fn put_beside_parts(block: usize, parts: u16, weight: u32, put: impl FnOnce(usize)) -> Beside {
     use std::sync::atomic::Ordering::Relaxed;
     if !light() || !view_guard() || !PROTECTED.any(block, block + 1) {
         return Beside::Cannot;
@@ -4365,8 +4375,21 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     let Some((page, shown)) = crate::inplace::beside_page(block * BLOCK) else {
         return Beside::Cannot;
     };
-    put(page.wrapping_sub(block * BLOCK));
+    // (The check: a part open to the title's writes at any address of the
+    // page, or the block opened whole, can change beside the put.)
+    let open = |part: usize| {
+        shown.iter().filter(|&&view| view != 0).any(|&view| {
+            let block = view / BLOCK;
+            !PROTECTED.any(block, block + 1) || writable(block * BLOCK + part * KERNEL_PAGE)
+        })
+    };
+    beside_parts::checked_put(page, parts, open, || put(page.wrapping_sub(block * BLOCK)));
     count.fetch_add(weight, Relaxed);
+    // The parts after the bytes, before the bits: who takes a bit finds the
+    // parts of every put before it (`beside_parts::taken`).
+    for view in shown.iter().filter(|&&view| view != 0) {
+        beside_parts::note(view / BLOCK, parts);
+    }
     for view in shown.iter().filter(|&&view| view != 0) {
         BESIDE.set(view / BLOCK);
         arena_due(view / BLOCK);
@@ -5934,10 +5957,13 @@ fn guard_known(first: usize, last: usize) -> Vec<(usize, u16)> {
             g = guards_timed();
         }
         // Told as written by this, and read by the caller after.
-        let beside = BESIDE.take(block);
-        if beside {
+        let took = BESIDE.take(block);
+        if took {
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
+        // What was put beside its guard (`VICTORY_BESIDE_PARTS`): 0 nothing,
+        // else its parts, or all of it.
+        let beside = beside_parts::taken(block, took);
         if g.protected.contains(block) {
             // Read-only by way of another view of its page, or not clean
             // because one could not be made so. (Or clean, and bytes were put
@@ -5946,7 +5972,9 @@ fn guard_known(first: usize, last: usize) -> Vec<(usize, u16)> {
                 protect(&g, from, to);
             }
             if g.clean.contains(block) {
-                told.push((block, WHOLE));
+                // Read-only whole since it was taken: only what was put in
+                // beside the guard changed it.
+                told.push((block, beside_parts::told_clean(beside)));
                 continue;
             }
             // Open in parts by fine faults ([`guard_fine`]) and just written:
@@ -6279,16 +6307,21 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
             run = None;
         }
         // Told as written by this, and read by the caller after.
-        let beside = BESIDE.take(block);
-        if beside {
+        let took = BESIDE.take(block);
+        if took {
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
+        // What was put beside its guard (`VICTORY_BESIDE_PARTS`): 0 nothing,
+        // else its parts, or all of it.
+        let beside = beside_parts::taken(block, took);
         if g.protected.contains(block) {
             if let Some((from, to)) = run.take() {
                 protect_claimed(&g, from, to);
             }
             if g.clean.contains(block) {
-                told.push((block, WHOLE));
+                // Read-only whole since it was taken (a fault opening it now
+                // is seen by the next asking: it is not clean then).
+                told.push((block, beside_parts::told_clean(beside)));
                 continue;
             }
             // (No other claim is held here.)
@@ -7874,9 +7907,11 @@ fn fine_last_told(block: usize) -> u16 {
 }
 
 /// What an asking tells of guarded `block`, written, read-only whole (or
-/// open whole) from now on: its parts written, all of them if not known
-/// (or if bytes were put in beside its guard, `beside`). Forgets them.
-fn fine_take(block: usize, beside: bool) -> u16 {
+/// open whole) from now on: its parts written, all of them if not known.
+/// `beside`: what was put in beside its guard ([`beside_parts::taken`]: 0
+/// nothing, [`WHOLE`] not known, else those parts, told with them).
+/// Forgets them.
+fn fine_take(block: usize, beside: u16) -> u16 {
     if !fine_used() {
         return WHOLE;
     }
@@ -7885,7 +7920,10 @@ fn fine_take(block: usize, beside: bool) -> u16 {
         Some(e) if e.open == 0 => {
             fine.remove(&block);
             drop(fine);
-            let told = if e.exact && !beside { e.written } else { WHOLE };
+            let told = if e.exact && beside != WHOLE { e.written | beside } else { WHOLE };
+            if beside != 0 && told != WHOLE {
+                beside_parts::told_fine();
+            }
             fine_last_note(block, if told == WHOLE { 0 } else { told });
             told
         }
@@ -7902,13 +7940,16 @@ fn fine_take(block: usize, beside: bool) -> u16 {
 /// [`fine_take`] of a block left open in parts while it rests: told in the
 /// parts written, and from now on its open parts count as written (a write
 /// there is not seen).
-fn fine_take_resting(block: usize, beside: bool) -> u16 {
+fn fine_take_resting(block: usize, beside: u16) -> u16 {
     let mut fine = fine_lock_other(block);
     let Some(e) = fine.get_mut(&block) else {
         return WHOLE;
     };
-    let told = if e.exact && !beside { e.written | e.open } else { WHOLE };
-    e.exact &= !beside;
+    let told = if e.exact && beside != WHOLE { e.written | e.open | beside } else { WHOLE };
+    if beside != 0 && told != WHOLE {
+        beside_parts::told_fine();
+    }
+    e.exact &= beside != WHOLE;
     e.written = e.open;
     told
 }

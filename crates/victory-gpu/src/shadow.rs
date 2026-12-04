@@ -4202,6 +4202,8 @@ pub(crate) fn waited_here() -> u64 {
 /// Copies of memory given to the kept threads and not waited for yet
 /// ([`copy_all_beside`]). Dropped, it waits. From ProjectLeonida/mandy
 /// 7b907de52 (after ReZOnGithub/VIctory-lap 003e55a, GPL-3.0-or-later).
+/// (Cloned, each holder may join: `crate::host`'s `card_async` gate.)
+#[derive(Clone)]
 pub(crate) struct Beside(Option<Arc<Latch>>, Option<Arc<crate::widehot::Batch>>, Option<Arc<OwnPieces>>);
 
 impl Beside {

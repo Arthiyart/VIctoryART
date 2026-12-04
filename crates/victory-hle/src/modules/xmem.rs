@@ -825,6 +825,9 @@ struct Section {
     /// `first_page + k * FRAMES` until [`arrange`] or [`arrange_hot`]
     /// exchange slices; [`Pages::moved`] keeps the others); 0 until known.
     first_page: AtomicUsize,
+    /// Views of the section mapped now, counted only with
+    /// `VICTORY_SECTION_BIG` or `VICTORY_SECTION_STATS` ([`sections`]).
+    views: AtomicUsize,
 }
 
 impl Section {
@@ -931,6 +934,7 @@ impl Section {
             window: std::sync::OnceLock::from(k.window),
             committed: k.committed,
             first_page: AtomicUsize::new(0),
+            views: AtomicUsize::new(0),
         }
     }
 }
@@ -999,6 +1003,8 @@ impl Drop for Section {
 ///
 /// What it costs: the kept sections' committed pages stay the process's
 /// (RAM and commit) for up to 20 s; with 16 GB keep the limit small.
+mod sections;
+
 mod kept {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1421,17 +1427,27 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
 ///
 /// Not with renderer port 1 (`VICTORY_PORT_CONSTANTS=1`), whose 32-bit
 /// heap must be one stretch of one section ([`arrange`]), nor under Wine,
-/// where a section is a sparse file with no such list.
+/// where a section is a sparse file with no such list. With
+/// `VICTORY_SECTION_BIG=1` only allocations over 256 MiB are cut, and that
+/// works with renderer port 1 ([`sections`]); it goes first.
+///
+/// `n`: the pages of the allocation.
 // From ProjectLeonida/mandy 9fc4f4f6c (and d1bd464d7: 16 MiB, as its
 // launcher sets it); cxchhh/victory-gta6 65c708f1c carries the same switch.
-fn section_pages() -> usize {
+fn section_pages(n: usize) -> usize {
     #[cfg(test)]
     {
+        if let Some((most, whole)) = TEST_SECTION_BIG.get() {
+            return sections::pages_for(n, most, sections::whole_up_to(whole));
+        }
         // Tests keep one section an allocation unless they ask.
         TEST_SECTION_PAGES.get().unwrap_or(usize::MAX)
     }
     #[cfg(not(test))]
     {
+        if let Some(most) = sections::big() {
+            return sections::pages_for(n, most, sections::whole_up_to(sections::ONE_SECTION));
+        }
         static PAGES: LazyLock<usize> = LazyLock::new(|| {
             let pages = pages_per_section(std::env::var("VICTORY_SECTION_MB").ok().as_deref());
             if pages == usize::MAX || on_wine() {
@@ -1472,6 +1488,9 @@ fn pages_per_section(mb: Option<&str>) -> usize {
 thread_local! {
     /// A test's [`section_pages`], for its thread only.
     static TEST_SECTION_PAGES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// A test's `VICTORY_SECTION_BIG`: pages of a section, and the most
+    /// pages an allocation has and stays one ([`sections::pages_for`]).
+    static TEST_SECTION_BIG: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -1493,7 +1512,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // (`commit`): the title asks for 6.1 GiB at once, which a busy host
     // often cannot commit (error 1450).
     // From ProjectLeonida/mandy 9fc4f4f6c
-    let per = section_pages().clamp(1, n);
+    let per = section_pages(n).clamp(1, n);
     let mut sections: Vec<Arc<Section>> = Vec::with_capacity(n.div_ceil(per));
     for first in (0..n).step_by(per) {
         let here = per.min(n - first);
@@ -1536,6 +1555,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             window: std::sync::OnceLock::new(),
             committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             first_page: AtomicUsize::new(0),
+            views: AtomicUsize::new(0),
         }));
     }
     tracing::debug!(
@@ -1548,6 +1568,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // opened as a host heap.
     for section in &sections {
         victory_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, on_wine());
+    }
+    if sections::stats_on() {
+        sections::made(&sections);
     }
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
@@ -2795,6 +2818,9 @@ impl Drop for Busy {
     fn drop(&mut self) {
         const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
         let now = std::time::Instant::now();
+        if sections::stats_on() {
+            sections::mapped((now - self.0).as_nanos() as u64);
+        }
         let all = BUSY.1.fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed) + (now - self.0).as_nanos() as u64;
         let mut began = BUSY.0.lock().unwrap_or_else(|e| e.into_inner());
         let window = now - *began.get_or_insert(self.0);
@@ -2873,6 +2899,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
+                    if sections::stats_on() {
+                        sections::viewed(&slice.section, false);
+                    }
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
@@ -2905,7 +2934,14 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 shown_mut().note(op.at, PAGE, &slice);
                 victory_gpu::title_memory_remapped(op.at, PAGE);
                 victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
-                physical.views.insert(op.at, (PAGE, slice));
+                if sections::stats_on() {
+                    sections::viewed(&slice.section, true);
+                }
+                if let Some((_, was)) = physical.views.insert(op.at, (PAGE, slice))
+                    && sections::stats_on()
+                {
+                    sections::viewed(&was.section, false);
+                }
             }
             None if op.had && done => {
                 physical.holes.insert(op.at, PAGE);
@@ -3098,7 +3134,14 @@ fn note_view(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
-    physical.views.insert(base, (len, slice));
+    if sections::stats_on() {
+        sections::viewed(&slice.section, true);
+    }
+    if let Some((_, was)) = physical.views.insert(base, (len, slice))
+        && sections::stats_on()
+    {
+        sections::viewed(&was.section, false);
+    }
 }
 
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
@@ -3267,6 +3310,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        if sections::stats_on() {
+            sections::viewed(&slice.section, false);
+        }
         shown_mut().forget(at, size, &slice);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
@@ -4311,7 +4357,7 @@ mod tests {
     #[test]
     fn a_large_allocation_is_several_sections() {
         let was = TEST_SECTION_PAGES.replace(Some(16));
-        let per = section_pages();
+        let per = section_pages(usize::MAX);
         let n = per + 3;
         let pages = allocate(n);
         let lengths: Vec<usize> = runs(&pages, 0, n * PAGE).expect("known pages").iter().map(|&(_, n)| n).collect();
@@ -4352,6 +4398,70 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(n, pages.as_ptr()), 1);
         TEST_SECTION_PAGES.set(was);
+    }
+
+    /// (`VICTORY_SECTION_BIG`) Only an allocation over the whole size is
+    /// cut; one no bigger than a 32-bit graphics reservation stays one
+    /// section, and renderer port 1's arrangement gives it its slices in
+    /// address order as with one section an allocation. Views are counted
+    /// per section.
+    // After ReTerryDavis/ReVIctory 054bf1e925 (FeelsGoodMan2).
+    #[test]
+    fn big_allocations_alone_are_cut_and_the_32_bit_heap_stays_one_section() {
+        let was = TEST_SECTION_BIG.replace(Some((4, 8)));
+        let sections_of = |pages: &[usize]| -> Vec<usize> {
+            let table = page_table();
+            let mut seen: Vec<(usize, usize)> = Vec::new();
+            for page in pages {
+                let at = Arc::as_ptr(&table.pages[page].section) as usize;
+                match seen.last_mut() {
+                    Some((last, n)) if *last == at => *n += 1,
+                    _ => seen.push((at, 1)),
+                }
+            }
+            seen.into_iter().map(|(_, n)| n).collect()
+        };
+        // Small: one section. Big: sections of 4 pages, numbers as before.
+        let small = allocate(8);
+        assert_eq!(sections_of(&small), vec![8]);
+        let big = allocate(11);
+        assert_eq!(sections_of(&big), vec![4, 4, 3]);
+        assert!(big.windows(2).all(|w| w[1] == w[0] + FRAMES), "numbers follow on as before");
+        // Mapped over a cut: a view a section, each counted, bytes where the numbers say.
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!base.is_null());
+        let cut = &big[2..6];
+        assert_eq!(XMemMapPhysicalPages(base, 4, cut.as_ptr()), base);
+        let views = |page: usize| page_table().pages[&page].section.views.load(Ordering::Relaxed);
+        assert_eq!((views(cut[0]), views(cut[3])), (1, 1));
+        for k in 0..4 {
+            // SAFETY: mapped read-write.
+            unsafe { base.wrapping_byte_add(k * PAGE).cast::<u8>().write(30 + k as u8) };
+            assert_eq!(page_bytes(cut[k])[0], 30 + k as u8, "page {k}");
+        }
+        assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
+        assert_eq!((views(cut[0]), views(cut[3])), (0, 0));
+        assert_eq!(XMemFreePhysicalPages(11, big.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(8, small.as_ptr()), 1);
+
+        // The 32-bit heap: a reservation of 12 pages, more than the whole
+        // size, and all its pages from one call: one section all the same.
+        let heap = XMemVirtualAlloc(std::ptr::null_mut(), 12 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!heap.is_null() && (heap as usize) < 1 << 32);
+        let pages = allocate(12);
+        assert_eq!(sections_of(&pages), vec![12], "the heap's pages are one section");
+        let at = |page: usize| heap.wrapping_byte_add(page * PAGE);
+        // Its pieces mapped in another order than their addresses.
+        arrange(at(8) as usize, &pages[..4]);
+        assert_eq!(XMemMapPhysicalPages(at(8), 4, pages.as_ptr()), at(8));
+        arrange(heap as usize, &pages[4..]);
+        assert_eq!(XMemMapPhysicalPages(heap, 8, pages[4..].as_ptr()), heap);
+        let index = |number: usize| page_table().pages[&number].index;
+        let order: Vec<usize> = pages.iter().map(|&p| index(p)).collect();
+        assert_eq!(order, vec![8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7], "slices in address order");
+        assert_eq!(XMemMapPhysicalPages(heap, 12, std::ptr::null()), heap);
+        assert_eq!(XMemFreePhysicalPages(12, pages.as_ptr()), 1);
+        TEST_SECTION_BIG.set(was);
     }
 
     #[test]

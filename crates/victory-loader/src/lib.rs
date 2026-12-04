@@ -44,6 +44,8 @@ pub mod submit_merge;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]
+pub mod title_quiet;
+#[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
 mod tls;

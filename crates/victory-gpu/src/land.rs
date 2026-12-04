@@ -1144,6 +1144,8 @@ unsafe fn piece_at(
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
+    // (For `VICTORY_BESIDE_PARTS=check`: written beside the guards.)
+    let writing = beside.and_then(|at| crate::watch::writing_beside(at, end));
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
@@ -1194,6 +1196,7 @@ unsafe fn piece_at(
             }
         }
     });
+    drop(writing);
     // The arena uploaded on write: the bytes put at the title's own address
     // are in (`crate::arena`; from SandBar-developer/VIctory-SandBar ba56603ec8).
     if let Some((from, to)) = direct_span {

@@ -20,9 +20,11 @@ generation, output at the screen's size (1080p here).
 ## Where it stands (4 December 2026)
 
 Measured on one PC: Windows 11, Intel CPU, AMD RX 9070 XT (16 GB), 16 GB of
-RAM, in the open world, default mode, 1080p. Since 3 December every test
-walks: the character gets out of the car, walks forward and turns the camera.
-Each change is compared in ABBA pairs of 160 s runs.
+RAM, in the open world, default mode, 1080p. Each change is compared in ABBA
+pairs. Until 4 December midday the test walked (out of the car, forward, short
+camera turns). Since 4 December evening it is harder: the character gets out of
+the car and the camera turns without stop for 20 s, which keeps streaming new
+parts of the world; the frame time is measured over those 20 s.
 
 | | fps |
 |---|---|
@@ -30,11 +32,11 @@ Each change is compared in ABBA pairs of 160 s runs.
 | 1 December, default mode | about 19-20 |
 | Start of 3 December, walking | about 22 (46 ms a frame) |
 | 4 December midday, walking | about 27 (median 36-38 ms a frame) |
-| Now, walking | **about 29** (median 33.3-36 ms a frame; series means 34-35 ms; many runs at 33.3) |
+| 4 December afternoon, walking | about 29 (median 33.3-36 ms a frame) |
+| Now, camera turning 20 s | **about 28** (series means 35-36.5 ms a frame, runs from 32.9 to 40 ms) |
 
-30 fps stable (33.3 ms a frame) is close but not reached: most 5-second
-stretches sit at 33.3 ms, and a run's median still ranges from 33.3 to about
-36 ms. The title caps itself at 30 fps, so 33.3 ms is also the floor until that
+30 fps stable (33.3 ms a frame) is not reached yet on the camera test: one run
+in a series gets under 33.3 ms, the others sit at 35-38 ms. The title caps itself at 30 fps, so 33.3 ms is also the floor until that
 cap is lifted.
 
 What sets the frame rate now is our thread that prepares the card's work. It
@@ -100,6 +102,25 @@ are in `Play-VIctory.cmd`.
   - Off, for testing: texture queue in shards (`VICTORY_TEXTURE_SHARDS`), windows
     made beside the shadow lock (`VICTORY_LOOSE_MADE_ASIDE`), and the measuring
     lines for lock waits, joins and the title's threads.
+- **Speed (4 December evening)**, on the camera test from about 38.7 to 35.6 ms:
+  - Windows of title memory are made beside the shadow table's lock
+    (`VICTORY_LOOSE_MADE_ASIDE`), the texture queue is split in 16 shards
+    (`VICTORY_TEXTURE_SHARDS`) and title allocations over 256 MiB are cut into
+    64 MiB sections (`VICTORY_SECTION_BIG`).
+  - The title's stores that change nothing test first and its busiest `insertq`
+    instructions are replaced, by hash-checked byte patches at load
+    (`VICTORY_QUIET_FLAGS`, `VICTORY_QUIET_STORES`, `VICTORY_PATCH_INSERTQ`): its
+    guard faults went from about 410 to 142 a frame.
+  - The title's stores are put in beside the guard and such blocks are told in
+    their 4 KiB parts (`VICTORY_STORE_BESIDE`, `VICTORY_BESIDE_PARTS`).
+  - Card time: aliased R32 views read as shared-exponent colour are copied
+    texture to texture (`VICTORY_ALIAS_DIRECT`), and the shadow tiles' RT cost
+    program's loops are limited (`VICTORY_SHADER_LOOP_LIMIT_OF`).
+  - Fixes: descriptor records across a watch page are mirrored whole
+    (`VICTORY_RECORD_PARTS`, on), and an upload ahead that lands late no longer
+    marks a list's newer refresh clean.
+  - Off, for testing: `VICTORY_CARD_TAKE_ASYNC`, `VICTORY_COVERED_REFRESH`, new
+    `VICTORY_SHADER_OPT` bits (16384, 32768, 65536, 131072: no gain on RDNA 4).
 - **Picture fixes**: hair, eyes, faces, foliage, water, lighting indoors,
   night lights, black cars, noisy edges, plus the forks' fixes.
 
@@ -176,15 +197,17 @@ gave ideas only, re-implemented here.
 |---|---|
 | [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (also trustno1/VIctory, trustno1/VIctory-NVIDIA) | Many renderer, memory and submit-path changes; card steps learning (from AvatarManz #434); textures waited for on the card (`VICTORY_WAIT_RESIDENT`, 275044b021), presents paced (`VICTORY_PRESENT_PACE`, 2bb803f758), mapped sections kept (`VICTORY_SECTION_KEEP`, 46a3f4be4e), merged guards (`VICTORY_GUARD_MERGE`, 80c05dd8ab, off) |
 | [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) | Renderer and shader fixes, motion blur choice, indirect batches kept open past declared stores and heap reads (`VICTORY_INDIRECT_BATCH=4`, `VICTORY_BATCH_HEAP_READS`: bfd6e580f, 6b4a4fe612, de4e4dc6d, 3bf15b5e0), only changed 4 KiB blocks sent up (TAKE_BLOCKS, 6d0ba44f03, d920d850d0), write-combined parts of split placeholders registered (f85d1790a7) |
-| [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory), [zeex64/ReVIctory](https://github.com/zeex64/ReVIctory) | Renderer, memory and runtime work; never-read-back memory left on the card (`VICTORY_RECOMP_READBACK`, `VICTORY_RECOMP_LAND`: ReTerryDavis/ReVIctory ee24708fee, e69bd17), quick fault path (`VICTORY_FAULT_QUICK`, 1ee967b8af by zeex64) |
+| [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory), [zeex64/ReVIctory](https://github.com/zeex64/ReVIctory) | Renderer, memory and runtime work; never-read-back memory left on the card (`VICTORY_RECOMP_READBACK`, `VICTORY_RECOMP_LAND`: ReTerryDavis/ReVIctory ee24708fee, e69bd17), quick fault path (`VICTORY_FAULT_QUICK`, 1ee967b8af by zeex64), big allocations cut into sections (`VICTORY_SECTION_BIG`, 054bf1e925 by FeelsGoodMan2, PR #3; also Androtim/MiniVI 7fa2a818bc), raw view regions for shader read reuse (40b5f9ccf7 by zeex64) |
 | [voidopcode/vilocity](https://github.com/voidopcode/vilocity) | Stretch remedies, mesh shader fixes |
 | [edsuuu/VI-BR-PORT](https://github.com/edsuuu/VI-BR-PORT), [edsuuu/VIctory](https://github.com/edsuuu/VIctory) | Picture fixes; copies split under their parts (`VICTORY_UNDER_PARTS`, 93912c270, after Kemerd/VIctory-NVIDIA-RT e994b9005, cdef33923; off: slower here), card step buffers kept (445cad13a), and exact submit-path savings (3d0e6b400, 4e26b2dff, 84b6034aa, 89d663eb4) |
 | [johncitizen/VIctory-NVIDIA](https://github.com/johncitizen/VIctory-NVIDIA) | Draws no longer wait for a pipeline sent to the driver's compiler (`VICTORY_PIPELINE_SKIP_COMPILES`, `VICTORY_PIPELINE_COMPILE_GRACE_MS`, `VICTORY_PIPELINE_WAIT_EACH_MS`: c7f3c36e6b, b316544ed0); from b316544ed0, off: refresh checks without locks (`VICTORY_REFRESH_LOCKFREE`, after trustno1-coder/VIctory-NVIDIA 27d312d38d, PR #1094), the submitting thread alone on a core (`VICTORY_ISOLATE_SUBMIT`, `VICTORY_SIBLING`), thread priorities by role (`VICTORY_PRIORITY_TIERS`, `VICTORY_VIEWS_HELPER`, `VICTORY_LIST_BELOW`, after upstream PR #1857), the guard lock kept (`VICTORY_KEEP_GUARD_LOCK`) |
 | [SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar) | Arena uploaded on write (`VICTORY_ARENA_UPLOAD`, `VICTORY_ARENA_UPLOAD_CHECK`: ba56603ec8, off), changed runs found with SIMD (`VICTORY_CHANGED_RUNS_SIMD`, 19eb334826) |
-| [codefloe.com/TrustNo1/Darner](https://codefloe.com/TrustNo1/Darner) | The constants heap kept as a twin on the card (`VICTORY_HEAP_TWIN`, ea36ba9 by trustno1-coder, with ef01f05 and 595c42e by Ondra97, the AMD loss guard 1cc3562 and cb9418a; off), list views per frame (15fe2f9 by hingeowl); nothing from its `console_insn*` files (GPL-2.0-only) |
-| Knight-HD/Tamiami | Spare card memory grown by the longest need (`VICTORY_SPARE_CARD_GROW`, e22a5ea7a) |
-| lobomfz/VIctory-xmem | Guards over shared chunks (`VICTORY_GUARD_SHARED_CHUNKS`, ba02ef79ac by delacor) |
+| [codefloe.com/TrustNo1/Darner](https://codefloe.com/TrustNo1/Darner) | The constants heap kept as a twin on the card (`VICTORY_HEAP_TWIN`, ea36ba9 by trustno1-coder, with ef01f05 and 595c42e by Ondra97, the AMD loss guard 1cc3562 and cb9418a; off), list views per frame (15fe2f9 by hingeowl), constant rows out of loops and the shadow tiles' loop limit (89889c2a4e, PR #76 by cafe), an upload ahead that lands late keeps a list's newer refresh (cc3a00d150 by tyr0nsur, PR #104; also mandy d7ffd88c37 by OreoFR), descriptor records across a watch page (7a2c516b24, after readmet3xt-lab/foxhound PR 504; also mandy 14e1966f65, e0079b1527 by MoonEyes, and MiniVI ab8e3372b8); nothing from its `console_insn*` files (GPL-2.0-only) |
+| Knight-HD/Tamiami | Spare card memory grown by the longest need (`VICTORY_SPARE_CARD_GROW`, e22a5ea7a); the title's stores that change nothing tested first and its busiest insertq replaced (`VICTORY_QUIET_FLAGS`, `VICTORY_QUIET_STORES`, `VICTORY_PATCH_INSERTQ`, 434ac25974 by arthur) |
+| lobomfz/VIctory-xmem | Guards over shared chunks (`VICTORY_GUARD_SHARED_CHUNKS`, ba02ef79ac by delacor); dominated raw view reads reused and directory looks marked pure (`VICTORY_SHADER_OPT` 65536 and 131072, fd19a20614 by lucalocastro, 36df108 by Erik, PR #166; off) |
 | Androtim/MiniVI | Sharded shadow table and placed views seen (`VICTORY_SHADOW_SHARDED`, `VICTORY_PLACED_SEEN`, 5bfc066cdd, PR #331 by PiloteCode; off: lost here) |
+| Kiloutre/kilo-nvidia | Stores put in beside the guard told in their 4 KiB parts (`VICTORY_BESIDE_PARTS`, eb90b2bec4; `VICTORY_STORE_BESIDE` on, 9943cc7174), refresh steps covered by an earlier range left out (`VICTORY_COVERED_REFRESH`, 75bce11390, 47c7b8f45b; off), card copies taken beside the submitting thread (`VICTORY_CARD_TAKE_ASYNC`, after bdba3fbec1, 509f3bbea1, 02c2436af5, 78064643bb, c1ab1dec7d; off); all by Kiloutre |
+| Lesloo/longroad | Aliased views copied texture to texture (`VICTORY_ALIAS_DIRECT`, bd4446256a, d086e66a04, after mandy 42ff296c by NotRexed) |
 | vi-rdna4/VIctory-9070XT | Placed fills on the card (`VICTORY_PLACED_FILL_CARD`, 7b47335; off) |
 | [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | Renderer fixes; root views read up to the next texture in use (`VICTORY_STREAM_BOUND`: 0aab0c58fc, 9210cdf2f8, ee4c7142dd, after SandBar-developer/VIctory-SandBar e4142045); builder calls skipped with ray tracing off (`VICTORY_BVH_STUB`, 467bbf63ab, PR #418 by wellisrite); the read-only skip's guard (`VICTORY_GPU_RO_GUARD`: 20ee694171, 1cbf91b05e, 146119b173, 0ad96e4956, d060d17dbc); hot guarded blocks opened whole (`VICTORY_GUARD_FINE_HOT_MS`, 23a60571b3); dynamic slot lock waits (dd2f75f955); shadow rays from the hardware query (`VICTORY_HW_RT_LIFT`, 9280e07e2b, f7c1eb4404, off: slower here) |
 | [monte-alt/vesper](https://github.com/monte-alt/vesper) | Flights' writes looked at by the sub-ranges refreshed (`VICTORY_STALE_SPANS`, 606b788bb5) |

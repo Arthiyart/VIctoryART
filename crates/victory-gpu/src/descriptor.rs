@@ -479,11 +479,18 @@ pub(crate) fn sync_heaps() {
             let taken = written.take(start as usize, end as usize);
             phase.end();
             spent[0] += since(began);
-            for (range_from, range_end) in taken {
-                let mut page = range_from & !(crate::watch::PAGE - 1);
-                while page < range_end {
-                    parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end), false));
-                    page += crate::watch::PAGE;
+            if record_parts() {
+                // Whole records, each in one part only (`VICTORY_RECORD_PARTS`).
+                parts = sync_record_parts(taken, start as usize, step, mirrored_count, crate::watch::PAGE);
+                let across = parts.iter().filter(|&&(from, to, _)| from / crate::watch::PAGE != (to - 1) / crate::watch::PAGE).count();
+                RECORD_PARTS_ACROSS.fetch_add(across as u64, Relaxed);
+            } else {
+                for (range_from, range_end) in taken {
+                    let mut page = range_from & !(crate::watch::PAGE - 1);
+                    while page < range_end {
+                        parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end), false));
+                        page += crate::watch::PAGE;
+                    }
                 }
             }
         }
@@ -804,6 +811,13 @@ pub(crate) fn sync_line(frames: f64) {
     let jobs = [0, 1, 2].map(|i| SYNC_JOBS_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames);
     let quick = [0, 1].map(|i| host::SPANS_QUICK[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let across = RECORD_PARTS_ACROSS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if across > 0 {
+        tracing::info!(
+            "descriptor records across a watch page looked at whole (VICTORY_RECORD_PARTS=0: never mirrored) per frame: {:.1}",
+            across as f64 / frames
+        );
+    }
     if pages == 0 {
         return;
     }
@@ -844,6 +858,75 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
     );
+}
+
+/// Whether the heaps' changed ranges are looked at as whole records
+/// (`VICTORY_RECORD_PARTS`; on, `0`: off). The written ranges were cut at the
+/// watch's pages and a record across a part's start was left to the part
+/// holding its first byte, while the part holding it dropped it too (its
+/// records counted whole only): a record across a watch page (or a kernel
+/// page of `VICTORY_TAKE_PARTS`) was never mirrored, whichever half the title
+/// wrote, and slots kept a stale view or sampler. Only a heap whose start is
+/// not a multiple of its record size has such records (logged once at its
+/// making); for the others the parts hold the same records as before, cut
+/// one page apiece. Exact: every record a written range touches is read
+/// whole, in one part only (the read loop's `copied.changes` wants parts
+/// apart), and nothing else changes. Cheap: one more part per record across a
+/// page. Renderer port #2's marks are runs of slots, whole records already
+/// (its fallback's check pages still skip a record across their ends; the
+/// marks carry those).
+// From ProjectLeonida/mandy 14e1966f65 + e0079b1527 (MoonEyes; upstream
+// git.leonida.now/leonida/mandy, `sync_record_parts`), = TrustNo1/Darner
+// 7a2c516b24 (PR #163, Walking Sim Game, after readmet3xt-lab/foxhound PR 504).
+#[cfg(windows)]
+fn record_parts() -> bool {
+    crate::toggled!("VICTORY_RECORD_PARTS")
+}
+
+/// What a placed heap's start is past a multiple of its record size, when
+/// it is not one (logged once at the heap's making).
+fn misaligned_start(placed: bool, address: u64, kind: u32) -> Option<u64> {
+    let step = u64::from(increment(kind)?);
+    Some(address % step).filter(|&rest| placed && rest != 0)
+}
+
+/// Records looked at in a part of their own because they cross a watch page
+/// ([`record_parts`]).
+#[cfg(windows)]
+static RECORD_PARTS_ACROSS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The parts of a heap to look at for the written byte ranges `taken`: the
+/// records (of `step` bytes from `start`, the first `count`) any of them
+/// touches, each in exactly one part. A part is a run of whole records within
+/// one page of `page` bytes, or a single record that crosses a page boundary,
+/// so that a record written in two pieces, the second alone on the next page,
+/// is read whole, and a failed read of one page does not hide its
+/// neighbour's records. Overlapping ranges give each record once.
+#[cfg(windows)]
+fn sync_record_parts(mut taken: Vec<(usize, usize)>, start: usize, step: u64, count: u32, page: usize) -> Vec<(usize, usize, bool)> {
+    if !taken.is_sorted_by_key(|part| part.0) {
+        taken.sort_unstable();
+    }
+    let mut parts = Vec::new();
+    // The first record no part has yet.
+    let mut next = 0;
+    for (from, to) in taken {
+        let from = from.max(start);
+        if from >= to {
+            continue;
+        }
+        let slots = changed_slots(from, to, start, step, count);
+        let mut index = slots.start.max(next);
+        while index < slots.end {
+            let at = start + (index * step) as usize;
+            let left = page - at % page;
+            let n = (left as u64 / step).max(1).min(slots.end - index);
+            parts.push((at, at + (n * step) as usize, false));
+            index += n;
+        }
+        next = next.max(slots.end);
+    }
+    parts
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
@@ -2358,6 +2441,19 @@ pub(crate) extern "system" fn create_heap(
     // trips over this.
     let placed = placement.address != 0 && placement.size == size;
     tracing::debug!(?desc, placed, "descriptor heap");
+    // Once per heap: a placed heap whose start is not a multiple of its
+    // record size has records across the watch's pages
+    // (`VICTORY_RECORD_PARTS`). (From ProjectLeonida/mandy 14e1966f65.)
+    if let Some(rest) = misaligned_start(placed, placement.address, desc.kind) {
+        tracing::info!(
+            kind = desc.kind,
+            count = desc.count,
+            rest,
+            step = increment(desc.kind).unwrap_or(0),
+            visible = desc.flags & SHADER_VISIBLE != 0,
+            "placed descriptor heap whose start is not a multiple of its record size: records across watch pages (mirrored whole with VICTORY_RECORD_PARTS, on)"
+        );
+    }
     let (start, memory) = if placed {
         if placement.address.checked_add(size).is_none() {
             return E_INVALIDARG;
@@ -2486,6 +2582,55 @@ mod tests {
             ),
             5..5
         );
+    }
+
+    /// `VICTORY_RECORD_PARTS` (from ProjectLeonida/mandy 14e1966f65 +
+    /// e0079b1527): a misaligned heap (start 16 below a page boundary,
+    /// 32-byte records), a record across the boundary written in two pieces,
+    /// the second alone on the other page: the record is one part, whole, and
+    /// the read loop's first record and count (`div_ceil` of the part's start,
+    /// whole records) take exactly it. The old cut gave a part from the page
+    /// boundary whose first whole record was the next one.
+    #[cfg(windows)]
+    #[test]
+    fn a_record_across_a_watch_page_is_one_whole_part() {
+        let page = crate::watch::PAGE;
+        // The read loop's records of a part.
+        let records = |(from, to, _): (usize, usize, bool), start: usize, step: u64, count: u32| {
+            let slots = changed_slots(from, to, start, step, count);
+            let first = ((from - start) as u64).div_ceil(step).max(slots.start);
+            let lead = start + (first * step) as usize;
+            (first, (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first)))
+        };
+        let start = page - 16;
+        // Second piece only.
+        let parts = sync_record_parts(vec![(page, page + 16)], start, 32, 4, page);
+        assert_eq!(parts, vec![(start, start + 32, false)]);
+        assert_eq!(records(parts[0], start, 32, 4), (0, 1));
+        // 16-byte records (samplers): that piece is record 1, in the page.
+        assert_eq!(sync_record_parts(vec![(page, page + 16)], start, 16, 4, page), vec![(page, page + 16, false)]);
+        // Both pieces and an overlapping range: the one record, once.
+        let parts = sync_record_parts(vec![(page, page + 16), (page - 16, page), (page + 4, page + 8)], start, 32, 4, page);
+        assert_eq!(parts, vec![(start, start + 32, false)]);
+        // The first byte of the next page only, the heap 8 below it.
+        assert_eq!(sync_record_parts(vec![(page, page + 1)], page - 8, 32, 4, page), vec![(page - 8, page + 24, false)]);
+        // A run: the records wholly in the first page, the one across, the
+        // rest in the second page, each record in one part.
+        let start = page - 100;
+        let parts = sync_record_parts(vec![(start, page + 100)], start, 32, 64, page);
+        assert_eq!(parts, vec![(start, start + 96, false), (start + 96, start + 128, false), (start + 128, start + 224, false)]);
+        let found: Vec<_> = parts.iter().map(|&p| records(p, start, 32, 64)).collect();
+        assert_eq!(found, vec![(0, 3), (3, 1), (4, 3)]);
+        // Past the mirrored slots: nothing.
+        assert!(sync_record_parts(vec![(start + 4 * 32, start + 5 * 32)], start, 32, 4, page).is_empty());
+        // An aligned heap: the same records as the old cut at pages.
+        let start = 2 * page;
+        let parts = sync_record_parts(vec![(start + 4096, start + page + 8192)], start, 32, 1 << 20, page);
+        assert_eq!(parts, vec![(start + 4096, start + page, false), (start + page, start + page + 8192, false)]);
+        assert_eq!(misaligned_start(true, (page - 16) as u64, 0), Some(16));
+        assert_eq!(misaligned_start(true, page as u64, 0), None);
+        assert_eq!(misaligned_start(false, 8, 0), None);
+        assert_eq!(misaligned_start(true, 8, 1), Some(8));
     }
 
     #[test]
