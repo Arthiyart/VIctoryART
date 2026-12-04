@@ -196,8 +196,9 @@ fn run_external(this: This, work: External) {
         if crate::dxr::in_recording(mark, || work(host)) {
             state.replay(host);
             // (What it wrote is waited for by the title's next wait, which
-            // `VICTORY_SCOPED_WAITS` scopes by what wrote.)
-            if crate::title_waits::on() {
+            // `VICTORY_SCOPED_WAITS` scopes by what wrote; in every phase of
+            // `VICTORY_AB` when it is named there.)
+            if crate::title_waits::tracked() {
                 state.external_wrote();
             }
         }
@@ -258,12 +259,26 @@ pub(crate) struct Detached {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
     _state: crate::draw::State,
+    /// Of a submission whose every list recorded nothing but syncs
+    /// (`VICTORY_FLUSH_SUBMIT_SKIP`, `crate::queue::behind`).
+    syncs_only: bool,
 }
 
 #[cfg(windows)]
 impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
+    }
+
+    /// Of a submission whose every list recorded nothing but syncs
+    /// (`VICTORY_FLUSH_SUBMIT_SKIP`): told by the line that unfolds it.
+    pub(crate) fn syncs_only(&self) -> bool {
+        self.syncs_only
+    }
+
+    /// [`Self::syncs_only`] from here on.
+    pub(crate) fn set_syncs_only(&mut self) {
+        self.syncs_only = true;
     }
 
     /// Releases this list's dynamic descriptor slots once its GPU submission
@@ -510,7 +525,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         return;
     }
     let most = idle_most(crate::host::allocator_cap());
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, _uploads, _state, .. }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
@@ -519,8 +534,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= most.0 {
             // Its submission has run: its prelude serves another list
-            // (`VICTORY_PRELUDE_POOL`).
+            // (`VICTORY_PRELUDE_POOL`). (`VICTORY_MADE_AHEAD`: its budget
+            // and batch buffers are kept.)
             host.give_prelude();
+            crate::host::made_ahead::let_go_now(host);
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -537,6 +554,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             idle.1 += bytes;
             drop(idle);
             trim_aged(now);
+        } else {
+            drop(idle);
+            crate::host::made_ahead::let_go_now(host);
         }
     }
 }
@@ -559,7 +579,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 #[cfg(windows)]
 pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
     let most = idle_most(crate::host::allocator_cap());
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, _uploads, _state, .. }) in lists.into_iter().enumerate() {
         crate::host::retire((_state, _uploads, host.take_held()));
         if !pools() || !ran.contains(&i) {
             crate::host::retire(host);
@@ -567,8 +587,10 @@ pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
         }
         if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= most.0 {
             // Its prelude serves another list (`VICTORY_PRELUDE_POOL`).
+            // (`VICTORY_MADE_AHEAD`: its budget and batch buffers are kept
+            // once the retirement's lag is over.)
             host.give_prelude();
-            crate::host::retire(host);
+            crate::host::made_ahead::let_go_retired(host);
             continue;
         }
         // (With the allocator pool: parked, as in [`recycle`].)
@@ -585,7 +607,7 @@ pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
             trim_aged(now);
         } else {
             drop(idle);
-            crate::host::retire(host);
+            crate::host::made_ahead::let_go_retired(host);
         }
     }
 }
@@ -678,10 +700,13 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
-    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
+    // (`VICTORY_LINE_REUSE=2`: room for all of the submission's lists, not
+    // grown one at a time.)
+    let room = room_for(lists.len(), 3);
+    let mut parts: Parts = vec![(Vec::new(), Vec::with_capacity(room), Vec::with_capacity(room))];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
-    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::with_capacity(room);
     for &this in lists {
         if this.is_null() {
             continue;
@@ -723,6 +748,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                         host: part.host,
                         _uploads: Vec::new(),
                         _state: Default::default(),
+                        syncs_only: false,
                     },
                 )
             })
@@ -733,6 +759,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 host,
                 _uploads: uploads,
                 _state: state,
+                syncs_only: false,
             },
         ));
         let mut last = None;
@@ -759,8 +786,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// for its next reset: what was taken, and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<(This, Detached)> = Vec::new();
-    let mut order = Vec::new();
+    // (`VICTORY_LINE_REUSE=2`: room for all of the submission's lists.)
+    let room = room_for(lists.len(), 3);
+    let mut taken: Vec<(This, Detached)> = Vec::with_capacity(room);
+    let mut order = Vec::with_capacity(room);
     for &this in lists {
         if this.is_null() {
             continue;
@@ -794,10 +823,23 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 host,
                 _uploads: uploads,
                 _state: state,
+                syncs_only: false,
             },
         ));
     }
     (taken.into_iter().map(|(_, d)| d).collect(), order)
+}
+
+/// With `VICTORY_LINE_REUSE=2` ([`crate::host::line_reuse::lean`]): `n`, the
+/// room for `n` lists in each of `vectors` vectors made for them, with the
+/// heap calls that saves counted; else 0 (grown as they fill, as before).
+#[cfg(windows)]
+fn room_for(n: usize, vectors: u64) -> usize {
+    if !crate::host::line_reuse::lean() {
+        return 0;
+    }
+    crate::host::line_reuse::avoided(vectors * crate::host::line_reuse::grown(n).saturating_sub(1));
+    n
 }
 
 pub(crate) extern "system" fn create_allocator(
@@ -2955,6 +2997,12 @@ impl ValueWait {
         self.holds_for(u64::from_le_bytes(raw))
     }
 
+    /// A 32-bit wait at `address` (all bits compared), for tests.
+    #[cfg(test)]
+    pub(crate) fn of(address: u64, comparison: u32, reference: u64) -> Self {
+        ValueWait { address, comparison, reference, wide: false, mask: u32::MAX }
+    }
+
     /// Where the value waited for is: address and bytes.
     #[cfg(windows)]
     pub(crate) fn place(&self) -> (usize, usize) {
@@ -3196,10 +3244,14 @@ pub(super) type Declared = Option<()>;
 /// barrier on every resource for them only drains the card. Groups that
 /// follow a write (unordered access, copy, structure build, common) keep it.
 /// From ITzNomadic/VIctory 976209a0c (`barrier_groups_need_uav`, with
-/// ce8f46eb6's classification).
+/// ce8f46eb6's classification). It can change while the title runs
+/// (`VICTORY_AB=<s>,VICTORY_BARRIER_FILTER`): each call decides alone.
 #[cfg(windows)]
 fn barrier_filter() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(on) = crate::ab::pick("VICTORY_BARRIER_FILTER") {
+        return on;
+    }
     *ON.get_or_init(|| crate::switch::on("VICTORY_BARRIER_FILTER"))
 }
 

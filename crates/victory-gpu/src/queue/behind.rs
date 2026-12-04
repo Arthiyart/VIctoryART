@@ -126,8 +126,37 @@ pub(super) trait Work: Send {
     fn translating(_ask: &Self::Ask) -> bool {
         false
     }
+    /// Whether the line's thread helps translate the lists it stands at
+    /// (`VICTORY_LINE_HELPS`).
+    fn helps() -> bool {
+        false
+    }
+    /// The line's thread stands at `asks` (for lists being translated, the
+    /// oldest head's first): it translates some of them itself; whether it
+    /// did anything ([`Work::helps`]).
+    fn help(_asks: &[&Self::Ask]) -> bool {
+        false
+    }
     /// Whether this entry, once done, meets `ask` (a signal of the fence).
     fn meets(&self, _ask: &Self::Ask) -> bool {
+        false
+    }
+    /// Whether [`Work::looked`] is told anything (`VICTORY_VALUE_WAITS`).
+    fn watches() -> bool {
+        false
+    }
+    /// Told after each look at the heads ([`Work::watches`]): each queue's
+    /// first entry's number and ask, the number of the one that goes
+    /// (`None`: the line stands), how the stand before this look ended (a
+    /// `memval::END_` place) and the number the next entry gets.
+    fn looked(_heads: &[(u64, Option<&Self::Ask>)], _ready: Option<u64>, _end: u8, _next: u64) {}
+    /// The line stood at its last look: whether it polls what it stands at
+    /// rather than wait for a wake or the millisecond (`VICTORY_VALUE_WAITS=2`).
+    fn poll_begin() -> bool {
+        false
+    }
+    /// [`Work::poll_begin`]: whether something polled is met now.
+    fn poll() -> bool {
         false
     }
 }
@@ -355,9 +384,24 @@ impl<W: Work> Lane<W> {
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
-                        let (back, out) =
-                            self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
-                        state = back;
+                        let helps = lists != 0 && W::helps();
+                        if helps {
+                            crate::list::thin::line_stands(true);
+                        }
+                        // (`VICTORY_VALUE_WAITS=2`: memory values the title's
+                        // CPU may write are polled, the wakes still seen.)
+                        let end;
+                        (state, end) = if !helps && W::poll_begin() {
+                            self.stand_polling(state, memval::poll_most(), W::poll)
+                        } else {
+                            let (back, out) =
+                                self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                            (back, if out.timed_out() { memval::END_TIMEOUT } else { memval::END_WOKEN })
+                        };
+                        memval::stand_ended(end);
+                        if helps {
+                            crate::list::thin::line_stands(false);
+                        }
                         if let Some(at) = lists_idle {
                             crate::list::thin::line_stood(lists == 1, at.elapsed());
                         }
@@ -367,11 +411,12 @@ impl<W: Work> Lane<W> {
                             let at = STANDING_AT.load(Relaxed).min(STANDS - 1);
                             STOOD[at].fetch_add(us, Relaxed);
                             STOOD[STANDS + at].fetch_add(1, Relaxed);
-                            if out.timed_out() {
+                            if end == memval::END_TIMEOUT {
                                 STOOD[2 * STANDS].fetch_add(1, Relaxed);
                             }
                         }
-                        if out.timed_out() {
+                        // (Timed out, or a value polled is met: looked at.)
+                        if end != memval::END_WOKEN {
                             break;
                         }
                         continue;
@@ -393,6 +438,42 @@ impl<W: Work> Lane<W> {
             drop(state);
             self.moved.notify_all();
         }
+    }
+
+    /// The stand of [`Lane::serve`] with `VICTORY_VALUE_WAITS=2`: rather than
+    /// sleep until a wake or the millisecond, polls `met` about every
+    /// [`memval::POLL_TICK`] (yielding the processor in between) and looks for
+    /// a wake at each tick, for at most `most`. How it ended (a
+    /// `memval::END_` place); the line's lock again.
+    fn stand_polling<'a>(
+        &'a self,
+        state: MutexGuard<'a, State<W>>,
+        most: Duration,
+        met: impl Fn() -> bool,
+    ) -> (MutexGuard<'a, State<W>>, u8) {
+        let began = Instant::now();
+        let asked = state.asked;
+        drop(state);
+        let end = loop {
+            let tick = Instant::now() + memval::POLL_TICK;
+            while Instant::now() < tick {
+                std::hint::spin_loop();
+                std::thread::yield_now();
+            }
+            // (Held: someone puts something in or wakes the line now.)
+            match self.state.try_lock() {
+                Ok(state) if state.asked == asked => {}
+                _ => break memval::END_WOKEN,
+            }
+            if met() {
+                break memval::END_POLLED;
+            }
+            if began.elapsed() >= most {
+                break memval::END_TIMEOUT;
+            }
+        };
+        memval::polled(began.elapsed(), end);
+        (self.lock(), end)
     }
 
     /// Does what is free to run of the entries before number `limit`.
@@ -545,8 +626,13 @@ impl<W: Work> Lane<W> {
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
         let mut folded = false;
+        // (`VICTORY_VALUE_WAITS`: how the stand before this look ended, and
+        // the number the next entry gets.)
+        let end = memval::stand_end();
+        let next;
         {
             let state = self.lock();
+            next = state.next;
             for e in state.items.iter().take_while(|e| e.number < limit) {
                 if !heads.iter().any(|h| h.1 == e.queue) {
                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
@@ -620,6 +706,10 @@ impl<W: Work> Lane<W> {
         if let Some(checking) = checking {
             STOOD[2 * STANDS + 1].fetch_add(checking.elapsed().as_micros() as u64, Relaxed);
         }
+        if W::watches() {
+            let seen: Vec<(u64, Option<&W::Ask>)> = heads.iter().map(|h| (h.0, h.2.as_ref())).collect();
+            W::looked(&seen, ready.map(|h| h.0), end, next);
+        }
         if ready.is_none() {
             // (No head is met: each one with an ask stands at it.)
             let lists = |h: &(u64, usize, Option<W::Ask>, bool)| h.2.as_ref().is_some_and(W::translating);
@@ -631,6 +721,16 @@ impl<W: Work> Lane<W> {
                 0
             };
             STANDING_LISTS.store(at, Relaxed);
+            // (`VICTORY_LINE_HELPS`: rather than stand at lists being
+            // translated, this thread translates some itself, then looks
+            // again. Nothing of the line is held.)
+            if at != 0 && W::helps() {
+                let asks: Vec<&W::Ask> = heads.iter().filter_map(|h| h.2.as_ref()).filter(|a| W::translating(a)).collect();
+                if W::help(&asks) {
+                    STANDING_LISTS.store(0, Relaxed);
+                    return true;
+                }
+            }
         }
         if ready.is_none() && checking.is_some() {
             // What the oldest head not met stands for.
@@ -838,8 +938,8 @@ enum Job {
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(FenceRef, u64)>),
-    /// A signal of the queue's.
-    Signal(FenceRef, u64),
+    /// A signal of the queue's (the queue).
+    Signal(usize, FenceRef, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
@@ -888,7 +988,26 @@ impl Work for Job {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
-        let jobs = jobs_of(queue as This, &lists);
+        // When the title submitted them, for the graphics heap's twin
+        // (`VICTORY_HEAP_TWIN`). From codefloe.com/TrustNo1/Darner ea36ba9.
+        if crate::heap_twin::active() {
+            for (r, &l) in recordings.iter().zip(&lists) {
+                if let Some(host) = crate::list::host_list(l) {
+                    host.heap_twin_seq.store(r.heap_twin_seq.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        let mut jobs = jobs_of(queue as This, &lists);
+        // (`VICTORY_FLUSH_SUBMIT_SKIP`: a submission whose every list wrote
+        // down nothing but syncs; counted either way.)
+        if !recordings.is_empty() && recordings.iter().all(|r| r.only_syncs()) {
+            FLUSH[F_SUBMITS].fetch_add(1, Relaxed);
+            for job in &mut jobs {
+                if let Job::Run(_, taken, _) = job {
+                    taken.iter_mut().for_each(crate::list::Detached::set_syncs_only);
+                }
+            }
+        }
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -960,6 +1079,22 @@ impl Work for Job {
         matches!(ask, Ask::Lists(_))
     }
 
+    fn helps() -> bool {
+        crate::list::thin::line_helps() > 0
+    }
+
+    fn help(asks: &[&Ask]) -> bool {
+        let recordings: Vec<&std::sync::Arc<crate::list::thin::Recording>> = asks
+            .iter()
+            .filter_map(|a| match a {
+                Ask::Lists(r) => Some(r.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        !recordings.is_empty() && crate::list::thin::help(&recordings)
+    }
+
     fn stand(ask: &Ask) -> usize {
         match ask {
             Ask::Wait(fence, value) if crate::host::late_signal_known(fence.as_this(), *value) => S_FLIGHT,
@@ -974,10 +1109,35 @@ impl Work for Job {
             return false;
         };
         match self {
-            Job::Signal(f, v) => f == fence && v >= value,
+            Job::Signal(_, f, v) => f == fence && v >= value,
             Job::Joined(.., signals) => signals.iter().any(|(f, v)| f == fence && v >= value),
             _ => false,
         }
+    }
+
+    fn watches() -> bool {
+        memval::on() > 0
+    }
+
+    fn looked(heads: &[(u64, Option<&Ask>)], ready: Option<u64>, end: u8, next: u64) {
+        let translating = heads.iter().any(|h| h.1.is_some_and(Self::translating));
+        let values: Vec<(u64, crate::list::ValueWait)> = heads
+            .iter()
+            .filter_map(|h| match h.1 {
+                Some(Ask::Value(wait)) => Some((h.0, *wait)),
+                _ => None,
+            })
+            .collect();
+        let numbers: Vec<u64> = heads.iter().map(|h| h.0).collect();
+        memval::looked(&numbers, &values, ready, end, next, translating, value_in_line);
+    }
+
+    fn poll_begin() -> bool {
+        memval::poll_begin()
+    }
+
+    fn poll() -> bool {
+        memval::poll()
     }
 
     fn shows(&self) -> bool {
@@ -1027,6 +1187,7 @@ impl Work for Job {
                     JOIN_VALUE_SETTLES[0].fetch_add(1, Relaxed);
                     JOIN_VALUE_SETTLES[1].fetch_add(u64::from(met), Relaxed);
                 }
+                memval::joined(met);
                 if !met {
                     if join_why() && JOIN_COUNT.get() != JoinCount::Quiet {
                         JOIN_SUB.set(Some(value_why(wait, &hosts().collect::<Vec<_>>())));
@@ -1127,7 +1288,7 @@ impl Work for Job {
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
-            Job::Signal(fence, value) => signals.push((fence, value)),
+            Job::Signal(_, fence, value) => signals.push((fence, value)),
             _ => {}
         }
         Ok(run)
@@ -1167,9 +1328,12 @@ impl Work for Job {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
-                match crate::host::host() {
-                    Some(host) => host.execute_late(lists, order),
-                    None => drop(lists),
+                // (`VICTORY_FLUSH_SUBMIT_SKIP`: owed until the next one.)
+                if let Some((lists, order, parts)) = flush_skip(queue, lists, order, Vec::new()) {
+                    match crate::host::host() {
+                        Some(host) => host.execute_parts(lists, order, &parts),
+                        None => drop(lists),
+                    }
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
@@ -1179,24 +1343,40 @@ impl Work for Job {
                 crate::capture::op(queue, || {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
-                match crate::host::host() {
-                    Some(host) => host.execute_parts(lists, order, &parts),
-                    None => drop(lists),
+                let count = 1 + parts.len() as u64;
+                // (A signal goes behind it: nothing is owed past it.)
+                let run = if signals.is_empty() {
+                    flush_skip(queue, lists, order, parts)
+                } else {
+                    if only_flushes(&lists, &order) {
+                        FLUSH[F_ALONE].fetch_add(1, Relaxed);
+                    }
+                    Some(owed_ahead(lists, order, parts))
+                };
+                if let Some((lists, order, parts)) = run {
+                    match crate::host::host() {
+                        Some(host) => host.execute_parts(lists, order, &parts),
+                        None => drop(lists),
+                    }
                 }
                 // (A part that had no list is one all the same.)
-                QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
+                QUEUED.fetch_sub(count, Relaxed);
                 for (fence, value) in signals {
                     if !crate::host::late_signal(fence.as_this(), value) {
                         crate::fence::set(fence.as_this(), value);
                     }
                 }
             }
-            Job::Signal(fence, value) => {
+            Job::Signal(queue, fence, value) => {
+                // (`VICTORY_FLUSH_SUBMIT_SKIP`: what its queue owes goes first.)
+                pay_owed(Some(queue));
                 if !crate::host::late_signal(fence.as_this(), value) {
                     crate::fence::set(fence.as_this(), value);
                 }
             }
             Job::Present(texture, overlay, shown) => {
+                // (`VICTORY_FLUSH_SUBMIT_SKIP`: nothing owed crosses a present.)
+                pay_owed(None);
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
@@ -1218,11 +1398,202 @@ impl Work for Job {
 
 static LANE: Lane<Job> = Lane::new();
 
+mod memval;
+
+/// Submissions of lists that only flush caches go without a host submission
+/// of their own (`VICTORY_FLUSH_SUBMIT_SKIP=1`; off by default: as before).
+///
+/// From xcl-dev/xcl fb0f23b2 with d6175c83, deac669d, 36d8b366 and 75b71bfd
+/// (`XCL_FLUSH_SUBMIT_SKIP`), after ReTerryDavis/ReVIctory 59143e23
+/// (`submit_merge.rs`, there 27.8 -> 29.0 fps median, the submitting thread
+/// 32-33 -> 29-30 ms a frame; not measured here).
+///
+/// What the title does: about a tenth of its 50-60 submissions a frame hold
+/// one list alone, recorded once at start (a sync that waits, a cache
+/// operation), submitted again each frame. Here each such submission that
+/// is not taken along by the one before it (`VICTORY_JOIN_PARTS`: a wait not
+/// met behind it, a present, the parts' limit) is a host submission of its
+/// own, with every fixed cost the line's thread pays for one (the write watch
+/// asked, the frame limit, the card's steps, the heaps' records, the sweep,
+/// a flight to settle and land), for lists that run empty or with one UAV
+/// barrier (`crate::list`'s sync leaves its wait out where nothing wrote).
+///
+/// With the switch, a line entry whose every list wrote down nothing but its
+/// reset, syncs and its close (`crate::list::thin`'s `Recording::only_syncs`,
+/// as xcl's per-list byte cleared by every slot outside an allowlist) is not
+/// given to the host: its lists are owed, and go first in the next
+/// submission the line gives to the host, as a part of their own (so in the
+/// same order on the card as before), or by a submission of their own before
+/// the next signal of their queue and before any present.
+///
+/// Why it is exact: such lists read and write no memory, name no upload
+/// memory, no descriptor and no resource (a recorded upload, query, barrier,
+/// state, copy or work of ours clears the flag), so leaving out the
+/// preparation of a submission of them alone leaves nothing out: the next
+/// one prepares (asks, refreshes, records the heaps) for everything before
+/// its lists run, theirs included, as xcl's next refresh does. Nothing
+/// observes them meanwhile: a signal of their queue, which another queue or
+/// the title may wait for, goes behind them (xcl's Signal, SignalX), and a
+/// present too (PresentX). `CopyPageMappingsBatchX` maps pages at the title's
+/// call already, before the line prepares what was submitted earlier, and
+/// nothing owed reads a page. Only recordings written down by threads of
+/// ours (`VICTORY_THIN=1`, as the launcher has it) are told apart; without it
+/// nothing is left out.
+fn flush_submit_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_SUBMIT_SKIP"))
+}
+
+/// A line entry's lists, the order they run in, and where its parts begin.
+type Owing = (Vec<crate::list::Detached>, Vec<usize>, Vec<usize>);
+
+/// [`flush_submit_skip`]: an entry left out, and its queue.
+struct Owed {
+    queue: usize,
+    run: Owing,
+}
+
+// SAFETY: as a [`Job`]'s: only the line's thread touches them once owed.
+unsafe impl Send for Owed {}
+
+/// [`flush_submit_skip`]'s entries left out, in the line's order.
+static OWED: Mutex<Vec<Owed>> = Mutex::new(Vec::new());
+
+/// [`flush_submit_skip`], since the last frame-rate line: the title's
+/// submissions whose every list only synced; the line's entries given to the
+/// host that were only of such lists (with the switch or without); those left
+/// out; those owed that went in front of the next submission, those owed
+/// paid at a signal or a present, and the submissions those took.
+static FLUSH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const F_SUBMITS: usize = 0;
+const F_ALONE: usize = 1;
+const F_SKIPPED: usize = 2;
+const F_ALONG: usize = 3;
+const F_PAID: usize = 4;
+const F_PAYS: usize = 5;
+
+/// Whether every list `order` runs of `lists` only synced (and it runs one).
+fn only_flushes(lists: &[crate::list::Detached], order: &[usize]) -> bool {
+    !order.is_empty() && order.iter().all(|&i| lists[i].syncs_only())
+}
+
+/// An entry of queue `queue` about to be given to the host: `None` if it is
+/// left out and owed ([`flush_submit_skip`]); else what to give, with
+/// whatever is owed in front.
+fn flush_skip(queue: usize, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: Vec<usize>) -> Option<Owing> {
+    let alone = only_flushes(&lists, &order);
+    if alone {
+        FLUSH[F_ALONE].fetch_add(1, Relaxed);
+    }
+    if !flush_submit_skip() {
+        return Some((lists, order, parts));
+    }
+    if alone {
+        FLUSH[F_SKIPPED].fetch_add(1, Relaxed);
+        OWED.lock().unwrap_or_else(|e| e.into_inner()).push(Owed { queue, run: (lists, order, parts) });
+        return None;
+    }
+    Some(owed_ahead(lists, order, parts))
+}
+
+/// What is owed ([`flush_submit_skip`]) in front of an entry given to the
+/// host (each a part of its own, in the line's order).
+fn owed_ahead(lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: Vec<usize>) -> Owing {
+    if !flush_submit_skip() {
+        return (lists, order, parts);
+    }
+    let owed = std::mem::take(&mut *OWED.lock().unwrap_or_else(|e| e.into_inner()));
+    if owed.is_empty() {
+        return (lists, order, parts);
+    }
+    FLUSH[F_ALONG].fetch_add(owed.len() as u64, Relaxed);
+    let mut run: Owing = (Vec::new(), Vec::new(), Vec::new());
+    for o in owed {
+        append_part(&mut run, o.run);
+    }
+    append_part(&mut run, (lists, order, parts));
+    run
+}
+
+/// What is owed by `queue` (by every queue: `None`) given to the host now, in
+/// a submission of its own ([`flush_submit_skip`]): before a signal of the
+/// queue, before a present.
+fn pay_owed(queue: Option<usize>) {
+    if !flush_submit_skip() {
+        return;
+    }
+    let paid: Vec<Owed> = {
+        let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+        if owed.is_empty() {
+            return;
+        }
+        let (paid, kept) = std::mem::take(&mut *owed).into_iter().partition(|o| queue.is_none_or(|q| o.queue == q));
+        *owed = kept;
+        paid
+    };
+    if paid.is_empty() {
+        return;
+    }
+    FLUSH[F_PAID].fetch_add(paid.len() as u64, Relaxed);
+    FLUSH[F_PAYS].fetch_add(1, Relaxed);
+    let mut run: Owing = (Vec::new(), Vec::new(), Vec::new());
+    for o in paid {
+        append_part(&mut run, o.run);
+    }
+    let (lists, order, parts) = run;
+    match crate::host::host() {
+        Some(host) => host.execute_parts(lists, order, &parts),
+        None => drop(lists),
+    }
+}
+
+/// `more` (lists, the order they run in, where its parts begin) put behind
+/// `run`, beginning a part of its own if `run` runs anything.
+fn append_part<T>(run: &mut (Vec<T>, Vec<usize>, Vec<usize>), more: (Vec<T>, Vec<usize>, Vec<usize>)) {
+    let (lists, order, parts) = more;
+    let (base_lists, base_order) = (run.0.len(), run.1.len());
+    if base_order > 0 && !order.is_empty() {
+        run.2.push(base_order);
+    }
+    run.2.extend(parts.into_iter().map(|p| p + base_order));
+    run.1.extend(order.into_iter().map(|i| i + base_lists));
+    run.0.extend(lists);
+}
+
+/// [`flush_submit_skip`]'s part of the frame-rate line.
+fn flush_line(frames: f64, runs: f64) {
+    let f: Vec<f64> = FLUSH.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "submissions that only flush caches, per frame (VICTORY_FLUSH_SUBMIT_SKIP={}): {:.1} of the title's {:.1} recorded \
+         nothing but syncs; {:.1} entries given to the host were of such lists alone, {:.1} left out (their preparing \
+         skipped); what they owed went in front of the next submission {:.1} times, at a signal or a present {:.1} times \
+         in {:.1} submissions of its own",
+        u8::from(flush_submit_skip()),
+        f[F_SUBMITS],
+        runs,
+        f[F_ALONE],
+        f[F_SKIPPED],
+        f[F_ALONG],
+        f[F_PAID],
+        f[F_PAYS],
+    );
+}
+
 /// Whether a part of `lists` (in a submission being taken along) writes
 /// where `wait` looks, whatever it writes there.
 fn value_written(wait: &crate::list::ValueWait, lists: &[&crate::host::HostList]) -> bool {
     let (address, bytes) = wait.place();
     crate::host::join_written(lists).iter().any(|&(from, to)| from < address + bytes && address < to)
+}
+
+/// Whether a submission in the line (not one being translated) writes `wait`'s
+/// value at the bottom of the pipe so that it meets it
+/// (`VICTORY_VALUE_WAITS`). Takes the line's lock: not while it is held.
+fn value_in_line(wait: &crate::list::ValueWait) -> bool {
+    LANE.lock().items.iter().any(|e| match &e.what {
+        Job::Run(_, l, o) | Job::Joined(_, l, o, ..) => o.iter().any(|&i| crate::host::will_meet(l[i].host(), wait)),
+        _ => false,
+    })
 }
 
 /// [`join_why`]: what writes the value of `wait`, not met for a submission
@@ -2148,7 +2519,7 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 /// A signal of queue `this`: behind what it has in the line; if that is
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
-    LANE.push_behind(this as usize, false, Job::Signal(FenceRef::hold(fence), value), || {
+    LANE.push_behind(this as usize, false, Job::Signal(this as usize, FenceRef::hold(fence), value), || {
         if !crate::host::late_signal(fence, value) {
             crate::fence::set(fence, value);
         }
@@ -2325,6 +2696,8 @@ pub(super) fn line(frames: f64) {
         s[AHEAD] / frames,
         u8::from(waits_ahead())
     );
+    flush_line(frames, s[RUNS] / frames);
+    memval::line(frames);
     if title_clock() {
         let t: Vec<f64> = TITLE.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
         let periods = t[T_PERIODS].max(1.0);
@@ -2703,6 +3076,36 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["a", "b", "c", "d", "x+y", "present"]);
     }
 
+    /// `VICTORY_VALUE_WAITS=2`'s stand: ends when what it polls is met, when
+    /// something is put in the line, or at its longest, whichever is first.
+    #[test]
+    fn a_polling_stand_ends_at_a_met_value_a_wake_or_its_length() {
+        let lane: Lane<T> = Lane::new();
+        let log: Log = Default::default();
+        lane.push(1, [T::Wait(fence(), 1)]);
+        // Met after a few polls.
+        let polls = std::sync::atomic::AtomicU32::new(0);
+        let began = Instant::now();
+        let (held, end) = lane.stand_polling(lane.lock(), Duration::from_secs(5), || polls.fetch_add(1, Relaxed) >= 3);
+        drop(held);
+        assert_eq!(end, memval::END_POLLED);
+        assert!(began.elapsed() < Duration::from_secs(1));
+        // Nothing met: its length.
+        let (held, end) = lane.stand_polling(lane.lock(), Duration::from_millis(2), || false);
+        drop(held);
+        assert_eq!(end, memval::END_TIMEOUT);
+        // Something put in the line meanwhile.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(5));
+                lane.push(2, [T::Run("a", log.clone())]);
+            });
+            let (held, end) = lane.stand_polling(lane.lock(), Duration::from_secs(5), || false);
+            drop(held);
+            assert_eq!(end, memval::END_WOKEN);
+        });
+    }
+
     fn fence() -> usize {
         let mut f = std::ptr::null();
         assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), super::super::S_OK);
@@ -2911,5 +3314,31 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    /// What a flush-only entry owed goes in front of the next one as parts of
+    /// their own, in the line's order, with the order and parts of each kept
+    /// (`VICTORY_FLUSH_SUBMIT_SKIP`): as if each had been given to the host
+    /// in turn.
+    #[test]
+    fn what_is_owed_goes_in_front_as_parts_of_its_own() {
+        let mut run: (Vec<char>, Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new(), Vec::new());
+        // Owed: a flush list alone, then two parts of flush lists (the second
+        // named twice).
+        append_part(&mut run, (vec!['f'], vec![0], vec![]));
+        append_part(&mut run, (vec!['g', 'h'], vec![0, 1, 1], vec![1]));
+        // A list that runs nothing adds no part.
+        append_part(&mut run, (vec!['x'], vec![], vec![]));
+        // The entry given to the host: two parts.
+        append_part(&mut run, (vec!['a', 'b', 'c'], vec![2, 0, 1], vec![2]));
+        let (lists, order, parts) = run;
+        assert_eq!(lists, ['f', 'g', 'h', 'x', 'a', 'b', 'c']);
+        let ran: String = order.iter().map(|&i| lists[i]).collect();
+        assert_eq!(ran, "fghhcab");
+        // Parts begin at g, at the second h, at c and at b.
+        assert_eq!(parts, [1, 2, 4, 6]);
+        let mut run: (Vec<char>, Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new(), Vec::new());
+        append_part(&mut run, (vec!['a', 'b'], vec![0, 1], vec![1]));
+        assert_eq!(run, (vec!['a', 'b'], vec![0, 1], vec![1]), "alone, an entry is as it was");
     }
 }

@@ -1124,29 +1124,33 @@ unsafe extern "system" fn construct(
     flag: u8,
 ) -> *mut c_void {
     number(CONSTRUCT);
-    tracing::info!(
+    // (Only when tracing: these hooks run whenever `VICTORY_BVH_BARRIER` binds the imports, and a
+    // line to stderr costs ~0.5 ms on the title's recording threads; run t75: ~10 a frame.)
+    if traced() { tracing::info!(
         this = format_args!("{this:p}"),
         device = format_args!("{device:p}"),
         flag,
         "dxr trace: the title makes its structure builder"
-    );
+    ); }
     // SAFETY: the title's own function, with its arguments.
     unsafe { std::mem::transmute::<*const (), Construct>(original(CONSTRUCT))(this, device, flag) }
 }
 
 unsafe extern "system" fn destroy(this: *mut c_void) {
     number(DESTROY);
-    tracing::info!(
+    if traced() { tracing::info!(
         this = format_args!("{this:p}"),
         "dxr trace: the title ends its structure builder"
-    );
+    ); }
     // SAFETY: as above.
     unsafe { std::mem::transmute::<*const (), Destroy>(original(DESTROY))(this) }
 }
 
 unsafe extern "system" fn set_morton(this: *mut c_void, on: u8) {
     number(MORTON);
-    tracing::info!(on, "dxr trace: 64-bit Morton codes");
+    if traced() {
+        tracing::info!(on, "dxr trace: 64-bit Morton codes");
+    }
     // SAFETY: as above.
     unsafe { std::mem::transmute::<*const (), Morton>(original(MORTON))(this, on) }
 }

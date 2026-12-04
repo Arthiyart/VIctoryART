@@ -244,3 +244,156 @@ fn protect_bench() {
     busy.into_iter().for_each(|t| t.join().unwrap());
     println!("protect_bench ({} busy threads; two blocks open in a page each): {line}", knob("BENCH_BUSY", 6));
 }
+
+/// Bench region of [`keep_bench`]'s own fault handler: `(start, end)`.
+static KEEP_BENCH_AT: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// [`keep_bench`]'s fault handler: a write to its region opens the 4 KiB
+/// written, as a fine fault does ([`crate::watch`]), and goes on.
+unsafe extern "system" fn keep_bench_fault(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    // SAFETY: the pointers Windows hands a vectored handler.
+    let record = unsafe { &*(*info).ExceptionRecord };
+    if record.ExceptionCode != windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 {
+        return 0;
+    }
+    let at = record.ExceptionInformation[1];
+    if at < KEEP_BENCH_AT[0].load(Relaxed) || at >= KEEP_BENCH_AT[1].load(Relaxed) {
+        return 0; // EXCEPTION_CONTINUE_SEARCH
+    }
+    let mut old = 0;
+    // SAFETY: a page of the bench's own region.
+    unsafe { VirtualProtect((at & !4095) as *const _, 4096, PAGE_READWRITE, &mut old) };
+    -1 // EXCEPTION_CONTINUE_EXECUTION
+}
+
+/// What a block the title writes in the same 4 KiB every frame costs us
+/// guarded ([`crate::watch`]'s fine guards: made read-only whole at each
+/// asking, then a write fault opens the part again) against kept open in
+/// that part and told written at each asking (`VICTORY_GUARD_KEEP`: the part
+/// compared and copied by the refresh instead). Also what a protection change
+/// costs by run length and by threads of the process busy (their processors
+/// are told to forget the old protection), and with other threads changing
+/// protections at the same time (the kernel's address-space lock).
+/// `cargo test --release -p victory-gpu keep_bench -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn keep_bench() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+    const BLOCK: usize = 64 * 1024;
+    const KPAGE: usize = 4096;
+    const BLOCKS: usize = 1024;
+    const ROUNDS: usize = 400;
+    // A plain allocation (not the runtime's views: the crate's handler leaves it).
+    // SAFETY: a fresh allocation of our own, kept.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCKS * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert_ne!(at, 0);
+    // SAFETY: the allocation.
+    unsafe { std::ptr::write_bytes(at as *mut u8, 1, BLOCKS * BLOCK) };
+    KEEP_BENCH_AT[0].store(at, Relaxed);
+    KEEP_BENCH_AT[1].store(at + BLOCKS * BLOCK, Relaxed);
+    // SAFETY: a handler of ours, first in line; never removed (the test ends).
+    assert!(!unsafe { AddVectoredExceptionHandler(1, Some(keep_bench_fault)) }.is_null());
+    let protect = |from: usize, len: usize, how: u32| {
+        let mut old = 0;
+        // SAFETY: our own allocation.
+        assert_ne!(unsafe { VirtualProtect(from as *const _, len, how, &mut old) }, 0);
+    };
+    let us = |ns: u128, n: usize| ns as f64 / 1e3 / n as f64;
+    // Busy threads touching their own memory, and `changers` threads changing
+    // the protection of memory of their own in a loop.
+    let with_busy = |busy: usize, changers: usize, f: &mut dyn FnMut()| {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for k in 0..busy + changers {
+            let stop = stop.clone();
+            threads.push(std::thread::spawn(move || {
+                if k < busy {
+                    let mut v = vec![0u64; 1 << 16];
+                    let mut i = 0usize;
+                    while !stop.load(Relaxed) {
+                        v[i & 0xffff] = v[i & 0xffff].wrapping_add(1);
+                        i = i.wrapping_add(4099);
+                    }
+                    std::hint::black_box(&v);
+                } else {
+                    // SAFETY: a fresh allocation of this thread's own.
+                    let mine = unsafe { VirtualAlloc(std::ptr::null(), 16 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+                    let mut flip = false;
+                    while !stop.load(Relaxed) {
+                        let mut old = 0;
+                        // SAFETY: its own allocation.
+                        unsafe { VirtualProtect(mine as *const _, BLOCK, if flip { PAGE_READWRITE } else { PAGE_READONLY }, &mut old) };
+                        flip = !flip;
+                    }
+                }
+            }));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        f();
+        stop.store(true, Relaxed);
+        threads.into_iter().for_each(|t| t.join().unwrap());
+    };
+    let mut shadow = vec![0u8; KPAGE];
+    for (busy, changers) in [(0usize, 0usize), (6, 0), (20, 0), (6, 2)] {
+        let mut line = String::new();
+        with_busy(busy, changers, &mut || {
+            // The guarded cycle of one block a frame, one part written.
+            protect(at, BLOCKS * BLOCK, PAGE_READONLY);
+            let (mut close, mut fault) = (0u128, 0u128);
+            for r in 0..ROUNDS {
+                let b = at + (r % BLOCKS) * BLOCK;
+                let t = Instant::now();
+                // SAFETY: our allocation; read-only: faults, opened by the handler.
+                unsafe { ((b + 5 * KPAGE) as *mut u8).write_volatile(r as u8) };
+                fault += t.elapsed().as_nanos();
+                let t = Instant::now();
+                protect(b, BLOCK, PAGE_READONLY);
+                close += t.elapsed().as_nanos();
+            }
+            // Kept open: the part compared and copied at each asking.
+            protect(at, BLOCKS * BLOCK, PAGE_READWRITE);
+            let mut take = 0u128;
+            for r in 0..ROUNDS {
+                let b = at + (r % BLOCKS) * BLOCK + 5 * KPAGE;
+                // SAFETY: our allocation, writable.
+                unsafe { ((b + (r % KPAGE)) as *mut u8).write_volatile(r as u8) };
+                let t = Instant::now();
+                // SAFETY: a 4 KiB part of our allocation.
+                let part = unsafe { std::slice::from_raw_parts(b as *const u8, KPAGE) };
+                if part != &shadow[..] {
+                    shadow.copy_from_slice(part);
+                }
+                take += t.elapsed().as_nanos();
+            }
+            std::hint::black_box(&shadow);
+            line += &format!(
+                "guarded: fault {:.1} us + close {:.1} us; kept: compare+copy 4 KiB {:.2} us; ",
+                us(fault, ROUNDS),
+                us(close, ROUNDS),
+                us(take, ROUNDS)
+            );
+            // A change by run length (all writable -> read-only).
+            for run in [1usize, 2, 4, 16, 64] {
+                protect(at, BLOCKS * BLOCK, PAGE_READWRITE);
+                let n = ROUNDS.min(BLOCKS / run);
+                let t = Instant::now();
+                for r in 0..n {
+                    protect(at + r * run * BLOCK, run * BLOCK, PAGE_READONLY);
+                }
+                line += &format!("run {run}: {:.1} us; ", us(t.elapsed().as_nanos(), n));
+            }
+            // Many single-block changes (as a frame's ~275) vs one per run of 16.
+            protect(at, BLOCKS * BLOCK, PAGE_READWRITE);
+            let t = Instant::now();
+            for r in 0..256 {
+                protect(at + r * 2 * BLOCK, BLOCK, PAGE_READONLY);
+            }
+            line += &format!("256 scattered changes {:.2} ms", t.elapsed().as_nanos() as f64 / 1e6);
+        });
+        println!("keep_bench ({busy} busy threads, {changers} changing protections): {line}");
+    }
+}

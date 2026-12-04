@@ -784,6 +784,7 @@ pub(crate) fn sync_line(frames: f64) {
     crate::draw::card_cut_line(frames);
     crate::title_waits::line(frames);
     crate::lockstat::line(frames);
+    crate::shadow::loose_made_line(frames);
     batch_free_line(frames);
     host::view_cache_line(frames);
     // (From ProjectLeonida/mandy 1bb188cf5: and those kept with a bias.)

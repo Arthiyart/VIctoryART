@@ -268,7 +268,40 @@ pub fn use_console_timers() {
         );
         timeBeginPeriod(1);
     }
+    half_ms_timer();
     ahead_of_other_programs();
+}
+
+/// Asks for timers of 0.5 ms instead of 1 ms (`VICTORY_TIMER_HALF_MS=1`; off
+/// by default), through ntdll's `NtSetTimerResolution` (`timeBeginPeriod`
+/// goes no finer than 1 ms). It changes only what timed waits and sleeps
+/// take; a wait for an event that is set (a fence's) ends when it is set
+/// either way. Measured offline on the test PC (another program had the
+/// machine at 0.5 ms already): an event's wake 28.8 us after
+/// `timeBeginPeriod(1)`, 29.1 us after this; `Sleep(1)` 1.51 against 1.52 ms.
+/// It costs a timer interrupt every 0.5 ms.
+///
+/// From californiaAlmonds/OpenScarlett c074d85 (`OPENSCARLETT_TIMER_RES_100NS`,
+/// 5000 by default there).
+#[cfg(windows)]
+fn half_ms_timer() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    if !std::env::var_os("VICTORY_TIMER_HALF_MS").is_some_and(|v| v != "0") {
+        return;
+    }
+    type SetTimerResolution = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
+    // SAFETY: ntdll is in every process; the name is NUL-terminated.
+    let set = unsafe { GetProcAddress(GetModuleHandleA(c"ntdll.dll".as_ptr().cast()), c"NtSetTimerResolution".as_ptr().cast()) };
+    let Some(set) = set else {
+        tracing::warn!("VICTORY_TIMER_HALF_MS: no NtSetTimerResolution");
+        return;
+    };
+    // SAFETY: the export's signature (desired 100 ns units, set, out: actual).
+    let set: SetTimerResolution = unsafe { std::mem::transmute(set) };
+    let mut actual = 0u32;
+    // SAFETY: a plain process setting; `actual` outlives the call.
+    let status = unsafe { set(5000, 1, &mut actual) };
+    tracing::info!(status, actual_ms = actual as f64 / 1e4, "timers asked for at 0.5 ms (VICTORY_TIMER_HALF_MS=1)");
 }
 
 /// The title's streaming thread runs below normal priority (on the console

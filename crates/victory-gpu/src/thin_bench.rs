@@ -288,3 +288,127 @@ fn d3d12_cases() {
         }
     }
 }
+
+/// The round 11 ports (`crate::read_mostly`, `crate::descriptor::host`'s
+/// list views): a title-buffer table as `shadow::BUFFERS` (a B-tree of
+/// 20,000 buffers, a look back from an address) read under one lock and
+/// under `ReadMostly` sharded (`VICTORY_SHADOW_SHARDED`); the placed
+/// textures' table (64-byte keys) and a thread's own `Remembered`
+/// (`VICTORY_PLACED_SEEN`); descriptors copied to a heap the card sees one
+/// by one and 32 a call (`VICTORY_LIST_COPIES_BATCHED`); a constant view
+/// made and copied, and made in place (`VICTORY_DIRECT_DYNAMIC_CBV`).
+/// `cargo test --release -p victory-gpu read_mostly_bench -- --ignored
+/// --nocapture --test-threads=1`.
+#[test]
+#[ignore]
+fn read_mostly_bench() {
+    use std::collections::BTreeMap;
+    println!("ns per operation per thread, wall (processor time); threads: {THREADS:?}");
+    fn buffers() -> BTreeMap<(u64, usize), u64> {
+        (0..20_000u64).map(|i| ((i << 16, i as usize), (i << 16) + 0x8000)).collect()
+    }
+    let look = |map: &BTreeMap<(u64, usize), u64>, i: u64| {
+        let at = ((i * 7919) % 20_000) << 16 | 0x100;
+        map.range(..(at, usize::MAX)).next_back().filter(|(_, end)| **end > at).map(|(k, _)| k.1)
+    };
+    let one: RwLock<BTreeMap<(u64, usize), u64>> = RwLock::new(buffers());
+    case("BUFFERS today: RwLock + B-tree look", 1_000_000, |_, i| {
+        std::hint::black_box(look(&one.read().unwrap(), i));
+    });
+    fn on() -> bool {
+        true
+    }
+    fn off() -> bool {
+        false
+    }
+    static SHARDED: std::sync::OnceLock<crate::read_mostly::ReadMostly<BTreeMap<(u64, usize), u64>>> = std::sync::OnceLock::new();
+    static WHOLE: std::sync::OnceLock<crate::read_mostly::ReadMostly<BTreeMap<(u64, usize), u64>>> = std::sync::OnceLock::new();
+    let sharded = SHARDED.get_or_init(|| crate::read_mostly::ReadMostly::new(buffers(), on, 2));
+    let whole = WHOLE.get_or_init(|| crate::read_mostly::ReadMostly::new(buffers(), off, 3));
+    case("ReadMostly off (one lock) + look", 1_000_000, |_, i| {
+        std::hint::black_box(look(&whole.read().unwrap(), i));
+    });
+    case("ReadMostly sharded + look", 1_000_000, |_, i| {
+        std::hint::black_box(look(&sharded.read().unwrap(), i));
+    });
+    let placed: RwLock<BTreeMap<(u64, [u32; 14]), usize>> =
+        RwLock::new((0..69_000u64).map(|i| ((i << 20, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0, 0, 0]), i as usize)).collect());
+    let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0, 0, 0];
+    case("PLACED_TEXTURES: RwLock + B-tree get", 1_000_000, |_, i| {
+        std::hint::black_box(placed.read().unwrap().get(&(((i * 31) % 512) << 20, desc)).copied());
+    });
+    thread_local! {
+        static SEEN: std::cell::RefCell<crate::read_mostly::Remembered<(u64, [u32; 14]), usize, 1024>> =
+            const { std::cell::RefCell::new(crate::read_mostly::Remembered::new()) };
+    }
+    case("PLACED_SEEN: thread's table, miss to the tree", 1_000_000, |_, i| {
+        let key = (((i * 31) % 512) << 20, desc);
+        let h = crate::read_mostly::hash_words(key.0, &key.1);
+        let r = SEEN.with_borrow(|s| s.get(h, &key)).or_else(|| {
+            let r = placed.read().unwrap().get(&key).copied()?;
+            SEEN.with_borrow_mut(|s| s.put(h, key, r));
+            Some(r)
+        });
+        std::hint::black_box(r);
+    });
+    descriptor_cases();
+}
+
+fn descriptor_cases() {
+    use windows::Win32::Graphics::Direct3D::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    // SAFETY: plain object creation and descriptors written into heaps of
+    // ours, each thread its own slots.
+    unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+            println!("no D3D12 device: descriptors not timed");
+            return;
+        }
+        let device = device.unwrap();
+        let heap = |n: u32, visible: bool| -> ID3D12DescriptorHeap {
+            device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: n,
+                    Flags: if visible { D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE } else { D3D12_DESCRIPTOR_HEAP_FLAG_NONE },
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let card = heap(16 * 4096, true);
+        let staged: Vec<ID3D12DescriptorHeap> = (0..16).map(|_| heap(4096, false)).collect();
+        let stride = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let card_at = |t: usize, slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: card.GetCPUDescriptorHandleForHeapStart().ptr + (t * 4096 + slot) * stride,
+        };
+        let staged_at = |t: usize, slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: staged[t].GetCPUDescriptorHandleForHeapStart().ptr + slot * stride,
+        };
+        case("CopyDescriptorsSimple x1 to the card's heap", 400_000, |t, i| {
+            let s = (i & 4095) as usize;
+            device.CopyDescriptorsSimple(1, card_at(t, s), staged_at(t, s), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        });
+        // Per descriptor, 32 a call.
+        case("CopyDescriptors 32 a call (per desc)", 400_000 / 32, |t, i| {
+            let base = ((i * 32) & 4095) as usize;
+            let to: [D3D12_CPU_DESCRIPTOR_HANDLE; 32] = std::array::from_fn(|k| card_at(t, base + k));
+            let from: [D3D12_CPU_DESCRIPTOR_HANDLE; 32] = std::array::from_fn(|k| staged_at(t, (base + 31 - k) & 4095));
+            device.CopyDescriptors(32, to.as_ptr(), None, 32, from.as_ptr(), None, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        });
+        let gpu = 0x1_0000_0000u64;
+        let cbv = |at: D3D12_CPU_DESCRIPTOR_HANDLE, i: u64| {
+            device.CreateConstantBufferView(
+                Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu + (i & 255) * 256, SizeInBytes: 256 }),
+                at,
+            );
+        };
+        case("CBV staged + CopyDescriptorsSimple", 400_000, |t, i| {
+            cbv(staged_at(t, 0), i);
+            device.CopyDescriptorsSimple(1, card_at(t, (i & 4095) as usize), staged_at(t, 0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        });
+        case("CBV made in the card's heap", 400_000, |t, i| {
+            cbv(card_at(t, (i & 4095) as usize), i);
+        });
+    }
+}

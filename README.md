@@ -29,16 +29,22 @@ Each change is compared in ABBA pairs of 160 s runs.
 | Start of 30 November (ray tracing on) | 10-15 |
 | 1 December, default mode | about 19-20 |
 | Start of 3 December, walking | about 22 (46 ms a frame) |
-| Now, walking | **about 27** (median 36-38 ms a frame, best runs 34-35 ms) |
+| 4 December midday, walking | about 27 (median 36-38 ms a frame) |
+| Now, walking | **about 29** (median 33.3-36 ms a frame; series means 34-35 ms; many runs at 33.3) |
 
-30 fps stable (33.3 ms a frame) is the next step. The title caps itself at
-30 fps, so 33.3 ms is also the floor until that cap is lifted.
+30 fps stable (33.3 ms a frame) is close but not reached: most 5-second
+stretches sit at 33.3 ms, and a run's median still ranges from 33.3 to about
+36 ms. The title caps itself at 30 fps, so 33.3 ms is also the floor until that
+cap is lifted.
 
 What sets the frame rate now is our thread that prepares the card's work. It
-works about 33 ms a frame, of which about 7-9 ms are waits: on write-watch
-queries (about 3 ms), on the threads that translate the title's list calls
-(1-14 ms, the main source of slow seconds) and on the copy pool. The card is
-busy about 30 ms a frame, of which the title's own work is about 22 ms.
+works about 28-31 ms a frame. The rest is standing: on the threads that
+translate the title's list calls, on memory values the title waits for and on
+the write-watch query begun ahead (about 2.7 ms). Slow runs came from
+stretches where the translating threads stood at a lock while the title
+remapped memory for the world it streams; that wait is now gone and frames over
+50 ms are about halved. The card is busy about 30 ms a frame, of which the
+title's own work is about 22 ms.
 
 What is known to be wrong:
 
@@ -75,6 +81,25 @@ are in `Play-VIctory.cmd`.
   - More of the submitting thread's work is handed to other threads.
   - New measuring tools: a GPU profiler per pass (`VICTORY_GPU_PROFILE=N`) and a
     clock per stage of the submitting thread.
+- **Speed (4 December)**, walking from about 37 to 34-35 ms a frame:
+  - Shaders' writes into memory the title never reads back stay on the card
+    (`VICTORY_RECOMP_READBACK`, `VICTORY_RECOMP_LAND`; the title's allocator is
+    patched at load after a hash check, no mod or DLL is loaded).
+  - Read-back targets are made beside a remap of title memory instead of
+    waiting at its lock (`VICTORY_TEXBACK_MAKE_NO_WAIT`).
+  - The ends of refresh calls are shared: idle threads and the submitting thread
+    take claimed ranges and parts of big copies (`VICTORY_REFRESH_STEAL`; the
+    submitting thread's wait there went from 5.4 to 0.9 ms).
+  - Work that depends only on the lists is done while the submitting thread
+    waits for the write-watch query (`VICTORY_ASK_SHADE`, with a check mode).
+  - Blocks the title fills whole open whole at their first fault
+    (`VICTORY_GUARD_WHOLE_FIRST`), fewer heap calls on the submitting thread
+    (`VICTORY_LINE_REUSE`), memory-value waits polled (`VICTORY_VALUE_WAITS`),
+    table entries remembered per list (`VICTORY_TABLES_MEMO`), indirect batches
+    kept open longer (`VICTORY_INDIRECT_BATCH=4`).
+  - Off, for testing: texture queue in shards (`VICTORY_TEXTURE_SHARDS`), windows
+    made beside the shadow lock (`VICTORY_LOOSE_MADE_ASIDE`), and the measuring
+    lines for lock waits, joins and the title's threads.
 - **Picture fixes**: hair, eyes, faces, foliage, water, lighting indoors,
   night lights, black cars, noisy edges, plus the forks' fixes.
 
@@ -150,12 +175,17 @@ gave ideas only, re-implemented here.
 | Person / project | What |
 |---|---|
 | [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (also trustno1/VIctory, trustno1/VIctory-NVIDIA) | Many renderer, memory and submit-path changes; card steps learning (from AvatarManz #434); textures waited for on the card (`VICTORY_WAIT_RESIDENT`, 275044b021), presents paced (`VICTORY_PRESENT_PACE`, 2bb803f758), mapped sections kept (`VICTORY_SECTION_KEEP`, 46a3f4be4e), merged guards (`VICTORY_GUARD_MERGE`, 80c05dd8ab, off) |
-| [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) | Renderer and shader fixes, motion blur choice, only changed 4 KiB blocks sent up (TAKE_BLOCKS, 6d0ba44f03, d920d850d0), write-combined parts of split placeholders registered (f85d1790a7) |
-| [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory), [zeex64/ReVIctory](https://github.com/zeex64/ReVIctory) | Renderer, memory and runtime work |
+| [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) | Renderer and shader fixes, motion blur choice, indirect batches kept open past declared stores and heap reads (`VICTORY_INDIRECT_BATCH=4`, `VICTORY_BATCH_HEAP_READS`: bfd6e580f, 6b4a4fe612, de4e4dc6d, 3bf15b5e0), only changed 4 KiB blocks sent up (TAKE_BLOCKS, 6d0ba44f03, d920d850d0), write-combined parts of split placeholders registered (f85d1790a7) |
+| [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory), [zeex64/ReVIctory](https://github.com/zeex64/ReVIctory) | Renderer, memory and runtime work; never-read-back memory left on the card (`VICTORY_RECOMP_READBACK`, `VICTORY_RECOMP_LAND`: ReTerryDavis/ReVIctory ee24708fee, e69bd17), quick fault path (`VICTORY_FAULT_QUICK`, 1ee967b8af by zeex64) |
 | [voidopcode/vilocity](https://github.com/voidopcode/vilocity) | Stretch remedies, mesh shader fixes |
 | [edsuuu/VI-BR-PORT](https://github.com/edsuuu/VI-BR-PORT), [edsuuu/VIctory](https://github.com/edsuuu/VIctory) | Picture fixes; copies split under their parts (`VICTORY_UNDER_PARTS`, 93912c270, after Kemerd/VIctory-NVIDIA-RT e994b9005, cdef33923; off: slower here), card step buffers kept (445cad13a), and exact submit-path savings (3d0e6b400, 4e26b2dff, 84b6034aa, 89d663eb4) |
 | [johncitizen/VIctory-NVIDIA](https://github.com/johncitizen/VIctory-NVIDIA) | Draws no longer wait for a pipeline sent to the driver's compiler (`VICTORY_PIPELINE_SKIP_COMPILES`, `VICTORY_PIPELINE_COMPILE_GRACE_MS`, `VICTORY_PIPELINE_WAIT_EACH_MS`: c7f3c36e6b, b316544ed0); from b316544ed0, off: refresh checks without locks (`VICTORY_REFRESH_LOCKFREE`, after trustno1-coder/VIctory-NVIDIA 27d312d38d, PR #1094), the submitting thread alone on a core (`VICTORY_ISOLATE_SUBMIT`, `VICTORY_SIBLING`), thread priorities by role (`VICTORY_PRIORITY_TIERS`, `VICTORY_VIEWS_HELPER`, `VICTORY_LIST_BELOW`, after upstream PR #1857), the guard lock kept (`VICTORY_KEEP_GUARD_LOCK`) |
-| [SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar) | Arena uploaded on write (`VICTORY_ARENA_UPLOAD`, `VICTORY_ARENA_UPLOAD_CHECK`: ba56603ec8, off) |
+| [SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar) | Arena uploaded on write (`VICTORY_ARENA_UPLOAD`, `VICTORY_ARENA_UPLOAD_CHECK`: ba56603ec8, off), changed runs found with SIMD (`VICTORY_CHANGED_RUNS_SIMD`, 19eb334826) |
+| [codefloe.com/TrustNo1/Darner](https://codefloe.com/TrustNo1/Darner) | The constants heap kept as a twin on the card (`VICTORY_HEAP_TWIN`, ea36ba9 by trustno1-coder, with ef01f05 and 595c42e by Ondra97, the AMD loss guard 1cc3562 and cb9418a; off), list views per frame (15fe2f9 by hingeowl); nothing from its `console_insn*` files (GPL-2.0-only) |
+| Knight-HD/Tamiami | Spare card memory grown by the longest need (`VICTORY_SPARE_CARD_GROW`, e22a5ea7a) |
+| lobomfz/VIctory-xmem | Guards over shared chunks (`VICTORY_GUARD_SHARED_CHUNKS`, ba02ef79ac by delacor) |
+| Androtim/MiniVI | Sharded shadow table and placed views seen (`VICTORY_SHADOW_SHARDED`, `VICTORY_PLACED_SEEN`, 5bfc066cdd, PR #331 by PiloteCode; off: lost here) |
+| vi-rdna4/VIctory-9070XT | Placed fills on the card (`VICTORY_PLACED_FILL_CARD`, 7b47335; off) |
 | [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | Renderer fixes; root views read up to the next texture in use (`VICTORY_STREAM_BOUND`: 0aab0c58fc, 9210cdf2f8, ee4c7142dd, after SandBar-developer/VIctory-SandBar e4142045); builder calls skipped with ray tracing off (`VICTORY_BVH_STUB`, 467bbf63ab, PR #418 by wellisrite); the read-only skip's guard (`VICTORY_GPU_RO_GUARD`: 20ee694171, 1cbf91b05e, 146119b173, 0ad96e4956, d060d17dbc); hot guarded blocks opened whole (`VICTORY_GUARD_FINE_HOT_MS`, 23a60571b3); dynamic slot lock waits (dd2f75f955); shadow rays from the hardware query (`VICTORY_HW_RT_LIFT`, 9280e07e2b, f7c1eb4404, off: slower here) |
 | [monte-alt/vesper](https://github.com/monte-alt/vesper) | Flights' writes looked at by the sub-ranges refreshed (`VICTORY_STALE_SPANS`, 606b788bb5) |
 | [ByBogdy/victory-bogdy](https://github.com/ByBogdy/victory-bogdy) | From c911af088e, 34399c776c, c4dbea2857, 4e1be9a884, keeping their sources: the guard lock spun before sleeping (`VICTORY_GUARD_SPIN`, trustno1-coder/VIctory-NVIDIA PR #3523), the present's list without the heaps' records (`VICTORY_PRESENT_ALONE`, ReTerryDavis/ReVIctory 57aa7d105f), one asking for a refresh's gaps (`VICTORY_GAPS_ONE_ASK`, trustno1-coder/VIctory-NVIDIA dc66b9b787, PR #2656), quiet textures hashed less often (`VICTORY_TEXTURE_TURN_MAX`, foxhound PR #83), the title's flush list in the call around it (`VICTORY_TITLE_SUBMIT_MERGE`, ReTerryDavis/ReVIctory 59143e23, caaa1354), inverted boxes missed, builder coherence where asked and loop limits per program (`VICTORY_BVH_INVERTED_MISS`, `VICTORY_BVH_COHERENT_GLC`, `VICTORY_SHADER_LOOP_LIMIT_OF`: trustno1-coder/VIctory-NVIDIA #3063, #3067), new textures started cold (`VICTORY_TEXTURE_COLD_START`, trustno1-coder/VIctory-NVIDIA PR #4509) |
@@ -179,7 +209,7 @@ gave ideas only, re-implemented here.
 | [Kemerd/VIctory-NVIDIA-RT](https://github.com/Kemerd/VIctory-NVIDIA-RT), [Ahyildiz/nvidiart](https://github.com/Ahyildiz/nvidiart) | Ray tracing |
 | [codec-d/cool_fox](https://github.com/codec-d/cool_fox) | Residency, heap sweep, audio refill |
 | [zortos293/XSEmu](https://github.com/zortos293/XSEmu) | The refreshes' time split (ed58ff898d, f518cc9be1, 550e6de709, 4027f63cb9, de68b95d72, 88c006ea0b, a87bdabd8f), the copies spread in one dispatch (`VICTORY_COPY_SPREAD`: 84f86a1822, 49722caa4d, 489b46a7e6, fee6cdc12f, 173c30dbb3, 5d4dd86f43, 9277334331, 2d9265c3a3), the card's compares recorded aside (`VICTORY_CARD_ASIDE`: d1a0e46b5b, 07fa69eaf6); taken from its tree after its move to GPL-3.0-or-later (4507577529) |
-| [xcl-dev/xcl](https://github.com/xcl-dev/xcl) (raylitebull, Alp Pesen) | GPU-written textures kept over page mappings (c06cf4191, 0b985d7e0), BVH box grow and inactive rays (f9fd4bfbc), the console-only CPU instruction decoder and emulation (`insn.rs`, `eh.rs`), the write-watch gap knob (3bb095a07d, `VICTORY_ASK_GAP_KB`), committed memory remembered instead of asked of the kernel (idea of 3e04ddb464, `VICTORY_COMMITTED_CACHE`); all taken from its tree after its move to GPL-3.0-or-later (06f90c198) |
+| [xcl-dev/xcl](https://github.com/xcl-dev/xcl) (raylitebull, Alp Pesen) | GPU-written textures kept over page mappings (c06cf4191, 0b985d7e0), BVH box grow and inactive rays (f9fd4bfbc), the console-only CPU instruction decoder and emulation (`insn.rs`, `eh.rs`), the write-watch gap knob (3bb095a07d, `VICTORY_ASK_GAP_KB`), committed memory remembered instead of asked of the kernel (idea of 3e04ddb464, `VICTORY_COMMITTED_CACHE`), submissions of lists holding only syncs folded into the next one (`VICTORY_FLUSH_SUBMIT_SKIP`, fb0f23b2, d6175c83, deac669d, 36d8b366, 75b71bfd); all taken from its tree after its move to GPL-3.0-or-later (06f90c198) |
 | [skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack) | Memory |
 | [cocainebunnylaboratories/cblvictoryvi](https://github.com/cocainebunnylaboratories/cblvictoryvi) | Fixes |
 | [rorodev6/victory-nvidia-megafork](https://github.com/rorodev6/victory-nvidia-megafork) | Fixes |
@@ -197,6 +227,7 @@ gave ideas only, re-implemented here.
   `VICTORY_PORT_HOT_ALIASED`); hot pages given their place in a fresh run, the
   fresh-run search and the commit marking of views (2b850a4637, 1c8e01205a,
   `VICTORY_ARRANGE_HOT`).
+- californiaAlmonds/OpenScarlett: the timer resolution idea (c074d85).
 - [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab): being ported.
 - [XCL](https://github.com/xcl-dev/xcl) (GPL-3.0-or-later since 06f90c198,
   GPL-2.0-only before) was also read for how the same title behaves under

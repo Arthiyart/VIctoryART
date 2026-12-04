@@ -36,6 +36,43 @@
 //! start are joined whatever their order (the second starts at most where
 //! the first ends), so the end need not be sorted on. `check` compares each
 //! with the result made as before and says so once if any differed.
+//!
+//! The second round (`VICTORY_LINE_REUSE=2`; `check2`: and checked; `1` and
+//! `check` stay as they were). The in-game profile of t69 (40 s walking,
+//! 39.4 ms frames, the first round off), heap calls by their first caller of
+//! ours (`victory samples --callers victory::_::__rust_ --inclusive`): on the
+//! submitting thread 4.0 ms a frame (growing vectors 1.76, allocations 1.32,
+//! frees 0.89): `fronts_of` 0.47, `joined_keys` 0.20, `under_by_steps` 0.08
+//! (the first round's); the submission's [`super::Batch`] made anew and
+//! dropped (`hold_ahead` 0.07, `refresh_front` 0.15, `refresh_spans` 0.09,
+//! `fill` 0.06, its drop 0.04), lists taken off (`list::detach_parts` 0.16,
+//! `list::detach` 0.10), what parts taken along write (`take_along`'s
+//! `join_written` with `declared_writes` 0.16 + 0.08), the journal's notes of
+//! a range (`watch` `Held::range`/`Notes::range` 0.18, and 0.07 on each wide
+//! thread), the one-sided reads 0.13, the guarded refreshes 0.09, ranges
+//! joined 0.06. On each translating thread 1.27 ms: a table's readers
+//! (`draw::FreshTable::note_ready`) 0.18 the largest.
+//!
+//! What it does: the submission's [`super::Batch`] is kept on its thread,
+//! emptied, as `VICTORY_BATCH_KEEP=1` keeps it (without that switch's one walk
+//! for the spans); a list's parts are taken off into vectors made for all of
+//! the submission's lists; what parts write is gathered straight from their
+//! steps, without a table and a vector per copy; the reads of one-sided
+//! copies, the guarded refreshes and the notes of a range are gathered in
+//! vectors kept per thread and moved out (one allocation, of the size a
+//! vector grown one at a time ends at);
+//! ranges are joined in place; and the first reader of a table a list makes
+//! afresh is kept in the table itself, not in a vector of its own.
+//!
+//! Why it is exact: a vector's capacity changes none of its elements; the
+//! [`super::Batch`]'s tables are only looked up and cleared, or kept per key
+//! (`retain`, by each key alone), never gone through in their order (as
+//! `VICTORY_BATCH_KEEP`); what parts write is joined (`join_ranges`: sorted,
+//! those that overlap or touch made one), so the order its ranges are gathered
+//! in and a range gathered twice change nothing; a table's readers are the
+//! one in place and then those of its vector, in the order they came. `check2`
+//! compares what parts write with the walk as before (and makes the first
+//! round's checks).
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -43,38 +80,55 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::ByCopy;
 
-/// `VICTORY_LINE_REUSE`: 0 off, 1 on, 2 on and checked.
-fn mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
+/// `VICTORY_LINE_REUSE`: (level, checked). Level 0 off, 1 the tables and
+/// vectors above, 2 those and the second round's ([`lean`]); `check` is level
+/// 1 checked, `check2` level 2 checked.
+fn mode() -> (u8, bool) {
+    static MODE: OnceLock<(u8, bool)> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_LINE_REUSE").as_deref().map(str::trim) {
-        Ok("1") => 1,
-        Ok("check") => 2,
-        _ => 0,
+        Ok("1") => (1, false),
+        Ok("2") => (2, false),
+        Ok("check") => (1, true),
+        Ok("check2") => (2, true),
+        _ => (0, false),
     })
 }
 
-/// Whether the switch is on (`1` or `check`).
+/// Whether the switch is on (`1`, `2`, `check` or `check2`).
 pub(super) fn on() -> bool {
     #[cfg(test)]
     if let Some(on) = IN_TEST.with(|t| t.get()) {
         return on;
     }
-    mode() != 0
+    mode().0 != 0
+}
+
+/// Whether the second round is on too (`VICTORY_LINE_REUSE=2` or `check2`):
+/// the heap calls of the submitting thread, the translating threads and the
+/// wide pool that the first left (see "The second round" above).
+pub(crate) fn lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LEAN_IN_TEST.with(|t| t.get()) {
+        return on;
+    }
+    mode().0 >= 2
 }
 
 /// Whether results are compared with those made as before.
 pub(super) fn checking() -> bool {
     #[cfg(test)]
-    if IN_TEST.with(|t| t.get()).is_some() {
+    if IN_TEST.with(|t| t.get()).is_some() || LEAN_IN_TEST.with(|t| t.get()).is_some() {
         return true;
     }
-    mode() == 2
+    mode().1
 }
 
 #[cfg(test)]
 thread_local! {
     /// The switch for this thread's tests (None: as set).
     pub(super) static IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`lean`] for this thread's tests (None: as set).
+    pub(crate) static LEAN_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Since the last frame line: tables reused, reads of one-sided copies
@@ -86,6 +140,130 @@ pub(super) const S_READS: usize = 1;
 pub(super) const S_JOINED: usize = 2;
 pub(super) const S_CHECKS: usize = 3;
 pub(super) const S_DIFFERED: usize = 4;
+
+/// The second round's heap calls avoided since the last frame line (an
+/// estimate: the allocations a vector made growing to its length from
+/// nothing, less the one it is made with now; a kept table or vector counts
+/// one).
+pub(crate) static AVOIDED: AtomicU64 = AtomicU64::new(0);
+
+/// The allocations a vector makes growing one at a time from nothing to `n`
+/// (room for 4, then doubled).
+pub(crate) fn grown(n: usize) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let (mut room, mut calls) = (4usize, 1u64);
+    while room < n {
+        room *= 2;
+        calls += 1;
+    }
+    calls
+}
+
+thread_local! {
+    /// [`AVOIDED`]'s count on this thread not yet added to it (added in
+    /// hundreds: no shared counter written by every thread at every call).
+    static AVOIDED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Heap calls avoided ([`AVOIDED`]).
+#[inline]
+pub(crate) fn avoided(n: u64) {
+    if n != 0 {
+        let _ = AVOIDED_HERE.try_with(|here| {
+            let now = here.get() + n;
+            if now >= 256 {
+                AVOIDED.fetch_add(now, Relaxed);
+                here.set(0);
+            } else {
+                here.set(now);
+            }
+        });
+    }
+}
+
+thread_local! {
+    static KEPT_RANGES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    static KEPT_READS: RefCell<Vec<(u64, usize, usize)>> = const { RefCell::new(Vec::new()) };
+    static KEPT_NOTES: RefCell<Vec<(usize, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `fill` run on this thread's kept vector (empty), what it put there moved
+/// out into a vector with room for the next power of two (at least 4): one
+/// allocation, none for nothing ([`lean`]). A fresh vector if the kept one is
+/// in use.
+///
+/// Why that room: it is the size a vector grown one at a time ends at, so the
+/// heap is asked for the sizes it was asked for before, once. Measured
+/// (offline microbenchmark, the Windows heap, 8 threads each making
+/// vectors of 1-100 ranges): grown 0.32-0.41 us a vector, moved out at its
+/// exact length 0.30-0.34 us, at the power of two 0.09-0.10 us (one thread:
+/// 0.22-0.25, 0.14-0.18, 0.08-0.16). Vectors over 16 KiB go to the heap's
+/// back end whichever way.
+fn gathered<T>(key: &'static std::thread::LocalKey<RefCell<Vec<T>>>, fill: impl FnOnce(&mut Vec<T>)) -> Vec<T> {
+    let mut fill = Some(fill);
+    let kept = key
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut v) => {
+                v.clear();
+                (fill.take().expect("once"))(&mut v);
+                avoided(grown(v.len()).saturating_sub(1));
+                let out = if v.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut out = Vec::with_capacity(v.len().next_power_of_two().max(4));
+                    out.append(&mut v);
+                    out
+                };
+                if v.capacity() > KEEP_MOST {
+                    *v = Vec::new();
+                }
+                Some(out)
+            }
+            Err(_) => None,
+        })
+        .ok()
+        .flatten();
+    kept.unwrap_or_else(|| {
+        let mut v = Vec::new();
+        (fill.take().expect("once"))(&mut v);
+        v
+    })
+}
+
+/// [`gathered`] for ranges `(from, to)`.
+pub(crate) fn gathered_ranges(fill: impl FnOnce(&mut Vec<(usize, usize)>)) -> Vec<(usize, usize)> {
+    gathered(&KEPT_RANGES, fill)
+}
+
+/// [`gathered`] for reads `(copy, from, to)`.
+pub(crate) fn gathered_reads(fill: impl FnOnce(&mut Vec<(u64, usize, usize)>)) -> Vec<(u64, usize, usize)> {
+    gathered(&KEPT_READS, fill)
+}
+
+/// [`gathered`] for the journal's notes `(page, asking)`.
+pub(crate) fn gathered_notes(fill: impl FnOnce(&mut Vec<(usize, u64)>)) -> Vec<(usize, u64)> {
+    gathered(&KEPT_NOTES, fill)
+}
+
+/// `ranges` with `more`, sorted and joined where they overlap or touch, in
+/// place (as `super::join_ranges`, without a second vector).
+pub(crate) fn join_in_place(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    ranges.sort_unstable();
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if kept > 0 && from <= ranges[kept - 1].1 {
+            ranges[kept - 1].1 = ranges[kept - 1].1.max(to);
+        } else {
+            ranges[kept] = (from, to);
+            kept += 1;
+        }
+    }
+    ranges.truncate(kept);
+}
 
 /// A kept table larger than this many entries is let go after use (one
 /// odd submission does not hold its memory for the rest of the run).
@@ -222,9 +400,14 @@ pub(super) fn line(frames: f64) {
     }
     let [tables, reads, joined, checks] = [S_TABLES, S_READS, S_JOINED, S_CHECKS].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     let differed = STATS[S_DIFFERED].load(Relaxed);
+    let lean_part = if lean() {
+        format!("; heap calls avoided per frame (second round, VICTORY_LINE_REUSE=2): ~{:.0}", AVOIDED.swap(0, Relaxed) as f64 / frames)
+    } else {
+        String::new()
+    };
     tracing::info!(
         "fewer heap calls on the submitting thread per frame (VICTORY_LINE_REUSE): {tables:.0} tables reused, {reads:.0} reads of \
-         one-sided copies gathered, {joined:.0} of them joined to the one before{}",
+         one-sided copies gathered, {joined:.0} of them joined to the one before{lean_part}{}",
         if checking() { format!("; {checks:.0} results checked, {differed} differed since the start") } else { String::new() }
     );
 }
@@ -316,6 +499,171 @@ mod tests {
         }
         sub_spans::GAP_IN_TEST.set(None);
         IN_TEST.set(None);
+    }
+
+    /// `VICTORY_LINE_REUSE=2`: ranges joined in place are those joined into
+    /// a second vector, whatever was there before.
+    #[test]
+    fn ranges_joined_in_place_are_the_same() {
+        use super::super::join_ranges;
+        use super::LEAN_IN_TEST;
+        let mut next = rng(0x5851_f42d_4c95_7f2d);
+        for round in 0..5000 {
+            let start: Vec<(usize, usize)> = {
+                let mut v: Vec<(usize, usize)> = (0..next(6)).map(|_| { let a = next(4000); (a, a + next(300)) }).collect();
+                LEAN_IN_TEST.set(Some(false));
+                let mut j = Vec::new();
+                join_ranges(&mut j, std::mem::take(&mut v));
+                j
+            };
+            let more: Vec<(usize, usize)> = (0..next(40)).map(|_| { let a = next(4000); (a, a + next(300)) }).collect();
+            let (mut plain, mut lean) = (start.clone(), start.clone());
+            LEAN_IN_TEST.set(Some(false));
+            join_ranges(&mut plain, more.clone());
+            LEAN_IN_TEST.set(Some(true));
+            join_ranges(&mut lean, more.clone());
+            let mut direct = start.clone();
+            super::join_in_place(&mut direct, more);
+            LEAN_IN_TEST.set(None);
+            assert_eq!(lean, plain, "round {round}");
+            assert_eq!(direct, plain, "round {round}");
+        }
+    }
+
+    /// `VICTORY_LINE_REUSE=2`'s [`super::super::join_written`]: the ranges
+    /// shaders may write gathered straight from the steps and joined are
+    /// those of [`super::super::declared_writes`] (per copy, each range once,
+    /// in the order met) flattened and joined, with the other writes beside.
+    #[test]
+    fn writes_gathered_straight_join_alike() {
+        use super::super::join_ranges;
+        use super::LEAN_IN_TEST;
+        let mut next = rng(0x2545_f491_4f6c_dd1d);
+        LEAN_IN_TEST.set(Some(false));
+        for round in 0..3000 {
+            // (copy, address, bytes) as `Step::GpuWrite`s of a few lists,
+            // repeated as dispatches repeat them.
+            let steps: Vec<(usize, usize, usize)> = (0..next(200)).map(|_| (next(8), 0x1000 + next(1 << 14), next(512))).collect();
+            let others: Vec<(usize, usize)> = (0..next(10)).map(|_| { let a = 0x1000 + next(1 << 14); (a, a + next(256)) }).collect();
+            // As before: a table of the copies' places, a seen set.
+            let mut places: std::collections::HashMap<usize, usize> = Default::default();
+            let mut seen = std::collections::HashSet::new();
+            let mut back: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+            for &(key, address, len) in &steps {
+                if !seen.insert((key, address, len)) {
+                    continue;
+                }
+                let i = *places.entry(key).or_insert_with(|| {
+                    back.push((key, Vec::new()));
+                    back.len() - 1
+                });
+                back[i].1.push((address, address + len));
+            }
+            let mut written: Vec<(usize, usize)> = back.into_iter().flat_map(|(_, r)| r).collect();
+            written.extend(others.iter().copied());
+            let mut plain = Vec::new();
+            join_ranges(&mut plain, written);
+            // Straight, in a kept vector, joined in place.
+            let lean = super::gathered_ranges(|w| {
+                w.extend(steps.iter().map(|&(_, a, l)| (a, a + l)));
+                w.extend(others.iter().copied());
+                w.retain(|r| r.0 < r.1);
+                super::join_in_place(w, std::iter::empty());
+            });
+            assert_eq!(lean, plain, "round {round}");
+            assert!(lean.is_empty() || lean.capacity() == lean.len().next_power_of_two().max(4));
+        }
+        LEAN_IN_TEST.set(None);
+    }
+
+    /// Microbenchmark (ignored; `cargo test --release -p victory-gpu
+    /// line_reuse_lean_bench -- --ignored --nocapture`): vectors grown from
+    /// nothing as before against gathered in a kept one and moved out, and
+    /// ranges joined into a second vector against in place, with the heap
+    /// calls each makes (the Windows heap, as in the game), alone and with
+    /// 8 threads doing the same beside.
+    #[test]
+    #[ignore]
+    fn line_reuse_lean_bench() {
+        use super::super::join_ranges;
+        use super::LEAN_IN_TEST;
+        let run = |threads: usize| {
+            let work = move || {
+                let mut next = rng(0x1234_5678 + threads as u64);
+                let sizes: Vec<usize> = (0..4000).map(|_| 1 + next(2000)).collect();
+                let ranges: Vec<Vec<(usize, usize)>> = (0..200).map(|_| (0..1 + next(600)).map(|_| { let a = next(1 << 20); (a, a + next(4096)) }).collect()).collect();
+                let rounds = 20;
+                let t = std::time::Instant::now();
+                for _ in 0..rounds {
+                    for &n in &sizes {
+                        let mut v: Vec<(usize, usize)> = Vec::new();
+                        for i in 0..n {
+                            v.push((i, i + 1));
+                        }
+                        std::hint::black_box(v);
+                    }
+                }
+                let grow = t.elapsed().as_secs_f64() * 1e6 / (rounds * sizes.len()) as f64;
+                let t = std::time::Instant::now();
+                for _ in 0..rounds {
+                    for &n in &sizes {
+                        let v = super::gathered_ranges(|v| {
+                            for i in 0..n {
+                                v.push((i, i + 1));
+                            }
+                        });
+                        std::hint::black_box(v);
+                    }
+                }
+                let kept = t.elapsed().as_secs_f64() * 1e6 / (rounds * sizes.len()) as f64;
+                let calls: f64 = sizes.iter().map(|&n| super::grown(n) as f64).sum::<f64>() / sizes.len() as f64;
+                let mut joins = [0f64; 2];
+                for (k, lean) in [false, true].into_iter().enumerate() {
+                    LEAN_IN_TEST.set(Some(lean));
+                    let t = std::time::Instant::now();
+                    for _ in 0..rounds {
+                        for r in &ranges {
+                            let mut j = Vec::new();
+                            join_ranges(&mut j, r.iter().copied());
+                            std::hint::black_box(j);
+                        }
+                    }
+                    joins[k] = t.elapsed().as_secs_f64() * 1e6 / (rounds * ranges.len()) as f64;
+                }
+                LEAN_IN_TEST.set(None);
+                (grow, kept, calls, joins)
+            };
+            let handles: Vec<_> = (0..threads).map(|_| std::thread::spawn(work)).collect();
+            let all: Vec<_> = handles.into_iter().map(|h| h.join().expect("bench thread")).collect();
+            let n = all.len() as f64;
+            let mean = |f: &dyn Fn(&(f64, f64, f64, [f64; 2])) -> f64| all.iter().map(f).sum::<f64>() / n;
+            println!(
+                "{threads} thread(s): a vector of 1-2000 ranges grown as before {:.2} us ({:.1} heap calls), gathered and moved out {:.2} us (1); 200 joins of 1-600 ranges: into a second vector {:.2} us, in place {:.2} us",
+                mean(&|r| r.0),
+                mean(&|r| r.2),
+                mean(&|r| r.1),
+                mean(&|r| r.3[0]),
+                mean(&|r| r.3[1]),
+            );
+        };
+        run(1);
+        run(8);
+    }
+
+    /// A kept vector in use on this thread: a fresh one, the same contents.
+    #[test]
+    fn gathered_inside_gathered_is_the_same() {
+        let outer = super::gathered_ranges(|o| {
+            let inner = super::gathered_ranges(|i| i.extend([(1, 2), (5, 9)]));
+            o.extend(inner.iter().map(|&(a, b)| (a * 10, b * 10)));
+            o.push((3, 4));
+        });
+        assert_eq!(outer, [(10, 20), (50, 90), (3, 4)]);
+        assert!(super::gathered_ranges(|_| {}).capacity() == 0);
+        assert_eq!(super::grown(0), 0);
+        assert_eq!(super::grown(4), 1);
+        assert_eq!(super::grown(5), 2);
+        assert_eq!(super::grown(1000), 9);
     }
 
     /// Microbenchmark (ignored; `cargo test --release -p victory-gpu

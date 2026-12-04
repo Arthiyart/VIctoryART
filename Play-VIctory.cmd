@@ -45,7 +45,34 @@ rem changed after sending (trustno1 fc0a483653 via AirKyzzZ; user check 30 Nov: 
 rem Off again (1 Dec): stretches came back with CARD_STEPS=0 too, and learned pages
 rem made the frame rate come in waves.
 if not defined VICTORY_CARD_STEPS_LEARN set "VICTORY_CARD_STEPS_LEARN=0"
-if not defined VICTORY_INDIRECT_BATCH set "VICTORY_INDIRECT_BATCH=2"
+rem Level 4 with heap reads: batches kept open past programs whose stores all go through declared
+rem views and past programs that only read views picked from the heap (ProjectLeonida/mandy
+rem bfd6e580f, 6b4a4fe612, de4e4dc6d, 3bf15b5e0): 4 Dec ABBA walking t66, 39.8 -> 38.0 ms, 2 pairs of 2.
+if not defined VICTORY_INDIRECT_BATCH set "VICTORY_INDIRECT_BATCH=4"
+if not defined VICTORY_BATCH_HEAP_READS set "VICTORY_BATCH_HEAP_READS=1"
+rem Shaders' writes into memory the title allocated as never read back by its CPU stay on the card
+rem (title allocator and freer patched at load, hash-checked; ReTerryDavis/ReVIctory ee24708fee),
+rem exact landing rule only (check mode: 0 changed, 0 stale): 4 Dec ABBA walking t67, 39.5 -> 36.3 ms, 2 pairs of 2.
+if not defined VICTORY_RECOMP_READBACK set "VICTORY_RECOMP_READBACK=1"
+if not defined VICTORY_RECOMP_LAND set "VICTORY_RECOMP_LAND=1"
+rem Fewer heap calls on the submitting thread, both rounds (kept tables and Batch, presized vectors,
+rem ranges joined in place; exact, check2 0 differed): 4 Dec ABBA walking t70, 35.8 -> 34.2 ms, line 30.8 -> 30.2 ms.
+if not defined VICTORY_LINE_REUSE set "VICTORY_LINE_REUSE=2"
+rem Memory-value waits the line stands at polled every ~10 us (yielding) up to 1 ms instead of seen
+rem at the 1 ms timeout (exact: the same met test): 4 Dec ABBA walking t72, 35.6 -> 34.4 ms, 3 pairs of 3.
+if not defined VICTORY_VALUE_WAITS set "VICTORY_VALUE_WAITS=2"
+rem Table entries done once per list remembered on the translating threads (check 0 mismatches, alias
+rem copies always redone): 4 Dec ABBA walking t73, 35.5 -> 34.0 ms (2 of 3 won, 1 even), line 30.5 -> 29.3 ms;
+rem over t61/t64/t68/t73 about -0.8 ms on average.
+if not defined VICTORY_TABLES_MEMO set "VICTORY_TABLES_MEMO=2"
+rem Read-back targets made beside a change of title memory mapping, not stood at its lock (t78: frames over 50 ms halved).
+if not defined VICTORY_TEXBACK_MAKE_NO_WAIT set "VICTORY_TEXBACK_MAKE_NO_WAIT=1"
+rem Blocks the title fills whole open whole at their first fault (t78: about 90 faults and protects a frame saved).
+if not defined VICTORY_GUARD_WHOLE_FIRST set "VICTORY_GUARD_WHOLE_FIRST=2"
+rem Four pure jobs made while the line waits for the asking begun ahead (t78+t79: 5 of 6 pairs won, check 0 differed).
+if not defined VICTORY_ASK_SHADE set "VICTORY_ASK_SHADE=1"
+rem Refresh calls' tails shared: claims and big copies' parts taken by idle threads and the line (t79: line wait 5.4 -> 0.9 ms).
+if not defined VICTORY_REFRESH_STEAL set "VICTORY_REFRESH_STEAL=1"
 if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
 if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
 if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"

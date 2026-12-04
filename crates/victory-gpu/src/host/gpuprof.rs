@@ -1059,7 +1059,10 @@ pub(crate) fn line(frames: f64) {
     };
     if super::gpusplit::on() {
         let span = super::gpusplit::take_span(agg.seg_first, agg.seg_last);
-        for line in super::gpusplit::report(&split_input(&agg, &labels), span, dev.ticks_per_ms, frames) {
+        let input = split_input(&agg, &labels);
+        // (The phases of `VICTORY_AB` sum the card's time; nothing without it.)
+        crate::ab::card(super::gpusplit::card_time(&input, dev.ticks_per_ms, frames), frames);
+        for line in super::gpusplit::report(&input, span, dev.ticks_per_ms, frames) {
             tracing::info!("{line}");
         }
     } else if every() != 0 {

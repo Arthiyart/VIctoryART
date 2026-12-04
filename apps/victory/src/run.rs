@@ -238,6 +238,36 @@ pub fn run(
         // SAFETY: as above.
         unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
     }
+    // The title's allocator and freer of GPU memory tell the layer each
+    // allocation's CPU access (VICTORY_RECOMP_READBACK=1|2 or
+    // VICTORY_RECOMP=1|2; off without them): what shaders write in memory
+    // the title's CPU does not read back stays on the card, and synced
+    // memory only the GPU uses is not refreshed (VICTORY_RECOMP_CHECK=1|2:
+    // done anyway and counted). Two of the title's functions are patched at
+    // load; no mod or DLL is loaded. From ReTerryDavis/ReVIctory ee24708fee.
+    #[cfg(windows)]
+    if execute {
+        let get = |k: &str| std::env::var(k).ok();
+        let mode = victory_loader::heap_sites::asked_mode(get("VICTORY_RECOMP").as_deref(), get("VICTORY_RECOMP_READBACK").as_deref());
+        if mode > 0 {
+            let check = victory_loader::heap_sites::asked_check(get("VICTORY_RECOMP_CHECK").as_deref());
+            let size = image.info().size_of_image as usize;
+            let hooks = victory_loader::heap_sites::Hooks {
+                on_alloc: victory_hle::recomp_mem::on_alloc,
+                on_free: victory_hle::recomp_mem::on_free,
+            };
+            // SAFETY: the image stays mapped and nothing of it has run yet;
+            // the hooks are functions of ours.
+            let done = unsafe { victory_loader::heap_sites::apply_asked(image.base(), size, Some(hooks)) };
+            if done {
+                victory_hle::recomp_mem::set_mode(mode, check);
+            }
+            println!(
+                "GPU memory by CPU access: the title's allocator and freer {} (VICTORY_RECOMP_READBACK={mode}, check {check})",
+                if done { "patched" } else { "not patched (another build?): nothing left out" }
+            );
+        }
+    }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
     // descriptor records tell the layer their slots.
     #[cfg(windows)]

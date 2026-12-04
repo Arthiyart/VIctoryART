@@ -108,6 +108,10 @@ pub(super) struct Front {
     submitted: bool,
     /// Calls are translated here, at the call ([`in_order`]).
     here: bool,
+    /// The recording has had no call but its reset, syncs and its close
+    /// ([`Recording::only_syncs`]): kept here too, so that a call clears the
+    /// recording's flag once.
+    syncs: bool,
 }
 
 impl Drop for Front {
@@ -143,6 +147,7 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.here = false;
+        self.syncs = true;
         self.bound(bakes(pipeline));
         self.put(RESET, &[pipeline as u64]);
     }
@@ -184,11 +189,30 @@ impl Front {
         recording.translate_one(words);
     }
 
+    /// A call `op` is written down: one but a reset, a sync or a close
+    /// clears [`Recording::only_syncs`] (`VICTORY_FLUSH_SUBMIT_SKIP`).
+    #[inline]
+    fn not_only_syncs(&mut self, op: u64) {
+        if self.syncs && !syncs_only_op(op) {
+            self.did_more();
+        }
+    }
+
+    /// The recording did something but a sync ([`Recording::only_syncs`]).
+    #[cold]
+    fn did_more(&mut self) {
+        self.syncs = false;
+        if let Some(recording) = &self.recording {
+            recording.syncs.store(false, Release);
+        }
+    }
+
     #[inline]
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.not_only_syncs(op);
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.here {
@@ -203,6 +227,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.not_only_syncs(op);
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -357,6 +382,116 @@ pub(crate) fn line_stood(head: bool, took: std::time::Duration) {
     LINE_STOOD[at + 1].fetch_add(took.as_micros() as u64, Relaxed);
 }
 
+/// Whether the line's thread translates itself the lists of a submission it
+/// stands at (`VICTORY_LINE_HELPS`; 0, off, by default): 1, the lists of the
+/// heads of the line that no thread of ours translates now; 2, as 1, and a
+/// thread of ours on a slow core that translates one gives it up to the
+/// line's thread at its next piece, while that one stands.
+///
+/// Why. The line's thread (`victory-submit`, on a fast core) stood 3.5 to
+/// 9 ms a frame at "lists being translated" (runs t68), asleep, while the
+/// eight threads of ours were all busy (276 ms of wall time a frame for
+/// 63,000 calls: ~7.9 threads), so the head's lists mostly waited among
+/// [`READY`] behind others; and half of the pieces ran on slow cores at
+/// ~4 us a call against ~2.3 on a fast one. A thread that stands with work
+/// it waits for left undone does that work itself (help first).
+///
+/// Exact: a recording is translated by one thread at a time, its pieces
+/// taken one by one in order under its lock ([`Inner::running`]), as with
+/// the threads of ours, which already translate any recordings at once; the
+/// line's thread is one more such thread (it does not wait for the line:
+/// `crate::queue::no_drain_here` holds for it), helping only between its
+/// entries, holding no lock of the line. It translates at most
+/// [`help_budget`] at a time, then hands the recording back to the threads
+/// of ours (first among `READY`) and looks at the line again.
+#[cfg(not(test))]
+pub(crate) fn line_helps() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_LINE_HELPS").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+#[cfg(test)]
+pub(crate) fn line_helps() -> u8 {
+    tests::HELPS.load(Relaxed)
+}
+
+/// How long the line's thread translates before it looks at the line again
+/// ([`line_helps`]; `VICTORY_LINE_HELPS_US`, 1000).
+fn help_budget() -> std::time::Duration {
+    static US: OnceLock<u64> = OnceLock::new();
+    std::time::Duration::from_micros(*US.get_or_init(|| {
+        std::env::var("VICTORY_LINE_HELPS_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000u64).clamp(50, 20_000)
+    }))
+}
+
+/// Since the last line ([`line_helps`]): pieces and calls the line's thread
+/// translated, their microseconds; times it took a recording; recordings it
+/// handed back at its budget; recordings a thread of ours on a slow core
+/// gave up to it.
+static HELP: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const H_PIECES: usize = 0;
+const H_CALLS: usize = 1;
+const H_US: usize = 2;
+const H_TAKEN: usize = 3;
+const H_BACK: usize = 4;
+const H_GIVEN: usize = 5;
+
+/// The line's thread stands now, asleep ([`line_helps`] 2).
+static LINE_STANDS: AtomicBool = AtomicBool::new(false);
+
+/// The line's thread goes to stand (`true`) or is awake again
+/// (`crate::queue::behind`).
+pub(crate) fn line_stands(stands: bool) {
+    if line_helps() >= 2 {
+        LINE_STANDS.store(stands, Relaxed);
+    }
+}
+
+/// Whether this thread runs on a slow core now (where there are two kinds).
+#[cfg(test)]
+fn on_slow_core() -> bool {
+    tests::SLOW.get()
+}
+#[cfg(all(windows, not(test)))]
+fn on_slow_core() -> bool {
+    crate::cores::now().0
+}
+#[cfg(all(not(windows), not(test)))]
+fn on_slow_core() -> bool {
+    false
+}
+
+/// The line's thread stands at submissions whose lists are being translated
+/// (`recordings`, the oldest head's first): it translates some of them
+/// itself, those no thread of ours translates now, for at most
+/// [`help_budget`] ([`line_helps`]). Whether it translated anything.
+pub(crate) fn help(recordings: &[&Arc<Recording>]) -> bool {
+    help_for(recordings, help_budget())
+}
+
+fn help_for(recordings: &[&Arc<Recording>], budget: std::time::Duration) -> bool {
+    if line_helps() == 0 {
+        return false;
+    }
+    let until = std::time::Instant::now() + budget;
+    let mut did = false;
+    for r in recordings {
+        if std::time::Instant::now() >= until && did {
+            break;
+        }
+        if r.done() || !r.take_for_line() {
+            continue;
+        }
+        HELP[H_TAKEN].fetch_add(1, Relaxed);
+        let (pieces, _) = r.run_taken(Some(until));
+        did |= pieces > 0;
+    }
+    did
+}
+
 /// The calling thread's processor time so far, in ticks.
 #[cfg(windows)]
 fn own_ticks() -> u64 {
@@ -400,6 +535,9 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
+    /// When the title last submitted it (`crate::heap_twin::stamp`; 0
+    /// without the twin, `VICTORY_HEAP_TWIN`).
+    pub(crate) heap_twin_seq: AtomicU64,
     kind: u32,
     inner: Mutex<Inner>,
     /// Translated to its end.
@@ -408,6 +546,18 @@ pub(crate) struct Recording {
     abandoned: AtomicBool,
     /// Submitted ([`order`]).
     urgent: AtomicBool,
+    /// Since it was begun (the list made or reset), nothing but syncs
+    /// (`SyncX` at the top and bottom of the pipe, the console's cache-flush
+    /// calls) was written down: no draw, dispatch, copy, barrier, state,
+    /// upload, query, memory write or wait, nor work of ours
+    /// ([`Front::not_only_syncs`], [`for_external`]). Methods that write
+    /// nothing down record nothing either (object methods, ignored state).
+    /// For `VICTORY_FLUSH_SUBMIT_SKIP` (`crate::queue::behind`).
+    syncs: AtomicBool,
+    /// The line's thread stands at it and would translate it itself
+    /// ([`line_helps`] 2): a thread of ours on a slow core gives it up at its
+    /// next piece.
+    line_wants: AtomicBool,
 }
 
 #[derive(Default)]
@@ -418,6 +568,9 @@ struct Inner {
     query_objects: std::collections::HashMap<usize, crate::query::Reference>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
+    /// A thread translates it now (pieces taken one by one under this lock,
+    /// so never two at once; [`line_helps`]: the line's thread may be it).
+    running: bool,
     /// The title needs the open back list for a synchronous host API call.
     waiting_for_back: bool,
     /// The list of ours (0: none yet).
@@ -434,13 +587,21 @@ struct Inner {
 impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
+            heap_twin_seq: AtomicU64::new(0),
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
             urgent: AtomicBool::new(false),
+            syncs: AtomicBool::new(true),
+            line_wants: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the recording wrote down nothing but syncs ([`Self::syncs`]).
+    pub(crate) fn only_syncs(&self) -> bool {
+        self.syncs.load(Acquire)
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -467,26 +628,103 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Translates what there is.
-    fn run(&self) {
+    /// Translates what there is (a thread of ours, which took it from
+    /// [`READY`]).
+    fn run(self: &Arc<Self>) {
+        {
+            let mut inner = held(&self.inner);
+            // ([`line_helps`]: the line's thread translates it now, or ran it
+            // to its end and this was left among `READY`; the thread that
+            // runs it takes what comes in meanwhile.)
+            if inner.running {
+                return;
+            }
+            if inner.chunks.is_empty() {
+                inner.scheduled = false;
+                if inner.waiting_for_back {
+                    self.moved.notify_all();
+                }
+                return;
+            }
+            inner.running = true;
+        }
+        self.run_taken(None);
+    }
+
+    /// Translates the pieces of it one by one, in order, once this thread has
+    /// taken it ([`Inner::running`]), until there are none: pieces, calls.
+    /// `line` ([`line_helps`]): the line's thread runs it until then, after
+    /// which it hands it back to the threads of ours. Else a thread of ours
+    /// on a slow core gives it up to the line's thread when that one wants it
+    /// and stands.
+    fn run_taken(self: &Arc<Self>, line: Option<std::time::Instant>) -> (u64, u64) {
+        let (mut pieces, mut calls) = (0u64, 0u64);
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
+                if inner.chunks.is_empty() {
                     inner.scheduled = false;
+                    inner.running = false;
                     if inner.waiting_for_back {
                         self.moved.notify_all();
                     }
-                    return;
+                    return (pieces, calls);
+                }
+                let give_up = match line {
+                    Some(until) => pieces > 0 && std::time::Instant::now() >= until,
+                    None => line_helps() >= 2 && self.line_wants.load(Relaxed) && LINE_STANDS.load(Relaxed) && on_slow_core(),
                 };
+                if give_up {
+                    // Still scheduled: whoever takes it next goes on with it.
+                    inner.running = false;
+                    drop(inner);
+                    self.line_wants.store(false, Relaxed);
+                    if line.is_some() {
+                        // Back to the threads of ours, first.
+                        HELP[H_BACK].fetch_add(1, Relaxed);
+                        held(&READY).urgent.push_front(self.clone());
+                        WORK.notify_one();
+                    } else {
+                        // Left for the line's thread, which stands: woken.
+                        // (It takes it at its next look, before it stands
+                        // again: see `help`.)
+                        HELP[H_GIVEN].fetch_add(1, Relaxed);
+                        #[cfg(not(test))]
+                        crate::queue::line_moved();
+                    }
+                    return (pieces, calls);
+                }
+                let Some(chunk) = inner.chunks.pop_front() else { unreachable!() };
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
                 (chunk, inner.back as This)
             };
-            let closed = self.translate_on(back, &chunk);
+            let (n, closed) = self.translate_on(back, &chunk, line.is_some());
+            pieces += 1;
+            calls += n;
             self.translated(chunk, closed, true);
         }
+    }
+
+    /// The line's thread takes it to translate, if no thread does now and it
+    /// has pieces left; else, with [`line_helps`] 2, asks a thread of ours on
+    /// a slow core that translates it to give it up.
+    fn take_for_line(&self) -> bool {
+        let mut inner = held(&self.inner);
+        if inner.chunks.is_empty() {
+            return false;
+        }
+        if inner.running {
+            if line_helps() >= 2 {
+                self.line_wants.store(true, Relaxed);
+            }
+            return false;
+        }
+        inner.running = true;
+        inner.scheduled = true;
+        self.line_wants.store(false, Relaxed);
+        true
     }
 
     /// Waits until all that was handed over of it by now is translated.
@@ -510,12 +748,14 @@ impl Recording {
             }
             inner.back as This
         };
-        let closed = self.translate_on(back, &words);
+        let (_, closed) = self.translate_on(back, &words, false);
         self.translated(words, closed, false);
     }
 
-    /// [`translate`] of a stream, counted; whether it closed the list.
-    fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+    /// [`translate`] of a stream, counted (`line`: by the line's thread,
+    /// [`line_helps`], counted apart); the calls, and whether it closed the
+    /// list.
+    fn translate_on(&self, back: This, stream: &[u64], line: bool) -> (u64, bool) {
         let began = std::time::Instant::now();
         let ticks = own_ticks();
         #[cfg(windows)]
@@ -534,12 +774,18 @@ impl Recording {
         if lean {
             super::batch_counts(false);
         }
+        if line {
+            HELP[H_PIECES].fetch_add(1, Relaxed);
+            HELP[H_CALLS].fetch_add(calls, Relaxed);
+            HELP[H_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            return (calls, closed);
+        }
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         OWN[0].fetch_add(own_ticks().saturating_sub(ticks), Relaxed);
         OWN[1].fetch_add(u64::from(slow), Relaxed);
         OWN[2].fetch_add(1, Relaxed);
-        closed
+        (calls, closed)
     }
 
     /// A stream is translated (`handed`: one that was handed over).
@@ -680,6 +926,9 @@ fn start() {
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
+    // (For the graphics heap's twin: when the title submitted them. From
+    // codefloe.com/TrustNo1/Darner ea36ba9.)
+    let seq = crate::heap_twin::stamp();
     lists
         .iter()
         .filter(|l| !l.is_null())
@@ -695,7 +944,13 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             }
             front.close();
             front.submitted = true;
-            front.recording.clone()
+            let recording = front.recording.clone();
+            if seq != 0
+                && let Some(r) = &recording
+            {
+                r.heap_twin_seq.store(seq, SeqCst);
+            }
+            recording
         })
         .collect()
 }
@@ -726,6 +981,23 @@ pub(crate) fn line(frames: f64) {
         crate::cores::list_cores(),
         u8::from(crate::list::lean()),
     );
+    if line_helps() > 0 {
+        let h: Vec<f64> = HELP.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "the line's thread translating the lists it stands at itself, per frame (VICTORY_LINE_HELPS={}, VICTORY_LINE_HELPS_US={}): {:.1} pieces, {:.0} calls in {:.2} ms ({:.2} us a call), {:.1} recordings taken, {:.1} handed back at the budget, {:.1} given up to it by slow cores; it still stood {:.2} ms at the oldest head's lists, {:.2} ms at another's",
+            line_helps(),
+            help_budget().as_micros(),
+            h[H_PIECES],
+            h[H_CALLS],
+            h[H_US] / 1000.0,
+            if h[H_CALLS] > 0.0 { h[H_US] / h[H_CALLS] } else { 0.0 },
+            h[H_TAKEN],
+            h[H_BACK],
+            h[H_GIVEN],
+            stood[1] / 1000.0,
+            stood[3] / 1000.0,
+        );
+    }
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={}); submissions waited for translation {:.1} times, {:.2} ms a frame (VICTORY_THIN_THREADS={})",
         s[0],
@@ -764,6 +1036,8 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     if front.closed {
         return None;
     }
+    // (What the caller records goes into the list: more than syncs.)
+    front.did_more();
     front.hand_over();
     let recording = front.recording.as_ref()?;
     let mut inner = held(&recording.inner);
@@ -897,6 +1171,14 @@ const fn after(n: u64) -> u64 {
 }
 const RESET: u64 = after(0);
 const CLOSE: u64 = after(1);
+
+/// Whether a call written down as `op` leaves [`Recording::only_syncs`] as it
+/// is: the reset that begins the recording, a pipeline sync (the title's
+/// `FlushGpuCacheRangeX` / `FlushShaderCacheRangeX`-style cache operations,
+/// a UAV barrier at most, `super::sync`), the close.
+const fn syncs_only_op(op: u64) -> bool {
+    op == RESET || op == CLOSE || op == Plain::SYNC as u64
+}
 const UPLOAD: u64 = after(2);
 const BARRIER: u64 = after(3);
 const BARRIER_GROUPS: u64 = after(4);
@@ -1393,11 +1675,34 @@ mod tests {
     /// and whether the title's thread translated it.
     static LOG: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
     thread_local! { static TITLE: Cell<bool> = const { Cell::new(false) }; }
+    thread_local! {
+        /// [`super::on_slow_core`] in the tests.
+        pub(super) static SLOW: Cell<bool> = const { Cell::new(false) };
+    }
+    /// [`super::line_helps`] in the tests (0 but in the help test).
+    pub(super) static HELPS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    /// What the tests' translation saw of `STENCIL_REF` calls (the line's
+    /// help test): each value, in the order translated; and the recordings
+    /// (the value's high word) being translated now, to catch two threads
+    /// on one.
+    static HELP_LOG: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static HELP_IN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static HELP_OVERLAPS: AtomicU64 = AtomicU64::new(0);
 
     /// [`super::translate`] in the tests: no list is made, the calls are
     /// written into [`LOG`].
     pub(super) fn translate(_list: This, stream: &[u64]) -> (u64, bool) {
         let (mut i, mut calls, mut closed) = (0, 0, false);
+        // (A piece of the help test's: its recording is in `HELP_IN` while
+        // it is translated, slowly enough for others to come in between.)
+        let mine = (stream.len() >= 2 && stream[0] & 0xffff == Plain::STENCIL_REF as u64).then(|| stream[1] >> 32);
+        if let Some(id) = mine {
+            let mut inn = held(&HELP_IN);
+            if inn.contains(&id) {
+                HELP_OVERLAPS.fetch_add(1, Relaxed);
+            }
+            inn.push(id);
+        }
         while i < stream.len() {
             let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
             let w = &stream[i + 1..i + 1 + len];
@@ -1407,9 +1712,115 @@ mod tests {
                 closed = true;
             } else if op == Plain::TOPOLOGY as u64 {
                 held(&LOG).push((w[0], TITLE.get()));
+            } else if op == Plain::STENCIL_REF as u64 {
+                held(&HELP_LOG).push(w[0]);
+                std::hint::spin_loop();
+            }
+        }
+        if let Some(id) = mine {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+            let mut inn = held(&HELP_IN);
+            if let Some(at) = inn.iter().position(|&x| x == id) {
+                inn.swap_remove(at);
             }
         }
         (calls, closed)
+    }
+
+    /// `VICTORY_LINE_HELPS`: with threads of ours running recordings (also
+    /// from entries left among the ready ones) and the line's thread taking
+    /// them between pieces, handing them back at its budget, and slow cores
+    /// giving them up to it, every piece is translated once, each
+    /// recording's in order, never by two threads at once, and each
+    /// recording ends translated.
+    #[test]
+    fn the_line_helping_translates_each_piece_once_in_order() {
+        HELPS.store(2, Relaxed);
+        const RECORDINGS: u64 = 6;
+        const PIECES: u64 = 40;
+        const CALLS: u64 = 5;
+        let make = |id: u64| {
+            let r = Arc::new(Recording::new(0));
+            {
+                let mut inner = held(&r.inner);
+                for p in 0..PIECES {
+                    let mut words = Vec::new();
+                    for c in 0..CALLS {
+                        words.push(Plain::STENCIL_REF as u64 | 1 << 16);
+                        words.push(id << 32 | (p * CALLS + c));
+                    }
+                    if p == PIECES - 1 {
+                        words.push(CLOSE);
+                    }
+                    inner.chunks.push_back(words);
+                    inner.handed += 1;
+                }
+                inner.scheduled = true;
+            }
+            r
+        };
+        // (Ids apart from anything else's.)
+        let recordings: Vec<Arc<Recording>> = (0..RECORDINGS).map(|i| make(0x4c00 + i)).collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        // Threads of ours, half of them on "slow cores", each taking the
+        // recordings over and over (as entries left among the ready ones).
+        let workers: Vec<_> = (0..4)
+            .map(|t| {
+                let (rs, stop) = (recordings.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    SLOW.set(t % 2 == 1);
+                    while !stop.load(Acquire) {
+                        for r in &rs {
+                            r.run();
+                        }
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        // The line's thread: helps with a budget that hands back after
+        // each piece; it says it stands between its helps.
+        let line = {
+            let rs = recordings.clone();
+            std::thread::spawn(move || {
+                let mut took = 0u64;
+                while !rs.iter().all(|r| r.done()) {
+                    let refs: Vec<&Arc<Recording>> = rs.iter().collect();
+                    if help_for(&refs, std::time::Duration::ZERO) {
+                        took += 1;
+                    } else {
+                        LINE_STANDS.store(true, Relaxed);
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                        LINE_STANDS.store(false, Relaxed);
+                    }
+                }
+                took
+            })
+        };
+        let took = line.join().unwrap();
+        stop.store(true, Release);
+        for w in workers {
+            w.join().unwrap();
+        }
+        let log: Vec<u64> = held(&HELP_LOG).iter().copied().filter(|v| (0x4c00..0x4c00 + RECORDINGS).contains(&(v >> 32))).collect();
+        for i in 0..RECORDINGS {
+            let id = 0x4c00 + i;
+            let mine: Vec<u64> = log.iter().filter(|v| *v >> 32 == id).map(|v| v & 0xffff_ffff).collect();
+            assert_eq!(mine, (0..PIECES * CALLS).collect::<Vec<_>>(), "recording {i}: once each, in order");
+            let r = &recordings[i as usize];
+            assert!(r.done());
+            let inner = held(&r.inner);
+            assert_eq!((inner.translated, inner.handed), (PIECES, PIECES));
+            assert!(inner.chunks.is_empty() && !inner.running && !inner.scheduled);
+        }
+        assert_eq!(HELP_OVERLAPS.load(Relaxed), 0, "never two threads on one recording");
+        // (How much the line took depends on the threads' timing.)
+        eprintln!("the line took {took} times, {} pieces; slow cores gave up {}", HELP[H_PIECES].load(Relaxed), HELP[H_GIVEN].load(Relaxed));
+        HELPS.store(0, Relaxed);
+        // Off: the line takes nothing.
+        let r = make(0x4c00 + RECORDINGS);
+        assert!(!help_for(&[&r], std::time::Duration::from_millis(1)));
+        assert_eq!(held(&r.inner).translated, 0);
     }
 
     /// A list that binds a pipeline of the bake is translated at the
@@ -1525,6 +1936,50 @@ mod tests {
                 METHODS.iter().chain(MORE_METHODS.iter()).any(|m| m.0 == slot),
                 "slot {slot} is written down and not there"
             );
+        }
+    }
+
+    /// A recording only syncs from its reset until a call written down that
+    /// is not a sync or its close; the next reset begins again, and the
+    /// recording before keeps what it did (`VICTORY_FLUSH_SUBMIT_SKIP`).
+    #[test]
+    fn a_recording_only_syncs_until_another_call() {
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        let first = f.recording.clone().unwrap();
+        assert!(first.only_syncs(), "a reset alone");
+        // The title's cache-flush list: a sync that waits, a cache operation.
+        f.put(Plain::SYNC as u64, &[0x70_0000, 0xc3c0, 0, 0]);
+        f.put(Plain::SYNC as u64, &[0, 0xc380, 0x1000, 0x100]);
+        assert!(first.only_syncs());
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        assert!(!first.only_syncs(), "a state call");
+        f.put(Plain::SYNC as u64, &[0, 0, 0, 0]);
+        assert!(!first.only_syncs(), "a sync after it does not undo it");
+        let viewport = [1.0f32, 2.0, 3.0, 4.0, 0.0, 1.0];
+        for op in [Plain::DRAW, Plain::DISPATCH, Plain::COPY_MEMORY, Plain::WRITE32, Plain::WAIT_VALUE, Plain::BEGIN_QUERY] {
+            let op = op as u64;
+            f.begin(0, std::ptr::null());
+            let r = f.recording.clone().unwrap();
+            f.put(Plain::SYNC as u64, &[0, 0, 0, 0]);
+            assert!(r.only_syncs());
+            f.put(op, &[0, 0, 0, 0, 0]);
+            assert!(!r.only_syncs(), "op {op}");
+        }
+        f.begin(0, std::ptr::null());
+        let r = f.recording.clone().unwrap();
+        f.put_with(VIEWPORTS, &[1], &[bytes_of(viewport.as_ptr(), 6)]);
+        assert!(!r.only_syncs(), "a call with bytes");
+        assert!(!first.only_syncs(), "the recording before keeps what it did");
+        f.begin(0, std::ptr::null());
+        let r = f.recording.clone().unwrap();
+        f.did_more();
+        assert!(!r.only_syncs(), "work of ours put in the list");
+        for op in [RESET, CLOSE, Plain::SYNC as u64] {
+            assert!(syncs_only_op(op));
+        }
+        for op in [UPLOAD, BARRIER, BARRIER_GROUPS, EXTERNAL, HEAPS, TARGETS, Plain::SET_PIPELINE as u64] {
+            assert!(!syncs_only_op(op), "op {op}");
         }
     }
 

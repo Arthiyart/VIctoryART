@@ -146,7 +146,16 @@ pub(crate) mod stat {
     /// that had to wait for it after all (a page away for the moment).
     pub(crate) const TB_UNLOCKED: usize = 39;
     pub(crate) const TB_RELOCKED: usize = 40;
-    pub(crate) const COUNT: usize = 41;
+    /// Read-back targets made on the translating threads (`texback`'s
+    /// `Target::make`) that found a change of title memory's mapping under
+    /// way or waited for; the microseconds they stood at its lock; with
+    /// `VICTORY_TEXBACK_MAKE_NO_WAIT=1` those made beside it, and those made
+    /// with the lock after all.
+    pub(crate) const TB_MAKE_BUSY: usize = 41;
+    pub(crate) const TB_MAKE_WAIT: usize = 42;
+    pub(crate) const TB_MAKE_BESIDE: usize = 43;
+    pub(crate) const TB_MAKE_AGAIN: usize = 44;
+    pub(crate) const COUNT: usize = 45;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -289,6 +298,18 @@ pub(crate) fn log(frames: f64) {
              {:.1} of them waited for it after all",
             s[stat::TB_UNLOCKED],
             s[stat::TB_RELOCKED],
+        );
+    }
+    if s[stat::TB_MAKE_BUSY] > 0.0 || crate::texback::make_no_wait() {
+        tracing::info!(
+            "read-back targets made by the translating threads during a change of title memory's mapping, per frame: {:.2}, \
+             {:.2} ms standing at its lock; made beside it (VICTORY_TEXBACK_MAKE_NO_WAIT={}) {:.2}, {:.2} made with the lock \
+             after all (a change in between, or a page away)",
+            s[stat::TB_MAKE_BUSY],
+            ms(stat::TB_MAKE_WAIT),
+            u8::from(crate::texback::make_no_wait()),
+            s[stat::TB_MAKE_BESIDE],
+            s[stat::TB_MAKE_AGAIN],
         );
     }
     if crate::texback::copies_back() {

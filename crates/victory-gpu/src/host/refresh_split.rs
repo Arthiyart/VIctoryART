@@ -68,7 +68,10 @@ const W_P_MAX: usize = 6;
 const W_P_BUSY: usize = 7;
 const W_P_THREADS: usize = 8;
 const W_P_CALLS: usize = 9;
-const W_COUNTS: usize = 10;
+/// Of the copying phases: the calling thread's wait for the pool's threads
+/// (its queue empty, jobs others had begun: `crate::shadow::waited_here`).
+const W_P_WAIT: usize = 10;
+const W_COUNTS: usize = 11;
 
 static WALL: [[AtomicU64; W_COUNTS]; GROUPS] = [const { [const { AtomicU64::new(0) }; W_COUNTS] }; GROUPS];
 
@@ -207,11 +210,11 @@ impl Drop for Phase {
 
 /// The copying phase of a call: its wall time, and from the threads' sets
 /// how many threads it kept busy and the busiest's time.
-pub(super) struct Pool(Option<(Instant, usize, Box<[u64; BANKS]>)>);
+pub(super) struct Pool(Option<(Instant, usize, Box<[u64; BANKS]>, u64)>);
 
 /// The copying phase of the call being made begins.
 pub(super) fn pool() -> Pool {
-    Pool(on().then(|| (Instant::now(), group(), Box::new(busy_now()))))
+    Pool(on().then(|| (Instant::now(), group(), Box::new(busy_now()), crate::shadow::waited_here())))
 }
 
 fn busy_now() -> [u64; BANKS] {
@@ -220,10 +223,12 @@ fn busy_now() -> [u64; BANKS] {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        let Some((at, group, before)) = self.0.take() else {
+        let Some((at, group, before, waited)) = self.0.take() else {
             return;
         };
         let wall = ns(at);
+        // (Dropped on the thread that began it: the calling thread's wait.)
+        let waited = crate::shadow::waited_here().saturating_sub(waited).min(wall);
         let after = busy_now();
         let (mut max, mut sum, mut threads) = (0u64, 0u64, 0u64);
         for (a, b) in after.iter().zip(before.iter()) {
@@ -240,6 +245,7 @@ impl Drop for Pool {
         w[W_P_BUSY].fetch_add(sum, Relaxed);
         w[W_P_THREADS].fetch_add(threads, Relaxed);
         w[W_P_CALLS].fetch_add(1, Relaxed);
+        w[W_P_WAIT].fetch_add(waited, Relaxed);
     }
 }
 
@@ -470,6 +476,22 @@ fn group_text(t: &Taken, g: usize, stage: Option<f64>) -> Option<String> {
     ))
 }
 
+/// The text of the line that says, of each group's copying phase, what the
+/// calling thread (the submitting one, for the refreshes ahead) did: worked
+/// (its own refreshes, textures, sifting, and other callers' jobs it ran in
+/// its joins) or stood waiting for jobs the pool's threads had begun.
+fn caller_text(t: &Taken) -> Option<String> {
+    let parts: Vec<String> = (0..GROUPS)
+        .filter(|&g| t.wall[g][W_POOL] > 0.0)
+        .map(|g| {
+            let w = &t.wall[g];
+            let (pool, wait) = (w[W_POOL] / 1e6, (w[W_P_WAIT] / 1e6).min(w[W_POOL] / 1e6));
+            format!("{} {pool:.2} ms, of it {:.2} working and {wait:.2} waiting for the pool's threads", GROUP_NAMES[g], pool - wait)
+        })
+        .collect();
+    (!parts.is_empty()).then(|| format!("the refreshes' copying on the calling thread per frame (VICTORY_REFRESH_SPLIT): {}", parts.join("; ")))
+}
+
 /// The text of the copies' line.
 fn copies_text(t: &Taken) -> Option<String> {
     let c = &t.banks;
@@ -535,6 +557,9 @@ pub(super) fn line(frames: f64, stages: Option<(f64, f64)>) {
     if let Some(copies) = copies_text(&t) {
         tracing::info!("{copies}");
     }
+    if let Some(caller) = caller_text(&t) {
+        tracing::info!("{caller}");
+    }
 }
 
 #[cfg(test)]
@@ -570,6 +595,9 @@ mod tests {
         assert!(line.contains("bookkeeping 2.50"), "{line}");
         assert!(line.contains("44.7 MB in 900 ranges"), "{line}");
         assert!(group_text(&t, LAST, None).is_none());
+        t.wall[AHEAD][W_P_WAIT] = 2.5e6;
+        let caller = caller_text(&t).expect("a copying phase");
+        assert!(caller.ends_with("ahead 8.00 ms, of it 5.50 working and 2.50 waiting for the pool's threads"), "{caller}");
     }
 
     #[test]

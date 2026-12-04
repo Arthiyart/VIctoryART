@@ -86,6 +86,101 @@ pub(crate) fn is_write_combined(start: u64, len: u64) -> bool {
     all.iter().any(|&(from, to, _)| from <= start && start + len <= to)
 }
 
+/// Whether the write-combined part of a copy that mixes write-combined and
+/// other title memory is left on the card too (`VICTORY_WC_SUBRANGE_NO_BACK=1`;
+/// off by default): of shader writes declared in such a copy, each stretch
+/// of [`min_range`] bytes or more that lies in write-combined memory is not
+/// compared, fetched or merged into title memory, as [`no_back`] does for a
+/// declared range all of whose memory is write-combined (that rule, and its
+/// risks, below). The rest of the range is copied back as before. Copies
+/// all of whose memory is write-combined are left to [`no_back`]; with
+/// `VICTORY_UNIFIED_BACK` the classes decide, as before.
+///
+/// From ProjectLeonida/mandy a803c35c3 and f85d1790a (`LEONIDA_WC_SUBRANGE_NO_BACK`,
+/// by hardly-relevant, on by default there since a803c35c3 by NotRexed;
+/// also Tamiami 51fbf718b). Their copy the compares behind submissions go
+/// over most, 147 MB of the 32-bit graphics heap four times a frame, spans
+/// its 47 MB write-combined part (0x2404) and its 100 MB cached one; the
+/// whole-range rule never took it. Standing, by turns of 4 s (their run
+/// d317, RTX 4060 Ti): the card -0.99 ms a frame, the submitting thread
+/// -0.99 ms, the frame's median -0.68 ms; nothing torn in a recorded tour.
+/// Here the stretch must be [`min_range`] bytes or more (this tree's floor
+/// is on the declared range, not the copy: small write-combined results the
+/// title reads back, such as the exposure, stay copied back).
+pub(crate) fn subrange_no_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WC_SUBRANGE_NO_BACK"))
+}
+
+/// The stretches of `[start, end)` that lie in write-combined memory, merged
+/// and cut to it, each `min` bytes or more, in order ([`subrange_no_back`]).
+pub(crate) fn parts_in(start: u64, end: u64, min: u64) -> Vec<(u64, u64)> {
+    if start >= end {
+        return Vec::new();
+    }
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    let mut clipped: Vec<(u64, u64)> = all
+        .iter()
+        .filter(|&&(from, to, _)| from < end && to > start)
+        .map(|&(from, to, _)| (from.max(start), to.min(end)))
+        .collect();
+    drop(all);
+    clipped.sort_unstable();
+    let mut parts: Vec<(u64, u64)> = Vec::with_capacity(clipped.len());
+    for (a, b) in clipped {
+        match parts.last_mut() {
+            Some(prev) if a <= prev.1 => prev.1 = prev.1.max(b),
+            _ => parts.push((a, b)),
+        }
+    }
+    parts.retain(|&(a, b)| b - a >= min.max(1));
+    parts
+}
+
+/// `[start, end)` without `parts` (in order, inside it), in order.
+pub(crate) fn without(start: u64, end: u64, parts: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(parts.len() + 1);
+    let mut at = start;
+    for &(a, b) in parts {
+        if a > at {
+            out.push((at, a.min(end)));
+        }
+        at = at.max(b);
+        if at >= end {
+            break;
+        }
+    }
+    if at < end {
+        out.push((at, end));
+    }
+    out
+}
+
+/// Since the last frame line ([`subrange_no_back`]): declared ranges cut,
+/// bytes left on the card, bytes of them still copied back.
+static SUBRANGE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A declared range of `declared` bytes was cut: `left` bytes stay on the
+/// card.
+pub(crate) fn subrange_left(declared: u64, left: u64) {
+    SUBRANGE[0].fetch_add(1, Ordering::Relaxed);
+    SUBRANGE[1].fetch_add(left, Ordering::Relaxed);
+    SUBRANGE[2].fetch_add(declared - left, Ordering::Relaxed);
+}
+
+fn subrange_line(frames: f64) {
+    if !subrange_no_back() {
+        return;
+    }
+    let [n, left, kept] = [0, 1, 2].map(|i| SUBRANGE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "write-combined parts of mixed copies left on the card per frame (VICTORY_WC_SUBRANGE_NO_BACK, stretches of {} KB and more):          {n:.1} declared ranges cut, {:.2} MB left on the card, {:.2} MB of them still copied back",
+        min_range() >> 10,
+        left / 1e6,
+        kept / 1e6
+    );
+}
+
 /// Whether what shaders write into copies in the card's memory of
 /// write-combined title memory stays on the card: not hashed, compared,
 /// fetched or merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
@@ -459,6 +554,7 @@ fn skip_line(frames: f64) {
 /// The frame line's part.
 pub(crate) fn line(frames: f64) {
     skip_line(frames);
+    subrange_line(frames);
     let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / frames;
     let declared = [0, 1].map(|wc| [0, 1, 2, 3].map(|c| [take(&DECLARED[wc][c][0]), take(&DECLARED[wc][c][1]) / 1e6]));
     let landed = [0, 1].map(|wc| [take(&LANDED[wc][0]) / 1e6, take(&LANDED[wc][1])]);
@@ -592,7 +688,37 @@ mod skip_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{freed, is_write_combined, title_memory_write_combined};
+    use super::{freed, is_write_combined, parts_in, title_memory_write_combined, without};
+
+    /// `VICTORY_WC_SUBRANGE_NO_BACK`: the write-combined stretches of a mixed
+    /// range, merged and cut to it, those under the floor left out; the
+    /// rest is what is copied back, and the two make the range.
+    #[test]
+    fn write_combined_parts_of_a_mixed_range() {
+        // Addresses of their own: other tests share the registry.
+        let base = 0x7f30_0000_0000usize;
+        let b = base as u64;
+        // Two touching regions (one stretch), a gap, a small region.
+        title_memory_write_combined(base + 0x10_0000, 0x10_0000);
+        title_memory_write_combined(base + 0x20_0000, 0x8_0000);
+        title_memory_write_combined(base + 0x40_0000, 0x1000);
+        let parts = parts_in(b, b + 0x50_0000, 0x1_0000);
+        assert_eq!(parts, vec![(b + 0x10_0000, b + 0x28_0000)], "merged; the small one under the floor");
+        assert_eq!(parts_in(b, b + 0x50_0000, 0x1000).len(), 2, "the small one at its floor");
+        // Cut to the range.
+        assert_eq!(parts_in(b + 0x18_0000, b + 0x30_0000, 0), vec![(b + 0x18_0000, b + 0x28_0000)]);
+        // Under the floor once cut.
+        assert!(parts_in(b + 0x27_f000, b + 0x30_0000, 0x2000).is_empty());
+        assert!(parts_in(b, b + 0x10_0000, 0).is_empty(), "none of it");
+        let rest = without(b, b + 0x50_0000, &parts);
+        assert_eq!(rest, vec![(b, b + 0x10_0000), (b + 0x28_0000, b + 0x50_0000)]);
+        assert!(without(b + 0x10_0000, b + 0x28_0000, &parts).is_empty(), "all of it");
+        assert_eq!(without(b, b + 0x1000, &[]), vec![(b, b + 0x1000)]);
+        let total: u64 = rest.iter().chain(&parts).map(|&(x, y)| y - x).sum();
+        assert_eq!(total, 0x50_0000);
+        freed(base + 0x10_0000, 0x40_0000);
+        assert!(parts_in(b, b + 0x50_0000, 0).is_empty(), "let go");
+    }
 
     /// A range counts as write-combined only inside one such region; a part
     /// let go is cut out of it, the allocation released is forgotten.

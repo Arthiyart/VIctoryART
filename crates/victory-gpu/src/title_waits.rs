@@ -30,6 +30,16 @@
 //! barrier groups record nothing on the card (shaders may read what another
 //! has not finished writing): an upper bound of what these waits cost.
 //!
+//! Both can change while the title runs (`VICTORY_AB=<s>,VICTORY_SCOPED_WAITS`,
+//! `VICTORY_AB=<s>,VICTORY_TITLE_WAITS_TEST`, `crate::ab`), to be told apart
+//! by the card's time per phase with `VICTORY_GPU_SPLIT=1`: these waits cost
+//! the card, not the submitting thread, so no frame time shows them while
+//! the frame waits on that thread. `VICTORY_SCOPED_WAITS` named there scopes
+//! in its phases by its own value (`2` when unset or `0`); the work of ours
+//! recorded at a place in a list is then counted as a write in every phase
+//! ([`tracked`]), so that a phase begun inside a recording never scopes
+//! narrower than what wrote. Unnamed there, nothing changes.
+//!
 //! The census line (always, with the frame-rate line): the title's syncs by
 //! shape, its barrier groups, how many became card waits, and the scope each
 //! needed by what had written since (what `=2` gives them); with `=3` or
@@ -65,11 +75,16 @@ fn parse_mode(v: Option<&str>) -> Mode {
     }
 }
 
-/// The mode, read once; `Off` on a card without enhanced barriers.
-pub(crate) fn mode() -> Mode {
+/// The mode the scoped phases take, read once: the variable's; named in
+/// `VICTORY_AB` and unset or `0`, `Stores`. `Off` on a card without
+/// enhanced barriers.
+fn configured() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let asked = parse_mode(std::env::var("VICTORY_SCOPED_WAITS").ok().as_deref());
+        let mut asked = parse_mode(std::env::var("VICTORY_SCOPED_WAITS").ok().as_deref());
+        if asked == Mode::Off && crate::ab::bit("VICTORY_SCOPED_WAITS").is_some() {
+            asked = Mode::Stores;
+        }
         if asked == Mode::Off {
             return Mode::Off;
         }
@@ -82,16 +97,30 @@ pub(crate) fn mode() -> Mode {
     })
 }
 
-/// Whether the title's waits are scoped.
+/// The mode now: [`configured`], or `Off` in the phases of `VICTORY_AB`
+/// that have it off.
+pub(crate) fn mode() -> Mode {
+    match crate::ab::pick("VICTORY_SCOPED_WAITS") {
+        Some(false) => Mode::Off,
+        _ => configured(),
+    }
+}
+
+/// Whether what the scoping reads is kept up in every recording: when the
+/// waits may be scoped at some time in the run ([`configured`]), whatever
+/// the phase of `VICTORY_AB` now.
 #[inline]
-pub(crate) fn on() -> bool {
-    mode() != Mode::Off
+pub(crate) fn tracked() -> bool {
+    configured() != Mode::Off
 }
 
 /// `VICTORY_TITLE_WAITS_TEST=drop`: the title's syncs and barrier groups
-/// record nothing (timing only).
+/// record nothing (timing only). Named in `VICTORY_AB`: in its phases only.
 pub(crate) fn dropped() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(on) = crate::ab::pick("VICTORY_TITLE_WAITS_TEST") {
+        return on;
+    }
     *ON.get_or_init(|| {
         let on = std::env::var("VICTORY_TITLE_WAITS_TEST").is_ok_and(|v| v.trim() == "drop");
         if on {
@@ -101,11 +130,11 @@ pub(crate) fn dropped() -> bool {
     })
 }
 
-/// Whether barrier groups are read for the scope they declare: with `=3`,
-/// or `VICTORY_WAIT_CENSUS=1` for the census alone.
+/// Whether barrier groups are read for the scope they declare: with `=3`
+/// (in any phase), or `VICTORY_WAIT_CENSUS=1` for the census alone.
 pub(crate) fn reads_declared() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| mode() == Mode::Declared || crate::switch::on("VICTORY_WAIT_CENSUS"))
+    *ON.get_or_init(|| configured() == Mode::Declared || crate::switch::on("VICTORY_WAIT_CENSUS"))
 }
 
 fn enhanced_supported() -> bool {

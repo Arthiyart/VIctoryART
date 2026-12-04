@@ -41,11 +41,30 @@ pub(crate) enum L {
     // From readmet3xt-lab/foxhound dd2f75f955 (`VICTORY_DYNAMIC_WAIT_COUNT`),
     // counted here with the other hot locks.
     Dynamic,
+    /// `descriptor::host::HostHeap`'s queue of textures picked by index (each
+    /// shard's, `VICTORY_TEXTURE_SHARDS`): taken for every texture view a
+    /// recording thread writes or a draw makes, and by the texture pass.
+    HostTextures,
+    /// `descriptor::host::HostHeap`'s memory of placed texture views
+    /// (`placed`), as a slot's write takes it.
+    HostPlaced,
 }
 
-const COUNT: usize = 10;
-const NAMES: [&str; COUNT] =
-    ["TARGETS_AT", "TEXTURES", "PAINTED_AT", "IN_PLACE_RANGES", "ARGUMENT_COPIES", "HOST_WRITTEN", "STAGING", "LOOSE", "EXACT", "DYNAMIC"];
+const COUNT: usize = 12;
+const NAMES: [&str; COUNT] = [
+    "TARGETS_AT",
+    "TEXTURES",
+    "PAINTED_AT",
+    "IN_PLACE_RANGES",
+    "ARGUMENT_COPIES",
+    "HOST_WRITTEN",
+    "STAGING",
+    "LOOSE",
+    "EXACT",
+    "DYNAMIC",
+    "HOST_TEXTURES",
+    "HOST_PLACED",
+];
 
 /// Since the last line, per lock: acquisitions, those that waited, and
 /// nanoseconds waited.
@@ -165,6 +184,43 @@ pub(crate) fn write_sharded<T>(which: L, l: &crate::sharded::Sharded<T>) -> crat
     let began = std::time::Instant::now();
     let g = l.write();
     note(which, (began.elapsed().as_nanos() >= 2000).then_some(began));
+    g
+}
+
+/// [`read`] of a table read far more often than written
+/// (`crate::read_mostly`, `VICTORY_SHADOW_SHARDED`): first tried, as [`read`].
+pub(crate) fn read_mostly<T>(
+    which: L,
+    l: &'static crate::read_mostly::ReadMostly<T>,
+) -> crate::read_mostly::ReadGuard<'static, T> {
+    if !on() {
+        return l.read().unwrap_or_else(|e| e.into_inner());
+    }
+    if let Some(g) = l.try_read() {
+        note(which, None);
+        return g;
+    }
+    let began = std::time::Instant::now();
+    let g = l.read().unwrap_or_else(|e| e.into_inner());
+    note(which, Some(began));
+    g
+}
+
+/// [`write`] of a table read far more often than written, as [`read_mostly`].
+pub(crate) fn write_mostly<T>(
+    which: L,
+    l: &'static crate::read_mostly::ReadMostly<T>,
+) -> crate::read_mostly::WriteGuard<'static, T> {
+    if !on() {
+        return l.write().unwrap_or_else(|e| e.into_inner());
+    }
+    if let Some(g) = l.try_write() {
+        note(which, None);
+        return g;
+    }
+    let began = std::time::Instant::now();
+    let g = l.write().unwrap_or_else(|e| e.into_inner());
+    note(which, Some(began));
     g
 }
 

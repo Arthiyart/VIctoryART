@@ -15,7 +15,8 @@
 //! - `VICTORY_SAMPLE_AFTER_S`: when the window opens, seconds after the title
 //!   starts (default 95: the open world).
 //! - `VICTORY_SAMPLE_FOR_S`: how long it lasts, seconds (default 30).
-//! - `VICTORY_SAMPLE_THREADS`: comma list of thread-name prefixes; `submit`
+//! - `VICTORY_SAMPLE_THREADS`: comma list of thread-name prefixes (`title`: the
+//!   title's own named threads); `submit`
 //!   stands for the threads that prepare submissions (those that begin a
 //!   `Host::submit`, `host::clock`). Default `submit,victory-relay,victory-land`.
 //!   Other useful names: `victory-submit` (`VICTORY_ASYNC_SUBMIT=1`),
@@ -503,9 +504,18 @@ fn thread_name(handle: HANDLE) -> String {
     }
 }
 
-/// Whether a thread is one of those asked for.
+/// Whether a thread is one of those asked for. `title` stands for the threads
+/// not of ours (not named `victory-...`, `dstorage`, `D3D...`, `uploads...`): the title's own threads, unnamed ones included.
 fn wanted(prefixes: &[String], id: u32, name: &str) -> bool {
-    prefixes.iter().any(|p| if p == SUBMIT { marked(id) } else { name.starts_with(p.as_str()) })
+    prefixes.iter().any(|p| {
+        if p == SUBMIT {
+            marked(id)
+        } else if p == "title" {
+            !name.starts_with("victory") && !name.starts_with("dstorage") && !name.starts_with("D3D") && !name.starts_with("uploads")
+        } else {
+            name.starts_with(p.as_str())
+        }
+    })
 }
 
 /// Opens the threads asked for that are not open yet.

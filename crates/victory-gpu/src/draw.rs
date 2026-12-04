@@ -876,13 +876,191 @@ pub(crate) fn card_cut_line(frames: f64) {
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
 /// time) are not held up by waits of ours. Off: whether the title has ways
 /// to wait that do not pass through its lists' methods is not known.
+///
+/// `VICTORY_INDIRECT_BATCH=4`: a batch ends at a dispatch or draw whose
+/// shaders store to buffers only if some store of its code could land
+/// outside the views its bind declares ([`stores_declared`]: by address,
+/// scalar stores, code not known, views picked from the heap unless
+/// [`heap_reads_declared`], a view not at a fixed place of a table entry of
+/// unordered access or around a root view, a table its bind did not go
+/// through ([`State::views_untold`]), the structure builder). Past the
+/// others it stays open, and a record is read from it unless a range
+/// declared written by a shader bound since the batch's pass touches the
+/// record ([`HostList::shaders_wrote_since`]): then it is clamped in a new
+/// batch, behind that shader. A list is told of every buffer view a storing
+/// shader gets for unordered access at each bind of it (tables with such a
+/// view are gone through at every bind, root views are declared at every
+/// bind: `crate::shadow::Shadow::shader_writes`), so the ranges kept since a
+/// pass are those of the shaders recorded behind it: a record outside them
+/// is as the pass read it. Copies end the batch in every setting, as before;
+/// so does a title barrier or sync only where a record's own address does
+/// not decide (0, 1, 2). The line `indirect clamps per frame` says the
+/// clamp passes, the batches and what ended them.
+///
+/// From ProjectLeonida/mandy 6b4a4fe612 (LEONIDA_INDIRECT_BATCH=4; after
+/// bfd6e580f's level 3, by what was declared since the list's reset). There,
+/// standing at the waterside save on an RTX 4060 Ti, 1,150 batch passes a
+/// frame with 1, 900 to 1,000 with 4 (780 to 840 ended by programs that pick
+/// views from the heap), and with [`heap_reads_declared`] (3bf15b5e0) 175 to
+/// 186: the card -3.67 +-0.43 ms a frame, the frame's median -2.11 +-0.69.
 fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
         Ok("2") => 2,
+        Ok("4") => 4,
         _ => 1,
     })
+}
+
+/// Whether lists keep what their shaders may write since their open batch's
+/// pass ([`HostList::shaders_write`]): with `VICTORY_INDIRECT_BATCH=4`.
+pub(crate) fn batch_spans() -> bool {
+    batches() == 4
+}
+
+/// Whether a program that picks buffer views from the heap by an index it
+/// computes keeps a batch of indirect records open past it when every store
+/// it makes goes through views its bind declares ([`stores_declared`],
+/// `VICTORY_INDIRECT_BATCH=4`): `VICTORY_BATCH_HEAP_READS=1` (off by
+/// default: any such program ends the batch). `crate::pipeline::stores_bound`
+/// already says no of every store through a view it did not find at a fixed
+/// place of a table or around a root view, a view picked from the heap among
+/// them, so what the extra rule leaves out is only programs that read
+/// through such views (upstream the 934 `CS_RaytracingResolve` dispatches a
+/// frame, whose material data is bindless, each of which ended the batch the
+/// next one read its record from).
+///
+/// From ProjectLeonida/mandy de4e4dc6d and 3bf15b5e0
+/// (LEONIDA_BATCH_HEAP_READS, on there: 928 batch passes a frame become 175
+/// to 186, 8 of them ended for stores not declared; the card -3.67 +-0.43
+/// ms a frame, the frame's median -2.11 +-0.69, RTX 4060 Ti 16 GB).
+fn heap_reads_declared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BATCH_HEAP_READS"))
+}
+
+/// Why [`stores_declared`] said no ([`BATCH_UNDECLARED`]).
+const UNDECLARED_BUILDER: usize = 0;
+const UNDECLARED_ADDRESS: usize = 1;
+const UNDECLARED_PAST_VIEWS: usize = 2;
+const UNDECLARED_HEAP: usize = 3;
+const UNDECLARED_UNBOUND: usize = 4;
+const UNDECLARED_UNTOLD: usize = 5;
+
+/// Whether all that the shaders of `p` can store to buffers goes through
+/// views bound to it, which a list is told of at every bind
+/// (`crate::shadow::Shadow::shader_writes`): no stage that stores does so
+/// otherwise than through a buffer view
+/// (`crate::pipeline::Translated::stores_past_views`) or picks its views
+/// from the heap by a number it computes (unless [`heap_reads_declared`]:
+/// what it writes through one of those is declared nowhere), and every
+/// store of every stage goes through a table entry or root view that the
+/// bind declares (`crate::pipeline::stores_bound`: not a view picked per
+/// lane, at an offset the program computes or past the first of a range; no
+/// until a thread of its own has looked). `builder`: it is the structure
+/// builder's, whose stores are not declared while it is quarantined. `Err`:
+/// why not ([`UNDECLARED_BUILDER`] and the others). From
+/// ProjectLeonida/mandy 6b4a4fe612 and de4e4dc6d (`stores_declared`).
+fn stores_declared(p: &HostPipeline, builder: bool) -> Result<(), usize> {
+    if builder {
+        return Err(UNDECLARED_BUILDER);
+    }
+    let heap_reads = heap_reads_declared();
+    for stage in &p.stages {
+        let t = stage.translated();
+        if !t.stores {
+            continue;
+        }
+        if t.stores_by_address {
+            return Err(UNDECLARED_ADDRESS);
+        }
+        if t.stores_past_views {
+            return Err(UNDECLARED_PAST_VIEWS);
+        }
+        if !heap_reads && t.host.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES) {
+            return Err(UNDECLARED_HEAP);
+        }
+        if !crate::pipeline::stores_bound(&stage.shader, t) {
+            return Err(UNDECLARED_UNBOUND);
+        }
+    }
+    Ok(())
+}
+
+/// Since the last line ([`batch_why_line`]): batch passes opened; batches
+/// ended by a shader that stores (0, 1, and 2 at the title's next wait or
+/// draw: [`BATCH_SYNC`], [`BATCH_DRAW`]), by one whose stores are not all
+/// declared (4), by a copy, for a record declared written since the pass
+/// (4), for a full table or another source; executions read from an open
+/// batch; ended at a title wait after shaders that store (0, 1, 2), at a new
+/// host list, at a draw after dispatches (2), for arguments read in place
+/// and in order; records clamped alone or in windows.
+static BATCH_WHY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+const BATCH_OPENED: usize = 0;
+const BATCH_STORED: usize = 1;
+const BATCH_UNDECLARED_ALL: usize = 2;
+const BATCH_COPIED: usize = 3;
+const BATCH_WRITTEN: usize = 4;
+const BATCH_FULL: usize = 5;
+const BATCH_READ: usize = 6;
+const BATCH_SYNC: usize = 7;
+const BATCH_LIST: usize = 8;
+const BATCH_DRAW: usize = 9;
+const BATCH_IN_PLACE: usize = 10;
+const BATCH_ALONE: usize = 11;
+
+/// Batches ended for stores not all declared, by why ([`stores_declared`]).
+static BATCH_UNDECLARED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn batch_count(what: usize) {
+    BATCH_WHY[what].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The line of indirect clamps, every second (with batches on): clamp
+/// passes per frame, batch passes, what ended batches and how many
+/// executions read from an open one ([`BATCH_WHY`]), and with
+/// `VICTORY_INDIRECT_BATCH=4` the shaders looked at by
+/// `crate::pipeline::stores_bound`.
+pub(crate) fn batch_why_line(frames: f64) {
+    let n = BATCH_WHY.each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames);
+    let u = BATCH_UNDECLARED.each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames);
+    let said = crate::pipeline::BOUND_SAID.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    if batches() == 0 || n.iter().all(|&v| v == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "indirect clamps per frame (VICTORY_INDIRECT_BATCH={}, VICTORY_BATCH_HEAP_READS={}): {:.0} clamp passes ({:.0} batch passes, \
+         {:.0} alone or in windows), {:.0} executions read from an open batch; batches ended by a storing shader {:.0}, by one whose \
+         stores are not all declared {:.0} (builder {:.0}, by address {:.0}, scalar stores or code not known {:.0}, views picked from \
+         the heap {:.0}, a view not declared at its bind or not looked at yet {:.0}, a table its bind did not go through {:.0}), by a \
+         copy {:.0}, for a record declared written since the pass {:.0}, for a full table or another source {:.0}, at a title wait \
+         after stores {:.0}, at a draw after dispatches {:.0}, at a new host list {:.0}, for arguments in place and in order {:.0}; \
+         shaders looked at since: {} store through bound views alone, {} not",
+        batches(),
+        u8::from(heap_reads_declared()),
+        n[BATCH_OPENED] + n[BATCH_ALONE],
+        n[BATCH_OPENED],
+        n[BATCH_ALONE],
+        n[BATCH_READ],
+        n[BATCH_STORED],
+        n[BATCH_UNDECLARED_ALL],
+        u[UNDECLARED_BUILDER],
+        u[UNDECLARED_ADDRESS],
+        u[UNDECLARED_PAST_VIEWS],
+        u[UNDECLARED_HEAP],
+        u[UNDECLARED_UNBOUND],
+        u[UNDECLARED_UNTOLD],
+        n[BATCH_COPIED],
+        n[BATCH_WRITTEN],
+        n[BATCH_FULL],
+        n[BATCH_SYNC],
+        n[BATCH_DRAW],
+        n[BATCH_LIST],
+        n[BATCH_IN_PLACE],
+        said[0],
+        said[1],
+    );
 }
 
 /// Whether a full wait of the title's (a barrier on buffers, a pipeline
@@ -907,7 +1085,8 @@ struct Batch {
     table: crate::indirect::batch::Table,
     scratch: ID3D12Resource,
     /// Dispatches since, which may have written arguments
-    /// (`VICTORY_INDIRECT_BATCH=2`).
+    /// (`VICTORY_INDIRECT_BATCH=2`; with 4, shaders whose stores are all
+    /// declared).
     wrote: bool,
 }
 
@@ -991,6 +1170,13 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// The last bind left a buffer view of unordered access of a storing
+    /// stage's tables or root views undeclared (no table, heap or host heap
+    /// for it, no view, a table too big, a root view past its declared
+    /// range): what it writes there was declared nowhere
+    /// (`VICTORY_INDIRECT_BATCH=4`, [`State::stores_told`]). From
+    /// ProjectLeonida/mandy 6b4a4fe612.
+    views_untold: bool,
     /// Nothing that writes through shaders, copies or clears was recorded
     /// in this host list since the title's last full wait ([`quiet_waits`]).
     quiet: bool,
@@ -2812,6 +2998,8 @@ impl State {
         // What the dynamic slots made from here on show is this list's to keep
         // (`crate::descriptor::host::keep_by_list`, ProjectLeonida/mandy 9899a9801).
         let _keeping = crate::descriptor::host::keeping(list);
+        // (What this bind leaves undeclared, `VICTORY_INDIRECT_BATCH=4`.)
+        self.views_untold = false;
         if crate::host::upcheck::on() {
             crate::host::upcheck::user(&p.name);
         }
@@ -3158,6 +3346,11 @@ impl State {
                         None
                     }
                 };
+                // (A storing stage's root view left undeclared: the builder
+                // quarantined. `VICTORY_INDIRECT_BATCH=4`.)
+                if t.stores && !writes {
+                    self.views_untold = true;
+                }
                 if !self.root_uav(list, address, param, compute, writes) {
                     return false;
                 }
@@ -3233,6 +3426,11 @@ impl State {
                 once!("a root UAV with nothing to bind: the draw is dropped");
                 return false;
             };
+            // A root descriptor has no size: stores past the declared range
+            // land in the copy all the same (`VICTORY_INDIRECT_BATCH=4`).
+            if writes && limit < s.left(a) {
+                self.views_untold = true;
+            }
             ready(a, &s);
             // From the 16 bytes below: the shader adds the rest.
             // SAFETY: a live buffer.
@@ -4850,7 +5048,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
-        self.buffers_written();
+        self.dispatch_wrote(p);
         crate::list::bump(&DISPATCHED);
         // From edsuuu/VI-BR-PORT 8543bcab6
         crate::rtcalls::dispatched(p, Some([x, y, z]));
@@ -5763,7 +5961,17 @@ impl State {
             host.tabled_in(index, crate::descriptor::host::is_texture_view(&view), frame);
             return settled;
         }
+        self.untold(kind);
         false
+    }
+
+    /// A view of `kind` the walk of a stage's tables did not go through:
+    /// with a storing stage, one of unordered access leaves what it writes
+    /// declared nowhere ([`State::views_untold`]).
+    fn untold(&mut self, kind: ResourceType) {
+        if kind == ResourceType::Uav && STORES.get() {
+            self.views_untold = true;
+        }
     }
 
     /// [`State::table_entry`] of a table entry not made afresh, left out
@@ -5813,6 +6021,7 @@ impl State {
     fn fresh_entry(&mut self, list: &HostList, kind: ResourceType, handle: u64, frame: u64, mode: MemoMode) {
         let work = |state: &mut State| {
             let Some(view) = crate::descriptor::view(handle) else {
+                state.untold(kind);
                 return false;
             };
             if crate::host::srv_cache() && kind == ResourceType::Srv {
@@ -5962,10 +6171,15 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         let mode = tables_memo();
         if mode == MemoMode::Off {
-            return self.tables_walk(list, plan, compute, mode);
+            let made = self.tables_walk(list, plan, compute, mode);
+            // The list views' copies of the draw's tables, in one call
+            // (`VICTORY_LIST_COPIES_BATCHED`; nothing to do without).
+            crate::descriptor::host::flush_list_copies();
+            return made;
         }
         let started = std::time::Instant::now();
         let made = self.tables_walk(list, plan, compute, mode);
+        crate::descriptor::host::flush_list_copies();
         memo_walked(started.elapsed().as_nanos() as u64);
         made
     }
@@ -6011,6 +6225,7 @@ impl State {
                 last = (g, resolved);
             }
             let Some((table, heap)) = last.1 else {
+                self.untold(group.entries[e].kind);
                 continue;
             };
             let u = &group.entries[e];
@@ -6018,9 +6233,11 @@ impl State {
             // (An entry past the table's heap: as before, whichever heap holds it.)
             let heap = if heap.index(handle).is_some() { Some(heap) } else { self.heap_of(handle) };
             let Some(heap) = heap else {
+                self.untold(u.kind);
                 continue;
             };
             let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
+                self.untold(u.kind);
                 continue;
             };
             self.direct_entry(list, u.kind, host, index, handle, frame, mode);
@@ -6031,17 +6248,24 @@ impl State {
             if !selected_slot(&fresh, slot) {
                 continue;
             }
+            // (A table of unordered access views not gone through,
+            // `VICTORY_INDIRECT_BATCH=4`.)
+            let untold = group.has_uav && STORES.get();
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                self.views_untold |= untold;
                 continue;
             };
             let entries = &group.entries;
             let Some(heap) = self.heap_of(table) else {
+                self.views_untold |= untold;
                 continue;
             };
             if heap.samplers() || (table - heap.start) % 32 != 0 {
+                self.views_untold |= untold;
                 continue;
             }
             let Some(host) = heap.host() else {
+                self.views_untold |= untold;
                 continue;
             };
             let mut selected: Few<u32, 16> = Few::default();
@@ -6065,6 +6289,7 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                self.views_untold |= untold;
                 continue;
             }
             // The table and what its entries hold (record words).
@@ -6137,7 +6362,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, first_ready: None, ready: Vec::new() });
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -6184,6 +6409,8 @@ impl State {
                             if kind == ResourceType::Srv {
                                 listed.ready = (list.write_epoch(), tested.0, depth);
                             }
+                        } else {
+                            self.untold(kind);
                         }
                     }
                     if let Some(title) = title_first
@@ -6492,7 +6719,53 @@ impl State {
         self.lead_clean = None;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
-            batch => *batch = None,
+            batch => {
+                if batch.take().is_some() {
+                    batch_count(BATCH_STORED);
+                }
+            }
+        }
+    }
+
+    /// [`State::buffers_written`] for a dispatch of `p`: with
+    /// `VICTORY_INDIRECT_BATCH=4` the open batch stays open past it if all
+    /// it can store is declared ([`State::stores_told`]).
+    fn dispatch_wrote(&mut self, p: &HostPipeline) {
+        if batches() != 4 {
+            return self.buffers_written();
+        }
+        self.end_lean(RUN_DISPATCH);
+        self.quiet = false;
+        self.lead_clean = None;
+        self.stores_told(p);
+    }
+
+    /// With `VICTORY_INDIRECT_BATCH=4`: a dispatch or draw of `p` was
+    /// recorded whose shaders may store to buffers. Whether the open batch
+    /// stays open past it: only if all it can store goes through views the
+    /// list was told of when it was bound ([`stores_declared`]), and the
+    /// bind went through all of them ([`State::views_untold`]); what it may
+    /// have written is then known by address when a record is asked for
+    /// ([`HostList::shaders_wrote_since`]). From ProjectLeonida/mandy
+    /// 6b4a4fe612 (`stores_told`).
+    fn stores_told(&mut self, p: &HostPipeline) {
+        let declared = if self.views_untold {
+            Err(UNDECLARED_UNTOLD)
+        } else {
+            stores_declared(p, crate::pipeline::is_builder(self.pipeline as This))
+        };
+        match declared {
+            Ok(()) => {
+                if let Some(batch) = &mut self.batch {
+                    batch.wrote = true;
+                }
+            }
+            Err(why) => {
+                if self.batch.take().is_some() {
+                    batch_count(BATCH_UNDECLARED_ALL);
+                    BATCH_UNDECLARED[why].fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -6501,7 +6774,16 @@ impl State {
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         self.drew_any = true;
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            // (With `VICTORY_INDIRECT_BATCH=4` a known pipeline's stores are
+            // told apart by address, if they are all declared.)
+            match p {
+                Some(p) if batches() == 4 => self.stores_told(p),
+                _ => {
+                    if self.batch.take().is_some() {
+                        batch_count(BATCH_STORED);
+                    }
+                }
+            }
             self.end_lean(RUN_STORE);
             self.dirty(DREW);
         }
@@ -6522,7 +6804,9 @@ impl State {
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
         self.window = None;
-        self.batch = None;
+        if self.batch.take().is_some() {
+            batch_count(BATCH_COPIED);
+        }
         self.end_lean(RUN_COPY);
         self.quiet = false;
         self.dirty(OTHER_WRITE);
@@ -6725,8 +7009,11 @@ impl State {
             CARD_CUTS[2].fetch_add(1, Ordering::Relaxed);
         }
         CARD_CUTS[1].fetch_add(1, Ordering::Relaxed);
-        if self.batch.as_ref().is_some_and(|b| b.wrote) {
+        // (Not with 4: there an execution's own record says whether the
+        // batch has it.)
+        if batches() != 4 && self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
+            batch_count(BATCH_SYNC);
         }
     }
 
@@ -6740,40 +7027,54 @@ impl State {
         } else {
             self.end_lean(if quiet { RUN_SYNC_QUIET } else { RUN_SYNC });
         }
-        if self.batch.as_ref().is_some_and(|b| b.wrote) {
+        // (Not with 4: there an execution's own record says whether the
+        // batch has it.)
+        if batches() != 4 && self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
+            batch_count(BATCH_SYNC);
         }
     }
 
-    /// Where the clamped record of `kind` at `arguments` of the copy `args`
-    /// is, from the open batch or a new one ([`batches`]). `None` if it
-    /// cannot be clamped in one.
+    /// Where the clamped record of `kind` at `arguments` (`len` bytes) of
+    /// the copy `args` is, from the open batch or a new one ([`batches`]).
+    /// `None` if it cannot be clamped in one.
     fn batched(
         &mut self,
         list: &HostList,
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
+        len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
+        let mode = batches();
         // Another host list, or this one after its reset ([`windows`]).
-        if list.first_use(BATCH_USE) {
-            self.batch = None;
+        if list.first_use(BATCH_USE) && self.batch.take().is_some() {
+            batch_count(BATCH_LIST);
         }
         // A draw after dispatches waits for them. (As a title wait did,
         // whatever `run_through_quiet_syncs` says: a batch pass may follow.)
+        // With 4 the record's own address says whether the batch has it.
         if kind != DISPATCH {
             self.end_lean(RUN_ALONE);
-            if self.batch.as_ref().is_some_and(|b| b.wrote) {
+            if mode != 4 && self.batch.as_ref().is_some_and(|b| b.wrote) {
                 self.batch = None;
+                batch_count(BATCH_DRAW);
             }
         }
         let (id, offset) = (args.id(), args.offset(arguments));
-        if let Some(b) = &mut self.batch
-            && let Some(at) = b.table.place(id, offset, kind)
-        {
-            return Some((b.scratch.clone(), at));
+        if let Some(b) = &mut self.batch {
+            // (With 4: a shader bound since the batch's pass may write the
+            // record: it is clamped in a new batch, behind that shader.)
+            if mode == 4 && list.shaders_wrote_since(arguments, len) {
+                batch_count(BATCH_WRITTEN);
+            } else if let Some(at) = b.table.place(id, offset, kind) {
+                batch_count(BATCH_READ);
+                return Some((b.scratch.clone(), at));
+            } else {
+                batch_count(BATCH_FULL);
+            }
         }
         self.batch = None;
         let lead = self.pass_lead(list);
@@ -6781,6 +7082,13 @@ impl State {
         self.clamp_recorded(lead);
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        // What shaders are bound to write is kept from this pass on (with 4:
+        // the execution itself is bound after this, and what it writes is
+        // another execution's record).
+        if mode == 4 {
+            list.batch_opened();
+        }
+        batch_count(BATCH_OPENED);
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at))
@@ -6980,15 +7288,15 @@ impl State {
         // `VICTORY_INDIRECT_BATCH=1` does for every batch).
         let alone = ordered && in_place_alone();
         if ordered {
-            if alone || self.batch.as_ref().is_some_and(|b| b.wrote) {
-                self.batch = None;
+            if (alone || self.batch.as_ref().is_some_and(|b| b.wrote)) && self.batch.take().is_some() {
+                batch_count(BATCH_IN_PLACE);
             }
             self.window = None;
         }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            self.batched(list, &args, arguments, kind, len)
         } else {
             None
         };
@@ -7084,6 +7392,7 @@ impl State {
                 // (It writes the list's budget: the next pass waits for it.)
                 if bounded.is_some() {
                     self.lead_clean = None;
+                    batch_count(BATCH_ALONE);
                 }
                 // Its full wait after it covers all recorded before; the
                 // execution and what comes after it may break that again.
@@ -7149,7 +7458,7 @@ impl State {
             self.mesh_scissor(list, false);
         }
         if kind == DISPATCH {
-            self.buffers_written();
+            self.dispatch_wrote(p);
         } else {
             self.drew(list, Some(p));
         }
@@ -7476,6 +7785,12 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
+    /// With `VICTORY_LINE_REUSE=2` ([`crate::host::line_reuse::lean`]): the
+    /// first of the epoch's readers, kept here, `ready` the rest: most tables
+    /// have one (each was a vector's allocation, 0.18 ms a frame on each
+    /// translating thread in the t69 profile). The readers are this one, then
+    /// those of `ready`, in that order.
+    first_ready: Option<ReadyReader>,
     ready: Vec<ReadyReader>,
 }
 
@@ -7507,7 +7822,7 @@ impl FreshTable {
         if self.epoch != epoch {
             return None;
         }
-        self.ready.iter().find(|r| r.same_reader(reader)).map(|r| r.depth)
+        self.first_ready.iter().chain(&self.ready).find(|r| r.same_reader(reader)).map(|r| r.depth)
     }
 
     /// `reader` had the table brought up to date at `epoch` (the first 16
@@ -7515,11 +7830,19 @@ impl FreshTable {
     fn note_ready(&mut self, epoch: u64, mut reader: ReadyReader, depth: bool) {
         if self.epoch != epoch {
             self.epoch = epoch;
+            self.first_ready = None;
             self.ready.clear();
         }
-        if self.ready.len() < 16 {
+        if usize::from(self.first_ready.is_some()) + self.ready.len() < 16 {
             reader.depth = depth;
-            self.ready.push(reader);
+            // (`VICTORY_LINE_REUSE=2`: the first one in place, before the
+            // others in their order.)
+            if self.first_ready.is_none() && self.ready.is_empty() && crate::host::line_reuse::lean() {
+                crate::host::line_reuse::avoided(u64::from(self.ready.capacity() == 0));
+                self.first_ready = Some(reader);
+            } else {
+                self.ready.push(reader);
+            }
         }
     }
 }
@@ -8499,7 +8822,9 @@ mod zero_alloc_tests {
 
     #[test]
     fn fresh_table_readers_match_and_clear_by_epoch() {
-        let mut table = FreshTable { first: 10, epoch: 0, ready: Vec::new() };
+        // (Its vector as without `VICTORY_LINE_REUSE=2`, whatever is set.)
+        crate::host::line_reuse::LEAN_IN_TEST.set(Some(false));
+        let mut table = FreshTable { first: 10, epoch: 0, first_ready: None, ready: Vec::new() };
         let r = |plan: usize, direct_len: usize, stores: bool, tested_depth: usize| ReadyReader {
             plan,
             tested_depth,
@@ -8526,6 +8851,40 @@ mod zero_alloc_tests {
         assert_eq!(table.ready.len(), 1);
         assert_eq!(table.find_ready(2, &r3), Some(true));
         assert_eq!(table.find_ready(1, &r3), None);
+        crate::host::line_reuse::LEAN_IN_TEST.set(None);
+    }
+
+    /// `VICTORY_LINE_REUSE=2`: a table whose first reader is kept in place
+    /// finds what one with all of them in its vector finds, epoch by epoch.
+    #[test]
+    fn fresh_table_first_reader_in_place_finds_the_same() {
+        use crate::host::line_reuse::LEAN_IN_TEST;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut plain = FreshTable { first: 0, epoch: 0, first_ready: None, ready: Vec::new() };
+        let mut lean = FreshTable { first: 0, epoch: 0, first_ready: None, ready: Vec::new() };
+        let mut epoch = 1;
+        for _ in 0..20_000 {
+            if next(8) == 0 {
+                epoch += 1;
+            }
+            let reader = ReadyReader { plan: next(6), tested_depth: next(2), direct_len: next(3), stores: next(2) == 0, depth: false };
+            let depth = next(2) == 0;
+            let found = plain.find_ready(epoch, &reader);
+            assert_eq!(lean.find_ready(epoch, &reader), found);
+            if found.is_none() {
+                LEAN_IN_TEST.set(Some(false));
+                plain.note_ready(epoch, reader, depth);
+                LEAN_IN_TEST.set(Some(true));
+                lean.note_ready(epoch, reader, depth);
+                LEAN_IN_TEST.set(None);
+            }
+            assert_eq!(plain.ready.len(), usize::from(lean.first_ready.is_some()) + lean.ready.len());
+        }
+        assert!(plain.first_ready.is_none());
     }
 
     #[test]
@@ -8664,5 +9023,73 @@ mod card_cut_tests {
         open(&mut s);
         s.lean_broken();
         assert_eq!(s.lean_why, RUN_COPY);
+    }
+}
+
+/// `VICTORY_INDIRECT_BATCH=4`: what a list keeps of what its shaders may
+/// write since its open batch's pass. From ProjectLeonida/mandy 6b4a4fe612.
+#[cfg(test)]
+mod batch_spans_tests {
+    /// A record a culling pass was bound to before the pass is read from the
+    /// batch, one a shader is bound to behind the pass is not, and the next
+    /// batch begins with nothing.
+    #[test]
+    fn what_shaders_may_write_is_kept_since_the_pass() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        // A culling pass at the list's start, bound to an argument buffer of 64 records.
+        list.shaders_write(0x1000, 64 * 32);
+        assert!(list.shaders_wrote_since(0x1000 + 5 * 32, 12));
+        // A batch is opened behind it: its pass reads the records as that pass left them.
+        list.batch_opened();
+        assert!(!list.shaders_wrote_since(0x1000 + 5 * 32, 12), "4 reads it from the batch");
+        // A skinning pass behind the batch's pass, bound to other memory: nothing changes.
+        list.shaders_write(0x9000, 4096);
+        assert!(!list.shaders_wrote_since(0x1000 + 5 * 32, 12));
+        // A pass bound to records 8 to 15: those are clamped behind it, the others are not.
+        list.shaders_write(0x1000 + 8 * 32, 8 * 32);
+        assert!(list.shaders_wrote_since(0x1000 + 8 * 32, 12));
+        assert!(list.shaders_wrote_since(0x1000 + 15 * 32, 12));
+        assert!(list.shaders_wrote_since(0x1000 + 7 * 32 + 24, 12), "a record that reaches into the range");
+        assert!(!list.shaders_wrote_since(0x1000 + 7 * 32, 12));
+        assert!(!list.shaders_wrote_since(0x1000 + 16 * 32, 12));
+        // The batch opened for one of them begins with nothing declared.
+        list.batch_opened();
+        assert!(!list.shaders_wrote_since(0x1000 + 8 * 32, 12));
+        // A reset list has nothing.
+        list.shaders_write(0x1000, 64);
+        list.close();
+        list.reset();
+        assert!(!list.shaders_wrote_since(0x1000, 64));
+    }
+
+    /// The switches are off by default: batches as before, no ranges kept.
+    #[test]
+    fn level_four_is_off_by_default() {
+        if std::env::var_os("VICTORY_INDIRECT_BATCH").is_none() {
+            assert_eq!(super::batches(), 1);
+            assert!(!super::batch_spans());
+        }
+    }
+
+    /// With 4 a storing dispatch whose bind left a view undeclared ends the
+    /// batch; the state's flag is set only for a storing stage's views of
+    /// unordered access.
+    #[test]
+    fn an_untold_view_is_only_one_a_storing_stage_writes() {
+        use victory_shader::native::ResourceType;
+        let mut s = super::State::default();
+        super::STORES.set(false);
+        s.untold(ResourceType::Uav);
+        assert!(!s.views_untold);
+        super::STORES.set(true);
+        s.untold(ResourceType::Srv);
+        assert!(!s.views_untold);
+        s.untold(ResourceType::Uav);
+        assert!(s.views_untold);
     }
 }

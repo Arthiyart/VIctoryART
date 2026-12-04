@@ -868,7 +868,7 @@ const KIND_NAMES: [&str; KINDS] = ["the submitting thread", "the wide pool", "th
 /// Per kind: ns, ns on a slow core, ns on a core shared with another of ours, pieces.
 static T: [[AtomicU64; 4]; KINDS] = [const { [const { AtomicU64::new(0) }; 4] }; KINDS];
 /// The wide pool per thread (by its number): ns.
-const WORKERS: usize = 8;
+const WORKERS: usize = 16;
 static W: [AtomicU64; WORKERS] = [const { AtomicU64::new(0) }; WORKERS];
 /// The wide pool's jobs: ns from queued to begun, and how many.
 static QUEUE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -939,7 +939,9 @@ pub(super) fn line(frames: f64) {
     }
     if clocked() {
         let t: Vec<[f64; 4]> = T.iter().map(|k| k.each_ref().map(|n| n.swap(0, Relaxed) as f64)).collect();
-        let w: Vec<f64> = W.iter().map(|n| n.swap(0, Relaxed) as f64 / 1e6 / frames).collect();
+        // (Eight shown at least, as before; more with `VICTORY_WIDE_THREADS`.)
+        let shown = crate::shadow::wide_threads().clamp(8, WORKERS);
+        let w: Vec<f64> = W.iter().map(|n| n.swap(0, Relaxed) as f64 / 1e6 / frames).take(shown).collect();
         let q = QUEUE.each_ref().map(|n| n.swap(0, Relaxed) as f64);
         tracing::info!("{}", threads_text(&t, &w, q, frames));
     }

@@ -27,6 +27,8 @@ mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod frame_rate;
+#[cfg(windows)]
+pub mod heap_sites;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;

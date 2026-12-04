@@ -630,7 +630,11 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     // (`VICTORY_PLACED_FEEDS`: a fill fed by a copy at its place ahead of it
     // is not held up by flights; it stays on the CPU, behind that copy.)
     let mut feeds = place::feeds_on().then(place::Feeds::<()>::default);
+    // (`VICTORY_PLACED_FILL_CARD`: a fill the card reads out of a copy's host
+    // copy at its draw is not held up by flights, and is not done here.)
+    let carded = place::carded_now(runs, written);
     for list in runs {
+        let at = std::ptr::from_ref::<HostList>(list) as usize;
         for (i, step) in list.deferred().copies.iter().enumerate() {
             let fed = feeds.as_mut().is_some_and(|f| f.step(step, written));
             does.push(match step {
@@ -648,7 +652,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     Does::Fill {
                         src: *src,
                         len: *len,
-                        asked: held && !fed,
+                        asked: held && !fed && !(held && !carded.is_empty() && carded.contains(&(at, i))),
                         to: to.is_some(),
                     }
                 }
@@ -670,7 +674,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            steps.push((at, i));
         }
     }
     (does, steps)
@@ -1268,8 +1272,12 @@ const WRITTEN_LATE: &str = "a fill reads a place the title was found writing aft
 // From readmet3xt-lab/foxhound 1af17abf3 (Biskwit/VIctory-reloaded 821867c).
 pub(super) struct Slots {
     ops: Vec<(usize, u32, u64, u32)>,
-    between: ID3D12Resource,
+    /// (`None`: no steps on the card, only [`Slots::carded`] ones.)
+    between: Option<ID3D12Resource>,
     parts: usize,
+    /// Slots of fills the card reads out of a copy's host copy, each with
+    /// its buffer (`super::place::fill_card`, `VICTORY_PLACED_FILL_CARD`).
+    carded: Vec<super::place::CardSlot>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the slots are written by one
@@ -1282,7 +1290,13 @@ impl Slots {
     /// in a street, two descriptors each: on several threads, a slot always
     /// on the same one, in the steps' order.)
     pub(super) fn write(self) {
-        let Slots { ops, between, parts } = self;
+        let Slots { ops, between, parts, carded } = self;
+        // (After the steps' own: a slot is in one or the other.)
+        let carded = || super::place::write_card_slots(&carded);
+        let Some(between) = between else {
+            carded();
+            return;
+        };
         crate::land::each_view(true, parts, &|part| {
             if slots_batched() {
                 let mine: Vec<(usize, u32, u64, u32)> =
@@ -1297,6 +1311,23 @@ impl Slots {
                 }
             }
         });
+        carded();
+    }
+
+    /// No steps on the card: for [`Slots::carded`] alone.
+    pub(super) fn none() -> Slots {
+        Slots {
+            ops: Vec::new(),
+            between: None,
+            parts: 1,
+            carded: Vec::new(),
+        }
+    }
+
+    /// The slots of fills the card reads out of a copy's host copy, written
+    /// with these (`VICTORY_PLACED_FILL_CARD`).
+    pub(super) fn carded(&mut self, slots: Vec<super::place::CardSlot>) {
+        self.carded.extend(slots);
     }
 }
 
@@ -1626,6 +1657,7 @@ impl Host {
         // the submission ([`Slots::write`]); else written here, as always.
         // From readmet3xt-lab/foxhound 1af17abf3.
         let slots = later.then(|| Slots {
+            carded: Vec::new(),
             ops: ops
                 .iter()
                 .filter_map(|op| match op.to {
@@ -1633,7 +1665,7 @@ impl Host {
                     _ => None,
                 })
                 .collect(),
-            between: own.between.clone(),
+            between: Some(own.between.clone()),
             parts,
         });
         if !later {
@@ -1675,11 +1707,15 @@ impl Host {
         // into upload memory that holds them until its lists are reset.
         let mut cpu = Vec::new();
         if late::on() {
+            // (Nor those the card reads out of a copy's host copy,
+            // `VICTORY_PLACED_FILL_CARD`: no CPU fill, nothing to learn.)
+            let carded = place::carded_now(runs, written);
             for list in runs {
                 let at = std::ptr::from_ref::<HostList>(list) as usize;
                 for (i, step) in list.deferred().copies.iter().enumerate() {
                     if let &Step::Fill(dst, src, len, _) = step
                         && !steps.contains(&(at, i))
+                        && !carded.contains(&(at, i))
                     {
                         cpu.push((dst, src, len));
                     }

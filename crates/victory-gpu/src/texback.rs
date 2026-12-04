@@ -99,8 +99,14 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
-    !kinds.is_empty()
-        && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+    if kinds.is_empty() || !crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k)) {
+        return false;
+    }
+    // `VICTORY_RECOMP_READBACK`: not in memory the title's allocator said
+    // its CPU does not read (`crate::recomp_mem`; from ReTerryDavis/ReVIctory
+    // ee24708fee). Unknown memory is read back as before.
+    !(crate::recomp_mem::mode() != 0
+        && crate::resource::texture_memory(resource).is_some_and(|(at, _)| crate::recomp_mem::texture_not_back(at as u64)))
 }
 
 /// Whether copies and resolves into textures the title fills go back into
@@ -150,13 +156,70 @@ fn landing_guard() -> TicketGuard<'static> {
 }
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
+/// Changes of mapping told to the tickets so far ([`remapped`]; counted
+/// before their invalidation takes [`TICKETS`]), for [`Target::make_beside`].
+static REMAPS: AtomicU64 = AtomicU64::new(0);
+
 fn track(owner: usize, at: usize, end: usize, copy: bool, subs: u64) -> Arc<Ticket> {
+    track_if(owner, at, end, copy, subs, None).expect("a ticket tracked unconditionally")
+}
+
+/// [`track`]; with `seen`, only if no change of mapping was told to the
+/// tickets since [`REMAPS`] read `seen` (looked at under [`TICKETS`], which
+/// that change's invalidation takes after counting itself): `None` if one
+/// was.
+fn track_if(owner: usize, at: usize, end: usize, copy: bool, subs: u64, seen: Option<u64>) -> Option<Arc<Ticket>> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true), copy, subs: AtomicU64::new(subs) });
     let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
+    if seen.is_some_and(|seen| REMAPS.load(Ordering::SeqCst) != seen) {
+        return None;
+    }
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
-    ticket
+    Some(ticket)
+}
+
+/// Whether the translating threads make a read-back target without
+/// standing at the lock against changes of title memory's mapping
+/// (`VICTORY_TEXBACK_MAKE_NO_WAIT=1`; off unless set). Ours.
+///
+/// Why. Walking runs on identical builds and settings gave medians of 33.3
+/// to 37.1 ms (t72-t77): the slow ones are those with long stretches of the
+/// title's streaming. While it streams, its thread maps pages one by one
+/// (`VICTORY_MAP_THREADS=1`), each change holding the lock of
+/// [`crate::watch::title_memory_remapping`] alone across its host calls
+/// (0.2 to 4 ms a page in the world), back to back; the lock lets no reader
+/// in while a change waits for it. [`Target::make`] took it on the threads
+/// of ours that translate lists (`VICTORY_THIN`): those threads stood there
+/// ~14 ms a frame on average in profile t74 (`Target::make` inclusive,
+/// almost all in `RwLock::read_contended`), and much more while the title
+/// streams. Over 24 runs the translating threads' time "not running" (wall
+/// minus their own processor time) follows the read-backs that found that
+/// lock taken (`VICTORY_TEXBACK_NO_WAIT`'s count) with r = 0.97, and frames
+/// over 50 ms follow it with r = 0.85: lists stay untranslated, the line
+/// stands at "lists being translated" and at memory values those lists
+/// write, the card goes idle (t77-same-3: 13 s at 40-50 ms a frame, THIN
+/// not running 50-114 ms a frame against 9-20 outside them).
+///
+/// Exact. Nothing [`Target::make`] reads is moved by a change of mapping
+/// (the title's resource record and our host copy; with
+/// `VICTORY_TEXBACK_CHECK` the range's bytes, through a read that fails
+/// rather than faults). What the lock gave was the order of the ticket's
+/// registration against the changes, each of which invalidates under
+/// [`TICKETS`] every ticket overlapping it before it unmaps and again once
+/// it has mapped ([`remapped`]). Made beside a change, the ticket is
+/// registered only if no change was told to the tickets between the look
+/// and the registration ([`REMAPS`], [`track_if`]); then every later change
+/// finds it registered and invalidates it if it overlaps, as for a target
+/// made just before that change began. A change in between, a read of the
+/// range that fails (a page away for the moment), or no ticket ever tracked
+/// yet: the target is made with the lock, as before. So each outcome is one
+/// the lock allowed (made before the change, or after it); none writes
+/// where the old one would not.
+pub(crate) fn make_no_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXBACK_MAKE_NO_WAIT"))
 }
 
 fn invalidate(matches: impl Fn(&Ticket) -> bool) {
@@ -181,6 +244,8 @@ pub(crate) fn replaced(at: usize) {
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
+    // (Before the invalidation takes the lock: `track_if`.)
+    REMAPS.fetch_add(1, Ordering::SeqCst);
     let end = at.saturating_add(len);
     invalidate(|ticket| at < ticket.end && ticket.at < end);
 }
@@ -231,7 +296,29 @@ impl Target {
         if copy && host.base != 0 {
             return None;
         }
-        let _mapping = crate::watch::title_memory_reading();
+        // A change of mapping under way (or waited for): counted, and with
+        // VICTORY_TEXBACK_MAKE_NO_WAIT made beside it if that is exact.
+        let now = crate::watch::title_memory_reading_now();
+        let _mapping = match now {
+            Some(mapping) => mapping,
+            None => {
+                use crate::land::{count, spent, stat};
+                count(stat::TB_MAKE_BUSY, 1);
+                if make_no_wait() {
+                    match Self::make_beside(resource, &host, copy, subs) {
+                        Some(made) => {
+                            count(stat::TB_MAKE_BESIDE, 1);
+                            return made;
+                        }
+                        None => count(stat::TB_MAKE_AGAIN, 1),
+                    }
+                }
+                let standing = std::time::Instant::now();
+                let mapping = crate::watch::title_memory_reading();
+                spent(stat::TB_MAKE_WAIT, standing);
+                mapping
+            }
+        };
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         // From kyokyotosh/VIctory-6700XT cdb1b9ac2
@@ -244,6 +331,40 @@ impl Target {
         }
         let ticket = track(resource as usize, at, end, copy, subs);
         Some(Self { copy: host, layout, ticket, before })
+    }
+
+    /// [`Target::make`] beside a change of mapping, without its lock
+    /// ([`make_no_wait`]): what it makes (`Some(None)`: nothing, as with the
+    /// lock: not a placed texture), or `None` to be made with the lock after
+    /// all (a change told to the tickets meanwhile, a read of the range that
+    /// failed, or no ticket ever tracked).
+    fn make_beside(
+        resource: This,
+        host: &Arc<crate::resource::HostTexture>,
+        copy: bool,
+        subs: u64,
+    ) -> Option<Option<Self>> {
+        // (Until a ticket is tracked a change's invalidation looks at none.)
+        if !TRACKING.load(Ordering::Acquire) {
+            return None;
+        }
+        let seen = REMAPS.load(Ordering::SeqCst);
+        let Some((layout, at, size)) = crate::resource::title_texture(resource) else {
+            return Some(None);
+        };
+        let Some(end) = at.checked_add(size).filter(|&end| at != 0 && end > at) else {
+            return Some(None);
+        };
+        let mut before = Vec::new();
+        if check() {
+            before = vec![0u8; size];
+            // (Fails rather than faults on a page away for the moment.)
+            if !crate::host::read_into(at as *const u8, &mut before) {
+                return None;
+            }
+        }
+        let ticket = track_if(resource as usize, at, end, copy, subs, Some(seen))?;
+        Some(Some(Self { copy: host.clone(), layout, ticket, before }))
     }
 
     /// What `other` (stale, of the same texture) was to send back goes back
@@ -1180,6 +1301,26 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000, false, u64::MAX).valid.load(Ordering::Acquire));
+    }
+
+    // VICTORY_TEXBACK_MAKE_NO_WAIT: a ticket looked up beside a change is
+    // registered only if no change was told to the tickets in between, and
+    // every change after its registration invalidates it as any other.
+    #[test]
+    fn a_ticket_made_beside_a_change_is_registered_only_with_no_change_in_between() {
+        let seen = REMAPS.load(Ordering::SeqCst);
+        remapped(0x7_0000_0000, 0x1000);
+        assert!(track_if(96, 0x6_0000_0000, 0x6_0000_1000, false, u64::MAX, Some(seen)).is_none());
+        // (Other tests change mappings beside this one: until none did.)
+        let ticket = (0..1000)
+            .find_map(|_| {
+                let seen = REMAPS.load(Ordering::SeqCst);
+                track_if(97, 0x6_0000_0000, 0x6_0000_1000, false, u64::MAX, Some(seen))
+            })
+            .expect("a quiet moment");
+        assert!(ticket.valid.load(Ordering::Acquire));
+        remapped(0x6_0000_0800, 0x100);
+        assert!(!ticket.valid.load(Ordering::Acquire));
     }
 
     // From voidopcode/vilocity ee93826c8.

@@ -711,6 +711,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if !this.is_null() {
             crate::title_waits::submitted(queue(this).kind, lists.len());
         }
+        // Counted for the graphics heap's twin (`VICTORY_HEAP_TWIN`; nothing
+        // without it). From codefloe.com/TrustNo1/Darner ea36ba9.
+        crate::heap_twin::title_submits(lists);
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
@@ -1299,6 +1302,8 @@ extern "system" fn present(
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
+        #[cfg(not(feature = "diagnostics"))]
+        ab_frame();
         return S_OK;
     }
     #[cfg(windows)]
@@ -1353,6 +1358,8 @@ extern "system" fn present(
     called.end();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    ab_frame();
     S_OK
 }
 
@@ -1361,11 +1368,30 @@ extern "system" fn present(
 fn frame_ends() {
     crate::timeline::presented();
     crate::faultbook::frame();
-    crate::ab::presented(|switch, was, will| {
-        if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
+    ab_frame();
+}
+
+/// The title's present is over: the next phase of `VICTORY_AB`, if one
+/// begins (nothing when `VICTORY_AB` is unset: `crate::ab` returns on a
+/// cached `None`). In plain release builds too, so that the card-side
+/// switches can be compared in one run of the build the tests use, by the
+/// card's time per phase (`crate::ab::card`, with `VICTORY_GPU_SPLIT=1`).
+#[cfg(windows)]
+fn ab_frame() {
+    crate::ab::presented(|_switch, _was, _will| {
+        // (Diagnostics builds alone switch the submitting thread's way.)
+        #[cfg(feature = "diagnostics")]
+        if _switch == "VICTORY_ASYNC_SUBMIT" && _was && !_will {
             behind::leave();
         }
     });
+    #[cfg(feature = "diagnostics")]
+    ab_cores();
+}
+
+/// Diagnostics: the threads told anew when `VICTORY_AB` changed where they go.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn ab_cores() {
     if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {
         static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {

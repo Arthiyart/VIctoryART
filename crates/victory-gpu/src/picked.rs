@@ -313,6 +313,14 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
         ranges
             .into_iter()
             .filter_map(|(id, at, len)| Some((state.shown.get(&id)?.copy.upgrade()?, at as usize, len as usize)))
+            // `VICTORY_RECOMP_READBACK`: not memory the title's CPU does not
+            // read back (`crate::recomp_mem`; ReTerryDavis/ReVIctory ee24708fee).
+            .filter(|(copy, _, _)| {
+                crate::recomp_mem::mode() == 0 || {
+                    let (start, len) = copy.span();
+                    !crate::recomp_mem::picked_not(start, len, !copy.is_window())
+                }
+            })
             .collect()
     };
     Ranges { written: of(written, 0), looked: of(looked, 1) }

@@ -94,6 +94,10 @@ mod port_cbv;
 pub mod port_descriptors;
 #[cfg(windows)]
 mod port_journal;
+// GPU memory by the title's CPU access (VICTORY_RECOMP_READBACK). From
+// ReTerryDavis/ReVIctory ee24708fee.
+#[cfg(windows)]
+pub mod recomp_mem;
 #[cfg(windows)]
 mod join;
 #[cfg(windows)]
@@ -105,8 +109,29 @@ mod card_bench;
 #[cfg(all(windows, test))]
 mod thin_bench;
 mod sharded;
+// From Androtim/MiniVI 5bfc066cdd (`VICTORY_SHADOW_SHARDED`, `VICTORY_PLACED_SEEN`).
+mod read_mostly;
 #[cfg(windows)]
 mod land;
+// The graphics heap's twin in the card's memory (`VICTORY_HEAP_TWIN`).
+#[cfg(windows)]
+mod heap_twin;
+
+/// With `VICTORY_HEAP_TWIN=1`: whether a 32-bit reservation of allocation
+/// type `kind` and `size` bytes is the title's graphics heap, which `xmem`
+/// then makes private memory (false: reserved as always; always false
+/// without the switch, or on a card the AMD guard keeps the twin from).
+#[cfg(windows)]
+pub fn heap_twin_wanted(kind: u32, size: usize) -> bool {
+    heap_twin::wanted(kind, size)
+}
+
+/// The title's graphics heap is private memory the kernel watches at
+/// `[at, at + len)` (`xmem`, [`heap_twin_wanted`]): its twin is made.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -153,7 +178,8 @@ mod tiles;
 mod title_waits;
 pub mod signature;
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
+// (In plain release builds too: `VICTORY_AB` of the card-side switches.)
+#[cfg(windows)]
 mod ab;
 #[cfg(windows)]
 mod tdr;

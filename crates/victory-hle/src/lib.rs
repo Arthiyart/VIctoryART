@@ -48,6 +48,9 @@ pub use victory_gpu::dxr_sizes;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
+/// GPU memory by the title's CPU access (VICTORY_RECOMP_READBACK), for the run.
+#[cfg(windows)]
+pub use victory_gpu::recomp_mem;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

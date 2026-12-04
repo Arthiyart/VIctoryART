@@ -350,6 +350,22 @@ fn one_dim(amd: bool) -> u32 {
     u32::from(on)
 }
 
+/// Whether a batch pass whose jobs all lie in one group (and a run's pass)
+/// reads the list's budget with its job count and, when every record fits
+/// in what is left, charges them all with one atomic add it does not wait
+/// for, instead of an atomic read behind the records and a compare and
+/// exchange (`VICTORY_BATCH_CHARGE_ONCE=1`; off by default). What it
+/// charges and writes is the same: each clamp pass waits for the one before
+/// it, and such a pass has one group charging. Upstream some 930 passes a
+/// frame each stood behind four trips to memory one after the other.
+///
+/// From ProjectLeonida/mandy de4e4dc6d (the batch pass's budget read, on
+/// there with LEONIDA_BATCH_HEAP_READS).
+fn charge_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BATCH_CHARGE_ONCE"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
@@ -360,10 +376,11 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
 fn make_with(device: &ID3D12Device, source: &str, defines: &str) -> windows::core::Result<Clamp> {
     let amd = amd(device);
     let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{defines}{source}",
+        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n#define CHARGE_ONCE {}\n{defines}{source}",
         widest(amd),
         rest(),
-        one_dim(amd)
+        one_dim(amd),
+        u32::from(charge_once())
     );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;

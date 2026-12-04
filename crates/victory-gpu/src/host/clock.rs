@@ -866,6 +866,10 @@ pub(super) fn line(frames: f64) {
     super::card_split::line(frames);
     // The refreshes' stages split (`VICTORY_REFRESH_SPLIT`).
     super::refresh_split::line(frames, taken.as_ref().map(|(ms, _)| (ms[AHEAD], ms[LAST])));
+    // What the submitting thread's joins of the refreshes wait for (with
+    // the split), and the refreshes' tail taken (`VICTORY_REFRESH_STEAL`).
+    super::joins_seen::line(frames);
+    super::steal::line(frames);
     // The refreshes balanced (`VICTORY_REFRESH_BALANCE`).
     crate::balance::line(frames);
     // The lists' steps by kind (`VICTORY_STEPS_SPLIT`), the guarding beside
@@ -875,6 +879,8 @@ pub(super) fn line(frames: f64) {
     crate::shadow::beside_own_line(frames);
     super::beside::line(frames);
     tracing::info!("{}", crate::join::line(frames));
+    // (`VICTORY_WIDE_LINE`, `VICTORY_WIDE_THREADS`: counted either way.)
+    tracing::info!("{}", crate::shadow::wide_line_line(frames));
     // The wide pool kept awake (`VICTORY_WIDE_HOT`).
     if crate::widehot::on() {
         tracing::info!("{}", crate::widehot::line(frames));

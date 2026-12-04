@@ -48,6 +48,10 @@ static const uint GROUPS = 1u << 20;
 #ifndef THREADS
 #define THREADS 64
 #endif
+// `super::charge_once` (`VICTORY_BATCH_CHARGE_ONCE`).
+#ifndef CHARGE_ONCE
+#define CHARGE_ONCE 0
+#endif
 groupshared uint costs[THREADS];
 groupshared uint fits[THREADS];
 groupshared uint largest_asked;
@@ -62,6 +66,9 @@ uint load(uint source, uint at) {
 [numthreads(THREADS, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
+    // (`CHARGE_ONCE`: the budget as the pass begins, read with the count
+    // rather than in a trip to memory of its own behind the records.)
+    uint seen = CHARGE_ONCE ? budget.Load(0) : 0u;
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
@@ -125,10 +132,42 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min((uint)THREADS, count - first) : 0u;
     if (gi == 0 && n > 0) {
-        uint before;
-        budget.InterlockedOr(0, 0, before);
+        uint before = seen;
+        // `CHARGE_ONCE`: with all its jobs in this one group, this group is
+        // the only one of the pass that charges the budget, and the pass
+        // begins after every earlier charge (each clamp pass waits for the
+        // one before it): what it read at its start is what is there. When
+        // every record fits in what is left, it adds them all with one
+        // atomic it does not wait for; otherwise it charges as before, by
+        // compare and exchange. What it charges is the same. From
+        // ProjectLeonida/mandy de4e4dc6d.
+        bool charged = false;
+        if (CHARGE_ONCE && count <= (uint)THREADS && seen < BUDGET) {
+            uint left = BUDGET - seen;
+            uint total = 0;
+            bool all_fit = true;
+            for (uint j = 0; j < n; j++) {
+                uint c = costs[j];
+                if (c > 0 && all_fit) {
+                    if (c <= left - total) {
+                        total += c;
+                    } else {
+                        all_fit = false;
+                    }
+                }
+            }
+            if (all_fit) {
+                if (total > 0) {
+                    budget.InterlockedAdd(0, total);
+                }
+                charged = true;
+            }
+        }
+        if (!charged) {
+            budget.InterlockedOr(0, 0, before);
+        }
         [allow_uav_condition]
-        while (before < BUDGET) {
+        while (!charged && before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];

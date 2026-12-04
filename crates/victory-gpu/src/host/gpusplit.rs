@@ -256,6 +256,27 @@ pub(crate) fn take_span(first: u64, last: u64) -> u64 {
     last.saturating_sub(from)
 }
 
+/// The card's time of `frames` frames by side, as [`report`]'s first line
+/// sums it, ms per frame: for the phases of `VICTORY_AB` ([`crate::ab::card`]).
+pub(crate) fn card_time(input: &Input, ticks_per_ms: f64, frames: f64) -> crate::ab::Card {
+    let ms = |t: u64| t as f64 / ticks_per_ms / frames;
+    let mut parts = input.parts.map(ms);
+    parts[Part::Preludes.index()] += ms(input.submissions.saturating_sub(input.lists));
+    parts[Part::Compare.index()] += ms(input.compare);
+    parts[Part::CardSync.index()] += ms(input.card_sync);
+    parts[Part::Fetch.index()] += ms(input.fetch);
+    let sum = |s: Side| ALL.iter().filter(|p| p.side() == s).map(|p| parts[p.index()]).sum::<f64>();
+    crate::ab::Card {
+        busy: ms(input.submissions + input.compare + input.card_sync + input.fetch),
+        title: sum(Side::Title),
+        graphics: parts[Part::Graphics.index()],
+        compute: parts[Part::Compute.index()],
+        rt: parts[Part::Rt.index()],
+        builder: parts[Part::Builder.index()],
+        ours: sum(Side::Ours),
+    }
+}
+
 /// The lines for `frames` frames.
 pub(crate) fn report(input: &Input, span: u64, ticks_per_ms: f64, frames: f64) -> Vec<String> {
     let lvl = level().max(1);
@@ -411,5 +432,28 @@ mod tests {
         assert!(lines[1].contains("1.00 in 100 preludes (10.0 us each)"), "{}", lines[1]);
         assert!(lines[1].contains("gaps between a submission's lists 3.00 over 200 lists and preludes (15.0 us a list)"), "{}", lines[1]);
         assert!(lines[1].contains("card compare 1.50"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn the_card_time_by_side_is_the_lines_own() {
+        let mut input = Input::default();
+        // 1 tick = 1 ms, two frames.
+        input.parts[Part::Graphics.index()] = 20;
+        input.parts[Part::Compute.index()] = 8;
+        input.parts[Part::Builder.index()] = 2;
+        input.parts[Part::Clamp.index()] = 4;
+        input.parts[Part::Upscaler.index()] = 2;
+        input.lists = 36;
+        input.submissions = 40;
+        input.compare = 2;
+        let c = card_time(&input, 1.0, 2.0);
+        assert_eq!(c.busy, 21.0);
+        assert_eq!((c.title, c.graphics, c.compute, c.builder, c.rt), (15.0, 10.0, 4.0, 1.0, 0.0));
+        // Clamps 2, gaps (40 - 36) / 2 = 2, compare 1; the upscaler is neither side.
+        assert_eq!(c.ours, 5.0);
+        let lines = report(&input, 50, 1.0, 2.0);
+        assert!(lines[0].contains("card busy 21.0"), "{}", lines[0]);
+        assert!(lines[0].contains("| title 15.0 ms"), "{}", lines[0]);
+        assert!(lines[0].contains("| ours 5.0 ms"), "{}", lines[0]);
     }
 }

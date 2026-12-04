@@ -4646,23 +4646,71 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 }
 
 /// The resource for a texture placed at `address` with the resource
-/// description `desc` (as words), made on first use.
+/// description `desc` (as words), made on first use. With
+/// `VICTORY_PLACED_SEEN=1` (`crate::read_mostly::placed_seen`) a thread
+/// takes what it was given before for the same place and description
+/// without the tables: what [`PLACED_TEXTURES`] holds is kept for the run.
+/// From Androtim/MiniVI 5bfc066cdd (`VICTORY_PLACED_SEEN`).
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
-    // Words 1 and 13 of the description are the filler of its layout
-    // (after the dimension, and at the end): the title leaves there what
-    // its stack held, and two views of one texture that differed only in
-    // them each got a resource and a host copy of their own, on a card
-    // that fills at world entry. They are not part of what a texture is.
-    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if crate::read_mostly::placed_seen() { texture_at_seen(address, desc) } else { texture_at_table(address, desc) }
+}
+
+/// [`texture_at`] with `VICTORY_PLACED_SEEN`: this thread's table first
+/// ([`PLACED_SEEN`]), by the key of [`PLACED_TEXTURES`].
+#[cfg(windows)]
+fn texture_at_seen(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let key = (address, placed_key(desc));
+    // Diagnostics builds count the filler twins on the table's path: a
+    // description with filler words goes there every time.
     #[cfg(feature = "diagnostics")]
-    let raw = *desc;
+    if key.1 != *desc {
+        return texture_at_table(address, desc);
+    }
+    let hash = crate::read_mostly::hash_words(address, &key.1);
+    if let Some(r) = PLACED_SEEN.with_borrow(|seen| seen.get(hash, &key)) {
+        crate::read_mostly::tally(crate::read_mostly::PLACED_HITS);
+        return Some(r as This);
+    }
+    crate::read_mostly::tally(crate::read_mostly::PLACED_MISSES);
+    let r = texture_at_table(address, desc)?;
+    PLACED_SEEN.with_borrow_mut(|seen| seen.put(hash, key, r as usize));
+    Some(r)
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// What [`texture_at`] gave this thread lately, by place and description
+    /// as [`PLACED_TEXTURES`] keys them (`VICTORY_PLACED_SEEN`).
+    static PLACED_SEEN: std::cell::RefCell<crate::read_mostly::Remembered<(u64, [u32; 14]), usize, 1024>> =
+        const { std::cell::RefCell::new(crate::read_mostly::Remembered::new()) };
+}
+
+/// The description `desc` as [`PLACED_TEXTURES`] keys it.
+///
+/// Words 1 and 13 of the description are the filler of its layout (after
+/// the dimension, and at the end): the title leaves there what its stack
+/// held, and two views of one texture that differed only in them each got a
+/// resource and a host copy of their own, on a card that fills at world
+/// entry. They are not part of what a texture is.
+/// `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
+#[cfg(windows)]
+fn placed_key(desc: &[u32; 14]) -> [u32; 14] {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let mut key = *desc;
     if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
         key[1] = 0;
         key[13] = 0;
     }
+    key
+}
+
+/// [`texture_at`] by the table of placed textures ([`PLACED_TEXTURES`]).
+#[cfg(windows)]
+fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
+    #[cfg(feature = "diagnostics")]
+    let raw = *desc;
+    let key = placed_key(desc);
     let desc = &key;
     // From kyokyotosh/VIctory-6700XT f3c48099d: found under the lock shared
     // (made, below, under it alone). Diagnostics builds take the second
@@ -5076,6 +5124,55 @@ mod tests {
         assert_eq!(no_texture(E_OUTOFMEMORY), NoTexture::ForNow);
         assert_eq!(no_texture(E_INVALIDARG), NoTexture::Refused);
         assert_eq!(no_texture(windows::core::HRESULT(0x887A_0005_u32 as i32)), NoTexture::Refused); // device removed
+    }
+
+    /// `VICTORY_PLACED_SEEN`: what a thread remembers of the placed textures
+    /// is what the table gives, for the same place and description asked
+    /// again, with other filler words, at other places, from another thread,
+    /// and after many others crowded its table. From Androtim/MiniVI
+    /// 5bfc066cdd.
+    #[cfg(windows)]
+    #[test]
+    fn a_remembered_placed_texture_is_the_tables() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        // 64x64 RGBA8, one level (2D), and a buffer (never a texture).
+        let texture = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let buffer = [BUFFER, 0, 0, 0, 0x1000, 0, 1, 0x10001, 0, 1, 0, 0, 0, 0];
+        let bytes = placed_bytes(&texture).unwrap();
+        const PLACES: usize = 40;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), bytes as usize * PLACES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        let asks: Vec<(u64, [u32; 14])> = (0..PLACES as u64)
+            .flat_map(|n| {
+                let mut filler = texture;
+                (filler[1], filler[13]) = (0x55 + n as u32, 0xaa);
+                [(at + n * bytes, texture), (at + n * bytes, filler), (at + n * bytes, buffer)]
+            })
+            .collect();
+        let table: Vec<Option<usize>> = asks.iter().map(|(a, d)| texture_at_table(*a, d).map(|r| r as usize)).collect();
+        assert!(table.iter().any(Option::is_some) && table.iter().any(Option::is_none));
+        for round in 0..3 {
+            for ((a, d), want) in asks.iter().zip(&table) {
+                assert_eq!(texture_at_seen(*a, d).map(|r| r as usize), *want, "round {round} at {a:#x}");
+            }
+        }
+        // Crowded out: with every place of the thread's table taken by
+        // others (answers of places never asked), the same answers.
+        PLACED_SEEN.with_borrow_mut(|seen| {
+            for n in 0..4 * 1024u64 {
+                let key = (0x7_0000_0000 + n * 0x1000, texture);
+                seen.put(crate::read_mostly::hash_words(key.0, &key.1), key, usize::MAX);
+            }
+        });
+        let again: Vec<Option<usize>> = asks.iter().map(|(a, d)| texture_at_seen(*a, d).map(|r| r as usize)).collect();
+        assert_eq!(again, table);
+        // Another thread, its own table, the same answers.
+        let other = std::thread::spawn(move || asks.iter().map(|(a, d)| texture_at_seen(*a, d).map(|r| r as usize)).collect::<Vec<_>>());
+        assert_eq!(other.join().unwrap(), table);
     }
 
     /// A texture the card had no room for is not refused: once its wait is
