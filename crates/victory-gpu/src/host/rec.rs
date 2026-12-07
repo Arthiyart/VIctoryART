@@ -98,11 +98,48 @@ pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     any: AtomicBool,
     held: Mutex<Held>,
+    /// Whether anything but state was recorded since the list was opened
+    /// (`VICTORY_SKIP_EMPTY_LISTS`, `super::skip_lists`): every use through
+    /// `Deref` and every barrier sets it; the state setters, the close and
+    /// the reset go through [`Rec::quiet`], which does not.
+    work: AtomicBool,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held::default()) }
+        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held::default()), work: AtomicBool::new(false) }
+    }
+
+    /// Notes that something but state is recorded ([`Rec::worked`]).
+    #[inline]
+    fn work(&self) {
+        if !self.work.load(Relaxed) {
+            self.work.store(true, Relaxed);
+        }
+    }
+
+    /// Whether anything but state was recorded since the list was opened
+    /// (or [`Rec::opened`]): a list for which this is false holds state
+    /// alone, which no other list inherits, so running it does nothing.
+    pub(crate) fn worked(&self) -> bool {
+        self.work.load(Relaxed)
+    }
+
+    /// The list was opened again (reset): nothing recorded in it yet.
+    pub(crate) fn opened(&self) {
+        self.work.store(false, Relaxed);
+    }
+
+    /// The list, for what records no work: state that no other list
+    /// inherits (pipeline, root signature, targets, viewports, scissors,
+    /// topology, blend factor, stencil reference, depth bounds, buffers
+    /// bound), its close and its reset. Barriers held go first, as through
+    /// `Deref` (they set [`Rec::worked`] already).
+    pub(crate) fn quiet(&self) -> &ID3D12GraphicsCommandList {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        &self.list
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -113,6 +150,7 @@ impl Rec {
         if barriers.is_empty() {
             return;
         }
+        self.work();
         if !on() {
             // (What was held while it was on goes first.)
             if self.any.load(Relaxed) {
@@ -217,6 +255,7 @@ impl std::ops::Deref for Rec {
 
     /// The list, with what is held recorded first.
     fn deref(&self) -> &ID3D12GraphicsCommandList {
+        self.work();
         if self.any.load(Relaxed) {
             self.flush();
         }
@@ -231,5 +270,54 @@ pub(crate) fn line(frames: f64) {
         tracing::info!(
             "barrier calls per frame (VICTORY_JOIN_BARRIERS): {asked:.0} asked for, {made:.0} made of them"
         );
+    }
+}
+
+/// `VICTORY_SKIP_EMPTY_LISTS`: state through `quiet`, the close and the reset
+/// leave a list without work; any other use and any barrier give it work;
+/// a reset (`opened`) takes it away again.
+#[cfg(test)]
+#[test]
+fn only_state_close_and_reset_leave_a_list_without_work() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    // SAFETY: plain object creation and recording into a list of ours.
+    unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+            println!("no D3D12 device: not tested");
+            return;
+        }
+        let device = device.unwrap();
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+        let rec = Rec::new(list);
+        assert!(!rec.worked());
+        rec.quiet().RSSetViewports(&[D3D12_VIEWPORT { Width: 4.0, Height: 4.0, MaxDepth: 1.0, ..Default::default() }]);
+        rec.quiet().IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        rec.barriers(&[]);
+        assert!(!rec.worked(), "state and no barrier: no work");
+        rec.quiet().Close().unwrap();
+        assert!(!rec.worked(), "the close is no work");
+        allocator.Reset().unwrap();
+        rec.quiet().Reset(&allocator, None).unwrap();
+        rec.opened();
+        assert!(!rec.worked());
+        // Any use through `Deref` is work (a UAV barrier on everything here).
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) },
+        };
+        rec.ResourceBarrier(std::slice::from_ref(&uav));
+        assert!(rec.worked());
+        rec.quiet().Close().unwrap();
+        allocator.Reset().unwrap();
+        rec.quiet().Reset(&allocator, None).unwrap();
+        rec.opened();
+        assert!(!rec.worked());
+        // And so is a barrier asked for.
+        rec.barriers(std::slice::from_ref(&uav));
+        assert!(rec.worked());
+        rec.quiet().Close().unwrap();
     }
 }

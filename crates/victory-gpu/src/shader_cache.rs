@@ -165,6 +165,9 @@ fn build() -> [u8; 32] {
             "VICTORY_MOVREL_WINDOW",
             "VICTORY_QUAD_GUARD_UNIFORM",
             "VICTORY_RCP_ARCP",
+            // Mesh programs' output counts as they request them
+            // (tyr0nsur/Darner b7e8f43e2b, via iceboerg00/larp-amd 91a0ffeaec).
+            "VICTORY_MESH_COUNTS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

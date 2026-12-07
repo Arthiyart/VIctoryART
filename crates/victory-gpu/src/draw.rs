@@ -120,8 +120,9 @@ enum Root {
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
     Constants(Vec<u32>),
-    /// A root view's GPU address.
-    View(u64),
+    /// A root view's GPU address, and the size the title's setter stored
+    /// for it just before the bind (`crate::rootsize`; 0: none).
+    View(u64, u64),
 }
 
 #[repr(C)]
@@ -2035,8 +2036,10 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// buffer. (They were taken as 1 MiB: 1,452 of the 2,021 mesh vertex
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
-/// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+/// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.) A shader
+/// resource view the title's setter sized (`size`, `VICTORY_ROOT_EXACT`) is
+/// found with that length and refreshed for it alone (`crate::rootsize`).
+fn root_view(list: &HostList, address: u64, srv: bool, size: u64) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -2045,10 +2048,18 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .map_or(u64::MAX, |mb| mb << 20)
     });
     // (`VICTORY_STREAM_BOUND`: a shader resource view up to the next texture.)
-    let shadow = if srv { crate::shadow::find_stream(address)? } else { crate::shadow::find(address, 1)? };
+    let sized = srv && size != 0 && crate::rootsize::exact();
+    let shadow = if sized {
+        crate::shadow::find(address, size).or_else(|| crate::shadow::find_stream(address))?
+    } else if srv {
+        crate::shadow::find_stream(address)?
+    } else {
+        crate::shadow::find(address, 1)?
+    };
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
+    let len = if srv { crate::rootsize::length(size, shadow.left(address), len) } else { len };
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
@@ -2405,6 +2416,7 @@ impl State {
         // SAFETY: an open list.
         unsafe {
             list.list
+                .quiet()
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
     }
@@ -2470,8 +2482,10 @@ impl State {
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
-    pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
-        set(self.roots(compute), slot, Root::View(address));
+    /// `size`: of a root shader resource view, what the title's setter
+    /// stored for it (`crate::rootsize`; 0: none, and for other views).
+    pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        set(self.roots(compute), slot, Root::View(address, size));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -2602,7 +2616,7 @@ impl State {
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
-            list.list.OMSetRenderTargets(
+            list.list.quiet().OMSetRenderTargets(
                 rtvs.len() as u32,
                 (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
                 false,
@@ -2758,8 +2772,8 @@ impl State {
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
-                Some(&Root::View(address)) => (address >> 32) as u32,
+                Some(&Root::View(address, _)) if kind == USER_ROOT_ADDRESS => address as u32,
+                Some(&Root::View(address, _)) => (address >> 32) as u32,
                 _ => 0,
             };
         }
@@ -2768,7 +2782,7 @@ impl State {
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
+                Some(&Root::View(address, _)) => crate::shadow::find(address, 1).map_or(0, |s| {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
                     ((s.gpu(address) - base) & 15) as u32
@@ -2833,7 +2847,7 @@ impl State {
             .iter()
             .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
             .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
+                Some(&Root::View(address, _)) => Some(address),
                 _ => None,
             })
             .collect();
@@ -2841,7 +2855,7 @@ impl State {
             match root {
                 // (Of a program that only walks structures, the structures'
                 // views below: its root views are constants and tables.)
-                Root::View(address) if use_ != crate::memory::Use::Reads => addresses.push(*address),
+                Root::View(address, _) if use_ != crate::memory::Use::Reads => addresses.push(*address),
                 Root::Constants(values) => constants.extend_from_slice(values),
                 _ => {}
             }
@@ -3281,11 +3295,11 @@ impl State {
                         continue;
                     }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
-                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                        if tabled && !self.root_srv_table(list, None, param, compute, false, 0) {
                             return false;
                         }
                         continue;
@@ -3295,12 +3309,12 @@ impl State {
                     // every draw: vilocity 10b81fc5b, after mandy cce1184).
                     let biased = srv && stage.root_srv_biased(at);
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        if !self.root_srv_table(list, Some(address), param, compute, biased, size) {
                             return false;
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    let Some(mut gpu) = root_view(list, address, srv, if srv { size } else { 0 }) else {
                         continue;
                     };
                     if biased {
@@ -3340,7 +3354,7 @@ impl State {
                     continue;
                 }
                 let address = match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::View(address)) => Some(address),
+                    Some(&Root::View(address, _)) => Some(address),
                     _ => {
                         once!(slot, "a shader writes through a root view the title did not set");
                         None
@@ -3502,6 +3516,9 @@ impl State {
     /// view (no address, no host copy, or an address not on 16 bytes). One
     /// dynamic slot per address per list, given back with the list's
     /// others. False if no slot could be had or no view heap is bound.
+    /// `size`: the title's setter's (`crate::rootsize`; 0: none): with
+    /// `VICTORY_ROOT_EXACT` the copy is found with that length and only that
+    /// much refreshed (the view still runs to the copy's end).
     fn root_srv_table(
         &mut self,
         list: &HostList,
@@ -3509,6 +3526,7 @@ impl State {
         param: u32,
         compute: bool,
         biased: bool,
+        size: u64,
     ) -> bool {
         let heap = match self.heaps[0] {
             0 => None,
@@ -3530,13 +3548,18 @@ impl State {
         // kept for the address: its copy borrowed, not cloned.)
         let index = if let Some(&(index, ref shadow)) = self.root_srv_slots.get(&key) {
             if let Some((a, s)) = address.zip(shadow.as_ref()) {
-                s.refresh(list, a, s.left(a));
+                s.refresh(list, a, crate::rootsize::length(size, s.left(a), s.left(a)));
                 s.used_as(crate::volume::SRV);
             }
             index
         } else {
-            // (`VICTORY_STREAM_BOUND`: up to the next texture.)
-            let shadow = address.and_then(|a| crate::shadow::find_stream(a).map(|s| (a, s)));
+            // (`VICTORY_STREAM_BOUND`: up to the next texture. `VICTORY_ROOT_EXACT`:
+            // a sized view with its length.)
+            let sized = size != 0 && crate::rootsize::exact();
+            let shadow = address.and_then(|a| {
+                let s = if sized { crate::shadow::find(a, size).or_else(|| crate::shadow::find_stream(a)) } else { crate::shadow::find_stream(a) };
+                s.map(|s| (a, s))
+            });
             let Some(index) = self.take_slots(key.0, host, 1) else {
                 return false;
             };
@@ -3561,7 +3584,7 @@ impl State {
                         );
                         host.null_raw_at(index);
                     }
-                    s.refresh(list, *a, s.left(*a));
+                    s.refresh(list, *a, crate::rootsize::length(size, s.left(*a), s.left(*a)));
                     s.used_as(crate::volume::SRV);
                 }
                 None => host.null_raw_at(index),
@@ -3631,6 +3654,21 @@ impl State {
         const ONCE: usize = usize::MAX - 0x5e;
         let per_heap = sweep_per_heap();
         if !list.first_use(if per_heap { gpu as usize | 1 } else { ONCE }) {
+            // The pass is once per list, but the table read here must live
+            // as long as the list: a second view heap bound after the list's
+            // first pass has a table of its own, which nothing else keeps
+            // (freed while the list is on the card: strides read from freed
+            // memory). Per heap, its first use above already took the keep
+            // below. Keyed as `heap_strides`'s keep: the same table, kept
+            // once. From gamingwithhomie/larp a3eef66 (yyc160): a pure
+            // lifetime fix, nothing else changes, so always on.
+            if !per_heap
+                && list.first_use(gpu as usize | 2)
+                && let Some(buffer) = host.strides_buffer()
+            {
+                list.keep(buffer);
+                once!("a list keeps the table of strides of a second view heap bound after its heap pass (larp a3eef66)");
+            }
             return Some(gpu);
         }
         // From ReTerryDavis/ReVIctory b2a3e09a1: the refreshes of the pass go
@@ -3642,7 +3680,11 @@ impl State {
             list.picks_from(std::ptr::from_ref(heap) as usize);
         }
         // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.strides_buffer() {
+        // (Keyed as `heap_strides`'s keep, so the late keep above and that
+        // one do not keep it twice.)
+        if list.first_use(gpu as usize | 2)
+            && let Some(buffer) = host.strides_buffer()
+        {
             list.keep(buffer);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
@@ -4897,7 +4939,7 @@ impl State {
                     Root::Constants(v) => {
                         let _ = write!(text, " {slot}=constants {:x?}", &v[..v.len().min(48)]);
                     }
-                    Root::View(a) => {
+                    Root::View(a, _) => {
                         let _ = write!(text, " {slot}=view {a:#x}");
                         match crate::shadow::extent(*a) {
                             Some((start, len)) => {
@@ -5626,7 +5668,7 @@ impl State {
                 }
             }
             for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_uavs) {
-                if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
+                if let Some(Root::View(address, _)) = self.roots_ref(compute).get(usize::from(slot)) {
                     let host = crate::shadow::find(*address, 1)
                         .map(|s| (s.gpu(*address), s.left(*address)));
                     let _ = write!(text, " root{slot}={address:#x} host {host:#x?}");
@@ -7539,7 +7581,7 @@ impl State {
                     .iter()
                     .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
                     .filter_map(|u| match roots.get(usize::from(u.slot)) {
-                        Some(&Root::View(address)) => Some(address),
+                        Some(&Root::View(address, _)) => Some(address),
                         _ => None,
                     })
                     .collect()
@@ -7548,7 +7590,7 @@ impl State {
         let mut named = Vec::new();
         for root in roots {
             match root {
-                Root::View(address) => named.push(*address),
+                Root::View(address, _) => named.push(*address),
                 Root::Constants(values) => {
                     for (i, &c) in values.iter().enumerate() {
                         if let Some(&high) = values.get(i + 1)
@@ -8417,24 +8459,24 @@ const QUAD_STRIP: u32 = 20;
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
-    unsafe { list.list.RSSetViewports(viewports) };
+    unsafe { list.list.quiet().RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
     // SAFETY: an open list.
-    unsafe { list.list.RSSetScissorRects(rects) };
+    unsafe { list.list.quiet().RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
     // SAFETY: an open list.
-    unsafe { list.list.OMSetBlendFactor(factor) };
+    unsafe { list.list.quiet().OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
-    unsafe { list.list.OMSetStencilRef(reference) };
+    unsafe { list.list.quiet().OMSetStencilRef(reference) };
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
@@ -8443,7 +8485,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         format!("DEPTH BOUNDS {min}..{max}")
     });
     if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
+        && let Ok(l1) = list.list.quiet().cast::<ID3D12GraphicsCommandList1>()
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
@@ -9091,5 +9133,50 @@ mod batch_spans_tests {
         assert!(!s.views_untold);
         s.untold(ResourceType::Uav);
         assert!(s.views_untold);
+    }
+}
+
+/// From gamingwithhomie/larp a3eef66 (yyc160): the table of strides of every
+/// view heap a list's shaders pick buffers from is kept by the list, a second
+/// heap bound after the list's heap pass included.
+#[cfg(all(test, windows))]
+mod strides_kept_tests {
+    use super::State;
+    use windows::core::Interface;
+
+    /// The object's reference count (an `AddRef` and a `Release`).
+    fn refs(object: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> u32 {
+        // SAFETY: a live object; the count is put back at once.
+        unsafe {
+            let vtable = object.vtable();
+            (vtable.base__.base__.base__.base__.AddRef)(object.as_raw());
+            (vtable.base__.base__.base__.base__.Release)(object.as_raw())
+        }
+    }
+
+    #[test]
+    fn every_rebound_stride_table_is_kept_by_the_list() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let heaps = [crate::descriptor::test_view_heap(), crate::descriptor::test_view_heap()];
+        let tables: Vec<_> = heaps
+            .iter()
+            .map(|&h| crate::descriptor::heap(h).host().expect("a host heap"))
+            .collect();
+        let before: Vec<u32> = tables.iter().map(|t| refs(t.strides_buffer().unwrap())).collect();
+        let mut state = Box::<State>::default();
+        for (&h, table) in heaps.iter().zip(&tables) {
+            state.set_heaps(&[h]);
+            assert_eq!(state.heap_buffers(&list), table.strides_gpu());
+            // Asked again in the same list: kept once.
+            assert_eq!(state.heap_buffers(&list), table.strides_gpu());
+        }
+        for (table, before) in tables.iter().zip(&before) {
+            assert_eq!(refs(table.strides_buffer().unwrap()), before + 1, "kept by the list, once");
+        }
     }
 }

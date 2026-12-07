@@ -355,6 +355,11 @@ impl Shader {
                     let len = t.dxil.held.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(t.host.dxil.len(), |c| c.len());
                     KEPT[3].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
                 }
+                if done.is_ok() && self.stage == "mesh" && std::env::var_os("VICTORY_MESH_COUNTS").is_some() {
+                    // `VICTORY_MESH_COUNTS=exact` (tyr0nsur/Darner b7e8f43e2): so far in this run.
+                    let (exact, kept) = victory_shader::emit::mesh_counts_exact_programs();
+                    tracing::info!(hash = %self.hash, exact, kept, "VICTORY_MESH_COUNTS: mesh programs translated with their requested output counts (exact) or the maxima (kept), so far");
+                }
                 match &done {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
@@ -1775,6 +1780,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+mod amd_leave_out;
 
 /// A shader of the pipeline this thread builds is translated afresh (not
 /// from the translations on disk): see [`make::compile_begins`].

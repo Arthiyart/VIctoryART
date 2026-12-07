@@ -3589,7 +3589,8 @@ pub(crate) fn trim_snapshot_pool(all: bool) {
         gone
     };
     drop(pool);
-    drop(gone);
+    // (`VICTORY_SWEEP_RELEASE_ASIDE`: from the sweep, on a thread of its own.)
+    crate::host::release_aside::release(gone);
 }
 
 #[test]

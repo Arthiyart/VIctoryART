@@ -382,6 +382,10 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    if std::env::var_os("VICTORY_MESH_COUNTS").is_some() {
+        let (exact, kept) = victory_shader::emit::mesh_counts_exact_programs();
+        println!("             VICTORY_MESH_COUNTS: {exact} mesh programs with their requested counts, {kept} kept at the maxima");
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);

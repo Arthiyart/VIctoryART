@@ -398,22 +398,39 @@ fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize 
 // From trustno1-coder/VIctory-NVIDIA 1b4b6cd4e
 #[cfg(windows)]
 pub(crate) fn trim_idle(now: u64) {
-    const WARM: usize = 16;
     const REST_MS: u64 = 2_000;
+    trim_idle_after(now, REST_MS);
+}
+
+/// [`trim_idle`] whatever the time the idle lists rested, past the same warm
+/// reserve; how many went. For the shared segment nearly full
+/// (`VICTORY_SEGMENT_TIGHT`, `crate::host::segment_tight`).
+#[cfg(windows)]
+pub(crate) fn trim_idle_now() -> usize {
+    trim_idle_after(0, 0)
+}
+
+/// [`trim_idle`] of the lists that rested `rest_ms` or more at `now`; how
+/// many went.
+#[cfg(windows)]
+fn trim_idle_after(now: u64, rest_ms: u64) -> usize {
+    const WARM: usize = 16;
     let retired: Vec<Idle> = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let n = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS).min(idle.0.len().saturating_sub(WARM));
+        let n = stale(idle.0.iter().map(|entry| entry.2), now, rest_ms).min(idle.0.len().saturating_sub(WARM));
         let retired: Vec<Idle> = idle.0.drain(..n).collect();
         idle.1 -= retired.iter().map(|entry| entry.1).sum::<u64>();
         retired
     };
-    if retired.is_empty() {
-        return;
+    let n = retired.len();
+    if n == 0 {
+        return 0;
     }
-    TRIMMED_LISTS.fetch_add(retired.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
     for Idle(list, _, _) in retired {
         crate::host::retire(list);
     }
+    n
 }
 
 /// After how many seconds an idle list nobody took goes, with its command
@@ -2561,12 +2578,33 @@ mod state {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
-    /// Root constant buffer, shader resource and unordered access views.
+    /// Root constant buffer and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(true, slot, address));
+        with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(false, slot, address));
+        with_state(this, |_, s| s.set_view(false, slot, address, 0));
+    }
+    /// Root shader resource views, with the size the title's setter stored
+    /// for the view on this thread just before (`crate::rootsize`; 0: none,
+    /// and always without `VICTORY_ROOT_EXACT` or its check). From
+    /// Voidopcode/Vilocity 6d23dc0fff (Voidopcode, `VILOCITY_ROOT_EXACT`).
+    pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        let size = crate::rootsize::bound(true, address);
+        with_state(this, |_, s| s.set_view(true, slot, address, size));
+    }
+    pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        let size = crate::rootsize::bound(false, address);
+        with_state(this, |_, s| s.set_view(false, slot, address, size));
+    }
+    /// A root shader resource view with the size taken when its bind was
+    /// recorded (`VICTORY_THIN`: the replay runs on another thread, which the
+    /// setter never told). From Voidopcode/Vilocity eb0ccf088e.
+    pub(super) extern "system" fn compute_srv_sized(this: This, slot: u32, address: u64, size: u64) {
+        with_state(this, |_, s| s.set_view(true, slot, address, size));
+    }
+    pub(super) extern "system" fn graphics_srv_sized(this: This, slot: u32, address: u64, size: u64) {
+        with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
@@ -2692,10 +2730,14 @@ mod state {
     pub(super) use super::ignored_state as compute_constants;
     pub(super) use super::ignored_state as compute_table;
     pub(super) use super::ignored_state as compute_view;
+    pub(super) use super::ignored_state as compute_srv;
+    pub(super) use super::ignored_state as compute_srv_sized;
     pub(super) use super::ignored_state as graphics_constant;
     pub(super) use super::ignored_state as graphics_constants;
     pub(super) use super::ignored_state as graphics_table;
     pub(super) use super::ignored_state as graphics_view;
+    pub(super) use super::ignored_state as graphics_srv;
+    pub(super) use super::ignored_state as graphics_srv_sized;
     pub(super) use super::ignored_state as heaps;
     pub(super) use super::ignored_state as index_buffer;
     pub(super) use super::ignored_state as scissors;
@@ -3547,8 +3589,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (40, state::graphics_constants as *const ()), // 0x140
     (41, state::compute_view as *const ()),       // 0x148 CBV
     (42, state::graphics_view as *const ()),      // 0x150 CBV
-    (43, state::compute_view as *const ()),       // 0x158 SRV
-    (44, state::graphics_view as *const ()),      // 0x160 SRV
+    (43, state::compute_srv as *const ()),        // 0x158 SRV
+    (44, state::graphics_srv as *const ()),       // 0x160 SRV
     (45, state::compute_view as *const ()),       // 0x168 UAV
     (46, state::graphics_view as *const ()),      // 0x170 UAV
     (47, state::index_buffer as *const ()),       // 0x178

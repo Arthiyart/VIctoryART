@@ -429,8 +429,9 @@ pub(crate) fn trim_spare() {
         all.1 = 0;
         std::mem::take(&mut all.0)
     };
-    // (Released outside the lock.)
-    drop(dropped);
+    // (Released outside the lock; from the sweep with
+    // `VICTORY_SWEEP_RELEASE_ASIDE`, on a thread of its own.)
+    crate::host::release_aside::release(dropped);
 }
 
 /// Memory pressure, for [`trim_spare`] and [`Back`]'s drop.

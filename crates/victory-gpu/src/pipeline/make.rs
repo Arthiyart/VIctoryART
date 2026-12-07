@@ -29,6 +29,10 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline, TargetFormats};
 
+/// The workers and the PC's memory (`VICTORY_PIPELINE_WORKERS_BY_RAM`,
+/// `VICTORY_PIPELINE_COMMIT_BRAKE`; both off unless asked).
+mod memory;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -203,7 +207,9 @@ impl Pending {
         // From fxceless/victory-fork 52dfd12ea.
         let no_wait = resolves_not_waited() && is_resolve(&shaders);
         Pending {
-            left_out: named_left_out(&shaders).or_else(|| super::ray_tracing::omission(&shaders)),
+            left_out: named_left_out(&shaders)
+                .or_else(|| super::amd_leave_out::left_out(&shaders))
+                .or_else(|| super::ray_tracing::omission(&shaders)),
             no_wait,
             as_resolve: AtomicBool::new(false),
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
@@ -1277,7 +1283,7 @@ fn slow_limit() -> usize {
             tracing::info!(slow_limit = limit, "pipelines known to take long are limited at first use too");
             limit
         } else {
-            slow_limit_of(worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())))
+            slow_limit_of(worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get()), ram_cap()))
         }
     })
 }
@@ -1411,7 +1417,20 @@ impl Queue {
     /// ones, then early ones; of each, one known to take long only while
     /// fewer than `slow_limit` such are being made. Workers that make passes
     /// over the screen alone (`screens_only`) take nothing else.
+    #[cfg(test)]
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        self.pop_held(screens_only, slow_limit, false)
+    }
+
+    /// Pipelines started early, waiting (both lists): for the commit brake
+    /// ([`memory::holding`]).
+    fn early_waiting(&self) -> usize {
+        self.early.len() + self.slow.len()
+    }
+
+    /// As [`Queue::pop`]; `hold_early`: none started early is taken, only
+    /// those asked for (`VICTORY_PIPELINE_COMMIT_BRAKE`, [`memory::holding`]).
+    fn pop_held(&mut self, screens_only: bool, slow_limit: usize, hold_early: bool) -> Option<Arc<Pending>> {
         // An entry can have been promoted and claimed already: an early one
         // is then in a requested list too.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>, state: u8| {
@@ -1438,10 +1457,10 @@ impl Queue {
                     self.resolves_now += 1;
                 }
             }
-            if p.is_none() {
+            if p.is_none() && !hold_early {
                 p = unclaimed(&mut self.early, EARLY);
             }
-            if p.is_none() && free {
+            if p.is_none() && free && !hold_early {
                 p = unclaimed(&mut self.slow, EARLY);
                 slow = p.is_some();
             }
@@ -1488,21 +1507,39 @@ const SCREEN_WORKERS: usize = 2;
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        // (Off without `VICTORY_PIPELINE_COMMIT_BRAKE`: never held.)
+        let hold = !screens_only && memory::holding(queue.early_waiting());
+        if let Some(p) = queue.pop_held(screens_only, slow_limit(), hold) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = if hold {
+            // Held: looked at again soon, or at once when a draw asks.
+            AVAILABLE.wait_timeout(queue, Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner()).0
+        } else {
+            AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner())
+        };
     }
 }
 
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
-/// 64), else two thirds of the logical processors, 2 to 16. They run below the
+/// 64), else two thirds of the logical processors, 2 to 16, capped by
+/// `ram_cap` if there is one (`VICTORY_PIPELINE_WORKERS_BY_RAM=1`,
+/// [`memory::capped`]; an asked count is never capped). They run below the
 /// title's own threads, and a cold cache queues hundreds at once.
-fn worker_count(asked: Option<usize>, processors: usize) -> usize {
+fn worker_count(asked: Option<usize>, processors: usize, ram_cap: Option<Option<u64>>) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
-        None => (processors * 2 / 3).clamp(2, 16),
+        None => {
+            let share = (processors * 2 / 3).clamp(2, 16);
+            ram_cap.map_or(share, |gib| memory::capped(share, gib))
+        }
     }
+}
+
+/// The installed RAM to cap the default count by, if
+/// `VICTORY_PIPELINE_WORKERS_BY_RAM` asks (`None`: no cap, as before).
+fn ram_cap() -> Option<Option<u64>> {
+    memory::by_ram().then(memory::total_ram_gib)
 }
 
 /// [`worker_count`] of this machine and `VICTORY_PIPELINE_WORKERS`.
@@ -1512,6 +1549,7 @@ fn configured_workers() -> usize {
             .ok()
             .and_then(|v| v.trim().parse().ok()),
         std::thread::available_parallelism().map_or(2, |n| n.get()),
+        ram_cap(),
     )
 }
 
@@ -1521,7 +1559,14 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = configured_workers();
-        tracing::info!(workers, "pipeline workers");
+        tracing::info!(
+            workers,
+            processors = std::thread::available_parallelism().map_or(2, |n| n.get()),
+            ram_gib = ?memory::total_ram_gib(),
+            by_ram = memory::by_ram(),
+            commit_brake = memory::brake_on(),
+            "pipeline workers (VICTORY_PIPELINE_WORKERS, VICTORY_PIPELINE_WORKERS_BY_RAM, VICTORY_PIPELINE_COMMIT_BRAKE)"
+        );
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         guard_start();
         for i in 0..workers + screens {
@@ -1819,13 +1864,13 @@ mod low_memory_tests {
     /// included, and that many long first uses are made at once.
     #[test]
     fn the_limit_follows_the_worker_count_asked_for() {
-        assert_eq!(slow_limit_of(worker_count(None, 24)), 4);
-        assert_eq!(slow_limit_of(worker_count(Some(4), 32)), 1);
-        assert_eq!(slow_limit_of(worker_count(Some(1), 32)), 1);
-        assert_eq!(slow_limit_of(worker_count(Some(20), 4)), 5);
-        assert_eq!(slow_limit_of(worker_count(Some(200), 4)), 16);
+        assert_eq!(slow_limit_of(worker_count(None, 24, None)), 4);
+        assert_eq!(slow_limit_of(worker_count(Some(4), 32, None)), 1);
+        assert_eq!(slow_limit_of(worker_count(Some(1), 32, None)), 1);
+        assert_eq!(slow_limit_of(worker_count(Some(20), 4, None)), 5);
+        assert_eq!(slow_limit_of(worker_count(Some(200), 4, None)), 16);
 
-        let limit = slow_limit_of(worker_count(Some(8), 32));
+        let limit = slow_limit_of(worker_count(Some(8), 32, None));
         assert_eq!(limit, 2);
         let jobs: Vec<_> = (0..3).map(|_| job(false)).collect();
         let mut queue = Queue::new();
@@ -1944,11 +1989,38 @@ mod tests {
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
-        assert_eq!(worker_count(Some(0), 24), 1);
-        assert_eq!(worker_count(Some(20), 24), 20);
+        assert_eq!(worker_count(None, 1, None), 2);
+        assert_eq!(worker_count(None, 24, None), 16);
+        assert_eq!(worker_count(None, 64, None), 16);
+        assert_eq!(worker_count(Some(0), 24, None), 1);
+        assert_eq!(worker_count(Some(20), 24, None), 20);
+    }
+
+    /// `VICTORY_PIPELINE_WORKERS_BY_RAM`: the default count capped by the
+    /// RAM (16 GB: 4 of the 16 of 28 processors), an asked one never.
+    #[test]
+    fn worker_count_by_ram_caps_only_the_default() {
+        assert_eq!(worker_count(None, 28, Some(Some(15))), 4);
+        assert_eq!(worker_count(None, 28, Some(Some(31))), 12);
+        assert_eq!(worker_count(None, 28, Some(None)), 8, "unreadable RAM: a modest PC");
+        assert_eq!(worker_count(Some(20), 28, Some(Some(15))), 20);
+    }
+
+    /// With the early pipelines held (the commit brake) only those asked
+    /// for are taken; the early ones wait, and are taken once let go.
+    #[test]
+    fn held_early_pipelines_wait_and_asked_ones_go() {
+        let mut queue = Queue::new();
+        let early = Arc::new(Pending::new(Vec::new(), None));
+        let asked = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
+        assert_eq!(queue.early_waiting(), 1);
+        assert!(queue.pop_held(false, 4, true).is_none(), "the early one is held");
+        assert_eq!(queue.push_as(&asked, REQUESTED, false), Some(true));
+        let got = queue.pop_held(false, 4, true).expect("the asked one goes");
+        assert!(Arc::ptr_eq(&got, &asked));
+        let got = queue.pop_held(false, 4, false).expect("let go: the early one");
+        assert!(Arc::ptr_eq(&got, &early));
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

@@ -390,7 +390,13 @@ fn buffer_not_resident() -> D3D12_HEAP_FLAGS {
 }
 
 fn buffer_resident(device: &ID3D12Device, object: &impl Interface, what: NewMemory) -> windows::core::Result<()> {
-    if wait_resident_buffers() { resident(device, object, what) } else { Ok(()) }
+    if wait_resident_buffers() {
+        resident(device, object, what)
+    } else {
+        // (`resident` does it otherwise.)
+        crate::residency_tiers::apply(device, object, what);
+        Ok(())
+    }
 }
 
 fn buffer_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
@@ -620,6 +626,8 @@ impl NewMemory {
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface, what: NewMemory) -> windows::core::Result<()> {
+    // Its residency priority first (`VICTORY_RESIDENCY_TIERS`, off by default).
+    crate::residency_tiers::apply(device, object, what);
     if !wait_resident() {
         return Ok(());
     }
@@ -860,6 +868,7 @@ fn sweep() -> bool {
     {
         return false;
     }
+    let _aside = release_aside::Sweeping::begin();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
@@ -959,23 +968,6 @@ fn sweep_ride() -> u64 {
 fn sweep_ride_due(since: u64) -> bool {
     let ride = sweep_ride();
     ride == 0 || since >= ride || crate::residency::critical_commit()
-}
-
-/// For the frame-rate line ([`sweep_ride`]).
-fn sweep_line(frames: f64) {
-    let s: Vec<f64> = SWEEP_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64).collect();
-    if sweep_ride() == 0 && !crate::switch::on("VICTORY_LANE_CLOCK") {
-        return;
-    }
-    tracing::info!(
-        "sweeps, per frame (VICTORY_SWEEP_RIDE={}): flights in the air settled for one {:.2} ms ({:.3} settles), the sweeps'          own work {:.2} ms ({:.3} sweeps, {:.3} of them at a moment with nothing in the air that came by itself)",
-        sweep_ride(),
-        s[0] / 1e3 / frames,
-        s[1] / frames,
-        s[2] / 1e3 / frames,
-        s[3] / frames,
-        (s[3] - s[1]).max(0.0) / frames,
-    );
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -2083,12 +2075,14 @@ fn trim_batch_buffers_to(keep: usize) {
 /// driver keeps. Kept ones are not executing (given back after their
 /// list's last submission finished).
 // From ReTerryDavis/ReVIctory 3a4aeb18e (adapted to `PRELUDES`)
-fn trim_preludes() {
+fn trim_preludes() -> usize {
     let kept = std::mem::take(&mut *PRELUDES.lock().unwrap_or_else(|e| e.into_inner()));
-    PRELUDES_ALIVE.fetch_sub(kept.len() as u64, Ordering::Relaxed);
+    let n = kept.len();
+    PRELUDES_ALIVE.fetch_sub(n as u64, Ordering::Relaxed);
     for prelude in kept {
         retire(prelude);
     }
+    n
 }
 
 /// The fewest spare batch buffers there were lately ([`trim_unneeded`]).
@@ -3759,6 +3753,10 @@ fn cuts_for_twice<T: PartialEq>(lists: &[Option<T>]) -> Vec<usize> {
 /// # Safety
 /// As `ExecuteCommandLists`: closed lists.
 pub(crate) unsafe fn execute_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    // (`skip_lists`: a part may be left empty.)
+    if lists.is_empty() && skip_lists::on() {
+        return;
+    }
     let cuts = if close_no_common() { cuts_for_twice(lists) } else { Vec::new() };
     if !cuts.is_empty() {
         crate::draw::CARD_CUTS[5].fetch_add(1, Ordering::Relaxed);
@@ -4531,7 +4529,7 @@ fn trim_spare_chunks_to(most: u64) -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    release_aside::release(freed);
     bytes
 }
 
@@ -6014,63 +6012,8 @@ fn flagged_in_range(fetched: &[(usize, u32)], copy: usize, first: u32, pieces: u
 }
 
 #[cfg(test)]
-mod quiet_tests {
-    use super::{Flight, Late, Line, lands_nothing, line_quiet};
-
-    fn flight(number: u64, quiet: bool) -> Late {
-        Late::Run(Flight {
-            number,
-            fence: number,
-            lists: Vec::new(),
-            order: Vec::new(),
-            card: None,
-            back: Vec::new(),
-            own: None,
-            texture_back_ranges: Vec::new(),
-            quiet,
-        })
-    }
-
-    fn line_of(items: Vec<Late>, settling: bool) -> Line {
-        Line {
-            line: items,
-            written: Vec::new(),
-            narrow: Vec::new(),
-            lists: 0,
-            target: 0,
-            settling,
-            poke: false,
-            landed: Vec::new(),
-            in_hand: Vec::new(),
-            landing: Vec::new(),
-            pushed: 0,
-            landed_seq: 0,
-        }
-    }
-
-    /// `VICTORY_FRAMES_IN_FLIGHT_CLEAN`: a submission with nothing to land
-    /// is quiet; a texture read-back or a bottom-of-pipe write is not.
-    #[test]
-    fn only_a_flight_with_nothing_to_land_is_quiet() {
-        assert!(lands_nothing(&[], &[], None, None, 0, &[]));
-        assert!(!lands_nothing(&[], &[(0x1000, 0x2000)], None, None, 0, &[]));
-        assert!(!lands_nothing(&[], &[], None, None, 1, &[]));
-    }
-
-    /// The frame is let go only when every flight in the air is quiet, no
-    /// bottom-of-pipe write waits, and nothing is being landed this moment.
-    #[test]
-    fn the_line_is_quiet_only_when_nothing_in_it_writes_back() {
-        assert!(line_quiet(&line_of(Vec::new(), false)));
-        assert!(line_quiet(&line_of(vec![flight(1, true), flight(2, true)], false)));
-        assert!(!line_quiet(&line_of(vec![flight(1, false), flight(2, true)], false)));
-        assert!(!line_quiet(&line_of(vec![flight(1, true), flight(2, false)], false)));
-        assert!(!line_quiet(&line_of(vec![flight(1, true)], true)));
-        assert!(!line_quiet(&line_of(Vec::new(), true)));
-        let write = Late::Write(0x1000, crate::queue::Written::Value(1), 8);
-        assert!(!line_quiet(&line_of(vec![flight(1, true), write], false)));
-    }
-}
+#[path = "host/quiet_tests.rs"]
+mod quiet_tests;
 
 #[cfg(test)]
 mod relay_tests {
@@ -9117,7 +9060,7 @@ fn late_line(frames: f64) {
     card_steps::log(frames);
     place::feeds_log(frames);
     place::fill_card_log(frames);
-    sweep_line(frames);
+    sweep_air::ride_line(frames);
     card_steps::why_line(frames);
     cross::log(frames);
     crate::port::log(frames);
@@ -9198,6 +9141,9 @@ pub(crate) mod indirects;
 mod fastcopy;
 mod feed_split;
 mod one_call;
+pub(crate) mod release_aside;
+mod skip_lists;
+mod sweep_air;
 mod tail;
 mod shade;
 pub(crate) mod line_reuse;
@@ -9212,6 +9158,8 @@ pub(crate) mod rec;
 pub(crate) mod refresh_split;
 pub(crate) mod joins_seen;
 pub(crate) mod steal;
+// From ReTerryDavis/ReVIctory 6096c210ba (`VICTORY_SEGMENT_TIGHT`).
+mod segment_tight;
 mod send;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
@@ -11630,6 +11578,8 @@ impl Host {
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         // From trustno1/VIctory-NVIDIA ebcb7ce69 (`VICTORY_SUBMIT_SPLIT`).
         let apart = split_send();
+        // The shared segment nearly full (`VICTORY_SEGMENT_TIGHT`, off unless set).
+        let tight = segment_tight::tight(|| self.video_memory());
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, parts, true, apart)
@@ -11704,6 +11654,11 @@ impl Host {
             }
         } else if most {
             let _cause = MostCause::timed(MostCause::Lists);
+            self.settle(&mut submitted, WHY_MOST);
+        } else if tight && segment_tight::react(sent.number) {
+            // The shared segment nearly full (`VICTORY_SEGMENT_TIGHT`): what
+            // is in the air is settled, so its allocators are reset and their
+            // command memory used again; at most every 250 ms.
             self.settle(&mut submitted, WHY_MOST);
         } else {
             LINE_MOVED.notify_one();
@@ -12476,6 +12431,12 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present()
             && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms()
+            && sweep_air::now()
+        {
+            sweep_air::sweep_timed();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if late_free_present()
+            && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms()
             && sweep_ride_due(now_ms().saturating_sub(SWEPT.load(Ordering::Relaxed)))
         {
             // With the present sent ahead nothing else brings a moment
@@ -12499,6 +12460,7 @@ impl Host {
         stage.next("submit: gathering what to ask about");
         timed.next(clock::GATHER);
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        sweep_air::began(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -12915,6 +12877,9 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
+            }
+            if skip_lists::leave_out(list, own.as_ref().map(|own| own.list())) {
+                continue;
             }
             #[cfg(feature = "diagnostics")]
             marks.push((
@@ -13884,7 +13849,7 @@ impl HostList {
             return;
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        if let Err(e) = unsafe { self.list.quiet().Close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -13900,7 +13865,7 @@ impl HostList {
             return;
         }
         // SAFETY: our list, open, nothing records into it.
-        if let Err(e) = unsafe { self.list.Close() } {
+        if let Err(e) = unsafe { self.list.quiet().Close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -14096,7 +14061,7 @@ impl HostList {
         }
         FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
         // SAFETY: our list, open; what went into it goes with the reset.
-        let _ = unsafe { self.list.Close() };
+        let _ = unsafe { self.list.quiet().Close() };
         self.allocator_closed();
         false
     }
@@ -14167,7 +14132,7 @@ impl HostList {
                 (|| unsafe {
                     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
                     let slot = begin_recording(device, &self.allocator)?;
-                    self.list.Reset(&slot.allocator, None)
+                    self.list.quiet().Reset(&slot.allocator, None)
                 })()
             } else {
                 // (`VICTORY_ALLOCATOR_TRIM`: an old allocator is taken anew
@@ -14181,7 +14146,7 @@ impl HostList {
                         // is new and empty.
                         unsafe {
                             (if fresh { Ok(()) } else { allocator.Reset() })
-                                .and_then(|()| self.list.Reset(&*allocator, None))
+                                .and_then(|()| self.list.quiet().Reset(&*allocator, None))
                         }
                     }
                     // (Without the pool the list alone holds its allocator.)
@@ -14191,6 +14156,7 @@ impl HostList {
             if let Err(e) = reset {
                 fail(format_args!("a host command list did not reset ({e})"));
             }
+            self.list.opened();
             if gpuprof::on() {
                 self.prof.lock().unwrap_or_else(|e| e.into_inner()).open(&self.list);
             }
@@ -20156,6 +20122,7 @@ impl Meter {
             crate::shadow::class_line(frames);
             crate::volume::line();
             crate::draw::constant_views_line(frames);
+            crate::rootsize::line(frames);
             crate::draw::tables_memo_line(frames);
             crate::read_mostly::line(frames);
             crate::descriptor::host::list_views_line(frames);
@@ -20188,6 +20155,9 @@ impl Meter {
             // VICTORY_ASK_SHADE.
             shade::line(frames);
             one_call::line(frames);
+            skip_lists::line(frames);
+            sweep_air::line(frames);
+            release_aside::line(frames);
             // VICTORY_LINE_REUSE.
             line_reuse::line(frames);
             rec::line(frames);

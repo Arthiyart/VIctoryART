@@ -98,6 +98,8 @@ mod port_journal;
 // ReTerryDavis/ReVIctory ee24708fee.
 #[cfg(windows)]
 pub mod recomp_mem;
+// Root shader resource views at the title's size (`VICTORY_ROOT_EXACT`).
+pub mod rootsize;
 #[cfg(windows)]
 mod join;
 #[cfg(windows)]
@@ -152,6 +154,9 @@ pub mod replay;
 mod resend;
 #[cfg(windows)]
 mod residency;
+// From gamingwithhomie/larp 6308c71d9b and fxceless/blackbebec 7a3a9b4553 (`VICTORY_RESIDENCY_TIERS`).
+#[cfg(windows)]
+mod residency_tiers;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]

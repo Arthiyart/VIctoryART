@@ -139,7 +139,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    MulLegacy, host_settings, mul_legacy_mode, set_host_max_wave, set_host_rdna, set_thread_max_wave, with_pixel_mask,
+    MulLegacy, host_settings, mesh_counts_exact_programs, mul_legacy_mode, set_host_max_wave, set_host_rdna, set_thread_max_wave, with_pixel_mask,
 };
 pub use rayquery::{
     COMMITTED_NOTHING, COMMITTED_TRIANGLE_HIT, PROBE_GROUP, PROBE_HIT_DWORDS, PROBE_HITS, PROBE_RAY_DWORDS, PROBE_RAYS,

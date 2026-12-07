@@ -31,8 +31,12 @@ pub mod frame_rate;
 pub mod heap_sites;
 pub mod prepare;
 pub(crate) mod publish;
+#[cfg(windows)]
+pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
+#[cfg(windows)]
+pub mod root_setters;
 pub mod rt_preset;
 pub mod stream_limits;
 #[cfg(all(windows, feature = "diagnostics"))]

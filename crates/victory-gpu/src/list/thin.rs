@@ -1111,6 +1111,10 @@ plain! {
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
+    // From Voidopcode/Vilocity eb0ccf088e: a root shader resource view's size
+    // (`crate::rootsize`) recorded beside its bind.
+    COMPUTE_SRV compute_srv_sized = state::compute_srv_sized, (slot: u32, address: u64, size: u64);
+    GRAPHICS_SRV graphics_srv_sized = state::graphics_srv_sized, (slot: u32, address: u64, size: u64);
     SET_PIPELINE put_pipeline = super::set_pipeline, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
@@ -1590,6 +1594,16 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     (calls, closed)
 }
 
+/// Root shader resource views: the size the title's setter stored on this
+/// thread is taken now, with the bind (`crate::rootsize`), and recorded
+/// beside it. From Voidopcode/Vilocity eb0ccf088e (`VILOCITY_ROOT_EXACT`).
+extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+    compute_srv_sized(this, slot, address, crate::rootsize::bound(true, address));
+}
+extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+    graphics_srv_sized(this, slot, address, crate::rootsize::bound(false, address));
+}
+
 /// The table of a list whose calls are written down: that of the others with
 /// the methods that record replaced (slots as in [`super::METHODS`]).
 pub(super) const fn table(newer: bool) -> [*const (); 160] {
@@ -1637,8 +1651,8 @@ const MINE: [(usize, *const ()); 52] = [
     (40, graphics_constants as *const ()),
     (41, compute_view as *const ()),
     (42, graphics_view as *const ()),
-    (43, compute_view as *const ()),
-    (44, graphics_view as *const ()),
+    (43, compute_srv as *const ()),
+    (44, graphics_srv as *const ()),
     (45, compute_view as *const ()),
     (46, graphics_view as *const ()),
     (47, index_buffer as *const ()),

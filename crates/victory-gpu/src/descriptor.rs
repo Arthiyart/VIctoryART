@@ -794,6 +794,7 @@ pub(crate) fn sync_line(frames: f64) {
     crate::shadow::loose_made_line(frames);
     batch_free_line(frames);
     host::view_cache_line(frames);
+    view_growth_line();
     // (From ProjectLeonida/mandy 1bb188cf5: and those kept with a bias.)
     let [twins, moved, lost, biased] = [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
@@ -1495,6 +1496,63 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
 
+/// What the view tables grew by since the start ([`view_growth_line`]):
+/// shapes of placed views made, placed views refused a shape (the shapes
+/// full, or a hash shared with another shape), table entries of views
+/// without a resource made, and of them freed by [`ownerless_cap`].
+static VIEW_GROWTH: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+const GROWTH_SHAPES: usize = 0;
+const GROWTH_REFUSED: usize = 1;
+const GROWTH_OWNERLESS: usize = 2;
+const GROWTH_FREED: usize = 3;
+
+fn bump_growth(which: usize) {
+    // (Only on the slow paths, under the tables' write locks: a new shape,
+    // a refused one, a new or freed table entry.)
+    VIEW_GROWTH[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Once a minute: what the shapes of placed views and the table's entries
+/// of views without a resource grew by in that minute, and what they hold.
+/// The long-play slowdown (larp: the view table 16.7 GB after 70 minutes,
+/// the frame time doubled) was shapes made without end from the garbage the
+/// title leaves in the words of placed view descriptions its view kind does
+/// not use, until all 2^22 were taken and every placed view became a table
+/// entry, some 15,000 a second. Those words are left out of the shape
+/// ([`placed_view_words`], [`placed_resource_words`]); in a long run this
+/// line shows the shapes made a minute falling to (near) zero and no
+/// ownerless entries made, where the leak showed them climbing and then
+/// ~900,000 entries a minute.
+/// (The cause found likewise in gamingwithhomie/larp a3e55315a7 and
+/// d569e1002d (unluckiestly), which normalise the same words.)
+pub(crate) fn view_growth_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, [u64; 4])>> = std::sync::Mutex::new(None);
+    let now = VIEW_GROWTH.each_ref().map(|a| a.load(Relaxed));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((at, before)) = *last else {
+        *last = Some((std::time::Instant::now(), now));
+        return;
+    };
+    let elapsed = at.elapsed();
+    if elapsed < std::time::Duration::from_secs(60) {
+        return;
+    }
+    *last = Some((std::time::Instant::now(), now));
+    drop(last);
+    let [shapes, refused, ownerless, freed] = [0, 1, 2, 3].map(|k| now[k] - before[k]);
+    let minutes = elapsed.as_secs_f64() / 60.0;
+    tracing::info!(
+        "views' growth over the last {:.1} min: {shapes} shapes of placed views made ({} of {SHAPES} taken), {refused}          placed views refused a shape (shapes full or a shared hash), {ownerless} table entries of views without a          resource made and {freed} freed (VICTORY_OWNERLESS_VIEWS cap {}; {} kept now); per minute {:.0} shapes, {:.0}          ownerless entries",
+        minutes,
+        now[GROWTH_SHAPES],
+        ownerless_cap(),
+        now[GROWTH_OWNERLESS].saturating_sub(now[GROWTH_FREED]),
+        shapes as f64 / minutes,
+        ownerless as f64 / minutes,
+    );
+}
+
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
 /// makes every view a table entry, as before.
@@ -1629,13 +1687,19 @@ impl ViewShapes {
         let key = shape_key(&shape);
         if let Some(&at) = self.shape_index.get(&key) {
             // shortcut: of two shapes with one hash the second is a table entry, as when the shapes are full.
-            return (self.shapes[at as usize] == shape).then_some(at);
+            let found = (self.shapes[at as usize] == shape).then_some(at);
+            if found.is_none() {
+                bump_growth(GROWTH_REFUSED);
+            }
+            return found;
         }
         if self.shapes.len() >= SHAPES {
+            bump_growth(GROWTH_REFUSED);
             return None;
         }
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
+        bump_growth(GROWTH_SHAPES);
         self.shape_index.insert(key, at);
         Some(at)
     }
@@ -1679,6 +1743,7 @@ impl Views {
         let fresh = !self.index.contains_key(&view);
         let words = self.entry_made(view);
         if ownerless && fresh {
+            bump_growth(GROWTH_OWNERLESS);
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
                 let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
@@ -1701,6 +1766,7 @@ impl Views {
         views_changed();
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
+        bump_growth(GROWTH_FREED);
     }
 
     fn entry_made(&mut self, view: View) -> [u32; 2] {
@@ -2417,6 +2483,21 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
     (record.tag == tag).then_some(record)
 }
 
+/// For tests: a shader-visible view heap of 32 slots in memory of its own
+/// (released with the object's `Release`, slot 0x10).
+#[cfg(all(test, windows))]
+pub(crate) fn test_view_heap() -> This {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let extended = Extended(
+        HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
+        Placement { address: 0, size: 0 },
+    );
+    let mut out: This = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut out), crate::object::S_OK);
+    out
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_heap(
     _: This,
@@ -2965,6 +3046,47 @@ mod tests {
         let resource = placed_resource_words(&r).unwrap();
         let same: Vec<usize> = (0..14).filter(|&k| resource[k] == r[k]).collect();
         assert_eq!(same, [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    /// A 1D texture array's shader view uses five words of the union
+    /// (most detailed mip, mip levels, first slice, slice count, the
+    /// smallest level of detail): two such views alike but for the padding
+    /// (word 3), the union's last word (9) and what follows the address are
+    /// one shape; another smallest level of detail (word 8) is another.
+    /// The case of gamingwithhomie/larp d569e1002d (unluckiestly). The
+    /// counters of [`view_growth_line`] count the shapes made, not the
+    /// views written.
+    #[test]
+    fn padding_makes_no_shape_a_field_does() {
+        if !inline() || !blanks_filler() {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        let null = std::ptr::null();
+        // A 1D texture array of a width no other test uses.
+        let resource: [u32; 14] = [2, 0, 0, 0, 7919, 0, 1, 0x4_0004, 28, 1, 0, 0, 0, 0];
+        let desc = |garbage: u32, clamp: f32| -> [u32; 16] {
+            [28, 3, 0x1688, garbage, 0, 4, 1, 2, clamp.to_bits(), garbage, 0x1000, 13, garbage, garbage, garbage, garbage]
+        };
+        let shapes = || VIEW_SHAPES.read().shapes.iter().filter(|s| s.1[4] == 7919).count();
+        let made = || VIEW_GROWTH[GROWTH_SHAPES].load(Relaxed);
+        let before = made();
+        for g in 0..1_000 {
+            create_placed_srv(null, &resource, &desc(0xdead_0000 + g, 2.0), at);
+        }
+        assert_eq!(shapes(), 1, "padding alone makes no shape");
+        assert!(made() > before, "the new shape is counted");
+        let mut clean = desc(0, 2.0);
+        clean[12..].fill(0);
+        assert_eq!(view(at), Some(View::Placed(false, resource, clean)));
+        create_placed_srv(null, &resource, &desc(7, 3.0), at);
+        assert_eq!(shapes(), 2, "another smallest level of detail is another shape");
+        // That view written again with other garbage makes no shape.
+        let still = shapes();
+        create_placed_srv(null, &resource, &desc(9, 3.0), at);
+        assert_eq!(shapes(), still);
     }
 
     /// The layouts are what [`placed_view_words`] goes by.

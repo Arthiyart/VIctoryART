@@ -462,6 +462,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // (Its own memory, if the title is told that: `VICTORY_TITLE_MEMORY=title`.)
+    if !at.is_null() {
+        told::reserved(at as usize, size, kind);
+    }
     // The title's big GPU arena, uploaded on write if asked
     // (`VICTORY_ARENA_UPLOAD=1`, `victory_gpu::arena`). From
     // SandBar-developer/VIctory-SandBar ba56603ec8.
@@ -735,6 +739,7 @@ fn alloc_default(size: usize, attributes: u64, large: bool) -> *mut c_void {
         }
         .cast::<u8>();
         if !block.is_null() {
+            told::HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
             let n = WATCHED_MADE.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
                 tracing::info!(mb = size >> 20, so_far = n, "XMemAllocDefault: write-watched pages of their own (VICTORY_WATCHED_ALLOC)");
@@ -753,6 +758,7 @@ fn alloc_default(size: usize, attributes: u64, large: bool) -> *mut c_void {
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    told::HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -778,12 +784,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             // `VirtualFree` (`title_virtual_free`). From
             // ZigZagBoi1/ScarlettPort 745d6f36 (`engine/`, GPL-3.0-or-later).
             victory_gpu::title_memory_freed(address as usize, 0);
-            VirtualFree(address, 0, MEM_RELEASE);
+            told::release(address as usize, || VirtualFree(address, 0, MEM_RELEASE) != 0);
             victory_gpu::title_memory_freed_after(address as usize, 0);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        told::HEAP_BYTES.fetch_sub(size & !WATCHED_BIT, Ordering::Relaxed);
         if size & WATCHED_BIT != 0 {
             if watch_large() {
                 victory_gpu::title_memory_freed(user.sub(align) as usize, size & !WATCHED_BIT);
@@ -1004,6 +1011,9 @@ impl Drop for Section {
 /// What it costs: the kept sections' committed pages stay the process's
 /// (RAM and commit) for up to 20 s; with 16 GB keep the limit small.
 mod sections;
+
+/// What the title is told it uses (`VICTORY_TITLE_MEMORY`).
+mod told;
 
 mod kept {
     use std::sync::Mutex;
@@ -1598,6 +1608,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    told::PHYSICAL_BYTES.fetch_add(n * PAGE, Ordering::Relaxed);
     1
 }
 
@@ -1617,6 +1628,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    told::PHYSICAL_BYTES.fetch_sub(gone.len() * PAGE, Ordering::Relaxed);
     if freed_reset() && !gone.is_empty() && !on_wine() {
         reset_freed(&gone);
     }
@@ -3377,20 +3389,26 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let title_limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
+    // What the title is told it uses (`VICTORY_TITLE_MEMORY`, [`told`]):
+    // unset, the process's commit, as before.
+    let process = counters.PagefileUsage;
+    let private_heap = PRIVATE_HEAP[1].load(Ordering::Relaxed).saturating_sub(PRIVATE_HEAP[0].load(Ordering::Relaxed));
+    let (title_used, own) = told::told(process, title_limit, private_heap);
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
+    told::say(_which, title_limit, title_used, own, process);
     // What the title is told, logged at the first asking and at every
     // 1,024th: "used" is all the process has committed, the layer's own
     // memory and the card's included (27 GB in run 60's gameplay against a
     // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
+    // figures believes it is far over its limit (`VICTORY_TITLE_MEMORY=title`
+    // tells it its own memory, `cap` the commit held to 85 % of the limit;
+    // the line of [`told::say`], once a minute, shows what it was told).
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
@@ -3442,7 +3460,19 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    let ok = unsafe { VirtualFree(address, size, kind) };
+    let free = || unsafe { VirtualFree(address, size, kind) };
+    // (A reservation released is forgotten, if the title is told its own
+    // memory: `VICTORY_TITLE_MEMORY=title`.)
+    let ok = if kind & MEM_RELEASE != 0 {
+        let mut ok = 0;
+        told::release(address as usize, || {
+            ok = free();
+            ok != 0
+        });
+        ok
+    } else {
+        free()
+    };
     // (What a look found there while it went is forgotten too:
     // `VICTORY_COMMITTED_CACHE`.)
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {

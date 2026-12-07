@@ -51,6 +51,8 @@ pub use victory_gpu::port_descriptors;
 /// GPU memory by the title's CPU access (VICTORY_RECOMP_READBACK), for the run.
 #[cfg(windows)]
 pub use victory_gpu::recomp_mem;
+/// Root views at the title's size (VICTORY_ROOT_EXACT), for the run.
+pub use victory_gpu::rootsize;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

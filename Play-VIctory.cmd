@@ -95,6 +95,9 @@ rem (Kiloutre/kilo-nvidia 9943cc7174, eb90b2bec4; check: 0 not explained): camer
 rem 4 of 5 pairs won, 36.7 -> 35.6 ms, fewer frames over 50 ms.
 if not defined VICTORY_STORE_BESIDE set "VICTORY_STORE_BESIDE=1"
 if not defined VICTORY_BESIDE_PARTS set "VICTORY_BESIDE_PARTS=1"
+rem The title's two root view setters tell each root view's size: a root view is refreshed
+rem for that size only (about 140 MB a frame instead of ~5 GB). From Voidopcode/Vilocity.
+if not defined VICTORY_ROOT_EXACT set "VICTORY_ROOT_EXACT=1"
 if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
 if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
 if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"

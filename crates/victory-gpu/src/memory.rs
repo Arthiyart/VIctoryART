@@ -365,6 +365,90 @@ fn sweep() -> usize {
     })
 }
 
+/// What a numbered copy is ([`Memory::kinds`]): a pool's view, a title
+/// buffer's copy, a window of title memory itself (a small buffer's results
+/// come back), an arena of its own, or a number given back.
+const KIND_POOL: u8 = 0;
+const KIND_BUFFER: u8 = 1;
+const KIND_WINDOW: u8 = 2;
+const KIND_ARENA: u8 = 3;
+const KIND_FREE: u8 = 4;
+
+/// Frames nothing may have named a copy for before its number is given back
+/// ([`orphaned`]), and frames a number given back waits, with the
+/// submissions running then, before its slots show nothing and it may be
+/// numbered again ([`reusable`]).
+const ORPHAN_IDLE: u64 = 16;
+const ORPHAN_QUIET: u64 = 16;
+
+/// Whether numbered copies only this module still holds give their numbers
+/// back (`VICTORY_MEMORY_ORPHANS=1`; off by default: a number is for the
+/// whole run, as before).
+///
+/// Why. A copy given a number ([`Memory::number`]) was held here for the rest
+/// of the run: when the title released its buffer, the copy (its host side,
+/// its card side) stayed alive, every list that reads title memory by address
+/// still refreshed it ([`Memory::bring_up`] goes over every numbered copy,
+/// so that cost grows with the time played), and after 4,095 numbers the
+/// next copy got none ("no number left ... its pages read zeros").
+///
+/// What it does. Once a frame a copy of a title buffer or a window that only
+/// this module holds (the buffer table let it go: its title buffer was
+/// released or has another copy now; no list that is not reset holds it) and
+/// that nothing named for [`ORPHAN_IDLE`] frames loses its number: the
+/// directory's entries that named it are emptied (a shader that reaches one
+/// notes a fault, and the page gets the copy that answers for that memory
+/// now), it is no longer brought up, and it is let go once the submissions
+/// running now have finished (`crate::host::retire`). Its slots keep their
+/// view until [`ORPHAN_QUIET`] frames have passed and every submission begun
+/// when it lost its number has finished; only then do they show nothing
+/// (each heap when it is next used) and may the number go to another copy,
+/// and only when all 4,095 are out: a shader in flight never reads a number
+/// that changed under it. The lists' bring-ups are made again when a number
+/// is given to another copy.
+///
+/// The line once a minute (with or without the switch) says how many copies
+/// are numbered and their bytes, how many only this module holds, and what
+/// was given back.
+///
+/// From gamingwithhomie/larp 4778214 (#468, `LARP_MEMORY_ORPHANS`; off there
+/// too, its tree gave numbers back already, this one never did): rewritten
+/// for this tree, with the quiet time and the heaps' slots added here.
+fn orphans_go() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_ORPHANS").is_some_and(|v| v == "1"))
+}
+
+/// Whether a numbered copy of `kind` loses its number: a title buffer's copy
+/// or a window, only this module holds it (`holders`, the strong count of
+/// its `Arc`, is 1), and nothing named it for [`ORPHAN_IDLE`] frames.
+fn orphaned(kind: u8, holders: usize, named: u64, now: u64) -> bool {
+    (kind == KIND_BUFFER || kind == KIND_WINDOW) && holders == 1 && named.saturating_add(ORPHAN_IDLE) <= now
+}
+
+/// Whether a number given back in frame `freed`, when submissions up to
+/// `started` had begun, may show nothing now (frame `now`, submissions up to
+/// `finished` done): [`ORPHAN_QUIET`] frames later and all of those finished.
+fn reusable(freed: u64, started: u64, now: u64, finished: u64) -> bool {
+    freed.saturating_add(ORPHAN_QUIET) <= now && finished >= started
+}
+
+/// Copies given back since the start, and their bytes; numbers given to
+/// another copy; numbers whose slots show nothing now.
+static ORPHANS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// What [`Memory::orphans`] took, let go with [`MEMORY`] unlocked (a copy's
+/// drop takes other locks): each once the submissions running now finished.
+struct LetGo(Vec<Arc<Shadow>>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        for shadow in self.0.drain(..) {
+            crate::host::retire(shadow);
+        }
+    }
+}
+
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Use {
@@ -440,10 +524,29 @@ struct Memory {
     /// `VICTORY_RT_COUNT=1`: the walk counts' running totals as last read
     /// ([`Memory::take_rt_counts`]).
     rt_seen: [u32; RT_COUNTS as usize],
-    /// Copy `n` is `views[n - 1]`: the buffer of its view and its bytes.
-    views: Vec<(ID3D12Resource, u64)>,
-    /// Per view, its copy (None: a pool's, whose chunks are `chunks`).
+    /// Copy `n` is `views[n - 1]`: the buffer of its view and its bytes
+    /// (None: a number given back, [`orphans_go`]).
+    views: Vec<Option<(ID3D12Resource, u64)>>,
+    /// Per view, its copy (None: a pool's, whose chunks are `chunks`, or a
+    /// number given back).
     slot_shadows: Vec<Option<Arc<Shadow>>>,
+    /// Per view: what it is (`KIND_*`), the frame it was last named in, and
+    /// a page it was given for outside its copy's span (a window), if any.
+    kinds: Vec<u8>,
+    named: Vec<u64>,
+    window_page: Vec<Option<u64>>,
+    /// Numbers given back ([`orphans_go`]): the frame and the submissions
+    /// begun then; those whose slots show nothing now; the numbers whose
+    /// slots changed, in order (each heap catches up, `heap_seen`); numbers
+    /// given to another copy since the start.
+    quieting: VecDeque<(usize, u64, u64)>,
+    spare_numbers: Vec<usize>,
+    rewrites: Vec<u32>,
+    heap_seen: HashMap<usize, usize>,
+    reused: u64,
+    /// The directory changed for a number given back: brought up by the
+    /// next list whatever [`cold_skip`] says.
+    directory_owed: bool,
     /// The pools ([`one_arena`]) and their chunks.
     pools: Vec<ArenaPool>,
     chunks: Vec<ArenaChunk>,
@@ -663,6 +766,15 @@ impl Memory {
             rt_seen: [0; RT_COUNTS as usize],
             views: Vec::new(),
             slot_shadows: Vec::new(),
+            kinds: Vec::new(),
+            named: Vec::new(),
+            window_page: Vec::new(),
+            quieting: VecDeque::new(),
+            spare_numbers: Vec::new(),
+            rewrites: Vec::new(),
+            heap_seen: HashMap::new(),
+            reused: 0,
+            directory_owed: false,
             pools: Vec::new(),
             chunks: Vec::new(),
             directory_dirty_frame: 0,
@@ -707,8 +819,11 @@ impl Memory {
         let n = self.pools.len();
         crate::host::name(&buffer, || format!("title memory by address: arena pool {n}"));
         let slot = self.views.len();
-        self.views.push((buffer.clone(), POOL_BYTES));
+        self.views.push(Some((buffer.clone(), POOL_BYTES)));
         self.slot_shadows.push(None);
+        self.kinds.push(KIND_POOL);
+        self.named.push(self.frame);
+        self.window_page.push(None);
         self.pools.push(ArenaPool { buffer, slot, next_chunk: 0, _heaps: Vec::new() });
         tracing::info!(
             pool = n,
@@ -805,13 +920,17 @@ impl Memory {
         ours
     }
 
-    /// Gives a copy a number, if one is left.
-    fn number(&mut self, shadow: Arc<Shadow>) -> Option<usize> {
+    /// Gives a copy of `kind` a number, if one is left: a new one, or, once
+    /// all are out, one given back ([`orphans_go`]) whose slots show nothing
+    /// now.
+    fn number(&mut self, shadow: Arc<Shadow>, kind: u8) -> Option<usize> {
         let key = Arc::as_ptr(&shadow) as usize;
         if let Some(&n) = self.numbers.get(&key) {
+            self.named[n] = self.frame;
             return Some(n);
         }
-        if self.views.len() >= COPIES as usize {
+        let again = self.views.len() >= COPIES as usize;
+        if again && self.spare_numbers.is_empty() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros"));
             return None;
@@ -822,17 +941,163 @@ impl Memory {
             return None;
         }
         let len = shadow.span().1;
-        self.views.push((shadow.buffer.clone(), len));
-        self.slot_shadows.push(Some(shadow));
-        let n = self.views.len() - 1;
+        let view = Some((shadow.buffer.clone(), len));
+        let n = match again.then(|| self.spare_numbers.pop()).flatten() {
+            Some(n) => {
+                // Its slots show nothing (every heap used lately caught up,
+                // and none in flight reads it): each shows the new view from
+                // its next use on, before anything is recorded with it.
+                self.views[n] = view;
+                self.slot_shadows[n] = Some(shadow);
+                self.kinds[n] = kind;
+                self.named[n] = self.frame;
+                self.window_page[n] = None;
+                self.rewrites.push(n as u32);
+                self.reused += 1;
+                ORPHANS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                n
+            }
+            None => {
+                self.views.push(view);
+                self.slot_shadows.push(Some(shadow));
+                self.kinds.push(kind);
+                self.named.push(self.frame);
+                self.window_page.push(None);
+                self.views.len() - 1
+            }
+        };
         self.numbers.insert(key, n);
         Some(n)
+    }
+
+    /// Once a frame ([`orphans_go`]): the numbers of copies only this module
+    /// holds are given back, their copies go to `let_go`; numbers given back
+    /// long enough ago show nothing from now on and may be numbered again.
+    fn orphans(&mut self, let_go: &mut Vec<Arc<Shadow>>) {
+        let (_, finished) = crate::host::submissions();
+        while let Some(&(n, freed, started)) = self.quieting.front() {
+            if !reusable(freed, started, self.frame, finished) {
+                break;
+            }
+            self.quieting.pop_front();
+            self.views[n] = None;
+            self.rewrites.push(n as u32);
+            self.spare_numbers.push(n);
+            ORPHANS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let now = self.frame;
+        let gone: Vec<usize> = (0..self.slot_shadows.len())
+            .filter(|&n| {
+                self.slot_shadows[n]
+                    .as_ref()
+                    .is_some_and(|shadow| orphaned(self.kinds[n], Arc::strong_count(shadow), self.named[n], now))
+            })
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        // (Those the title made and the host has not begun get the next numbers.)
+        let started = crate::host::submissions().0 + crate::queue::queued();
+        for n in gone {
+            let Some(shadow) = self.slot_shadows[n].take() else { continue };
+            self.numbers.remove(&(Arc::as_ptr(&shadow) as usize));
+            self.open.remove(&n);
+            if self.kinds[n] == KIND_WINDOW {
+                self.windows = self.windows.saturating_sub(1);
+            }
+            self.kinds[n] = KIND_FREE;
+            let (first, len) = shadow.span();
+            let pages = (first / PAGE..(first + len).div_ceil(PAGE)).chain(self.window_page[n].take());
+            for page in pages {
+                if self.copy_of(page) == Some(n) {
+                    // SAFETY: an entry of the directory (`copy_of` read it), under the mutex.
+                    unsafe {
+                        self.entry(page).write_volatile(0);
+                        self.entry(page).add(1).write_volatile(0);
+                    }
+                    crate::watch::owner_told(self.entry(page) as usize, 8);
+                }
+            }
+            ORPHANS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ORPHANS[1].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+            self.quieting.push_back((n, now, started));
+            let_go.push(shadow);
+        }
+        self.mark_directory_dirty();
+        self.directory_owed = true;
+    }
+
+    /// Once a minute, with or without [`orphans_go`]: the numbered copies by
+    /// kind and their bytes, those only this module holds, and what was
+    /// given back.
+    fn numbers_line(&self) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let next = NEXT.load(std::sync::atomic::Ordering::Relaxed);
+        if now < next {
+            return;
+        }
+        NEXT.store(now + 60_000, std::sync::atomic::Ordering::Relaxed);
+        // Per kind: numbers and bytes; then idle and held by this module alone.
+        let mut by = [[0u64; 2]; 4];
+        let (mut idle, mut alone) = ([0u64; 2], [0u64; 2]);
+        for n in 0..self.views.len() {
+            let Some((_, len)) = &self.views[n] else { continue };
+            if self.kinds[n] == KIND_FREE {
+                continue;
+            }
+            let kind = usize::from(self.kinds[n]);
+            by[kind][0] += 1;
+            by[kind][1] += len;
+            if self.named[n].saturating_add(ORPHAN_IDLE) <= self.frame {
+                idle[0] += 1;
+                idle[1] += len;
+            }
+            if let Some(shadow) = &self.slot_shadows[n]
+                && Arc::strong_count(shadow) == 1
+                && (self.kinds[n] == KIND_BUFFER || self.kinds[n] == KIND_WINDOW)
+            {
+                alone[0] += 1;
+                alone[1] += len;
+            }
+        }
+        let [given, given_bytes, reused, quiet] = [0, 1, 2, 3].map(|i| ORPHANS[i].load(std::sync::atomic::Ordering::Relaxed));
+        tracing::info!(
+            "title memory by address, numbered copies: {} of {} numbers out; title buffers' copies {} ({} MB), windows {} ({} MB), arenas {} ({} MB), pools {} ({} MB); \
+             named by none for {} frames {} ({} MB); held by this module alone {} ({} MB); given back so far {} ({} MB), {} of them quiet, {} waiting, \
+             {} numbers spare, {} given to another copy (VICTORY_MEMORY_ORPHANS={})",
+            self.views.len() - self.spare_numbers.len() - self.quieting.len(),
+            COPIES,
+            by[1][0],
+            by[1][1] >> 20,
+            by[2][0],
+            by[2][1] >> 20,
+            by[3][0],
+            by[3][1] >> 20,
+            by[0][0],
+            by[0][1] >> 20,
+            ORPHAN_IDLE,
+            idle[0],
+            idle[1] >> 20,
+            alone[0],
+            alone[1] >> 20,
+            given,
+            given_bytes >> 20,
+            quiet,
+            self.quieting.len(),
+            self.spare_numbers.len(),
+            reused,
+            u8::from(orphans_go()),
+        );
     }
 
     /// Gives `page` a place, if it has none and the memory is the title's;
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
-        if self.copy_of(page).is_some() {
+        if let Some(n) = self.copy_of(page) {
+            if let Some(named) = self.named.get_mut(n) {
+                *named = self.frame;
+            }
             return true;
         }
         if !self.possible(page) {
@@ -844,7 +1109,7 @@ impl Memory {
                 return false;
             };
             let fresh = !self.numbers.contains_key(&(Arc::as_ptr(&shadow) as usize));
-            let Some(n) = self.number(shadow.clone()) else {
+            let Some(n) = self.number(shadow.clone(), KIND_BUFFER) else {
                 return false;
             };
             // Every page the copy holds whole, not only the one asked for.
@@ -874,9 +1139,10 @@ impl Memory {
         // back, so title memory itself.
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
             if let Some(shadow) = crate::shadow::by_address(start, PAGE)
-                && let Some(n) = self.number(shadow)
+                && let Some(n) = self.number(shadow, KIND_WINDOW)
             {
                 self.windows += 1;
+                self.window_page[n] = Some(page);
                 fill(self.entry(page), n, 0);
                 self.mark_directory_dirty();
                 return true;
@@ -967,7 +1233,7 @@ impl Memory {
                     crate::watch::disown(at);
                     return false;
                 };
-                let Some(slot) = self.number(shadow.clone()) else {
+                let Some(slot) = self.number(shadow.clone(), KIND_ARENA) else {
                     failed(1);
                     crate::watch::disown(at);
                     return false;
@@ -1507,12 +1773,14 @@ impl Memory {
     /// writes to all 64 MiB. `land`: the list's submission takes title memory
     /// into arenas ([`Memory::land`]): the directory, and the chunks with
     /// free pages it may take, are brought up too.
-    fn bring_up(&self, list: &HostList, land: bool) {
+    fn bring_up(&mut self, list: &HostList, land: bool) {
         let _timed = timing::Timed::new(&timing::BRING_UP);
         // (Frames a list recorded in one may be submitted in.)
         const DIRTY_WINDOW: u64 = YOUNG + 4;
         let skip = cold_skip();
-        if !skip || land || self.frame <= self.directory_dirty_frame.saturating_add(DIRTY_WINDOW) {
+        // (A number given back: brought up whenever it came, [`orphans_go`].)
+        let owed = std::mem::take(&mut self.directory_owed);
+        if !skip || land || owed || self.frame <= self.directory_dirty_frame.saturating_add(DIRTY_WINDOW) {
             let (start, len) = self.directory.1.span();
             self.directory.1.used_as(crate::volume::ADDR);
             self.directory.1.refresh(list, start, len);
@@ -1763,7 +2031,7 @@ pub(crate) fn home(address: u64) -> Option<(ID3D12Resource, u64, bool)> {
         }
         // A pool of arenas ([`one_arena`]): the entry's offset is in the
         // pool's buffer, chunk and all.
-        None => Some((m.views[n].0.clone(), offset + address % PAGE, true)),
+        None => Some((m.views.get(n)?.as_ref()?.0.clone(), offset + address % PAGE, true)),
     }
 }
 
@@ -1924,6 +2192,8 @@ pub(crate) fn ready(
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
     let _timed = timing::Timed::new(&timing::READY);
+    // Declared before the guard: dropped after it ([`LetGo`]).
+    let mut let_go = LetGo(Vec::new());
     let mut guard = lock_memory();
     if guard.is_none() {
         *guard = Memory::new();
@@ -1937,6 +2207,10 @@ pub(crate) fn ready(
         m.take_rt_counts();
         m.look_again();
         m.report();
+        if orphans_go() {
+            m.orphans(&mut let_go.0);
+        }
+        m.numbers_line();
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
     }
@@ -2145,11 +2419,31 @@ pub(crate) fn ready(
         }
     };
     let views = m.views.len() as u32;
-    for (n, (buffer, len)) in m.views.iter().enumerate().skip(made as usize) {
-        heap.raw_uav_at(base + 1 + n as u32, buffer, 0, *len);
+    for (n, view) in m.views.iter().enumerate().skip(made as usize) {
+        if let Some((buffer, len)) = view {
+            heap.raw_uav_at(base + 1 + n as u32, buffer, 0, *len);
+        }
     }
     if !had || made < views {
         m.heaps.insert(key, (base, views));
+    }
+    // Slots whose number was given back or given to another copy since this
+    // heap was last used ([`orphans_go`]; none without it). A new run
+    // shows every view as it is now.
+    let seen = if had { m.heap_seen.get(&key).copied().unwrap_or(0) } else { m.rewrites.len() };
+    for &n in m.rewrites.get(seen..).unwrap_or_default() {
+        let n = n as usize;
+        if n >= made as usize {
+            // (Written above, as it is now.)
+            continue;
+        }
+        match &m.views[n] {
+            Some((buffer, len)) => heap.raw_uav_at(base + 1 + n as u32, buffer, 0, *len),
+            None => heap.null_raw_uav_at(base + 1 + n as u32),
+        }
+    }
+    if seen != m.rewrites.len() || !had {
+        m.heap_seen.insert(key, m.rewrites.len());
     }
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
@@ -2161,8 +2455,11 @@ pub(crate) fn ready(
     // Again when a copy came (a view, or a pool's chunk), and with
     // `cold_skip` when one turned dirty (From ReTerryDavis/ReVIctory
     // 925ac0a32): a copy skipped before it did would not be brought up.
-    let copies = m.views.len() + m.chunks.len();
-    let bring_key = if cold_skip() {
+    // (A number given to another copy: the bring-ups are made again.)
+    let copies = m.views.len() + m.chunks.len() + (m.reused as usize).wrapping_mul(COPIES as usize + 1);
+    let bring_key = if m.reused > 0 {
+        copies.wrapping_mul(1_000_003).wrapping_add(m.dirty_epoch as usize) & 0x7FFF_FFFF
+    } else if cold_skip() {
         copies.wrapping_mul(1_000_003).wrapping_add(m.dirty_epoch as usize) & 0x7FFF_FFFF
     } else {
         copies
@@ -2399,6 +2696,41 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A numbered copy another holder still has (the buffer table, a list
+    /// not yet reset) keeps its number however long nothing named it; so do
+    /// pools and arenas, and one named lately.
+    #[test]
+    fn a_numbered_copy_keeps_its_number_while_held_or_named() {
+        for holders in [2, 3, 64] {
+            assert!(!orphaned(KIND_BUFFER, holders, 0, u64::from(u32::MAX)), "{holders} holders");
+            assert!(!orphaned(KIND_WINDOW, holders, 0, u64::from(u32::MAX)), "{holders} holders");
+        }
+        for kind in [KIND_POOL, KIND_ARENA, KIND_FREE] {
+            assert!(!orphaned(kind, 1, 0, u64::from(u32::MAX)), "kind {kind}");
+        }
+        let named = 100;
+        for now in named..named + ORPHAN_IDLE {
+            assert!(!orphaned(KIND_BUFFER, 1, named, now), "named in frame {named}, frame {now}");
+        }
+        assert!(orphaned(KIND_BUFFER, 1, named, named + ORPHAN_IDLE));
+        assert!(orphaned(KIND_WINDOW, 1, named, named + 10 * ORPHAN_IDLE));
+        // Named in a frame after the one asked about: not idle.
+        assert!(!orphaned(KIND_BUFFER, 1, named, named - 1));
+    }
+
+    /// A number given back shows nothing, and may be numbered again, only
+    /// after the quiet frames and once every submission begun when it was
+    /// given back has finished.
+    #[test]
+    fn a_number_given_back_waits_for_frames_and_submissions() {
+        let (freed, started) = (500, 9_000);
+        assert!(!reusable(freed, started, freed, started), "the same frame");
+        assert!(!reusable(freed, started, freed + ORPHAN_QUIET - 1, started), "too soon");
+        assert!(!reusable(freed, started, freed + ORPHAN_QUIET, started - 1), "a submission still running");
+        assert!(reusable(freed, started, freed + ORPHAN_QUIET, started));
+        assert!(reusable(freed, started, freed + 1_000, started + 50));
+    }
 
     /// A D3D12-like triangle record gives its index and vertex buffers; one
     /// past the last (no vertex buffer) ends the records.

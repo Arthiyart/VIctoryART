@@ -244,6 +244,21 @@ pub fn run(
         // From Knight-HD/Tamiami 434ac25974 (arthur).
         // SAFETY: as above.
         unsafe { victory_loader::title_quiet::apply_asked(image.base(), size) };
+        // The title's range allocator: its lock held across its slot check,
+        // and -1 no free node (VICTORY_RANGE_ALLOCATOR_FIX, on unless 0;
+        // hash-checked, another build left alone). From
+        // ReTerryDavis/ReVIctory fdeff95583 (SovietBearz0r), after
+        // lobomfz/VIctory-xmem #466 a8df01cd62 (vMohammad24).
+        // SAFETY: as above.
+        unsafe { victory_loader::range_allocator::apply_asked(image.base(), size) };
+        // The title's two root view setters tell each root shader resource
+        // view's size (VICTORY_ROOT_EXACT=1, or VICTORY_ROOT_EXACT_CHECK=1 to
+        // compare only; off without them). From Voidopcode/Vilocity
+        // 6d23dc0fff, eb0ccf088e.
+        // SAFETY: as above; the hook is a function of ours.
+        if unsafe { victory_loader::root_setters::apply_asked(image.base(), size, victory_hle::rootsize::learned) } {
+            victory_hle::rootsize::hooked();
+        }
     }
     // The title's allocator and freer of GPU memory tell the layer each
     // allocation's CPU access (VICTORY_RECOMP_READBACK=1|2 or
