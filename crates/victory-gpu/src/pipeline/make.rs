@@ -125,7 +125,7 @@ fn is_resolve(shaders: &[Arc<Shader>]) -> bool {
     let name = b"CS_RaytracingResolve";
     shaders
         .iter()
-        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+        .any(|s| s.stage == "compute" && s.container.bytes().windows(name.len()).any(|w| w == name))
 }
 
 /// Dispatches dropped because their resolve was still being made

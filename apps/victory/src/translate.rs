@@ -274,6 +274,13 @@ pub fn run(
         || host_caps.is_some_and(|(_, rdna)| rdna),
         |v| v == "1",
     ));
+    // How a run's log names a container (`VICTORY_HEAP_NONUNIFORM`).
+    victory_shader::emit::set_container_hasher(|c| {
+        let mut first = [0; 8];
+        first.copy_from_slice(&blake3::hash(c).as_bytes()[..8]);
+        u64::from_be_bytes(first)
+    });
+    println!("heap handles {}", victory_shader::emit::heap_line());
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -385,6 +392,14 @@ pub fn run(
     if std::env::var_os("VICTORY_MESH_COUNTS").is_some() {
         let (exact, kept) = victory_shader::emit::mesh_counts_exact_programs();
         println!("             VICTORY_MESH_COUNTS: {exact} mesh programs with their requested counts, {kept} kept at the maxima");
+    }
+    // `VICTORY_LOOP_EXIT`, `VICTORY_BOUNDED_LOOPS`, `VICTORY_JOIN_EDGES` (every form a
+    // program was lowered or written in).
+    let [folded, counted, bounded, edges] = victory_shader::emit::loop_counts();
+    if folded + bounded + edges > 0 {
+        println!(
+            "loops        {folded} latches' limits leave by the loop's exit (VICTORY_LOOP_EXIT); {counted} loops counted, {bounded} left uncounted (VICTORY_BOUNDED_LOOPS); {edges} empty edge blocks left out (VICTORY_JOIN_EDGES)"
+        );
     }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
@@ -577,6 +592,8 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
+    // (as a run's translation notes it: `VICTORY_HEAP_NONUNIFORM`)
+    victory_shader::emit::note_container(&bytes);
     translate_programs(&container, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
@@ -746,7 +763,10 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
         };
         console[k] += 1;
     }
-    let mut line = format!("{label}\twave64={}", u8::from(native.wave64));
+    // (the emitted container's size and an FNV-1a hash of it, unsigned: which programs a
+    // translator switch changes)
+    let fnv = shader.dxil.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3));
+    let mut line = format!("{label}\twave64={}\tdxil_bytes={}\tdxil_fnv={fnv:016x}", u8::from(native.wave64), shader.dxil.len());
     for (name, n) in ["c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other"].iter().zip(console) {
         line.push_str(&format!("\t{name}={n}"));
     }

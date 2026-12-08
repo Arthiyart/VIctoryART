@@ -371,6 +371,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Heap indices read once for the wave (`super::lower::heap_first_lane`).
+    pub heap_first_lanes: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -438,6 +440,7 @@ impl Shader {
             structures: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            heap_first_lanes: 0,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -663,6 +666,26 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        // The programs `VICTORY_HEAP_NONUNIFORM` names (lanes of one wave
+        // holding different indices without the mark) have every non-constant
+        // index marked. From ggwp/Darner f2fca56f (after iceboerg00/larp-amd).
+        let nonuniform = nonuniform || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
+        // In a pixel program on an AMD host (`super::lower::heap_first_lane`):
+        // an index without the mark is read once for the wave, ahead of the
+        // clamps below, so the driver makes the handle from one value (AMD's
+        // Windows driver made a wrong address from a per-lane-loaded index in
+        // divergent code). A constant has nothing to read, a marked index is
+        // the program's own per-lane access. From ReTerryDavis/ReVIctory
+        // 087d7d9 (SovietBearz0r) and ggwp/Darner f2fca56f (ggwp), from
+        // iceboerg00/larp-amd `LARP_HEAP_FIRST_LANE`.
+        let index = if self.pixel && !nonuniform && !matches!(index, V::Const(_)) && super::lower::heap_first_lane() {
+            self.flags |= flags::WAVE_OPS;
+            self.heap_first_lanes += 1;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
@@ -1104,6 +1127,13 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // (`VICTORY_JOIN_EDGES`: one exit block for a loop whose exits all
+        // lead to one join, as DXC writes them. From gamingwithhomie/larp
+        // ca64b8f.)
+        if super::join_edges() {
+            let skipped = self.m.skip_empty_edges();
+            super::note_loops(3, skipped as u64);
+        }
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());

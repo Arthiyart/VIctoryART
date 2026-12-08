@@ -696,6 +696,11 @@ mod timing {
     pub(super) static ANOTHER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     pub(super) static LAND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     pub(super) static BRING_UP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// [`super::Memory::land`]'s look whether its page is there, and of
+    /// those looks the ones the card's blocks answered
+    /// ([`super::land_table_first`]).
+    pub(super) static PROBE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    pub(super) static BY_TABLE: AtomicU64 = AtomicU64::new(0);
 
     /// Counts a call into `what` and its nanoseconds when it is dropped.
     pub(super) struct Timed(&'static [AtomicU64; 2], std::time::Instant);
@@ -1515,7 +1520,11 @@ impl Memory {
     /// the write watch here: the submission's asking stands.)
     fn land(&mut self, address: u64) {
         let page = address / PAGE;
-        if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
+        let there = {
+            let _timed = timing::Timed::new(&timing::PROBE);
+            land_page_there(page * PAGE)
+        };
+        if !there {
             return;
         }
         let Some((len, header)) = self.packed_at(address) else {
@@ -1884,8 +1893,56 @@ impl Memory {
             ms(land),
             calls(land)
         );
+        let probe = timing::take(&timing::PROBE);
+        let by_table = timing::BY_TABLE.swap(0, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            "title memory by address: landing's look whether a structure's page is there, per frame: {:.1} looks, {:.4} ms, {:.1} answered by the card's blocks (VICTORY_LAND_TABLE_FIRST={})",
+            calls(probe),
+            ms(probe),
+            by_table as f64 / frames,
+            u8::from(land_table_first()),
+        );
         self.stats.from = Some((now, self.frame));
     }
+}
+
+/// Whether the page of 64 KiB at `start` is there for [`Memory::land`]: all
+/// of it committed and readable ([`crate::texture::committed`]), or, with
+/// [`land_table_first`], a block the card owns (`crate::gpu_owned`) first.
+fn land_page_there(start: u64) -> bool {
+    if land_table_first() && crate::gpu_owned::is_owned_block(start as usize / crate::gpu_owned::BLOCK) {
+        timing::BY_TABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    crate::texture::committed(start as *const u8, PAGE as usize)
+}
+
+/// Whether [`Memory::land`] asks the card's own table of blocks
+/// (`crate::gpu_owned`, `VICTORY_RECOMP_READBACK`) whether its page is there
+/// before the kernel (`VICTORY_LAND_TABLE_FIRST=1`; off by default).
+///
+/// From lobomfz/VIctory-xmem 76eddb856d (Mateo Zariquiey, no switch
+/// upstream): there a page on the card is not in the working set, and
+/// `committed` read a byte of each of its 16 kernel pages over the bus:
+/// 56 us a call, copies 8.3 -> 0.45 ms a frame with ray tracing (RX 9070).
+/// Here `committed` asks the kernel's working set first and passes an owned
+/// block's pages without the read (`crate::texture`'s `readable`), and what
+/// is known to be there is not asked again (`VICTORY_COMMITTED_CACHE`): the
+/// whole landing took 0.04-0.27 ms a frame (run t95-base-2, "landing at
+/// submissions"). What is left is one kernel question per landing on an
+/// owned block: the line "landing's look whether a structure's page is
+/// there" says how much.
+///
+/// Why it is exact. A memory page is a block of `crate::gpu_owned` (both
+/// 64 KiB, aligned), and `readable` counts each kernel page of an owned
+/// block as there whatever the working set says: `committed` answers yes for
+/// it, as this does without the question. Not with
+/// `VICTORY_COMMITTED_QUERY=1` (`VirtualQuery`, whose answer may differ).
+fn land_table_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::switch::on("VICTORY_LAND_TABLE_FIRST") && std::env::var_os("VICTORY_COMMITTED_QUERY").is_none_or(|v| v != "1")
+    })
 }
 
 /// Whether, after an arena could not be made ([`Memory::another`]), none is

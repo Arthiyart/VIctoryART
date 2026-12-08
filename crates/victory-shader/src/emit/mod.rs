@@ -88,6 +88,8 @@ pub(crate) use container::build as build_container;
 pub(crate) mod container_sig {
     pub(crate) use super::container::{SigElement, signature};
 }
+#[cfg(test)]
+mod amd_heap_tests;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
 #[cfg(all(test, windows))]
@@ -140,6 +142,10 @@ pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
     MulLegacy, host_settings, mesh_counts_exact_programs, mul_legacy_mode, set_host_max_wave, set_host_rdna, set_thread_max_wave, with_pixel_mask,
+};
+pub use lower::{
+    SizeApart, heap_first_lane, heap_key, heap_line, heap_nonuniform_programs, note_container, set_container_hasher,
+    size_handle_apart,
 };
 pub use rayquery::{
     COMMITTED_NOTHING, COMMITTED_TRIANGLE_HIT, PROBE_GROUP, PROBE_HIT_DWORDS, PROBE_HITS, PROBE_RAY_DWORDS, PROBE_RAYS,
@@ -361,6 +367,85 @@ pub fn early_depth_counts() -> [u64; 3] {
 /// cache are not counted: they were cleaned up when translated.)
 pub fn shader_opt_counts() -> [u64; 4] {
     bitcode::opt::counts()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Under tests: [`loop_exit`], [`join_edges`] and [`bounded_loops`] on for this thread.
+    pub(crate) static TEST_LOOP_SWITCHES: std::cell::Cell<[bool; 3]> = const { std::cell::Cell::new([false; 3]) };
+}
+
+/// `VICTORY_<name>=1` (off unless exactly `1`), or under tests the thread's override.
+fn loop_switch(slot: usize, name: &str, on: &'static std::sync::OnceLock<bool>) -> bool {
+    #[cfg(test)]
+    if TEST_LOOP_SWITCHES.get()[slot] {
+        return true;
+    }
+    let _ = slot;
+    *on.get_or_init(|| std::env::var_os(name).is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_LOOP_EXIT=1` (off by default): a loop whose back edge is a block of its own (a
+/// latch that only jumps back, reached from one branch whose other side leaves the loop) meets
+/// its iteration limit in that branch and leaves through the loop's own exit, as a loop whose
+/// branch goes straight back already does, instead of returning from the program at the latch
+/// (`lower.rs` `abort_block`). The return inside each loop made AMD's compiler keep the values
+/// of the whole program live through its loops (upstream: CS_Gather_Classified_19 256 VGPRs
+/// with spills -> 144, RX 7900 XT). Exact below the limit; not at it: a lane stopped by the
+/// limit then goes on after the loop (skipping the latch's own instructions on that last
+/// iteration), and a pixel lane is no longer discarded there. Part of the translation: the
+/// shader cache keys on it. From gamingwithhomie/larp ca64b8f (ambrosia-works,
+/// `LARP_LOOP_EXIT`), ported from codec-d/cool_fox 6becc5fc2; also Vect/veccnf 9969fa6 (liam).
+pub fn loop_exit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    loop_switch(0, "VICTORY_LOOP_EXIT", &ON)
+}
+
+/// `VICTORY_JOIN_EDGES=1` (off by default): empty edge blocks (no phi, no instruction, only a
+/// branch on) are left out of the module before it is written
+/// ([`bitcode::Module::skip_empty_edges`]), so a loop whose exits all lead to one join has one
+/// exit block, as DXC writes it, not one empty block per exit (upstream: 144 -> 72 and 96 -> 45
+/// VGPRs, RX 7900 XT). Exact: no instruction moves. Part of the translation: the shader cache
+/// keys on it. From gamingwithhomie/larp ca64b8f (ambrosia-works, `LARP_JOIN_EDGES`), ported
+/// from codec-d/cool_fox 1e316adbe; also Vect/veccnf 9969fa6 (liam).
+pub fn join_edges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    loop_switch(1, "VICTORY_JOIN_EDGES", &ON)
+}
+
+/// `VICTORY_BOUNDED_LOOPS=1` (off by default): a loop the console code itself provably ends
+/// below its iteration limit gets no iteration counter, compare or limit exit. Covered so far:
+/// one back edge, from a latch whose `s_cbranch_scc` tests an SGPR counter that enters as a
+/// constant and steps by constants against a constant (`lower/trips.rs` `constant_trip`, the
+/// console's own compare, never the counter's: the fault of upstream's first version, fixed in
+/// bfc7303, was a counter proving itself, DXGI_ERROR_DEVICE_HUNG), not a wave-wide (waveAnyTrue)
+/// latch branch, not a ray walk, and no named limit (`VICTORY_SHADER_LOOP_LIMIT_OF`,
+/// `VICTORY_SHADER_LOOP_LIMIT`, `VICTORY_WALK_LIMIT`, `VICTORY_RT_COUNT`). Such a loop never
+/// reached the limit (the cap is at least its trip count), so this is exact. Not ported yet:
+/// upstream's affine counts with loop-invariant bounds, bit-mask drains, f32 steps and compute
+/// waterfalls. Part of the translation: the shader cache keys on it. From
+/// BosequiousBohai/Native-Runtime-AMD e23dbdf + bfc7303 (local, `VICTORY_OPT_BOUNDED_LOOPS`).
+pub fn bounded_loops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    loop_switch(2, "VICTORY_BOUNDED_LOOPS", &ON)
+}
+
+static LOOP_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Adds to [`loop_counts`].
+pub(crate) fn note_loops(kind: usize, n: u64) {
+    if n > 0 {
+        LOOP_COUNTS[kind].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What `VICTORY_LOOP_EXIT`, `VICTORY_BOUNDED_LOOPS` and `VICTORY_JOIN_EDGES` did in the
+/// programs translated so far (every form a program was lowered or written in, retries
+/// included; translations served from the shader cache are not counted): loop latches whose
+/// limit leaves by the loop's exit, loops left with an iteration counter, loops whose counter
+/// was left out, empty edge blocks left out.
+pub fn loop_counts() -> [u64; 4] {
+    LOOP_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Which of a translated program's group barriers wait for the whole
@@ -932,6 +1017,8 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // (whether its rays are shadow rays: occluded under VICTORY_BVH_MISS;
     // From trustno1-coder/VIctory-NVIDIA 8e53c2c512)
     lower::intersect::note_program(container);
+    // (whether its heap indices are all non-uniform: `VICTORY_HEAP_NONUNIFORM`)
+    lower::note_container(container);
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))

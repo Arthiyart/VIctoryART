@@ -1817,12 +1817,14 @@ fn into_pages(
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+        super::xmem::pages_writing(pages, offset, len);
         let filled = fill(window.bytes()).map(drop);
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
+    super::xmem::pages_writing(pages, offset, n);
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
     // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,

@@ -24,6 +24,17 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
 
+/// The TLS index the OS gave the title's image (`u32::MAX`: none yet).
+static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// The slot of a thread's TLS array that holds the title's static TLS block
+/// (`gs:[0x58]` then `[index]`), for `subrender`. `None` before the image is
+/// mapped, or if it has no static TLS. From TrustNo1/Darner 3fa26046ab.
+pub(crate) fn title_tls_index() -> Option<u32> {
+    let index = TITLE_INDEX.load(std::sync::atomic::Ordering::Relaxed);
+    (index != u32::MAX).then_some(index)
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -38,6 +49,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    TITLE_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
     if index == 0 {
         return Ok(0);
     }
@@ -75,7 +87,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
 
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
 /// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`.
-fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
+pub(crate) fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
     let mut count = 0;
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {

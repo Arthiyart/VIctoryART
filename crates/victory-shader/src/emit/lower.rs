@@ -39,8 +39,22 @@ mod query;
 mod trips;
 /// M0-relative VGPR moves through a thread's own array (`VICTORY_MOVREL_ARRAY=1`).
 mod movrel;
+/// `VICTORY_LOOP_EXIT` and `VICTORY_BOUNDED_LOOPS`: where a loop's iteration limit leaves,
+/// and loops that need none (From gamingwithhomie/larp ca64b8f, BosequiousBohai/Native-Runtime-AMD
+/// e23dbdf + bfc7303).
+mod loop_exit;
 #[cfg(test)]
 pub(super) use movrel::TEST_MOVREL_ARRAY;
+/// Heap handles written for AMD's compiler, `v_mad_u64_u32`'s carry on its dwords
+/// (From ReTerryDavis/ReVIctory 087d7d9, ggwp/Darner f2fca56f and 99cf2274, Vect/veccnf 03e1d3b).
+mod amd_heap;
+pub use amd_heap::{
+    SizeApart, heap_first_lane, heap_key, heap_line, heap_nonuniform_programs, note_container, set_container_hasher,
+    size_handle_apart,
+};
+pub(super) use amd_heap::heap_nonuniform_here;
+#[cfg(test)]
+pub(super) use amd_heap::{TEST_AMD, TEST_FIRST_LANE, TEST_NONUNIFORM};
 
 type Why = &'static str;
 
@@ -88,6 +102,11 @@ pub(crate) struct Lowered {
     /// Each loop's iteration limit, by header in block order.
     #[cfg(test)]
     pub loop_caps: Vec<u32>,
+    /// Latches whose limit the branch before folds (`VICTORY_LOOP_EXIT`), loops counted,
+    /// loops left uncounted (`VICTORY_BOUNDED_LOOPS`), and whether a lane at a limit leaves
+    /// the program (an abort block).
+    #[cfg(test)]
+    pub loop_shape: [usize; 4],
 }
 
 pub(crate) struct Parts<'a> {
@@ -950,8 +969,19 @@ struct Lower<'a> {
     /// ([`trips::constant_trip`]): above the stage's cap, it is theirs.
     /// From trustno1-coder/VIctory-NVIDIA 1d5362804a.
     trips: HashMap<usize, u32>,
+    /// `VICTORY_BOUNDED_LOOPS` ([`super::bounded_loops`]): loop headers whose loop the
+    /// console code ends below the limit ([`loop_exit::bounded_header`]): no count is kept.
+    bounded: HashSet<usize>,
+    /// `VICTORY_LOOP_EXIT` ([`super::loop_exit`]): latches (IR blocks that only jump back to
+    /// a counted header) whose one predecessor counted the iteration and folded the limit
+    /// into its own exit branch ([`loop_exit::folded_latch_of`]), with the count they carry
+    /// back.
+    latch_next: HashMap<usize, V>,
     #[cfg(test)]
     loop_caps: Vec<u32>,
+    /// [`Lowered::loop_shape`], once the joins are filled.
+    #[cfg(test)]
+    loop_shape: [usize; 4],
     /// Loop headers whose loops walk ray-tracing structures (a node test
     /// between the header and its last back edge, in reverse postorder).
     /// From Whiplash-AMD 2026.11.30 (whiplash-amd-source.zip).
@@ -3065,7 +3095,8 @@ impl<'a> Lower<'a> {
         // leaves the others waiting on the host: those in blocks some lanes
         // do not run, and all of them in a program with a loop closed by a
         // plain jump (a lane still in it at the iteration limit leaves the
-        // program there, `abort_block`).
+        // program there, `abort_block`; not one whose limit `VICTORY_LOOP_EXIT`
+        // folds into the branch before, which leaves by the loop's exit).
         let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
             let order = crate::ir::reverse_postorder(&p.blocks);
             let mut place = vec![usize::MAX; p.blocks.len()];
@@ -3081,7 +3112,8 @@ impl<'a> Lower<'a> {
                 .exits
                 .iter()
                 .enumerate()
-                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
+                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t))
+                    && !loop_exit::latch_folds(p, x.st, &place, b));
             let all = all_lane_blocks(x.st);
             (0..p.blocks.len())
                 .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
@@ -3326,8 +3358,12 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             trips: HashMap::new(),
+            bounded: HashSet::new(),
+            latch_next: HashMap::new(),
             #[cfg(test)]
             loop_caps: Vec::new(),
+            #[cfg(test)]
+            loop_shape: [0; 4],
             walks: HashMap::new(),
             rays: None,
             abort: None,
@@ -4126,6 +4162,8 @@ impl<'a> Lower<'a> {
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             loop_caps: self.loop_caps,
+            #[cfg(test)]
+            loop_shape: self.loop_shape,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -10135,7 +10173,7 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.handle(site, &src, false, props)?;
+        let h = self.size_view_handle(site, first, &src, props, image.is_none())?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -10864,6 +10902,20 @@ impl<'a> Lower<'a> {
                     && u.table_offset_dwords <= dword
             })
             .max_by_key(|u| u.table_offset_dwords)
+    }
+
+    /// The handle a size query (`getDimensions`) of a buffer reads: with
+    /// [`size_handle_apart`] (compute programs on AMD by default) one of its own, marked non-uniform, never the one
+    /// its loads share ([`Self::handle`] keeps one per block and source); else,
+    /// and for images and a waterfall loop's loads (per lane already), that
+    /// one. From ggwp/Darner 99cf2274 (ggwp, a port of DexNom/VIctory PR 62)
+    /// and Vect/veccnf 431ee29b29 (from gamingwithhomie/larp amd-test d5656ef).
+    fn size_view_handle(&mut self, site: Site, first: u8, src: &Source, props: (u32, u32), buffer: bool) -> Result<V, Why> {
+        if !buffer || !size_handle_apart().takes(self.x.native.stage == HwStage::Cs) || self.x.res.waterfall.loads.contains(&site) {
+            return self.handle(site, src, false, props);
+        }
+        let index = self.heap_index(site, first, false)?;
+        Ok(self.twin_handle(src, index, false, true, props))
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -11747,11 +11799,26 @@ impl<'a> Lower<'a> {
                 let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
                 let product = self.s.m.bin(c, Bin::Mul, a, b);
                 let r = self.s.m.bin(c, Bin::Add, product, x);
-                let carry = self.s.m.cmp(c, pred::IULT, r, x);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
                 let (lo, hi) = self.split64(r);
+                // The carry is `r < c` (unsigned). As one i64 compare AMD's
+                // D3D12 compiler answered it wrong where c shares a register
+                // with the second factor (RX 7900 XT; WARP right): on the
+                // dwords, the high ones decide, equal ones leave it to the low
+                // ones (`VICTORY_MAD64_DWORDS=0`: one i64 compare, as before).
+                // From Vect/veccnf 03e1d3b (liam), from Darner's `v_mad_u64_u32`.
+                let carry = if amd_heap::mad64_dwords() {
+                    let (xlo, xhi) = self.split64(x);
+                    let hi_lt = self.s.m.cmp(c, pred::IULT, hi, xhi);
+                    let hi_eq = self.s.m.cmp(c, pred::EQ, hi, xhi);
+                    let lo_lt = self.s.m.cmp(c, pred::IULT, lo, xlo);
+                    let lo_lt = self.s.m.bin(c, Bin::And, hi_eq, lo_lt);
+                    self.s.m.bin(c, Bin::Or, hi_lt, lo_lt)
+                } else {
+                    self.s.m.cmp(c, pred::IULT, r, x)
+                };
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
                 if let Some(Operand::Scalar { code, .. }) = v.carry
@@ -16554,6 +16621,11 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t) if self.latch_next.contains_key(&b) => {
+                // (`VICTORY_LOOP_EXIT`: counted and limited by the branch that led here)
+                self.latch_back(b, t);
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -16595,7 +16667,24 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
+                // (`VICTORY_LOOP_EXIT`: a latch of its own behind this branch is counted
+                // here, and the limit leaves through the branch's other side, the loop's
+                // exit; `VICTORY_BOUNDED_LOOPS`: a loop the program ends keeps no count.)
+                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
+                    let (ok, next) = self.count_ahead(h, pred::IULT);
+                    self.latch_next.insert(taken, next);
+                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                } else if let Some(h) = self.folded_latch(b, not_taken, taken) {
+                    let (stop, next) = self.count_ahead(h, pred::IUGE);
+                    self.latch_next.insert(not_taken, next);
+                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if back(self, taken) && self.bounded.contains(&taken) {
+                    self.uncounted_back(taken);
+                    cond
+                } else if back(self, not_taken) && self.bounded.contains(&not_taken) {
+                    self.uncounted_back(not_taken);
+                    cond
+                } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
@@ -16666,6 +16755,21 @@ impl<'a> Lower<'a> {
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let c = self.cur;
+        let (over, next) = self.count_ahead(to, p);
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, c));
+        over
+    }
+
+    /// The count of loop `to`'s next iteration and its comparison with the limit by `p`
+    /// (made in the current block): (comparison, count). The caller hands the count to the
+    /// header's phi. (Split out of [`Self::count_iteration`] for `VICTORY_LOOP_EXIT`, From
+    /// gamingwithhomie/larp ca64b8f.)
+    fn count_ahead(&mut self, to: usize, p: u8) -> (V, V) {
+        let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
@@ -16673,14 +16777,9 @@ impl<'a> Lower<'a> {
         self.s.m.tag(next, Tag::Counter);
         let limit = self.loop_cap(to);
         let limit = self.s.m.i32(limit);
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, c));
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
-        over
+        (over, next)
     }
 
     /// Whether a loop whose trip count the program fixes runs that count
@@ -16715,6 +16814,9 @@ impl<'a> Lower<'a> {
                 && let Some(n) = trips::constant_trip(p, &defs, h, latch, &entries)
             {
                 self.trips.insert(h, n);
+            }
+            if loop_exit::bounded_header(p, self.x.st, &self.rpo, &defs, h).is_some() {
+                self.bounded.insert(h);
             }
             #[cfg(test)]
             self.loop_caps.push(self.loop_cap(h));
@@ -17216,6 +17318,14 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
+        }
+        let counted = self.counters.len() - self.bounded.len();
+        super::note_loops(0, self.latch_next.len() as u64);
+        super::note_loops(1, counted as u64);
+        super::note_loops(2, self.bounded.len() as u64);
+        #[cfg(test)]
+        {
+            self.loop_shape = [self.latch_next.len(), counted, self.bounded.len(), usize::from(self.abort.is_some())];
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
@@ -18668,6 +18778,79 @@ mod tests {
         assert_eq!(moved.loop_caps, [0x2000]);
         let moved = lower_pixel(&from(&[0xB003_0100], 0xBF06_0302)).unwrap();
         assert_eq!(moved.loop_caps, [256]);
+    }
+
+    /// Lowers `words` as a pixel program with `VICTORY_LOOP_EXIT`, `VICTORY_JOIN_EDGES` and
+    /// `VICTORY_BOUNDED_LOOPS` as `on` says, for this thread.
+    fn lower_pixel_with(words: &[u32], on: [bool; 3]) -> Lowered {
+        let was = crate::emit::TEST_LOOP_SWITCHES.replace(on);
+        let l = lower_pixel(words);
+        crate::emit::TEST_LOOP_SWITCHES.set(was);
+        let mut l = l.unwrap();
+        if let Ok(mut v) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut l.dxil).unwrap();
+        }
+        l
+    }
+
+    /// A loop whose back edge is a latch of its own (a branch out of the loop first, then a
+    /// block that jumps back): `s_cmpk_eq_i32 s2, 10` leaves forward, the latch adds to s3.
+    const LATCH_OF_ITS_OWN: [u32; 8] = [
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0x8102_8102, // s_add_i32 s2, s2, 1
+        0xB182_000A, // s_cmpk_eq_i32 s2, 10
+        0xBF85_0002, // s_cbranch_scc1 to the end
+        0x8103_8103, // s_add_i32 s3, s3, 1
+        0xBF82_FFFB, // s_branch to the first add
+        S_ENDPGM,
+    ];
+
+    /// `VICTORY_LOOP_EXIT`: the latch's limit is met in the branch before it and leaves by the
+    /// loop's exit, with no return (abort block) inside the loop; off, as before.
+    /// (From gamingwithhomie/larp ca64b8f.)
+    #[test]
+    fn a_latch_of_its_own_leaves_by_the_loops_exit() {
+        let off = lower_pixel_with(&LATCH_OF_ITS_OWN, [false; 3]);
+        assert_eq!(off.loop_shape, [0, 1, 0, 1]);
+        let on = lower_pixel_with(&LATCH_OF_ITS_OWN, [true, false, false]);
+        assert_eq!(on.loop_shape, [1, 1, 0, 0]);
+        assert_eq!(on.loop_caps, off.loop_caps);
+        assert_ne!(on.dxil, off.dxil);
+        // A latch that branches back itself has nothing to fold.
+        let plain = lower_pixel_with(&counted_loop(1, 0x400), [true, false, false]);
+        assert_eq!(plain.loop_shape, [0, 1, 0, 0]);
+        // With the empty edge blocks left out too.
+        let _ = lower_pixel_with(&LATCH_OF_ITS_OWN, [true, true, false]);
+    }
+
+    /// `VICTORY_BOUNDED_LOOPS`: a loop the program ends below its cap keeps no count; one
+    /// bounded by data, or with no constant trip, keeps it. (From
+    /// BosequiousBohai/Native-Runtime-AMD e23dbdf + bfc7303.)
+    #[test]
+    fn a_loop_the_program_ends_keeps_no_count() {
+        for (adds, bound) in [(1, 10), (4, 0x400), (1, 0x7FFF)] {
+            let w = counted_loop(adds, bound);
+            let off = lower_pixel_with(&w, [false; 3]);
+            assert_eq!(off.loop_shape, [0, 1, 0, 0], "{adds} adds to {bound:#x}");
+            let on = lower_pixel_with(&w, [false, false, true]);
+            assert_eq!(on.loop_shape, [0, 0, 1, 0], "{adds} adds to {bound:#x}");
+            assert!(on.dxil.len() < off.dxil.len(), "{adds} adds to {bound:#x}");
+            let _ = lower_pixel_with(&w, [true, true, true]);
+        }
+        // Never meeting its bound (2 at a time to an odd 0x401): counted.
+        assert_eq!(lower_pixel_with(&counted_loop(2, 0x401), [false, false, true]).loop_shape, [0, 1, 0, 0]);
+        // A latch of its own (no constant trip at a branching latch): folded, not bounded.
+        assert_eq!(lower_pixel_with(&LATCH_OF_ITS_OWN, [true, true, true]).loop_shape, [1, 1, 0, 0]);
+        // A bound read from user data (compute): counted.
+        let was = crate::emit::TEST_LOOP_SWITCHES.replace([false, false, true]);
+        let rooted = lower_with(
+            &[0xBE82_0380, 0x8102_8102, 0xBF06_0002, 0xBF84_FFFD, S_ENDPGM],
+            vec![root(RootType::Constants, 0, 0)],
+            vec![],
+        );
+        crate::emit::TEST_LOOP_SWITCHES.set(was);
+        assert_eq!(rooted.unwrap().loop_shape, [0, 1, 0, 0]);
     }
 
     /// Other counter shapes: counting down, a constant first operand, a signed compare; a counter

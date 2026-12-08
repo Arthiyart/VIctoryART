@@ -98,6 +98,16 @@ if not defined VICTORY_BESIDE_PARTS set "VICTORY_BESIDE_PARTS=1"
 rem The title's two root view setters tell each root view's size: a root view is refreshed
 rem for that size only (about 140 MB a frame instead of ~5 GB). From Voidopcode/Vilocity.
 if not defined VICTORY_ROOT_EXACT set "VICTORY_ROOT_EXACT=1"
+rem The title's pool of one-pass render targets and buffers is the card's alone: its copies
+rem are not refreshed from title memory (about 30 MB a frame). From Voidopcode/Vilocity.
+if not defined VICTORY_ALIAS_POOL set "VICTORY_ALIAS_POOL=1"
+rem 8 threads (not 6) for the title's bytes under flights' writes: 5 of 5 pairs, medians
+rem 33.1-33.3 ms, fewer frames over 50 ms (idea: oceanport.site/SpaYco/OceanDrive fe4ccc5).
+if not defined VICTORY_UNDER_THREADS set "VICTORY_UNDER_THREADS=8"
+rem Shader containers not in use kept in a file of their own, read back when needed (about
+rem 105 MB of RAM), and texture staging bytes let go once uploaded (zortos293/XSEmu).
+if not defined VICTORY_SHADER_SPILL set "VICTORY_SHADER_SPILL=1"
+if not defined VICTORY_STAGING_FREE set "VICTORY_STAGING_FREE=1"
 if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
 if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
 if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"

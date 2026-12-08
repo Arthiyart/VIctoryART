@@ -89,6 +89,8 @@ fn build() -> [u8; 32] {
     crate::descriptor::host::probe_view_limit();
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
+        // How a run's log names a container, for `VICTORY_HEAP_NONUNIFORM`.
+        victory_shader::emit::set_container_hasher(container_name);
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
@@ -168,6 +170,13 @@ fn build() -> [u8; 32] {
             // Mesh programs' output counts as they request them
             // (tyr0nsur/Darner b7e8f43e2b, via iceboerg00/larp-amd 91a0ffeaec).
             "VICTORY_MESH_COUNTS",
+            // Heap handles for AMD's compiler and `v_mad_u64_u32`'s carry on its dwords
+            // (ReTerryDavis/ReVIctory 087d7d9, ggwp/Darner f2fca56f and 99cf2274,
+            // Vect/veccnf 03e1d3b); what their host defaults decide is keyed below.
+            "VICTORY_HEAP_FIRST_LANE",
+            "VICTORY_HEAP_NONUNIFORM",
+            "VICTORY_SIZE_HANDLE_APART",
+            "VICTORY_MAD64_DWORDS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -199,6 +208,12 @@ fn build() -> [u8; 32] {
             "VICTORY_DPP_LEAN",
             "VICTORY_ALIGN_DYNAMIC",
             "VICTORY_MOVREL_ARRAY",
+            // A loop's limit leaves by its own exit, empty edge blocks left out
+            // (gamingwithhomie/larp ca64b8f), loops the program ends keep no count
+            // (BosequiousBohai/Native-Runtime-AMD e23dbdf + bfc7303).
+            "VICTORY_LOOP_EXIT",
+            "VICTORY_JOIN_EDGES",
+            "VICTORY_BOUNDED_LOOPS",
         ] {
             if std::env::var_os(name).is_some_and(|v| v == "1") {
                 bytes.extend_from_slice(name.as_bytes());
@@ -333,7 +348,19 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    // The heap handles' host defaults (first lane, named programs) as they
+    // came out: nothing where none acts.
+    hash.update(&victory_shader::emit::heap_key());
     *hash.finalize().as_bytes()
+}
+
+/// The 16 hex digits a run's log names `container` by, as a number: the
+/// first 8 bytes of its BLAKE3 hash, big-endian.
+fn container_name(container: &[u8]) -> u64 {
+    let hash = blake3::hash(container);
+    let mut first = [0; 8];
+    first.copy_from_slice(&hash.as_bytes()[..8]);
+    u64::from_be_bytes(first)
 }
 
 /// [`build`] for a container with these console `programs`. A pixel program
@@ -852,6 +879,14 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The number a container is named by is the hash's 16 hex digits.
+    #[test]
+    fn a_container_is_named_by_its_hash_digits() {
+        let container = b"any container bytes";
+        let hex = blake3::hash(container).to_hex();
+        assert_eq!(format!("{:016x}", container_name(container)), &hex[..16]);
+    }
 
     #[test]
     fn programs_named_with_a_loop_limit_are_found_by_the_hash_of_their_container() {

@@ -1144,6 +1144,8 @@ unsafe fn piece_at(
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
+    // What is final there ends first, landing told or not (`crate::finals`).
+    crate::finals::written(title, end);
     // (For `VICTORY_BESIDE_PARTS=check`: written beside the guards.)
     let writing = beside.and_then(|at| crate::watch::writing_beside(at, end));
     let since = crate::watch::changes();

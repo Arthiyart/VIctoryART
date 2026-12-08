@@ -91,7 +91,14 @@ pub mod structure;
 /// N registers of its base, `VICTORY_MOVREL_WINDOW=N`; no pixel quad-read
 /// guard past branches on alike conditions, `VICTORY_QUAD_GUARD_UNIFORM=1`;
 /// `v_rcp` as a division flagged `arcp`, `VICTORY_RCP_ARCP=1`.)
-pub const TRANSLATOR_VERSION: u32 = 15;
+/// (16: `v_mad_u64_u32`'s carry compared on its dwords, Vect/veccnf 03e1d3b,
+/// `VICTORY_MAD64_DWORDS`; on AMD RDNA hosts a pixel program's unmarked heap
+/// index read once for the wave, ReTerryDavis/ReVIctory 087d7d9 and
+/// ggwp/Darner f2fca56f, `VICTORY_HEAP_FIRST_LANE`, and the named programs'
+/// indices non-uniform, `VICTORY_HEAP_NONUNIFORM`, and in compute programs a
+/// buffer's size query on a handle of its own, ggwp/Darner 99cf2274,
+/// `VICTORY_SIZE_HANDLE_APART`.)
+pub const TRANSLATOR_VERSION: u32 = 16;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

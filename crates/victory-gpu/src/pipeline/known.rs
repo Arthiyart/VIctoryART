@@ -98,23 +98,38 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
         *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
     }
     let mut book = recorder.book.lock().unwrap_or_else(|e| e.into_inner());
-    if shaders.is_empty() || !book.keys.insert(id) {
+    if shaders.is_empty() || book.keys.contains(&id) {
         return;
     }
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
+    // The containers the book does not have yet. (With `VICTORY_SHADER_SPILL=1`
+    // read from their file for this write, not kept; one that cannot be read
+    // back leaves the whole pipeline out, its key not kept, so a later note
+    // tries again: from zortos293/XSEmu 4bd418e6.)
+    let mut records: Vec<(u8, [u8; 32], std::borrow::Cow<'_, [u8]>)> = Vec::new();
     for s in shaders {
-        let hash = *blake3::hash(&s.container).as_bytes();
+        // (The container's BLAKE3, kept with it.)
+        let hash = *s.container.full();
         let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
         entry.push(stage);
         entry.extend(hash);
-        if book.shaders.insert(hash) {
-            let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container[..]);
+        if !book.shaders.contains(&hash) && !records.iter().any(|r| r.1 == hash) {
+            let bytes = s.container.copy();
+            if bytes.len() != s.container.len() {
+                return;
+            }
+            records.push((stage, hash, bytes));
         }
+    }
+    book.keys.insert(id);
+    for (stage, hash, bytes) in records {
+        book.shaders.insert(hash);
+        let new = &mut book.new[0];
+        new.push(stage);
+        new.extend(hash);
+        new.extend((bytes.len() as u32).to_le_bytes());
+        new.extend(bytes.iter());
     }
     entry.push(u8::from(graphics.is_some()));
     if let Some(g) = graphics {

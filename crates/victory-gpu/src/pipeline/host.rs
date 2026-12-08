@@ -766,6 +766,13 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
+        // `VICTORY_ROOT_STATIC`: the title's views static while set, where
+        // no stage of the pipeline can write (`super::root_static`).
+        let root_static = super::root_static::mode() > 0 && {
+            let writes = stages.iter().any(|(s, _)| s.translated().is_none_or(|t| t.writes));
+            super::root_static::pipeline_static(writes)
+        };
+        super::root_static::made(root_static);
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
@@ -836,8 +843,7 @@ impl HostPipeline {
                             NumDescriptors: 1,
                             BaseShaderRegister: u32::from(slot),
                             RegisterSpace: ROOT_CBV_SPACE,
-                            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                            Flags: super::root_static::range_flags(uav, root_static),
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
                         let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
@@ -861,7 +867,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: super::root_static::root_flags(ours, uav, root_static),
                             },
                         },
                         ShaderVisibility: visibility,

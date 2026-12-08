@@ -130,7 +130,7 @@ pub(crate) fn profile_work(shader: &Shader) -> Option<&'static str> {
     if shader.stage != "compute" {
         return None;
     }
-    match classify(&shader.container, true) {
+    match classify(shader.container.bytes(), true) {
         Work::Resolve => Some("rt-resolve"),
         Work::ActivateRays => Some("rt-activate"),
         Work::Skinning => Some("rt-skinning"),
@@ -145,7 +145,7 @@ pub(crate) fn profile_work(shader: &Shader) -> Option<&'static str> {
 /// PSV0 part's strings that look like identifiers; else the first
 /// `CS_`/`VS_`/`PS_`/`MS_`/`AS_` name in its bytes), joined by `/`.
 pub(crate) fn profile_entry(shader: &Shader) -> Option<String> {
-    entry_names(&shader.container)
+    entry_names(shader.container.bytes())
 }
 
 fn entry_names(container: &[u8]) -> Option<String> {
@@ -189,7 +189,7 @@ pub(super) fn omission(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     let kept = kept();
     let cuts = cuts();
     shaders.iter().filter(|s| s.stage == "compute").find_map(|s| {
-        reason(classify(&s.container, !kept.walk), false, kept).or_else(|| cut_reason(cut_of(&s.hash)?, false, cuts))
+        reason(classify(s.container.bytes(), !kept.walk), false, kept).or_else(|| cut_reason(cut_of(&s.hash)?, false, cuts))
     })
 }
 

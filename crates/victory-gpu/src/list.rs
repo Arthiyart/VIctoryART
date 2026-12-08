@@ -2185,6 +2185,8 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
             {
+                // What is final there ends first (`crate::finals`).
+                crate::finals::written(dst as usize, len);
                 // SAFETY: both ranges are committed title memory.
                 unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
             }

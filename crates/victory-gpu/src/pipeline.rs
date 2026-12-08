@@ -61,8 +61,14 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     /// Shared with its sample-mask twin ([`Shader::masked`]), which held a
-    /// copy of its own before.
-    container: Arc<[u8]>,
+    /// copy of its own before. In memory, or with `VICTORY_SHADER_SPILL=1`
+    /// in a file until a pipeline needs it ([`container`]).
+    container: Arc<container::Container>,
+    /// Its programs count as water drawn ([`crate::water::is_sign`]), as
+    /// its bytes told when the title handed them over (read there once,
+    /// not at each pipeline's creation: the bytes may be in a file by then).
+    #[cfg(windows)]
+    water_sign: bool,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -98,8 +104,10 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// For the memory lines: containers kept and the bytes of theirs in memory
+/// (with `VICTORY_SHADER_SPILL=1` the others are in a file:
+/// [`container::spilled`]), translations kept and the bytes of their host
+/// code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
@@ -138,7 +146,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .entry(*full.as_bytes())
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            // (`KEPT[1]`: by the container, for the bytes it keeps in memory.)
             // `VICTORY_COMPUTE_NAMES=1`: each compute program's entry name as
             // its container has it, once, when the title first hands it over
             // (to find which of the title's programs a run uses).
@@ -152,7 +160,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: Arc::from(bytes),
+                container: container::Container::new(stage, bytes, *full.as_bytes()),
+                #[cfg(windows)]
+                water_sign: crate::water::is_sign([bytes]),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -336,7 +346,7 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container, self.masked)
+                    translate(self.container.bytes(), self.masked)
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -344,7 +354,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}{}.{}", self.hash, if self.masked { "-mask" } else { "" }, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), self.container.bytes());
                     if let Ok(t) = &done {
                         let code = t.dxil.held.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), code.as_deref().map_or(&t.host.dxil[..], |c| &c[..]));
@@ -386,7 +396,7 @@ impl Shader {
     /// The container as the title gave it (the ray-program census reads
     /// its entry point's name, `crate::rtcalls`). From edsuuu/VI-BR-PORT 8543bcab6.
     pub(crate) fn container(&self) -> &[u8] {
-        &self.container
+        self.container.bytes()
     }
 
     /// This pixel shader as translated for draws under the console's sample
@@ -400,6 +410,7 @@ impl Shader {
                     stage: self.stage,
                     hash: self.hash.clone(),
                     container: Arc::clone(&self.container),
+                    water_sign: self.water_sign,
                     ambient: self.ambient,
                     probe: self.probe,
                     bakes: self.bakes,
@@ -414,7 +425,7 @@ impl Shader {
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
-        let c = Container::parse(&self.container).ok()?;
+        let c = Container::parse(self.container.bytes()).ok()?;
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
@@ -463,14 +474,14 @@ impl Shader {
     fn translate_again(&self) -> Result<Vec<u8>, String> {
         use victory_shader::{Container, FourCC};
         let host = if self.masked {
-            crate::shader_cache::host_shader_masked(&self.container)?
+            crate::shader_cache::host_shader_masked(self.container.bytes())?
         } else {
-            let c = Container::parse(&self.container).map_err(|e| e.to_string())?;
+            let c = Container::parse(self.container.bytes()).map_err(|e| e.to_string())?;
             let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
                 Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
                 None => Vec::new(),
             };
-            crate::shader_cache::host_shader(&self.container, &programs)?
+            crate::shader_cache::host_shader(self.container.bytes(), &programs)?
         };
         Ok(host.dxil)
     }
@@ -613,7 +624,7 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let Ok(c) = Container::parse(shader.container.bytes()) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -1244,9 +1255,9 @@ fn hand_out(
         #[cfg(windows)]
         builder,
         #[cfg(windows)]
-        water_light: shaders.iter().any(|s| s.stage == "compute" && is_water_light(&s.container)),
+        water_light: shaders.iter().any(|s| s.stage == "compute" && is_water_light(s.container.bytes())),
         #[cfg(windows)]
-        water_sign: crate::water::is_sign(shaders.iter().map(|s| &s.container[..])),
+        water_sign: shaders.iter().any(|s| s.water_sign),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1286,7 +1297,7 @@ fn hand_out_shared(shaders: Vec<Arc<Shader>>, graphics: host::GraphicsState, iid
         builder: false,
         // Graphics pipelines: the water's resolve can be one of these.
         water_light: false,
-        water_sign: crate::water::is_sign(shaders.iter().map(|s| &s.container[..])),
+        water_sign: shaders.iter().any(|s| s.water_sign),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1452,7 +1463,7 @@ pub(crate) fn deserialize_compute(
     if make_now && compute.translated().is_none() {
         // The translator's reason (translated again: `Shader::translated`
         // keeps only the outcome; this is the failing case alone).
-        let why = translate(&compute.container, false).err().unwrap_or_default();
+        let why = translate(compute.container.bytes(), false).err().unwrap_or_default();
         return Err(format!("{summary}: does not translate: {why}"));
     }
     #[cfg(not(windows))]
@@ -1570,7 +1581,7 @@ pub(crate) fn deserialize_graphics(
     if make_now {
         for s in &shaders {
             if s.translated().is_none() {
-                let why = translate(&s.container, s.masked).err().unwrap_or_default();
+                let why = translate(s.container.bytes(), s.masked).err().unwrap_or_default();
                 return Err(format!("{summary}: the {} program does not translate: {why}", s.stage));
             }
         }
@@ -1774,6 +1785,7 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(windows)]
 pub(crate) mod host;
+pub(crate) mod container;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
@@ -1782,6 +1794,9 @@ mod library;
 mod make;
 #[cfg(windows)]
 mod amd_leave_out;
+// VICTORY_ROOT_STATIC (from OceanDrive 4a03cec).
+#[cfg(windows)]
+mod root_static;
 
 /// A shader of the pipeline this thread builds is translated afresh (not
 /// from the translations on disk): see [`make::compile_begins`].
@@ -1810,6 +1825,8 @@ pub(crate) fn library_removal_note() -> String {
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    // `VICTORY_SHADER_SPILL=1`: the containers' file beside it.
+    container::set_folder(dir.with_file_name("containers"));
     library::use_pipeline_cache(dir);
 }
 
@@ -1850,7 +1867,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.to_vec()))
+            .map(|s| (s.stage, s.container.bytes().to_vec()))
             .collect()
     }
 

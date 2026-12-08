@@ -332,6 +332,8 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         return base;
     }
+    // (The title's own kind, for the alias pool below.)
+    let asked_kind = kind;
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -471,6 +473,11 @@ pub extern "system" fn XMemVirtualAlloc(
     // SandBar-developer/VIctory-SandBar ba56603ec8.
     if !at.is_null() && placeholder && kind & MEM_RESERVE_PLACEHOLDER != 0 {
         victory_gpu::arena_reserved(at as usize, size, asked);
+    }
+    // The title's alias pool of one-pass resources (`VICTORY_ALIAS_POOL`).
+    // From Voidopcode/Vilocity 26eee6279c.
+    if !at.is_null() && base.is_null() {
+        victory_gpu::title_memory_reserved(at as usize, size, asked_kind, flags, asked);
     }
     if !at.is_null() && kind & MEM_COMMIT != 0 {
         victory_gpu::RAM_CENSUS[1].fetch_add(size as u64, Ordering::Relaxed);
@@ -1896,6 +1903,19 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
         }
     }
     runs
+}
+
+/// DirectStorage is about to put bytes `[offset, offset + len)` of `pages`
+/// into memory through a view of our own: what is final where the title sees
+/// them ends first (`victory_gpu::finals`, `VICTORY_FINALS`; nothing looked
+/// up while nothing is final).
+pub(crate) fn pages_writing(pages: &[usize], offset: usize, len: usize) {
+    if len == 0 || !victory_gpu::finals::any() {
+        return;
+    }
+    for (at, bytes) in shown_at(pages, offset, len) {
+        victory_gpu::finals::written(at, bytes);
+    }
 }
 
 /// DirectStorage has put bytes `[offset, offset + len)` of `pages` into

@@ -111,6 +111,11 @@ impl Lower<'_> {
         {
             return false;
         }
+        // (`VICTORY_LOOP_EXIT`: a branch that counts its loop's latch also leaves the loop at
+        // the limit, whatever its condition says. From gamingwithhomie/larp ca64b8f.)
+        if self.folded_latch(from, taken, not_taken).is_some() || self.folded_latch(from, not_taken, taken).is_some() {
+            return false;
+        }
         (when == Bool::FALSE && to == taken) || (when == Bool::TRUE && to == not_taken)
     }
 }

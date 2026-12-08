@@ -315,6 +315,15 @@ impl Job {
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        // (Never without bytes: a job is taken only for a staging buffer not
+        // uploaded yet, whose bytes `VICTORY_STAGING_FREE` keeps. Were they
+        // gone all the same: nothing copied, and not marked clean when the
+        // job is over, [`mark_ran`].)
+        let Some(bytes) = s.bytes_now() else {
+            s.once.store(false, Relaxed);
+            super::after_upload::missed(s);
+            return;
+        };
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -324,10 +333,10 @@ impl Job {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&s.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(&bytes.buffer) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: s.base + footprint.Offset, ..*footprint },
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: bytes.base + footprint.Offset, ..*footprint },
                 },
             };
             // SAFETY: the caller's.
@@ -534,6 +543,68 @@ mod tests {
             assert!(seen == expected.as_slice(), "level 0's blocks");
             back.Unmap(0, None);
         }
+    }
+
+    /// `VICTORY_STAGING_FREE`: once the upload ran, the staging buffer's
+    /// bytes go (uploaded, clean, quiet) while what its check knows stays; a
+    /// change of the title's memory then detiles into bytes made again, which
+    /// hold exactly the new texels, and leaves the texture dirty for the next
+    /// list. Dirty, never uploaded, or levels on demand: they stay.
+    #[test]
+    fn staging_free_bytes_go_after_the_upload_and_come_back_exact() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() {
+            return;
+        }
+        // 128x128 BC7, one level.
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { (0..whole).for_each(|i| at.add(i).write((i * 3 + 17) as u8)) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let s = job.staging.clone();
+        // Not uploaded yet: the bytes stay, quiet or not.
+        assert_eq!(s.let_go_bytes_if(true), None);
+        let (told, heard) = std::sync::mpsc::channel();
+        job.then(move |ran| told.send(ran).unwrap());
+        send(&job);
+        assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(20)), Ok(true));
+        assert!(s.uploaded.load(Relaxed) && !s.dirty.load(Relaxed));
+        // Detiled into lately: they stay.
+        assert_eq!(s.let_go_bytes_if(false), None);
+        let len = s.held_bytes();
+        assert!(len > 0);
+        assert_eq!(s.let_go_bytes_if(true), Some(len));
+        assert!(s.bytes_now().is_none() && s.held_bytes() == 0);
+        assert_eq!(s.let_go_bytes_if(true), None, "nothing left to let go");
+        // A list keeps it from here on (`once` off), and the title writes it.
+        s.once.store(false, Relaxed);
+        // SAFETY: the memory above.
+        unsafe { (0..whole).for_each(|i| at.add(i).write((i * 5 + 1) as u8)) };
+        s.refresh();
+        let bytes = s.bytes_now().expect("made again by the detiling");
+        assert!(s.dirty.load(Relaxed), "the next list uploads it");
+        assert_eq!(s.let_go_bytes_if(true), None, "dirty: they stay");
+        let layout = crate::resource::texture_memory(texture)
+            .and_then(|(_, d)| crate::resource::texture_layout(&d).map(|t| t.planes[0].layout.clone()))
+            .unwrap();
+        let f = s.footprints[0];
+        let (pitch, rows) = (f.Footprint.RowPitch as usize, s.rows[0] as usize);
+        let mut expected = vec![0u8; pitch * rows];
+        // SAFETY: the memory above.
+        let tiled = unsafe { std::slice::from_raw_parts(at, whole) };
+        layout.detile(tiled, 0, 0, &mut expected, pitch, pitch * rows).unwrap();
+        // SAFETY: the mapped staging buffer's first subresource.
+        let seen = unsafe { std::slice::from_raw_parts(bytes.data.add(f.Offset as usize), pitch * rows) };
+        assert!(seen == expected.as_slice(), "the bytes made again hold the new texels");
     }
 
     /// A job whose copy did not run marks nothing filled: the host copy is

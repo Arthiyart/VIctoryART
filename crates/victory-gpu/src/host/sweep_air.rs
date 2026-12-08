@@ -94,7 +94,7 @@ pub(crate) fn now() -> bool {
 /// the line of `VICTORY_SWEEP_RIDE`.
 pub(crate) fn sweep_timed() {
     let swept = std::time::Instant::now();
-    if super::sweep() {
+    if super::sweep_steps::sweep(true) {
         super::SWEEP_STATS[2].fetch_add(swept.elapsed().as_micros() as u64, Relaxed);
         super::SWEEP_STATS[3].fetch_add(1, Relaxed);
         STATS[0].fetch_add(1, Relaxed);

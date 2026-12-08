@@ -180,6 +180,8 @@ unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u
 /// # Safety
 /// `[from, from + n)` and `[to, to + n)` are the title's.
 pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) {
+    // What is final there ends first (`crate::finals`).
+    crate::finals::written(to as usize, n);
     // SAFETY: by the caller.
     unsafe {
         let there = || std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n);

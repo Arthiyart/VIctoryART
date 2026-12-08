@@ -47,6 +47,7 @@ mod ask_bench;
 mod faults;
 pub(crate) use faults::line as fault_clock_line;
 mod beside_parts;
+mod cover_once;
 pub(crate) use beside_parts::{line as beside_parts_line, parts_of, writing_beside};
 pub(crate) use owned_check::line as owned_line;
 pub(crate) use next::{Installed, NextAsking, ask_next};
@@ -2886,6 +2887,8 @@ fn owned(first: usize, last: usize) -> bool {
 /// asking's number before this one was counted, so it finds the pages
 /// written since and takes them again; one that began after has the bytes.
 pub(crate) fn owner_wrote(at: usize, len: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::written(at, len);
     if len == 0 {
         return;
     }
@@ -2901,6 +2904,8 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
 /// [`owner_wrote`] where the kernel's write watch tells the write when the
 /// memory is not [`own`]ed: nothing then.
 pub(crate) fn owner_told(at: usize, len: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::written(at, len);
     if len == 0 {
         return;
     }
@@ -2932,9 +2937,13 @@ fn owner_note(first: usize, last: usize, at: usize, len: usize) {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::written(at, len);
     // The arena uploaded on write has no guards to find it otherwise
     // (`crate::arena`).
     crate::arena::wrote(at, len);
+    // The alias pool's copies take it (`crate::alias_pool`).
+    crate::alias_pool::ours(at, len);
     // Synced memory only the GPU uses is so no more (`crate::recomp_mem`).
     crate::recomp_mem::invalidate(at, len);
     // (Nothing standing, an asking made early pending: noted all the same,
@@ -3851,13 +3860,13 @@ fn port6_count(what: usize, n: u64) {
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
     let n: Vec<f64> = PORT6.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
-    if !port_guard() && n.iter().all(|&v| v == 0.0) {
-        return;
-    }
+    // (Always written: the askings' covers are counted on it, `cover_once::text`.)
+    let covers = cover_once::text(frames);
     tracing::info!(
-        "renderer port 6 (VICTORY_PORT_GUARD=1) per frame: faults opened under the shared lock {:.1} ({:.2} ms waiting for it), \
+        "renderer port 6 (VICTORY_PORT_GUARD={}) per frame: faults opened under the shared lock {:.1} ({:.2} ms waiting for it), \
          refreshes' guards done shared {:.1}, blocks left written for want of their claim {:.1}, spins for claims {:.0}; \
-         blocks found hot {:.1}, rests longer for it {:.1} (VICTORY_GUARD_HOT); kernel askings left out for view memory {:.1}",
+         blocks found hot {:.1}, rests longer for it {:.1} (VICTORY_GUARD_HOT); kernel askings left out for view memory {:.1}{covers}",
+        u8::from(port_guard()),
         n[P6_FAULTS],
         n[P6_FAULT_WAIT_NS] / 1e6,
         n[P6_GUARDS],
@@ -3956,6 +3965,9 @@ impl Bits {
     /// Whether it was set; it is not now.
     fn clear_was(&self, block: usize) -> bool {
         let word = block / 64;
+        if std::ptr::eq(self, &PUBLISHED) {
+            crate::finals::unpublished(block * BLOCK, BLOCK);
+        }
         let bit = 1 << (block % 64);
         self.piece(word)
             .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0)
@@ -4008,6 +4020,9 @@ impl Bits {
 
     /// Whether it was set, and is no more.
     fn take(&self, block: usize) -> bool {
+        if std::ptr::eq(self, &PUBLISHED) {
+            crate::finals::unpublished(block * BLOCK, BLOCK);
+        }
         self.any(block, block + 1) && {
             let (word, bit) = (block / 64, 1 << (block % 64));
             self.piece(word)
@@ -4017,6 +4032,11 @@ impl Bits {
 
     fn clear(&self, block: usize) {
         let word = block / 64;
+        // A block no longer known clean: what is final there ends first
+        // (`crate::finals`, `VICTORY_FINALS`).
+        if std::ptr::eq(self, &PUBLISHED) {
+            crate::finals::unpublished(block * BLOCK, BLOCK);
+        }
         if let Some(piece) = self.piece(word) {
             // Ahead of the protection's change, and seen by whoever the
             // writer tells of its write.
@@ -4359,6 +4379,8 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
 /// ([`parts_of`]; [`WHOLE`] when not known), told so with
 /// `VICTORY_BESIDE_PARTS` ([`beside_parts`]).
 pub(crate) fn put_beside_parts(block: usize, parts: u16, weight: u32, put: impl FnOnce(usize)) -> Beside {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::written(block * BLOCK, BLOCK);
     use std::sync::atomic::Ordering::Relaxed;
     if !light() || !view_guard() || !PROTECTED.any(block, block + 1) {
         return Beside::Cannot;
@@ -4411,6 +4433,8 @@ pub(crate) fn nothing_put(block: usize) -> bool {
 
 /// The title is about to write block by block around `at`: as by a fault.
 pub(crate) fn opened_for_writing(at: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::written(at / BLOCK * BLOCK, BLOCK);
     open_faulted(at);
 }
 
@@ -4568,6 +4592,8 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::remapped(at, len);
     crate::known_committed::allocated(at, len);
     refusals_given(at, len);
     // (Title memory may be sealed when cold, `VICTORY_ASK_SEAL`.)
@@ -4620,7 +4646,17 @@ pub(crate) fn look_at_holes() {
     }
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let blocks: Vec<usize> = {
-        let g = guards();
+        // (`VICTORY_GUARD_CHUNKS`: shared, bits only read; lobomfz/VIctory-xmem
+        // f768c44, Not4Eric.)
+        let shared;
+        let alone;
+        let g: &Guards = if cover_once::guard_chunks() {
+            shared = guards_shared();
+            &shared
+        } else {
+            alone = guards();
+            &alone
+        };
         let from = FROM.load(std::sync::atomic::Ordering::Relaxed);
         let part: Vec<usize> = g.held.range(from..).take(g.held.len() / PARTS + 1).collect();
         FROM.store(part.last().map_or(0, |b| b + 1), std::sync::atomic::Ordering::Relaxed);
@@ -4653,6 +4689,12 @@ pub(crate) fn look_at_holes() {
 /// the kernel keeps no written pages of it and would refuse an asking.
 pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
+}
+
+/// [`published`], for `crate::finals`: every block of `[start, end)` known
+/// clean by its bit.
+pub(crate) fn published_range(start: usize, end: usize) -> bool {
+    published(start, end)
 }
 
 /// Whether nothing of `[start, end)` can have been written since an asking
@@ -5421,6 +5463,8 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::written(at, len);
     // Other copies of synced memory only the GPU uses hold it so no more
     // (`crate::recomp_mem`).
     crate::recomp_mem::invalidate(at, len);
@@ -5486,6 +5530,10 @@ pub(crate) fn landed_at(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<
 }
 
 fn landed_noted(pages: &[usize], spans: &[(usize, usize)], spread: bool) -> (u64, Vec<(usize, u64)>) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    for &(at, len) in spans {
+        crate::finals::written(at, len);
+    }
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
@@ -5998,7 +6046,7 @@ fn guard_known(first: usize, last: usize) -> Vec<(usize, u16)> {
                 continue;
             }
             told.push((block, fine_take(block, beside)));
-            if cover(&g, block, block + 1, None) {
+            if cover_asked(&g, block, None) {
                 g.clean.insert(block);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
@@ -6359,7 +6407,7 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
                 continue;
             }
             told.push((block, fine_take(block, beside)));
-            if cover(&g, block, block + 1, Some(&mut claims)) {
+            if cover_asked(&g, block, Some(&mut claims)) {
                 g.clean.insert(block);
             }
         } else {
@@ -6385,6 +6433,23 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
 /// claims can be had now, each run, its other views' blocks only where their
 /// claims can be had too.
 fn protect_claimed(g: &Guards, from: usize, to: usize) {
+    // (`VICTORY_GUARD_CHUNKS`: a chunk of blocks at a time, its claims let go
+    // before the next; lobomfz/VIctory-xmem f768c44, Not4Eric.)
+    if cover_once::guard_chunks() && to - from > cover_once::CHUNK {
+        let mut at = from;
+        while at < to {
+            let end = (at + cover_once::CHUNK).min(to);
+            protect_claimed_part(g, at, end);
+            at = end;
+        }
+        cover_once::chunks((to - from).div_ceil(cover_once::CHUNK) as u64);
+        return;
+    }
+    protect_claimed_part(g, from, to);
+}
+
+/// [`protect_claimed`] of `[from, to)` with one set of claims.
+fn protect_claimed_part(g: &Guards, from: usize, to: usize) {
     let mut claims = Claims::none();
     let mut start = None;
     for block in from..to {
@@ -6479,6 +6544,23 @@ pub(crate) fn view_guard() -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// [`cover`] of `block`, guarded and not clean, by an asking: timed and
+/// counted ([`cover_once::text`]); with `VICTORY_GUARD_COVER_ONCE=1` left out
+/// in a frame where it failed already, the block left as a failed try leaves
+/// it ([`cover_once::cover_once`]). Whether it is covered.
+fn cover_asked(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool {
+    if cover_once::skip(block) {
+        // (As `cover` leaves a block it could not cover: not clean, which
+        // it is not, its parts unknown.)
+        fine_unknown(block);
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let covered = cover(g, block, block + 1, claims);
+    cover_once::tried(block, covered, started.elapsed());
+    covered
+}
+
 /// Of the blocks `[from, to)`, which are read-only by our hand where they
 /// can be: every other view of their pages is made read-only too. Where one
 /// cannot be (the kernel writes through it now, or the runtime is changing
@@ -6490,7 +6572,29 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// have now; a view whose block's claim cannot be had is not covered.
 fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
     let mut all = true;
-    let pages = elsewhere(from * BLOCK, (to - from) * BLOCK);
+    // Pages shown in more than `MANY_VIEWS` views: their other views are not
+    // made read-only, so a block of one is never clean (a write through
+    // another view raises no fault). From lobomfz/VIctory-xmem 009e892
+    // (Luxuride); `VICTORY_MANY_VIEWS_CLEAN=1` as before ([`cover_once::many_views_clean`]).
+    let mut many = Vec::new();
+    let pages = if view_guard() && to > from {
+        crate::inplace::shown_elsewhere_or_many(from * BLOCK, to * BLOCK, Some(&mut many))
+    } else {
+        Vec::new()
+    };
+    if !many.is_empty() && !cover_once::many_views_clean() {
+        let mut kept = 0;
+        for page in many {
+            let block = page / BLOCK;
+            if g.protected.contains(block) {
+                all = false;
+                g.clean.remove(block);
+                fine_unknown(block);
+                kept += 1;
+            }
+        }
+        cover_once::many(kept);
+    }
     // Side by side in one view: a run at a time first ([`merge_guards`]);
     // what that leaves is done a block at a time below.
     if pages.len() > 1 && merge_guards() {
@@ -6874,9 +6978,18 @@ fn open(g: &Guards, start: usize, end: usize) -> usize {
 /// [`open`]; `given`: the blocks of the page's views, for a fault opening one
 /// block with the lock shared, which holds their claims ([`open_faulted`]).
 fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> usize {
+    let (here, blocks) = open_which(g, start, end, given);
+    unguard(g, &blocks);
+    here
+}
+
+/// [`open_given`] up to its [`unguard`]: how many guarded blocks `[start,
+/// end)` has, and the blocks to unguard (those and the other views of their
+/// pages that are guarded).
+fn open_which(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> (usize, Vec<usize>) {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
-        return 0;
+        return (0, Vec::new());
     }
     let mut blocks: Vec<usize> = g.protected.range(first..last).collect();
     let here = blocks.len();
@@ -6907,14 +7020,25 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
         #[cfg(feature = "diagnostics")]
         ALIASES[1].fetch_add((blocks.len() - here) as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    unguard(g, &blocks);
-    here
+    (here, blocks)
 }
 
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &Guards, blocks: &[usize]) {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    unguard_notes(g, blocks);
+    unguard_host(blocks);
+    #[cfg(feature = "diagnostics")]
+    if !blocks.is_empty() {
+        tally(8, started.elapsed().as_nanos() as u64);
+    }
+}
+
+/// [`unguard`]'s notes: `blocks` neither guarded nor clean nor published, the
+/// card's copies of them due, what fine faults knew of them forgotten. Under
+/// the guards' lock.
+fn unguard_notes(g: &Guards, blocks: &[usize]) {
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
     for &block in blocks {
@@ -6925,14 +7049,16 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     }
     // Open whole: what the fine faults knew of them stands no more.
     fine_forget(blocks.iter().copied());
+}
+
+/// [`unguard`]'s host side: `blocks` writable again, their [`PROTECTED`]
+/// bits cleared. Needs no lock of ours where nothing can guard them again
+/// meanwhile ([`cover_once::kernel_open_late`]).
+fn unguard_host(blocks: &[usize]) {
     if unguard_runs() && blocks.len() > 1 {
         unguard_in_runs(blocks);
     } else {
         unguard_each(blocks);
-    }
-    #[cfg(feature = "diagnostics")]
-    if !blocks.is_empty() {
-        tally(8, started.elapsed().as_nanos() as u64);
     }
 }
 
@@ -8469,6 +8595,8 @@ fn open_fine_held(g: &Guards, at: usize, views: &[usize]) -> Option<usize> {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::written(at, len);
     // The arena uploaded on write: noted before the bytes (no call comes
     // after them here); the notice of their end notes it again where there
     // is one (`title_memory_written`, `KernelWrite`, `crate::arena::Noting`).
@@ -8603,14 +8731,32 @@ pub struct KernelWrite(usize, usize, #[allow(dead_code)] crate::arena::Noting);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::written(at, len);
     // (Blocks the card owns: the kernel's write would fail on them.)
     crate::gpu_owned::demote_range(at, len, "the kernel's write");
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     // (Sealed title memory too, and none sealed until it is done: `VICTORY_ASK_SEAL`.)
     seal::kernel_write_begin(first * BLOCK, if len == 0 { 0 } else { (last - first) * BLOCK });
-    {
+    let late = {
         let mut g = guards_timed();
-        open(&g, at, at.saturating_add(len));
+        // (`VICTORY_KERNEL_OPEN_LATE`: the read's own blocks noted open and
+        // claimed here, made writable after the lock below; BeornBlackclaw/
+        // Darner 2e05bc4a, Xebeth.)
+        let late = if len != 0 && cover_once::kernel_open_late() {
+            let (_, blocks) = open_which(&g, at, at.saturating_add(len), None);
+            let mut claims = Claims::none();
+            // (Other views of their pages, and a block whose claim another
+            // has: opened under the lock, as before.)
+            let (inside, outside): (Vec<usize>, Vec<usize>) =
+                blocks.into_iter().partition(|&block| (first..last).contains(&block) && claims.try_one(block));
+            unguard(&g, &outside);
+            unguard_notes(&g, &inside);
+            Some((inside, claims))
+        } else {
+            open(&g, at, at.saturating_add(len));
+            None
+        };
         if len != 0 {
             // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
@@ -8622,6 +8768,15 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             }
             g.kernel.push((first, last));
         }
+        late
+    };
+    // Left alone from the hold above on (`Guards::kernel`), and claimed: no
+    // asking guards them again, a title's write fault on one waits for its
+    // claim, and the kernel writes only once this returns.
+    if let Some((inside, claims)) = late {
+        unguard_host(&inside);
+        cover_once::late(inside.len() as u64);
+        drop(claims);
     }
     crate::descriptor::host::remapped(at, len);
     // The arena uploaded on write: noted now and again when the read is
@@ -8690,6 +8845,8 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// takes the guards' lock, then, alone, the lock of the ranges kept for
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::written(at, len);
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
         return;
@@ -8740,6 +8897,12 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    if crate::finals::any() {
+        for (at, n) in crate::inplace::all_views_of_section(section, offset, len) {
+            crate::finals::remapped(at, n);
+        }
+    }
     // A block the card owns now shown at a second address, writable there:
     // the title's again before a write through it goes unseen
     // (`crate::gpu_owned`; from RedLightDOWN/VIvidia 0c14ae5eff).
@@ -8780,6 +8943,8 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// ([`views_mapped`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::remapped(at, len);
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
@@ -9074,6 +9239,10 @@ pub fn title_memory_remapping() -> Remapping {
 /// beside it ([`title_memory_reading_range`]); all others wait as before.
 /// From ProjectLeonida/mandy 8f54f8371.
 pub fn title_memory_remapping_of(of: &[(usize, usize)]) -> Remapping {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    for &(at, len) in of {
+        crate::finals::remapped(at, len);
+    }
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -9208,6 +9377,10 @@ pub(crate) fn block_written_since(block: usize, since: u64) -> Option<bool> {
 /// [`crate::gpu_owned`] pulling a block back: noted as a landing beside the
 /// guards, so that the copies take them again.
 pub(crate) fn told(spans: &[(usize, usize)]) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    for &(at, len) in spans {
+        crate::finals::written(at, len);
+    }
     let mut pages = Vec::new();
     for &(at, len) in spans.iter().filter(|s| s.1 > 0) {
         pages.extend(at / KERNEL_PAGE..=(at + len - 1) / KERNEL_PAGE);
@@ -9228,6 +9401,8 @@ pub(crate) fn told(spans: &[(usize, usize)]) {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::remapped(at, len);
     crate::gpu_owned::forget_range(at, len);
     crate::recomp_mem::invalidate(at, len);
     crate::texback::remapped(at, len);
@@ -9246,6 +9421,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::remapped(at, len);
     // (`VICTORY_COMMITTED_CACHE`: inside the change of mapping, which no
     // look that keeps anything overlaps.)
     crate::known_committed::forget(at, len, true);
@@ -9277,6 +9454,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// is done: what a look found there meanwhile is forgotten too
 /// (`VICTORY_COMMITTED_CACHE`).
 pub fn title_memory_freed_after(at: usize, len: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::remapped(at, len);
     crate::known_committed::forget(at, len, len == 0);
 }
 
@@ -9285,6 +9464,8 @@ pub fn title_memory_freed_after(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // What is final there ends first (`crate::finals`, `VICTORY_FINALS`).
+    crate::finals::remapped(at, len);
     // (Known to be there no more before it goes, `VICTORY_COMMITTED_CACHE`;
     // no length: the whole reservation, released.)
     crate::known_committed::forget(at, len, len == 0);
@@ -9305,6 +9486,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::protection_freed(at, len);
     // (The arena uploaded on write, if this was it: back to the guards.)
     crate::arena::freed(at, len);
+    crate::alias_pool::freed(at, len);
     // (`VICTORY_STREAM_BOUND`: textures whose memory went end no stream; a
     // whole allocation, no length, to the end found before it goes. From
     // readmet3xt-lab/foxhound 9210cdf2f8, ee4c7142dd.)
@@ -11746,6 +11928,139 @@ mod tests {
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
         title_memory_remapped(filler, MANY_VIEWS * BLOCK);
         drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// A page shown in 66 views (more than `MANY_VIEWS`): its other views stay
+    /// writable, so a block of it is never told clean, and a write through
+    /// another view, which no fault sees, is told at every asking
+    /// (lobomfz/VIctory-xmem 009e892). With 2 views again it is covered.
+    #[test]
+    fn a_page_of_many_views_is_never_told_clean() {
+        for port in [false, true] {
+            PORT_GUARD_IN_TEST.set(port);
+            let (section, one, two) = two_views(BLOCK);
+            let filler = one + (1 << 45);
+            for n in 0..MANY_VIEWS {
+                crate::inplace::title_memory_view(filler + n * BLOCK, BLOCK, section, 0);
+            }
+            assert_eq!(crate::inplace::pages_of(one).len(), MANY_VIEWS + 2, "66 views");
+            for _ in 0..2 {
+                assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]), "port {port}");
+                assert!(!guards().clean.contains(one / BLOCK), "not clean (port {port})");
+                assert!(guards().protected.contains(one / BLOCK) && !writable(one));
+                assert!(writable(two), "another view of it is left alone");
+            }
+            // SAFETY: the other view, writable: no fault.
+            unsafe { ((two + 8) as *mut u8).write(7) };
+            assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]), "written through another view (port {port})");
+            title_memory_remapped(filler, MANY_VIEWS * BLOCK);
+            // Two views: the other made read-only, the block clean.
+            assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+            assert!(!writable(two));
+            assert_eq!(guard(one, one + BLOCK), Some(Vec::new()), "port {port}");
+            drop_views(section, &[one, two], BLOCK);
+        }
+        PORT_GUARD_IN_TEST.set(false);
+    }
+
+    /// `VICTORY_GUARD_COVER_ONCE`: a guarded block whose other view could not
+    /// be made read-only (the kernel writing it) is not tried again in the
+    /// frame: still told written, the other view left writable; the next
+    /// frame it is tried, covered, and clean after.
+    #[test]
+    fn a_failed_cover_is_tried_once_a_frame() {
+        for port in [false, true] {
+            PORT_GUARD_IN_TEST.set(port);
+            cover_once::COVER_ONCE_IN_TEST.set(Some(true));
+            cover_once::FRAME_IN_TEST.set(Some(500));
+            let (section, one, two) = two_views(BLOCK);
+            let page = one / PAGE;
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
+            assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
+            let writing = kernel_writing(two, 100);
+            // Opened with it, guarded again, then a cover of it tried: both fail.
+            for _ in 0..2 {
+                assert_eq!(guard(one, one + BLOCK), Some(vec![page]), "the kernel may be writing it (port {port})");
+                assert!(writable(two));
+            }
+            drop(writing);
+            // The same frame: not tried again (it would succeed now).
+            for _ in 0..2 {
+                assert_eq!(guard(one, one + BLOCK), Some(vec![page]), "told written while not clean (port {port})");
+                assert!(writable(two) && !guards().clean.contains(one / BLOCK));
+            }
+            cover_once::FRAME_IN_TEST.set(Some(501));
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
+            assert!(!writable(two), "covered in the next frame (port {port})");
+            assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
+            // SAFETY: opened by the handler.
+            unsafe { ((two + 8) as *mut u8).write(1) };
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
+            drop_views(section, &[one, two], BLOCK);
+        }
+        cover_once::COVER_ONCE_IN_TEST.set(None);
+        cover_once::FRAME_IN_TEST.set(None);
+        PORT_GUARD_IN_TEST.set(false);
+    }
+
+    /// `VICTORY_GUARD_CHUNKS`: a run of 100 blocks guarded with the lock
+    /// shared, 32 at a time, is guarded and clean whole, at both views, and
+    /// a write through the other view is told.
+    #[test]
+    fn a_long_run_is_guarded_in_chunks() {
+        const N: usize = 100;
+        PORT_GUARD_IN_TEST.set(true);
+        cover_once::CHUNKS_IN_TEST.set(Some(true));
+        let (section, one, two) = two_views(N * BLOCK);
+        let pages: Vec<usize> = (0..N).map(|k| one / PAGE + k).collect();
+        assert_eq!(guard(one, one + N * BLOCK), Some(pages));
+        assert_eq!(guard(one, one + N * BLOCK), Some(Vec::new()));
+        assert!((0..N).all(|k| !writable(one + k * BLOCK) && !writable(two + k * BLOCK)));
+        // SAFETY: the other view, opened by the handler.
+        unsafe { ((two + 70 * BLOCK + 8) as *mut u8).write(1) };
+        assert_eq!(guard(one, one + N * BLOCK), Some(vec![one / PAGE + 70]));
+        assert_eq!(guard(one, one + N * BLOCK), Some(Vec::new()));
+        look_at_holes();
+        cover_once::CHUNKS_IN_TEST.set(None);
+        PORT_GUARD_IN_TEST.set(false);
+        drop_views(section, &[one, two], N * BLOCK);
+    }
+
+    /// `VICTORY_KERNEL_OPEN_LATE`: a kernel read's own block is writable when
+    /// `kernel_writing` returns (the other view of its page not clean), not guarded
+    /// while it lasts and told written; after it, guarded again.
+    #[test]
+    fn a_kernel_read_opens_its_blocks_after_the_lock() {
+        PORT_GUARD_IN_TEST.set(true);
+        cover_once::LATE_IN_TEST.set(Some(true));
+        assert!(cover_once::kernel_open_late());
+        let (section, one, two) = two_views(3 * BLOCK);
+        let pages: Vec<usize> = (0..3).map(|k| one / PAGE + k).collect();
+        assert_eq!(guard(one, one + 3 * BLOCK), Some(pages));
+        assert_eq!(guard(one, one + 3 * BLOCK), Some(Vec::new()));
+        let writing = kernel_writing(one + BLOCK + 5, 100);
+        assert!(writable(one + BLOCK), "opened");
+        // (The other view of its page: no longer clean, opened only by a write
+        // through it, `VICTORY_OPEN_ONE_VIEW`; or opened.)
+        assert!(writable(two + BLOCK) || !guards().clean.contains(two / BLOCK + 1));
+        assert!(!writable(one) && !writable(one + 2 * BLOCK) && !PROTECTED.any(one / BLOCK + 1, one / BLOCK + 2));
+        assert!(!BUSY.any(one / BLOCK + 1, one / BLOCK + 2), "its claim let go");
+        for _ in 0..2 {
+            assert_eq!(guard(one, one + 3 * BLOCK), Some(vec![one / PAGE + 1]), "the kernel may be writing it");
+            assert!(writable(one + BLOCK));
+        }
+        // SAFETY: writable, as the kernel's write would find it.
+        unsafe { ((one + BLOCK + 5) as *mut u8).write(3) };
+        drop(writing);
+        assert_eq!(guard(one, one + 3 * BLOCK), Some(vec![one / PAGE + 1]));
+        assert!(!writable(one + BLOCK) && !writable(two + BLOCK));
+        assert_eq!(guard(one, one + 3 * BLOCK), Some(Vec::new()));
+        // SAFETY: the other view, opened by the handler.
+        unsafe { ((two + BLOCK + 9) as *mut u8).write(4) };
+        assert_eq!(guard(one, one + 3 * BLOCK), Some(vec![one / PAGE + 1]));
+        cover_once::LATE_IN_TEST.set(None);
+        PORT_GUARD_IN_TEST.set(false);
+        drop_views(section, &[one, two], 3 * BLOCK);
     }
 
     /// A write or mapping that runs past the end of the address space (a

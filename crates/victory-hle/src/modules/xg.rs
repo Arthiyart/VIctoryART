@@ -392,6 +392,9 @@ extern "system" fn copy_into(
         return E_INVALIDARG;
     }
     let offset = c.texture.planes[plane as usize].offset as usize;
+    // What is final there ends first (`victory_gpu::finals`, `VICTORY_FINALS`).
+    #[cfg(windows)]
+    victory_gpu::finals::written(tiled as usize + offset, a.tiled - offset);
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
@@ -429,6 +432,9 @@ extern "system" fn copy_from(
         return E_INVALIDARG;
     }
     let offset = c.texture.planes[plane as usize].offset as usize;
+    // What is final there ends first (`victory_gpu::finals`).
+    #[cfg(windows)]
+    victory_gpu::finals::written(linear as usize, a.linear);
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (

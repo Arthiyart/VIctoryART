@@ -594,6 +594,8 @@ fn give_back_protection(va: usize, guarded: bool) {
 /// written), else after making it writable. Whether they went in.
 fn put_back(va: usize, bytes: &[u8], guarded: bool) -> bool {
     use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    // What is final there ends first (`crate::finals`).
+    crate::finals::written(va, BLOCK);
     if let Some(alias) = crate::inplace::beside(va, BLOCK) {
         // (For `VICTORY_BESIDE_PARTS=check`: written beside the guards.)
         let writing = crate::watch::writing_beside(alias, BLOCK);

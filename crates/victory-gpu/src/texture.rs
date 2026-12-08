@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+mod after_upload;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -35,16 +36,21 @@ macro_rules! once {
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
-    /// A buffer of its own, or the block [`Staging::piece`] is part of.
-    buffer: ID3D12Resource,
-    /// Where in `buffer` it begins (the footprints count from there).
-    base: u64,
-    /// Back in the pool with the last list that names it.
-    _piece: Option<crate::pool::StagingPiece>,
+    /// Where the staging buffer's bytes lie ([`Bytes`]). Always there with
+    /// `VICTORY_STAGING_FREE` off; with it on they may go once the host copy
+    /// holds them and nothing names the staging but the table
+    /// ([`after_upload`]), and come back at the next detiling. Locked only
+    /// to take, put or clone them.
+    held: Mutex<Option<Arc<Bytes>>>,
+    /// When the bytes were last detiled into, or made (`crate::host::moment`;
+    /// [`after_upload`]).
+    filled: std::sync::atomic::AtomicU64,
+    /// A detiling found no bytes and could make none ([`after_upload`]):
+    /// the next refresh forgets what `last` says and reads the texture again.
+    lost: std::sync::atomic::AtomicBool,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
-    data: *mut u8,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     layout: victory_formats::texture::Layout,
@@ -332,6 +338,70 @@ mod cold_start_tests {
 unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
+
+/// The memory a texture's staging buffer lies in: a buffer of its own, or a
+/// piece of a block of the staging pool (`crate::pool::staging`), back in the
+/// pool with the last holder. Counted in `STAGED[1]` while it lives.
+struct Bytes {
+    /// A buffer of its own, or the block the piece is part of.
+    buffer: ID3D12Resource,
+    /// Where in `buffer` it begins (the footprints count from there).
+    base: u64,
+    /// Back in the pool with the last list that names it.
+    _piece: Option<crate::pool::StagingPiece>,
+    data: *mut u8,
+    len: u64,
+}
+
+// SAFETY: as for [`Staging`]: the mapping is written only by detiling, under
+// the texture's `last` lock; the buffer is named only in list calls.
+unsafe impl Send for Bytes {}
+// SAFETY: as above.
+unsafe impl Sync for Bytes {}
+
+impl Drop for Bytes {
+    fn drop(&mut self) {
+        STAGED[1].fetch_sub(self.len, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `total` bytes of upload memory for the staging buffer of a texture: a
+/// piece of the staging pool, else (but not for a texture picked by index
+/// while the staging may not grow, nor past a full pool but for a bake's
+/// own source) a buffer of its own named by `name`. As a staging buffer was
+/// always made; [`staging`] and [`Staging::bytes_to_fill`] use it.
+fn staging_bytes(host: &crate::host::Host, total: u64, name: impl FnOnce(bool) -> String) -> Option<Bytes> {
+    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
+        Ok((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
+        // The pool holds all the staging it may (`VICTORY_STAGING_MB`): the
+        // texture waits for a piece to come back (noted as put off, it stays
+        // due). A buffer of its own would be the same bytes outside the cap:
+        // on a 16 GB PC those filled the PC's memory the card shares.
+        Err(crate::pool::Staging::Full) if !bake_source_buffer(total) => return None,
+        Err(why) => {
+            if why == crate::pool::Staging::Full {
+                // (A bake's own source: not put off, a buffer of its own.)
+                let _ = crate::residency::take_staging_deferred();
+            }
+            // (`VICTORY_RESIDENCY=1`: no buffer of its own for a texture
+            // picked by index while commit is short; it stays due.)
+            let speculative = PICKING.get().is_some() && !BAKING.get();
+            if crate::residency::upload_refused()
+                || (speculative && !crate::residency::allow_staging_growth(false))
+            {
+                crate::residency::note_staging_deferred();
+                return None;
+            }
+            // In the card's memory first, as the pool's blocks
+            // (`crate::pool::staging_bar`).
+            let (buffer, data, card) = crate::pool::staging_memory(host, total)?;
+            crate::host::name(&buffer, || name(card));
+            (None, buffer, 0, data)
+        }
+    };
+    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    Some(Bytes { buffer, base, _piece: piece, data, len: total })
+}
 
 /// (Looked up for every texture slot brought up to date, changed when a
 /// staging buffer is made or let go: behind a reader-writer lock.)
@@ -1024,7 +1094,7 @@ impl Drop for Staging {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
-        STAGED[1].fetch_sub(self.bytes, Relaxed);
+        // (`STAGED[1]`: by its [`Bytes`], when they go.)
     }
 }
 
@@ -1079,20 +1149,36 @@ pub(crate) fn let_go_idle() {
     // of their own, `crate::host::release_aside`.)
     let aside = crate::host::release_aside::active();
     let mut gone = Vec::new();
+    // (`VICTORY_STAGING_FREE`: the bytes of staging buffers kept go once
+    // their host copy holds them, [`after_upload`].)
+    let early = after_upload::on();
+    let (mut emptied, mut emptied_bytes) = (0u64, 0u64);
     map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
+        let alone = Arc::strong_count(s) == 1;
+        let keep = !alone || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
         if !keep {
+            let held = s.held_bytes();
             LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
+            LET_GO[1].fetch_add(held, Relaxed);
             went += 1;
-            bytes += s.bytes;
+            bytes += held;
             if aside {
                 gone.push(Arc::clone(s));
             }
+        } else if early
+            && alone
+            && let Some(len) = s.let_go_bytes()
+        {
+            emptied += 1;
+            emptied_bytes += len;
         }
         keep
     });
+    if early {
+        after_upload::swept(emptied, emptied_bytes);
+    } else {
+        after_upload::line_only();
+    }
     if !gone.is_empty() {
         crate::host::release_aside::release(gone);
     }
@@ -1829,14 +1915,24 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         }
     }
     // The staging buffer lives as long as `staging`, which the deferred
-    // refresh below holds until the list is reset.
+    // refresh below holds until the list is reset (and its bytes with it:
+    // `VICTORY_STAGING_FREE` lets them go only while the table alone holds
+    // the staging). Never without bytes here: they go only once uploaded
+    // and clean, and come back with the detiling that makes it dirty.
+    // (Were they gone all the same: no copy, the check at submission reads
+    // the texture again and the next list uploads it.)
+    let Some(bytes) = staging.bytes_now() else {
+        after_upload::missed(&staging);
+        list.defer_texture(PreludeUpload { staging, copy, resource: resource as usize, on_demand: None });
+        return;
+    };
     list.prof_own(crate::host::gpuprof::Own::TextureUpload);
     for (i, footprint) in staging.footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
         {
             let f = footprint.Footprint;
             // SAFETY: live resources.
-            let (gpu, d) = unsafe { (staging.buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
+            let (gpu, d) = unsafe { (bytes.buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
             let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
             list.note_read(
                 || {
@@ -1849,14 +1945,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
                         d.MipLevels,
                         staging.footprints.len(),
                         staging.size,
-                        staging.base + footprint.Offset,
+                        bytes.base + footprint.Offset,
                         f.Width,
                         f.Height,
                         f.Depth,
                         f.RowPitch
                     )
                 },
-                (gpu + staging.base + footprint.Offset, len),
+                (gpu + bytes.base + footprint.Offset, len),
             );
         }
         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -1869,11 +1965,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(&staging.buffer) },
+            pResource: unsafe { std::mem::transmute_copy(&bytes.buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: staging.base + footprint.Offset,
+                    Offset: bytes.base + footprint.Offset,
                     ..*footprint
                 },
             },
@@ -2053,7 +2149,13 @@ impl PreludeUpload {
             }
         }
         // The staging buffer lives as long as `self.staging`, which the list's
-        // deferred steps hold until the list is reset after it has run.
+        // deferred steps hold until the list is reset after it has run (its
+        // bytes too: `VICTORY_STAGING_FREE` lets them go only while the table
+        // alone holds it, and never while dirty, as a claimed upload's are).
+        let Some(bytes) = self.staging.bytes_now() else {
+            after_upload::missed(&self.staging);
+            return;
+        };
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -2065,11 +2167,11 @@ impl PreludeUpload {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&self.staging.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(&bytes.buffer) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: self.staging.base + footprint.Offset,
+                        Offset: bytes.base + footprint.Offset,
                         ..*footprint
                     },
                 },
@@ -2503,6 +2605,91 @@ impl Staging {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Last::default();
     }
 
+    /// The staging buffer's bytes now, if it has them (always with
+    /// `VICTORY_STAGING_FREE` off).
+    fn bytes_now(&self) -> Option<Arc<Bytes>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The size of the bytes it has now (0: they went, [`after_upload`]).
+    fn held_bytes(&self) -> u64 {
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |b| b.len)
+    }
+
+    /// The bytes a detiling writes, made again if they went
+    /// ([`after_upload`]); from here on they hold what the host copy may
+    /// not (`dirty`, set under the lock the sweep looks under). `None` if
+    /// they went and no memory can be had now: then nothing is detiled, and
+    /// the next refresh reads the texture again (`lost`).
+    fn bytes_to_fill(&self) -> Option<(Arc<Bytes>, bool)> {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = held.is_none();
+        if fresh {
+            let Some(host) = host() else {
+                self.lost.store(true, Relaxed);
+                return None;
+            };
+            let made = staging_bytes(host, self.bytes, |card| {
+                format!("staging of {:?} made again{}", self.memory, if card { " (card memory)" } else { "" })
+            });
+            let Some(made) = made else {
+                after_upload::not_made();
+                self.lost.store(true, Relaxed);
+                return None;
+            };
+            after_upload::made_again(self.bytes);
+            *held = Some(Arc::new(made));
+        }
+        self.dirty.store(true, Release);
+        if after_upload::on() {
+            self.filled.store(crate::host::moment(), Relaxed);
+        }
+        held.clone().map(|b| (b, fresh))
+    }
+
+    /// With [`after_upload`], called by the sweep for a staging buffer the
+    /// table alone holds (no list recorded or running names it, nor an
+    /// upload ahead): lets go of its bytes if its host copy holds them
+    /// (uploaded, not dirty), they were not detiled into lately, and it is
+    /// not a texture whose bytes are copied again without a detiling
+    /// (levels on demand). Their size if they went. They are retired
+    /// (`crate::host::retire`), not dropped: they go back once every
+    /// submission begun or queued by now has finished.
+    fn let_go_bytes(&self) -> Option<u64> {
+        let quiet = crate::host::long_ago(
+            self.filled.load(std::sync::atomic::Ordering::Relaxed),
+            after_upload::QUIET_MS,
+            after_upload::QUIET_FRAMES,
+        );
+        self.let_go_bytes_if(quiet)
+    }
+
+    /// [`Staging::let_go_bytes`], told whether the bytes were not detiled
+    /// into lately.
+    fn let_go_bytes_if(&self, quiet: bool) -> Option<u64> {
+        use std::sync::atomic::Ordering::Acquire;
+        let mut held = match self.held.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let len = held.as_ref()?.len;
+        let go = after_upload::bytes_go(
+            self.uploaded.load(Acquire),
+            self.dirty.load(Acquire),
+            quiet,
+            self.on_demand,
+        );
+        if !go {
+            return None;
+        }
+        let bytes = held.take()?;
+        drop(held);
+        crate::host::retire(bytes);
+        Some(len)
+    }
+
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         (self.memory as usize, self.read)
@@ -2562,6 +2749,13 @@ impl Staging {
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
+        // (`VICTORY_STAGING_FREE`: a detiling found no bytes and could make
+        // none; what `last` says was never detiled, so it is read again.)
+        if self.lost.load(std::sync::atomic::Ordering::Relaxed) && self.lost.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            last.hash = None;
+            last.asked = 0;
+            last.partial = None;
+        }
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && last.hash.is_some() {
             return 0;
@@ -2852,7 +3046,11 @@ impl Staging {
                 crate::host::frameholds::hold_frame(crate::host::frameholds::STAGING, frame);
             }
         }
-        self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        // Sets `dirty`; makes the bytes again if they went after the upload
+        // (`VICTORY_STAGING_FREE`), or leaves the texture to the next refresh.
+        let Some((bytes, fresh)) = self.bytes_to_fill() else {
+            return;
+        };
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -2893,7 +3091,7 @@ impl Staging {
                 .min(self.bytes.saturating_sub(footprint.Offset) as usize);
             // SAFETY: the subresource's part of the mapped staging buffer.
             let linear = unsafe {
-                std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+                std::slice::from_raw_parts_mut(bytes.data.add(footprint.Offset as usize), len)
             };
             if mip < 32 && held & (1 << mip) == 0 {
                 // Not the title's: zeros, not what lies in that memory.
@@ -2905,6 +3103,17 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
+                // Bytes made again for this detiling (`VICTORY_STAGING_FREE`)
+                // held what a piece of the pool held before: zeros from here
+                // on, not that (the kept bytes held the last detiling's).
+                if fresh {
+                    // SAFETY: the mapped staging buffer's bytes from this
+                    // subresource on.
+                    unsafe {
+                        let from = (footprint.Offset as usize).min(self.bytes as usize);
+                        std::ptr::write_bytes(bytes.data.add(from), 0, self.bytes as usize - from);
+                    }
+                }
                 return;
             }
         }
@@ -3395,53 +3604,24 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
-        Ok((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
-        // The pool holds all the staging it may (`VICTORY_STAGING_MB`): the
-        // texture waits for a piece to come back (noted as put off, it stays
-        // due). A buffer of its own would be the same bytes outside the cap:
-        // on a 16 GB PC those filled the PC's memory the card shares.
-        Err(crate::pool::Staging::Full) if !bake_source_buffer(total) => return None,
-        Err(why) => {
-            if why == crate::pool::Staging::Full {
-                // (A bake's own source: not put off, a buffer of its own.)
-                let _ = crate::residency::take_staging_deferred();
-            }
-            // (`VICTORY_RESIDENCY=1`: no buffer of its own for a texture
-            // picked by index while commit is short; it stays due.)
-            let speculative = PICKING.get().is_some() && !BAKING.get();
-            if crate::residency::upload_refused()
-                || (speculative && !crate::residency::allow_staging_growth(false))
-            {
-                crate::residency::note_staging_deferred();
-                return None;
-            }
-            // In the card's memory first, as the pool's blocks
-            // (`crate::pool::staging_bar`).
-            let (buffer, data, card) = crate::pool::staging_memory(host, total)?;
-            crate::host::name(&buffer, || {
-                format!(
-                    "staging of {resource:?} {}x{}x{} f{}{}",
-                    d.Width,
-                    d.Height,
-                    d.DepthOrArraySize,
-                    d.Format.0,
-                    if card { " (card memory)" } else { "" }
-                )
-            });
-            (None, buffer, 0, data)
-        }
-    };
+    let bytes = staging_bytes(host, total, |card| {
+        format!(
+            "staging of {resource:?} {}x{}x{} f{}{}",
+            d.Width,
+            d.Height,
+            d.DepthOrArraySize,
+            d.Format.0,
+            if card { " (card memory)" } else { "" }
+        )
+    })?;
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
-        buffer,
-        base,
-        _piece: piece,
+        held: Mutex::new(Some(Arc::new(bytes))),
+        filled: std::sync::atomic::AtomicU64::new(crate::host::moment()),
+        lost: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         size: total,
-        data,
         footprints,
         rows,
         layout,

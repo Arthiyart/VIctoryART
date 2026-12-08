@@ -229,6 +229,12 @@ pub fn run(
     victory_hle::skip_intro::report(skip_intro && execute);
     if execute {
         let size = image.info().size_of_image as usize;
+        // More render recording threads (VICTORY_RECORD_THREADS=6..8; off
+        // without it). First of every code change: it moves tables and
+        // re-aims the instructions that address them. From TrustNo1/Darner
+        // 3fa26046ab (trustno1-coder), after CNF 1c2a608 (recklessfish).
+        // SAFETY: the image stays mapped, and nothing of it has run yet.
+        unsafe { victory_loader::subrender::apply_asked(image.base(), size, &hash) };
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
         // The title's submission thread puts its cache-flush list in the call
@@ -251,6 +257,14 @@ pub fn run(
         // lobomfz/VIctory-xmem #466 a8df01cd62 (vMohammad24).
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply_asked(image.base(), size) };
+        // The title's instance lookup gives up on a key its map does not
+        // hold instead of probing for ever (the house-repairs freeze, the
+        // boat-mission crash; VICTORY_TINT_LOOP_FIX, on unless 0;
+        // hash-checked, another build left alone). From
+        // ReTerryDavis/ReVIctory 40a5111 (SovietBearz0r), after
+        // gamingwithhomie/larp #553 and cf2ef8f (Molier).
+        // SAFETY: as above.
+        unsafe { victory_loader::tint_lookup::apply_asked(image.base(), size) };
         // The title's two root view setters tell each root shader resource
         // view's size (VICTORY_ROOT_EXACT=1, or VICTORY_ROOT_EXACT_CHECK=1 to
         // compare only; off without them). From Voidopcode/Vilocity
@@ -258,6 +272,13 @@ pub fn run(
         // SAFETY: as above; the hook is a function of ours.
         if unsafe { victory_loader::root_setters::apply_asked(image.base(), size, victory_hle::rootsize::learned) } {
             victory_hle::rootsize::hooked();
+        }
+        // The title's streaming pager tells each placed and released chunk
+        // (VICTORY_FINALS=1 or VICTORY_FINALS_CHECK=1; off without them;
+        // hash-checked). From Voidopcode/Vilocity c850f3510f.
+        // SAFETY: as above; the hooks are functions of ours.
+        if unsafe { victory_loader::pager_hooks::apply_asked(image.base(), size, victory_hle::finals::placed, victory_hle::finals::released) } {
+            victory_hle::finals::hooked();
         }
     }
     // The title's allocator and freer of GPU memory tell the layer each

@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 #[cfg(windows)]
+mod alias_pool;
+#[cfg(windows)]
 mod alive;
 #[cfg(windows)]
 mod arena;
@@ -100,6 +102,10 @@ mod port_journal;
 pub mod recomp_mem;
 // Root shader resource views at the title's size (`VICTORY_ROOT_EXACT`).
 pub mod rootsize;
+// Streamed chunks final from placement to release (`VICTORY_FINALS`). From
+// Voidopcode/Vilocity c850f3510f.
+#[cfg(windows)]
+pub mod finals;
 #[cfg(windows)]
 mod join;
 #[cfg(windows)]
@@ -272,6 +278,15 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_protection};
 #[cfg(windows)]
 pub use arena::arena_reserved;
+
+/// The title reserved `[at, at + len)` with these `XMemVirtualAlloc`
+/// arguments (`xmem`, the title's own, before the console bits are taken
+/// off): noted if it is its alias pool (`VICTORY_ALIAS_POOL`,
+/// [`alias_pool`]). From Voidopcode/Vilocity 26eee6279c.
+#[cfg(windows)]
+pub fn title_memory_reserved(at: usize, len: usize, kind: u32, flags: u64, protect: u32) {
+    alias_pool::reserved(at, len, kind, flags, protect);
+}
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_freed_after, title_memory_reading, title_memory_remapped,

@@ -3468,7 +3468,23 @@ pub(crate) fn let_go_idle() {
     let all = textures();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
+    // `VICTORY_SWEEP_STAGGER=1`: that look over laps ([`gather_lap`]); what
+    // it found is looked up in the table again below.
+    let lapped = most != u64::MAX && crate::host::sweep_lap_on();
+    if !lapped {
+        end_lap();
+    }
+    if lapped {
+        let began = std::time::Instant::now();
+        let Some(found) = gather_lap(&all, idle_ms) else {
+            SWEPT_US[0].fetch_add(1, Relaxed);
+            SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+            return;
+        };
+        by_age = found;
+        by_age.sort_unstable();
+    } else if most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
@@ -3505,6 +3521,10 @@ pub(crate) fn let_go_idle() {
         looked += 1;
         if part == PART {
             FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        }
+        // Found by an earlier look of a lap: it may have gone since.
+        if lapped && !all.contains(&at) {
+            continue;
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
@@ -3584,6 +3604,84 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// A look of [`let_go_idle`] for the card's room spread over looks
+/// (`VICTORY_SWEEP_STAGGER=1`, `crate::host`'s sweep steps): the next table
+/// member to look at, and those found that may go (their last use, where).
+/// From lobomfz/VIctory-xmem c1a9cefc06 (Oliwier Kulczycki, `gather_lap`):
+/// with the card short, the look at every texture (~52,000-79,000) took the
+/// submitting thread 20 ms at the median, 25-66 ms in busy scenes; over
+/// laps of at most 4 ms, the looks that end a lap 6.8 ms.
+#[cfg(windows)]
+static LAP: std::sync::Mutex<Option<(usize, Vec<(u64, usize)>)>> = std::sync::Mutex::new(None);
+#[cfg(windows)]
+static LAP_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Since the last line: looks of laps, laps done, members found by them.
+#[cfg(windows)]
+static LAP_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether a lap is half done (the sweep's step comes back sooner).
+#[cfg(windows)]
+pub(crate) fn lap_open() -> bool {
+    LAP_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Looks of laps, laps done and members they found, since the last call.
+#[cfg(windows)]
+pub(crate) fn lap_stats() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (LAP_STATS[0].swap(0, Relaxed), LAP_STATS[1].swap(0, Relaxed), LAP_STATS[2].swap(0, Relaxed))
+}
+
+#[cfg(windows)]
+fn end_lap() {
+    if lap_open() {
+        *LAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        LAP_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Looks at the table's members from where the last look stopped, for at
+/// most `LAP_US` of work, and keeps those [`let_go_idle`]'s look for room
+/// keeps (used, filled by the title, idle `idle_ms` and `IDLE_FRAMES`
+/// frames). All found once every member was looked at; `None` while the
+/// lap goes on. Called with the table locked (`all`). What an earlier look
+/// found may have been freed since: the caller looks it up in the table
+/// again, and then everything a take needs is asked again under the lock,
+/// as for any member.
+#[cfg(windows)]
+fn gather_lap(all: &std::collections::BTreeSet<usize>, idle_ms: u64) -> Option<Vec<(u64, usize)>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    const LAP_US: u128 = 4_000;
+    let began = std::time::Instant::now();
+    LAP_STATS[0].fetch_add(1, Relaxed);
+    let mut lap = LAP.lock().unwrap_or_else(|e| e.into_inner());
+    let (from, found) = lap.get_or_insert_with(|| (0, Vec::new()));
+    let mut stopped = None;
+    for (n, &at) in all.range(*from..).enumerate() {
+        if n % 256 == 255 && began.elapsed().as_micros() >= LAP_US {
+            stopped = Some(at);
+            break;
+        }
+        // SAFETY: as in `let_go_idle`, under the table's lock.
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            found.push((used & 0xffff_ffff, at));
+        }
+    }
+    if let Some(at) = stopped {
+        *from = at;
+        LAP_OPEN.store(true, Relaxed);
+        return None;
+    }
+    LAP_OPEN.store(false, Relaxed);
+    let found = lap.take().map(|(_, found)| found).unwrap_or_default();
+    LAP_STATS[1].fetch_add(1, Relaxed);
+    LAP_STATS[2].fetch_add(found.len() as u64, Relaxed);
+    Some(found)
 }
 
 /// `VICTORY_SWEEP_SKIP_GONE` (on by default; `0`: as before): a texture

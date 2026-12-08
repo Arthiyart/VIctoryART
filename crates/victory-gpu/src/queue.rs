@@ -1100,6 +1100,9 @@ impl Written {
         // from RedLightDOWN/VIvidia 0c14ae5eff).
         #[cfg(windows)]
         crate::gpu_owned::pin_title_range(at as usize, bytes, "a value written when a list had run");
+        // What is final there ends first (`crate::finals`).
+        #[cfg(windows)]
+        crate::finals::written(at as usize, bytes);
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
             if bytes == 4 {
@@ -1254,6 +1257,17 @@ extern "system" fn present(
                     raw_reads,
                     looks,
                     "shader clean-up in programs translated so far: constant rows moved out of loops (VICTORY_SHADER_OPT 16384, 32768), raw view reads reused across blocks (65536), directory looks reused (131072)"
+                );
+            }
+            // `VICTORY_LOOP_EXIT`, `VICTORY_BOUNDED_LOOPS`, `VICTORY_JOIN_EDGES`.
+            let [folded, counted, bounded, edges] = victory_shader::emit::loop_counts();
+            if folded + bounded + edges > 0 {
+                tracing::info!(
+                    folded,
+                    counted,
+                    bounded,
+                    edges,
+                    "loops in programs translated so far: latches whose limit leaves by the loop's exit (VICTORY_LOOP_EXIT), loops counted, loops left uncounted as the program ends them (VICTORY_BOUNDED_LOOPS), empty edge blocks left out (VICTORY_JOIN_EDGES)"
                 );
             }
         }

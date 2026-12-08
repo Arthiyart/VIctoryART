@@ -53,6 +53,9 @@ pub use victory_gpu::port_descriptors;
 pub use victory_gpu::recomp_mem;
 /// Root views at the title's size (VICTORY_ROOT_EXACT), for the run.
 pub use victory_gpu::rootsize;
+/// Streamed chunks final (VICTORY_FINALS), for the run.
+#[cfg(windows)]
+pub use victory_gpu::finals;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

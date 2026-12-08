@@ -13,6 +13,11 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+mod null_class;
+mod sampler_views;
+mod unpin;
+pub(crate) use unpin::{REMADE as UNPIN_REMADE, recheck as unpin_recheck, remake_window as unpin_remake_window, unpin_idle_buffers};
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -3663,7 +3668,7 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(slot)) {
+            if let Some(kept) = sampler_views::or_make(&view, self.sampler, self.at(slot), || make(&view, self.at(slot))) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -3917,7 +3922,7 @@ impl HostHeap {
                     continue;
                 }
             }
-            let made = make(&view, self.at(f.index));
+            let made = sampler_views::or_make(&view, self.sampler, self.at(f.index), || make(&view, self.at(f.index)));
             if made.is_none() {
                 SWEPT[3].fetch_add(1, Relaxed);
                 holding_lost(f.heap, f.index, f.key, "the host could not make its view at the swap");
@@ -4246,7 +4251,9 @@ impl HostHeap {
                 due.push(index);
                 continue;
             }
-            let made = view.as_ref().and_then(|view| make(view, self.at(index)));
+            let made = view
+                .as_ref()
+                .and_then(|view| sampler_views::or_make(view, self.sampler, self.at(index), || make(view, self.at(index))));
             if let Some(kept) = made {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "swept");
@@ -4655,7 +4662,9 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let kept = sampler_views::or_make(view, self.sampler, self.at(index), || {
+            make_twinned(view, self.at(index), self.twin(index))
+        });
         let bias = take_twin_bias();
         // (The neutral grey: tshadofr/Leila aa1c8154b, `VICTORY_WAIT_GREY`.)
         let stand_in = match kept {
@@ -4747,17 +4756,20 @@ impl HostHeap {
             }
             let twins = self.twins.get(index as usize).is_some();
             let batched = list_copies_batched();
-            let put = |made: &ListView, views: &ListViews| {
+            // (The heap's slots apart from the map, which the entry below holds.)
+            let (start, step) = (views.start, views.step);
+            let slot = |i: u32| ListViews::slot_at(start, step, i);
+            let put = |made: &ListView| {
                 if batched {
-                    self.copy_from_batched(index, views.slot(made.at));
+                    self.copy_from_batched(index, slot(made.at));
                 } else {
-                    self.copy_from(index, views.slot(made.at));
+                    self.copy_from(index, slot(made.at));
                 }
                 if made.twin && twins {
                     if batched {
-                        self.copy_from_batched(self.raw + index, views.slot(made.at + 1));
+                        self.copy_from_batched(self.raw + index, slot(made.at + 1));
                     } else {
-                        self.copy_from(self.raw + index, views.slot(made.at + 1));
+                        self.copy_from(self.raw + index, slot(made.at + 1));
                     }
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                     // (The twin's bias goes with the record's copies.)
@@ -4780,25 +4792,35 @@ impl HostHeap {
                     Listed { ready: (0, 0, false), tabled: None, ..made.listed }
                 }
             };
-            // (One look for the view made before, nearly always.)
-            if let Some(made) = views.made.get(&words) {
-                if list_views_frame() {
-                    crate::read_mostly::tally(if made.recording == recording {
-                        crate::read_mostly::VIEWS_AGAIN
-                    } else {
-                        crate::read_mostly::VIEWS_OTHER
-                    });
+            // One look-up of the record, made before nearly always, or not
+            // (`entry`: a miss was looked up, then inserted). From
+            // Lesloo/longroad afc97b95ab (Lesloo).
+            let len = views.made.len();
+            let vacant = match views.made.entry(words) {
+                std::collections::hash_map::Entry::Occupied(known) => {
+                    let made = known.into_mut();
+                    if list_views_frame() {
+                        crate::read_mostly::tally(if made.recording == recording {
+                            crate::read_mostly::VIEWS_AGAIN
+                        } else {
+                            crate::read_mostly::VIEWS_OTHER
+                        });
+                    }
+                    return Some(put(made));
                 }
-                return Some(put(made, views));
-            }
+                std::collections::hash_map::Entry::Vacant(vacant) => vacant,
+            };
             let view = super::view_at(words[1], words[2])?;
-            let at = 2 * views.made.len() as u32;
+            let at = 2 * len as u32;
             // (A constant buffer's bytes are copied for each draw.)
             if at >= ListViews::slots() || matches!(view, View::Constant(..)) {
                 return None;
             }
             let twin = twinned(&view);
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)));
+            // (A heap of views always: `make_listed` is for no sampler heap.)
+            let kept = sampler_views::or_make(&view, false, slot(at), || {
+                make_twinned(&view, slot(at), Some(slot(at + 1)))
+            });
             // From ProjectLeonida/mandy 1bb188cf5
             let stride_word = with_twin_bias(view_stride_word(&view), take_twin_bias());
             let kept = kept?;
@@ -4811,10 +4833,8 @@ impl HostHeap {
             if list_views_frame() {
                 crate::read_mostly::tally(crate::read_mostly::VIEWS_MADE);
             }
-            let made = ListView { view, at, twin, kept, listed, stride_word, recording };
-            let listed = put(&made, views);
-            views.made.insert(words, made);
-            Some(listed)
+            let made = vacant.insert(ListView { view, at, twin, kept, listed, stride_word, recording });
+            Some(put(made))
         })
     }
 
@@ -5541,6 +5561,8 @@ impl HostHeap {
             self.made.set(index, if later { 0 } else { key });
             let kept = if later {
                 None
+            } else if !self.sampler && sampler_views::left_out(&view, self.at(index)) {
+                Some(None)
             } else if !for_draw && !self.sampler {
                 // (The heaps' records and the title's calls: `VICTORY_SYNC_VIEW_CACHE`.)
                 make_twinned_cached(&view, self.at(index), self.twin(index))
@@ -7834,7 +7856,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         _ => return null_view(at),
     };
-    let desc = if buffer {
+    let mut desc = if buffer {
         D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_UINT,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -7843,6 +7865,8 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     } else {
         null_uav_desc(dimension)
     };
+    // The channel class of the title's format (`VICTORY_NULL_UAV_CLASS`).
+    desc.Format = null_class::null_uav_format(view);
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device.CreateUnorderedAccessView(
@@ -9987,6 +10011,8 @@ struct ListViews {
     /// of the tables a view's descriptor is made from ([`ListViews::now`])
     /// when `made` was begun.
     made_at: (u64, u64, u64, u64),
+    /// Held: the slots are its.
+    #[allow(dead_code)]
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -10036,9 +10062,11 @@ impl ListViews {
         }
     }
 
-    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        debug_assert!(i < Self::slots() && !windows::core::Interface::as_raw(&self.heap).is_null());
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
+    /// Slot `i` of the heap that starts at `start`, `step` bytes a slot (the
+    /// fields, apart from the map [`HostHeap::make_listed`] holds).
+    fn slot_at(start: usize, step: usize, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(i < Self::slots() && start != 0);
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step }
     }
 }
 

@@ -101,10 +101,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let tick = now();
         if let Ok(mut pool) = TEXTURES.try_lock() {
             pool.reclaim(tick, limit, true);
+            unlock(pool);
         }
         if let Ok(mut pool) = STAGING.try_lock() {
             pool.finished = crate::host::submissions().1;
             pool.reclaim(tick, usize::from(!pressed), true);
+            unlock(pool);
         }
         return;
     }
@@ -121,6 +123,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
+        unlock(pool);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         pool.finished = crate::host::submissions().1;
@@ -132,6 +135,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             limit
         };
         pool.reclaim(tick, staging_limit, true);
+        unlock(pool);
     }
     if stats_on() {
         static ASKED: AtomicU64 = AtomicU64::new(0);
@@ -562,6 +566,13 @@ struct Pool<B> {
     /// Blocks being made with the lock not held ([`take_unlocked`]). From
     /// ProjectLeonida/mandy c78140d11.
     growing: usize,
+    /// Blocks [`Pool::reclaim`] let go of, dropped by the caller once the
+    /// pool's lock is released ([`unlock`]): letting a block's memory go
+    /// (a heap or an upload buffer: driver and host work) stood every other
+    /// texture and staging piece at the lock. The same blocks go, in the
+    /// same order, a moment later. From ReTerryDavis/ReVIctory b172f03
+    /// (SovietBearz0r, from its amd-dev-prologue 80f9c04).
+    retired: Vec<Block<B>>,
 }
 
 /// What [`Pool::take_or_need`] found. From ProjectLeonida/mandy c78140d11.
@@ -589,6 +600,7 @@ impl<B: Clone> Pool<B> {
             finished: 0,
             sized: false,
             growing: 0,
+            retired: Vec::new(),
         }
     }
 
@@ -809,8 +821,11 @@ impl<B: Clone> Pool<B> {
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(b.size)) {
                     spare += 1;
-                    if spare > most {
-                        *block = None;
+                    if spare > most
+                        && let Some(block) = block.take()
+                    {
+                        // (Dropped after the lock: [`unlock`].)
+                        self.retired.push(block);
                     }
                 }
             }
@@ -879,6 +894,26 @@ static STAGING_GROWN: Condvar = Condvar::new();
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lets go of a pool's lock, then of the blocks it let go of while it was
+/// held ([`Pool::retired`]). From ReTerryDavis/ReVIctory b172f03
+/// (SovietBearz0r).
+fn unlock<B>(mut pool: MutexGuard<'_, Pool<B>>) {
+    let retired = std::mem::take(&mut pool.retired);
+    drop(pool);
+    if !retired.is_empty() {
+        RETIRED_AFTER.fetch_add(retired.len() as u64, Ordering::Relaxed);
+    }
+    drop(retired);
+}
+
+/// Blocks let go of after their pool's lock ([`unlock`]) since the start.
+static RETIRED_AFTER: AtomicU64 = AtomicU64::new(0);
+
+/// See [`RETIRED_AFTER`].
+pub(crate) fn retired_after() -> u64 {
+    RETIRED_AFTER.load(Ordering::Relaxed)
 }
 
 /// Whether a new block of textures or of staging buffers is made with its
@@ -988,10 +1023,14 @@ fn grow_outside<B: Clone + 'static>(
 /// block.
 fn take_texture(len: u64, align: u64, ripe: Ripe, make: impl FnMut() -> Option<ID3D12Heap>) -> Option<(Piece, ID3D12Heap, bool)> {
     let mut pool = lock(&TEXTURES);
-    if grow_unlocked() {
-        return take_unlocked(&TEXTURES, pool, &TEXTURES_GROWN, (len, align, ripe), make).0;
-    }
-    pool.take_ripe(len, align, now(), ripe, make)
+    let (taken, pool) = if grow_unlocked() {
+        take_unlocked(&TEXTURES, pool, &TEXTURES_GROWN, (len, align, ripe), make)
+    } else {
+        let taken = pool.take_ripe(len, align, now(), ripe, make);
+        (taken, pool)
+    };
+    unlock(pool);
+    taken
 }
 
 /// Bytes of the pieces textures hold now.
@@ -1101,7 +1140,7 @@ fn stats() {
          {} KB; {} MB of it in ranges of 1 MiB and more), {} MB resting, {} blocks empty; blocks by how full: {} under a quarter, {} \
          under a half, {} under three quarters, {} above; textures by their piece: {} of 64 KiB ({} MB), {} to 256 KiB ({} MB), {} to \
          1 MiB ({} MB), {} to 4 MiB ({} MB), {} larger ({} MB); {} of them could lie at multiples of 4 KiB and would hold {} MB where \
-         they hold {} MB",
+         they hold {} MB; {} blocks of both pools let go of after their lock since the start",
         c.blocks,
         mb(c.blocks_bytes),
         mb(HELD.load(Ordering::Relaxed)),
@@ -1129,6 +1168,7 @@ fn stats() {
         smaller[0],
         mb(smaller[2]),
         mb(smaller[1]),
+        retired_after(),
     );
 }
 
@@ -1196,6 +1236,7 @@ pub(crate) fn staging(
             (taken, pool)
         };
         let full = pool.full();
+        unlock(pool);
         taken.ok_or(if full { Staging::Full } else { Staging::NotMade })
     };
     let (piece, memory, again) = match taken {
@@ -1659,6 +1700,36 @@ mod tests {
         pool.give(kept, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), blocks - 1);
+    }
+
+    /// Blocks let go of to stay within the spares are kept, counted and in
+    /// order, until the pool's lock is released, and dropped then. From
+    /// ReTerryDavis/ReVIctory b172f03 (SovietBearz0r).
+    #[test]
+    fn retired_blocks_are_dropped_after_the_lock() {
+        #[derive(Clone)]
+        struct Watched(u8);
+        static POOL: Mutex<Pool<Watched>> = Mutex::new(Pool::new(4));
+        static DROPS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+        impl Drop for Watched {
+            fn drop(&mut self) {
+                // Under the lock, or after it.
+                let free = POOL.try_lock().is_ok();
+                DROPS[usize::from(free)].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut pool = lock(&POOL);
+        for id in 1..=3 {
+            pool.add(Watched(id), 0);
+        }
+        pool.reclaim(0, 1, true);
+        assert_eq!(pool.blocks(), 1);
+        assert_eq!(pool.retired.iter().map(|b| b.memory.0).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(DROPS[0].load(Ordering::Relaxed) + DROPS[1].load(Ordering::Relaxed), 0, "dropped under the lock");
+        unlock(pool);
+        assert_eq!(DROPS[0].load(Ordering::Relaxed), 0);
+        assert_eq!(DROPS[1].load(Ordering::Relaxed), 2, "dropped after the lock");
+        assert!(lock(&POOL).retired.is_empty());
     }
 
     /// `VICTORY_POOL_BLOCK_MB`: unset, 0 or not a number keeps 64 MiB; a

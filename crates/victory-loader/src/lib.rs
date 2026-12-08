@@ -37,8 +37,11 @@ pub mod resolution;
 pub mod resolve;
 #[cfg(windows)]
 pub mod root_setters;
+#[cfg(windows)]
+pub mod pager_hooks;
 pub mod rt_preset;
 pub mod stream_limits;
+pub mod subrender;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -51,6 +54,8 @@ mod threads;
 pub mod title_quiet;
 #[cfg(windows)]
 mod thunks;
+#[cfg(windows)]
+pub mod tint_lookup;
 #[cfg(windows)]
 mod tls;
 pub mod watchdog;

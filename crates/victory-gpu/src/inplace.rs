@@ -977,6 +977,14 @@ pub(crate) fn view_after(at: usize) -> Option<usize> {
 /// addresses too, in address order, each with those; not the ones it shows
 /// in very many views (`crate::watch::MANY_VIEWS`).
 pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
+    shown_elsewhere_or_many(start, end, None)
+}
+
+/// [`shown_elsewhere`]; and the pages it leaves out for being shown in more
+/// than `crate::watch::MANY_VIEWS` views added to `many`, when given: their
+/// other views are never made read-only, so a block of one is never clean
+/// (`crate::watch`'s cover; from lobomfz/VIctory-xmem 009e892, Luxuride).
+pub(crate) fn shown_elsewhere_or_many(start: usize, end: usize, mut many: Option<&mut Vec<usize>>) -> Vec<(usize, Vec<usize>)> {
     let v = views();
     let mut out = Vec::new();
     if start >= end || v.pages_twice == 0 {
@@ -991,6 +999,10 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
             };
             if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
                 out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
+            } else if shown.len() > crate::watch::MANY_VIEWS
+                && let Some(many) = many.as_deref_mut()
+            {
+                many.push(page);
             }
         }
     }

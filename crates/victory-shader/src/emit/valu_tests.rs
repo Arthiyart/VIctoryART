@@ -1039,6 +1039,44 @@ fn v_cmp_u64_and_i64_order_by_the_high_dword() {
     }
 }
 
+/// `v_mad_u64_u32`'s carry out and high dword, the addend apart from the
+/// factors and sharing a register with the second factor (where AMD's D3D12
+/// compiler answered a single i64 compare wrong, RX 7900 XT): the carry is
+/// compared on the dwords (`VICTORY_MAD64_DWORDS`). From Vect/veccnf
+/// 03e1d3b (liam).
+#[test]
+fn v_mad_u64_u32_carries_out_where_the_addend_shares_a_factors_register() {
+    // VOP3B v_mad_u64_u32 v[5:6], s20, v1, v2, v[c:c+1] (opcode 0x176).
+    const fn mad(c: u8) -> [u32; 2] {
+        [0x35 << 26 | 0x176 << 16 | 20 << 8 | 5, 257 | 258 << 9 | (256 + c as u32) << 18]
+    }
+    let values: [u32; 6] = [0, 1, 2, 0x8000_0000, 0xFFFF_FFFE, 0xFFFF_FFFF];
+    let mut inputs: Vec<[u32; 4]> = Vec::new();
+    for a in values {
+        for b in values {
+            for h in values {
+                inputs.push([a, b, h, !h]);
+            }
+        }
+    }
+    for c in [3u8, 2] {
+        // carry: v_cndmask_b32_e64 v0, 0, 1, s20; high dword: v_mov_b32 v0, v6
+        for (what, tail) in [("carry", vop3(0x101, 0, 0x80, 0x81, sgpr(20)).to_vec()), ("high", vec![vop1(0x001, 0, vgpr(6))])] {
+            let mut body = mad(c).to_vec();
+            body.extend_from_slice(&tail);
+            let shader = build_valu_cs(&body);
+            run_cases(&shader, &inputs, |backend, _, inp, got| {
+                let at = usize::from(c) - 1;
+                let (a, b) = (u64::from(inp[0]), u64::from(inp[1]));
+                let addend = u64::from(inp[at]) | u64::from(inp[at + 1]) << 32;
+                let (sum, carry) = (a * b).overflowing_add(addend);
+                let want = if what == "carry" { u32::from(carry) } else { (sum >> 32) as u32 };
+                assert_eq!(got, want, "{backend}: {what} of {a:#x} * {b:#x} + {addend:#x} (c = v{c})");
+            });
+        }
+    }
+}
+
 #[test]
 fn v_cvt_off_f32_i4_uses_the_signed_low_nibble() {
     // v_cvt_off_f32_i4 v0, v1 (VOP1 opcode 0x00e)

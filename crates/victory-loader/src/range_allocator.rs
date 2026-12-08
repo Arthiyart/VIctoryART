@@ -304,6 +304,22 @@ pub unsafe fn apply(base: usize, size: usize, layout: &Layout, asked: Asked) -> 
     report
 }
 
+/// Whether every window of [`TITLE`] holds the bytes it was written for in
+/// the image at `base` (`size` bytes): what `subrender` asks before it gives
+/// the title more recording threads. Nothing is written.
+///
+/// # Safety
+/// The image stays mapped.
+#[cfg(windows)]
+pub unsafe fn would_patch(base: usize, size: usize) -> bool {
+    let l = &TITLE;
+    [l.slot_fn, l.take_site, l.leave_site, l.is_free_node, l.heads_set].iter().all(|w| {
+        w.at.checked_add(w.len).is_some_and(|end| end <= size)
+            // SAFETY: inside the mapped image (checked just above).
+            && blake3::hash(unsafe { std::slice::from_raw_parts((base + w.at) as *const u8, w.len) }).to_hex().as_str() == w.hash
+    })
+}
+
 /// [`apply`] with `VICTORY_RANGE_ALLOCATOR_FIX`, said once in the log.
 ///
 /// # Safety

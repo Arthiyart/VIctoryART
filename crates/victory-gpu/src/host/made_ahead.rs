@@ -278,7 +278,9 @@ pub(super) fn trim() {
 /// list would make again: its budget to the ready ones, its batch buffers
 /// (left in the common state by its close) to the spare ones.
 fn keep_leftovers(list: &mut HostList) {
-    if let Some(Some(budget)) = list.card_budget.take() {
+    // (A slot of a shared one, `VICTORY_SMALL_PACK`, goes back behind the
+    // submissions running when it is dropped here.)
+    if let Some(Some(super::pack::Small::Own(budget))) = list.card_budget.take() {
         if let Some(Ready(over)) = stock_lock().budgets.put(Ready(budget), stock()) {
             drop(over);
         } else {

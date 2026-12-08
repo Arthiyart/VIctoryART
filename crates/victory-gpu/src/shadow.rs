@@ -378,6 +378,10 @@ mod shadow_bench;
 mod loose_made;
 pub(crate) use loose_made::line as loose_made_line;
 
+#[path = "shadow_unpin_idle.rs"]
+mod unpin_idle;
+pub(crate) use unpin_idle::tick as unpin_idle;
+
 #[cfg(test)]
 mod page_cover_tests {
     use super::{COVER_MOST, COVER_TEST, Copied, PAGE, Shadow};
@@ -621,6 +625,9 @@ pub(crate) struct Shadow {
     /// access"): only we write its title memory ([`unwatched_changes`]).
     /// From voidopcode/vilocity 9dfacff1b.
     title_cannot_write: bool,
+    /// What the copy holds of streamed chunks' final ranges
+    /// (`crate::finals`, `VICTORY_FINALS`).
+    finals: crate::finals::Held,
     /// In place, with pages the title shows at other addresses too
     /// (`crate::port::hot_aliased_on`): what shaders are declared to write
     /// is noted written at all of them once the submission ran
@@ -681,8 +688,10 @@ struct Card {
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
-    /// the card, after each submission that declares some.
-    before: Mutex<Option<ID3D12Resource>>,
+    /// the card, after each submission that declares some. A buffer of its
+    /// own, or with `VICTORY_SMALL_PACK` a slot of a shared one
+    /// (`crate::host::pack`; from zortos293/XSEmu 6434db9d).
+    before: Mutex<Option<crate::host::pack::Small>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -2390,6 +2399,13 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        // The title's alias pool, the card's alone (`VICTORY_ALIAS_POOL`).
+        if crate::alias_pool::any() {
+            let (a, b) = (parts[0].0, parts[parts.len() - 1].1);
+            if let Some(bytes) = self.pool_refresh(a, b - a) {
+                return bytes;
+            }
+        }
         if crate::resend::on() || crate::census::on() || !gaps_one_ask() || self.has_owned() {
             return parts.iter().map(|&(a, b)| self.update(a, b - a)).sum();
         }
@@ -2925,7 +2941,34 @@ fn card_piece_runs_of(start: usize, len: usize, ranges: &[(usize, usize)]) -> Ve
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_piece_runs_of, card_span_of, joined, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_hash_bytes, card_hashed_of, card_piece_of, card_piece_runs_of, card_span_of, joined, joined_piece_runs};
+
+    /// The compare writes a piece's hash at 16 bytes times its number and
+    /// its root view has no bounds; with `VICTORY_SMALL_PACK` the bytes
+    /// past a copy's hashes are another copy's slot, so every piece of every
+    /// copy has to lie in [`card_hash_bytes`] of its card side, whatever its
+    /// skew, for card sides of the copy's own length and of it rounded up to
+    /// 64 KiB. From zortos293/XSEmu 574de6dd.
+    #[test]
+    fn small_pack_hash_slot_holds_every_piece_of_its_copy() {
+        let piece = PIECE as u64;
+        for skew in [0, 16, 4096, piece / 2, piece - 16, piece - 1] {
+            for len in [1, 15, 16, 288, piece - 1, piece, piece + 1, 2 * piece - 16, 3 * piece + 5, 6 << 20, (64 << 20) - 1] {
+                let start = 7 * PIECE + skew as usize;
+                for size in [len, len.next_multiple_of(piece)] {
+                    let whole = card_span_of(start, 0, len as usize);
+                    let end = u64::from(whole.first + whole.pieces) * 16;
+                    assert!(end <= card_hash_bytes(size), "skew {skew} len {len} size {size}: {end}");
+                    for run in card_piece_runs_of(start, len as usize, &[(0, len as usize)]) {
+                        assert!(u64::from(run.first + run.pieces) * 16 <= card_hash_bytes(size));
+                    }
+                    // The hashed span of every piece of the card side.
+                    let last = card_span_of(start, size as usize - 1, size as usize);
+                    assert!(u64::from(last.first + last.pieces) * 16 <= card_hash_bytes(size));
+                }
+            }
+        }
+    }
 
     #[test]
     fn card_piece_runs_bitset_matches_joined_piece_runs() {
@@ -8801,6 +8844,7 @@ pub(crate) fn let_go_idle() {
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        unpin_idle::freed(&shadow);
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
@@ -9257,6 +9301,11 @@ impl Shadow {
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
+        // The title's alias pool, the card's alone: nothing asked
+        // (`VICTORY_ALIAS_POOL`, `crate::alias_pool`).
+        if crate::alias_pool::any() && self.pool_held(crate::alias_pool::Ask::Ahead, self.start as usize, self.len as usize) {
+            return false;
+        }
         let watched = self.watched.load(Ordering::Relaxed);
         if crate::recomp_mem::mode() != 0 && self.recomp_synced(self.start as usize, (self.start + self.len) as usize, true) {
             crate::recomp_mem::ask_left();
@@ -9268,6 +9317,66 @@ impl Shadow {
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// `VICTORY_ALIAS_POOL` ([`crate::alias_pool`]): whether the copy lies
+    /// wholly in the title's alias pool, whose copies are the card's alone,
+    /// for `ask` of `[address, address + len)` (counted).
+    fn pool_held(&self, ask: crate::alias_pool::Ask, address: usize, len: usize) -> bool {
+        crate::alias_pool::held(self.start as usize, self.len as usize, self.place.is_some(), ask, address, len)
+    }
+
+    /// [`Shadow::update`] of `[address, address + len)` for a copy wholly in
+    /// the alias pool (`None` if it is not, or the switch is off): nothing
+    /// from title memory but what we wrote there ourselves and the copy has
+    /// not taken ([`crate::alias_pool::owed`]), around ranges shaders may be
+    /// writing. The bytes copied.
+    fn pool_refresh(&self, address: usize, len: usize) -> Option<usize> {
+        if !self.pool_held(crate::alias_pool::Ask::Refresh, address, len) {
+            return None;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        if from >= to {
+            return Some(0);
+        }
+        let mut bytes = 0;
+        for (a, b) in crate::alias_pool::owed(self.id, from, to, true) {
+            for (x, y) in outside(a, b, self.pending_in(a, b)) {
+                bytes += self.copy(x, y);
+            }
+        }
+        crate::alias_pool::check(start, self.data.cast_const(), from, to);
+        Some(bytes)
+    }
+
+    /// For a copy wholly in the alias pool (`None` if it is not, or the
+    /// switch is off): whether [`Shadow::update`] of `[address, address +
+    /// len)` would copy nothing (nothing we wrote there is owed to it).
+    fn pool_same(&self, address: usize, len: usize) -> Option<bool> {
+        if !self.pool_held(crate::alias_pool::Ask::Look, address, len) {
+            return None;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        let same = crate::alias_pool::owed(self.id, from, to, false).is_empty();
+        if same {
+            // (`VICTORY_ALIAS_POOL_CHECK=1`: a refresh left out, compared.)
+            crate::alias_pool::check(start, self.data.cast_const(), from, to);
+        }
+        Some(same)
+    }
+
+    /// For a copy wholly in the alias pool: whether a merge or settle under
+    /// shader writes in `[address, address + len)` is left out (nothing we
+    /// wrote there is owed to it: else it is made as before).
+    fn pool_unmerged(&self, address: usize, len: usize) -> bool {
+        if !crate::alias_pool::any() {
+            return false;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        crate::alias_pool::owed(self.id, from, to, false).is_empty() && self.pool_held(crate::alias_pool::Ask::Merge, address, len)
     }
 
     /// Whether it has one side that the card reads while refreshes store into
@@ -9658,6 +9767,7 @@ impl Shadow {
             by_address_card: false,
             place: None,
             title_cannot_write: false,
+            finals: Default::default(),
             notes_writes: false,
             place_shared: false,
             place_view: None,
@@ -10489,6 +10599,10 @@ impl Shadow {
     /// (`crate::host::late`): the ranges are those of flights in the air,
     /// which are then settled before this refresh.
     pub(crate) fn stale_under_writes(&self, address: usize, len: usize) -> bool {
+        // The title's alias pool, the card's alone (`VICTORY_ALIAS_POOL`).
+        if self.pool_unmerged(address, len) {
+            return false;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -10527,6 +10641,10 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        // The title's alias pool, the card's alone (`VICTORY_ALIAS_POOL`).
+        if self.pool_unmerged(address, len) {
+            return false;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -10976,6 +11094,12 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        // The title's alias pool, the card's alone (`VICTORY_ALIAS_POOL`).
+        if crate::alias_pool::any()
+            && let Some(bytes) = self.pool_refresh(address, len)
+        {
+            return bytes;
+        }
         // `VICTORY_RECOMP_READBACK`: what memory only the GPU uses this
         // brings up whole is synced for the copy, if no write is seen there
         // meanwhile.
@@ -10986,7 +11110,12 @@ impl Shadow {
         } else {
             None
         };
-        let bytes = if crate::resend::on() {
+        // Streamed chunks this copy holds while final: the refresh's answer
+        // kept, nothing asked (`crate::finals`, `VICTORY_FINALS`).
+        let skipped = self.finals_skip(address, len);
+        let bytes = if skipped {
+            0
+        } else if crate::resend::on() {
             // Why refreshes send bytes that did not change: their time by
             // where the copy is (`VICTORY_RESEND_CENSUS=1`).
             let t = std::time::Instant::now();
@@ -10996,10 +11125,17 @@ impl Shadow {
         } else {
             self.update_census(address, len)
         };
+        if !skipped {
+            self.finals_mark(address, len);
+        }
         if let Some((from, to, since)) = since
             && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
         {
             crate::recomp_mem::brought_up(self.id, from, to, since);
+        }
+        // (`VICTORY_ALIAS_POOL_CHECK=1` alone: what the pool's copies cost.)
+        if crate::alias_pool::any() {
+            crate::alias_pool::refreshed(self.start as usize, self.len as usize, bytes);
         }
         bytes
     }
@@ -11335,11 +11471,59 @@ impl Shadow {
     /// index of stamps instead. With `VICTORY_REFRESH_CHECK=1` some of the
     /// yeses are compared with title memory ([`Shadow::skip_check`]).
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        // The title's alias pool, the card's alone (`VICTORY_ALIAS_POOL`).
+        if crate::alias_pool::any()
+            && let Some(same) = self.pool_same(address, len)
+        {
+            return same;
+        }
+        // Streamed chunks this copy holds while final (`crate::finals`).
+        if self.finals_skip(address, len) {
+            return true;
+        }
         let same = self.looks_same(address, len);
         if same {
             self.skip_check(address, len, Skip::Journal);
         }
         same
+    }
+
+    /// `[address, address + len)` clipped to the copy, if it may meet a
+    /// final range (`crate::finals`).
+    fn finals_range(&self, address: usize, len: usize) -> Option<(usize, usize)> {
+        if self.place.is_some() {
+            return None;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        crate::finals::touches(from, to).then_some((from, to))
+    }
+
+    /// Whether a refresh of `[address, address + len)` may be left out: it
+    /// lies in streamed chunks' final ranges whose parts the copy holds
+    /// (`crate::finals::skip`).
+    fn finals_skip(&self, address: usize, len: usize) -> bool {
+        self.finals_range(address, len).is_some_and(|(from, to)| crate::finals::skip(&self.finals, from, to))
+    }
+
+    /// After a refresh of `[address, address + len)`: if it lies in final
+    /// ranges, all of its blocks are known clean by their bits and the
+    /// refresh, asked again, would copy nothing with nothing asked, the copy
+    /// holds it (`crate::finals::mark`; the ranges looked at first, the
+    /// bits next, the answer last).
+    fn finals_mark(&self, address: usize, len: usize) {
+        let Some((from, to)) = self.finals_range(address, len) else {
+            return;
+        };
+        if !crate::finals::may_mark(&self.finals, from, to) {
+            return;
+        }
+        let Some(before) = crate::finals::before(from, to) else {
+            return;
+        };
+        let published = crate::watch::published_range(from, to);
+        let same = published && self.looks_same(from, to - from);
+        crate::finals::mark(&self.finals, from, to, Some(before), published, same);
     }
 
     /// [`Shadow::nothing_new`], unchecked.
@@ -11431,6 +11615,12 @@ impl Shadow {
     pub(crate) fn fresh(&self, address: usize, len: usize, standing: &crate::watch::Standing) -> bool {
         if self.place.is_some() {
             return true;
+        }
+        // The title's alias pool, the card's alone (`VICTORY_ALIAS_POOL`).
+        if crate::alias_pool::any()
+            && let Some(same) = self.pool_same(address, len)
+        {
+            return same;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
@@ -11813,8 +12003,18 @@ impl Shadow {
         if self.place.is_some() {
             return (plans, 0);
         }
+        // The title's alias pool, the card's alone (`VICTORY_ALIAS_POOL`).
+        if crate::alias_pool::any()
+            && let Some(bytes) = self.pool_refresh(address, len)
+        {
+            return (plans, bytes);
+        }
         if crate::resend::on() || crate::census::on() {
             return (plans, self.update(address, len));
+        }
+        // Streamed chunks this copy holds while final (`crate::finals`).
+        if self.finals_skip(address, len) {
+            return (plans, 0);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
@@ -13152,11 +13352,11 @@ impl Shadow {
 
     /// Of a copy in the card's memory: the CPU's side (PC memory) if the
     /// card can read it (`None`: plain memory, [`plain_sides`]; what changed
-    /// goes up only through `crate::host::send`), the card side's bytes from
-    /// before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<ID3D12Resource>, u64)> {
+    /// goes up only through `crate::host::send`), the address of the card
+    /// side's hashes from before if made yet, and their size.
+    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<u64>, u64)> {
         let card = self.card.as_ref()?;
-        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(crate::host::pack::Small::gpu);
         Some((card.staging.as_ref(), before, card.size))
     }
 
@@ -13187,7 +13387,7 @@ impl Shadow {
     /// Whether one was made now: the caller fills it, whole, from the
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
-    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
+    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<crate::host::pack::Small>) -> bool {
         let Some(card) = &self.card else {
             return false;
         };

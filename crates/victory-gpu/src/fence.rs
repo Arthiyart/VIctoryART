@@ -4,10 +4,11 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
+use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) const FENCE_IIDS: [Iid; 5] = [
@@ -38,7 +39,20 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
+    /// Told (under `waiters`) when the value moves while a thread blocks in
+    /// `SetEventOnCompletion` without an event ([`BLOCKED`]).
+    changed: Condvar,
 }
+
+/// Threads blocked in `SetEventOnCompletion` without an event, on any fence:
+/// while there are none, a move of a value tells no condition variable.
+static BLOCKED: AtomicUsize = AtomicUsize::new(0);
+/// A blocked wait looks at the value again at least this often, for a value
+/// that moves without [`set`] or [`written`] (a store of the title's at the
+/// fence's address).
+const BLOCKED_LOOK: Duration = Duration::from_millis(1);
+/// A blocked wait longer than this is said once in the log (it goes on).
+const BLOCKED_LONG: Duration = Duration::from_secs(2);
 
 /// Live fences by the address of their value, which titles also write
 /// through a list's bottom-of-pipe writes ([`written`]).
@@ -128,6 +142,7 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        changed: Condvar::new(),
     });
     // From ScarlettPort 4939e7974
     LIVE.lock()
@@ -167,37 +182,78 @@ extern "system" fn completed_called(this: This) -> u64 {
     crate::timeline::polled(this as usize, value);
     value
 }
+impl Fence {
+    /// Blocks until the value reaches `value`: `SetEventOnCompletion` without
+    /// an event. `settle` runs once first when it has not, without
+    /// `waiters` held (it may set the fence). Lost wake-ups are impossible:
+    /// [`BLOCKED`] is counted before the value is looked at under
+    /// `waiters`, and [`set`] and [`written`] look at [`BLOCKED`] under the
+    /// same lock after moving the value.
+    fn wait_without_event(&self, value: u64, settle: impl FnOnce()) -> HRESULT {
+        if self.value.load(Ordering::Acquire) >= value {
+            return S_OK;
+        }
+        settle();
+        BLOCKED.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        let mut said = false;
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        while self.value.load(Ordering::Acquire) < value {
+            waiters = self.changed.wait_timeout(waiters, BLOCKED_LOOK).unwrap_or_else(|e| e.into_inner()).0;
+            if !said && started.elapsed() >= BLOCKED_LONG {
+                said = true;
+                tracing::warn!(
+                    value,
+                    at = self.value.load(Ordering::Acquire),
+                    "a fence wait without an event has been blocked for {} s (it goes on)",
+                    BLOCKED_LONG.as_secs()
+                );
+            }
+        }
+        drop(waiters);
+        BLOCKED.fetch_sub(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    /// After the value moved, with `waiters` held: blocked waits look again.
+    fn tell_blocked(&self) {
+        if BLOCKED.load(Ordering::SeqCst) > 0 {
+            self.changed.notify_all();
+        }
+    }
+}
+
+/// The title's `SetEventOnCompletion`. Without an event it blocks until the
+/// value is reached, as D3D12 does (it returned `E_NOTIMPL` before).
+/// From gamingwithhomie/larp 1a28577 (Mert Bak, larp #2201/#2215).
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
+    if event.is_null() {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if fence.value.load(Ordering::Acquire) < value {
+            crate::timeline::told("a blocking wait asked for", this as usize, value);
+        }
+        return fence.wait_without_event(value, || {
+            // What the title gave its queues goes to the card first; with
+            // submissions sent to the card and not waited for
+            // (`crate::host::late`) the signal may be behind them: they are
+            // settled, which sets it.
+            #[cfg(windows)]
+            {
+                crate::queue::before_sync();
+                if crate::host::late() {
+                    crate::host::settle_for_fence();
+                }
+            }
+        });
+    }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
-        if !event.is_null() {
-            set_event(event as usize);
-        }
+        set_event(event as usize);
         return S_OK;
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("an event asked for", this as usize, value);
-    if event.is_null() {
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
-        #[cfg(windows)]
-        if crate::host::late() {
-            drop(waiters);
-            crate::queue::before_sync();
-            crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "blocking fence wait not implemented");
-            return E_NOTIMPL;
-        }
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
-        tracing::warn!(value, "blocking fence wait not implemented");
-        return E_NOTIMPL;
-    }
     waiters.push((value, event as usize));
     S_OK
 }
@@ -215,6 +271,7 @@ pub(crate) fn set(this: This, value: u64) {
         }
         !reached
     });
+    fence.tell_blocked();
 }
 /// A list's bottom-of-pipe write of `bytes` at `at` has landed
 /// (`crate::queue::Written::write`). If it went into a fence's value (the
@@ -224,7 +281,8 @@ pub(crate) fn set(this: This, value: u64) {
 /// `VICTORY_FENCE_WRITE_EVENTS=0`: the events wait for a signal, as before.
 // From ScarlettPort 4939e7974 (= trustno1-coder/VIctory-NVIDIA 85c425a9)
 pub(crate) fn written(at: usize, bytes: usize) {
-    if !crate::toggled!("VICTORY_FENCE_WRITE_EVENTS") {
+    let events = crate::toggled!("VICTORY_FENCE_WRITE_EVENTS");
+    if !events && BLOCKED.load(Ordering::SeqCst) == 0 {
         return;
     }
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -239,13 +297,16 @@ pub(crate) fn written(at: usize, bytes: usize) {
     let fence = unsafe { &*(fence as *const Fence) };
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     let value = fence.value.load(Ordering::Acquire);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
-        }
-        !reached
-    });
+    if events {
+        waiters.retain(|&(wanted, event)| {
+            let reached = wanted <= value;
+            if reached {
+                set_event(event);
+            }
+            !reached
+        });
+    }
+    fence.tell_blocked();
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -320,7 +381,7 @@ mod tests {
         assert_eq!(wait(f, 5, event), S_OK, "already reached");
         // SAFETY: as above.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        assert_eq!(wait(f, 9, std::ptr::null_mut()), E_NOTIMPL);
+        assert_eq!(wait(f, 5, std::ptr::null_mut()), S_OK, "no event, reached: at once");
         // The title reads the value at the fence's address.
         let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
         // SAFETY: the fence's value.
@@ -398,5 +459,95 @@ mod tests {
             unsafe { CloseHandle(e) };
         }
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// `SetEventOnCompletion` without an event blocks until the value is
+    /// reached: a value below does not end it, the value does, and several
+    /// threads waiting for different values each go at theirs.
+    // From gamingwithhomie/larp 1a28577 (Mert Bak)
+    #[test]
+    fn a_wait_without_an_event_blocks_until_the_value() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let at = f as usize;
+        assert_eq!(set_event_on_completion(f, 0, std::ptr::null_mut()), S_OK, "reached: at once");
+        let done: Arc<[AtomicBool; 3]> = Arc::new(Default::default());
+        let waiters: Vec<_> = [3u64, 5, 5]
+            .into_iter()
+            .enumerate()
+            .map(|(i, wanted)| {
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    let hr = set_event_on_completion(at as This, wanted, std::ptr::null_mut());
+                    done[i].store(true, Ordering::SeqCst);
+                    hr
+                })
+            })
+            .collect();
+        let until = |i: usize| {
+            let t = Instant::now();
+            while !done[i].load(Ordering::SeqCst) {
+                assert!(t.elapsed() < Duration::from_secs(5), "waiter {i} still blocked");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(done.iter().all(|d| !d.load(Ordering::SeqCst)), "nothing reached yet");
+        set(f, 2);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(done.iter().all(|d| !d.load(Ordering::SeqCst)), "2 reaches none");
+        set(f, 3);
+        until(0);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!done[1].load(Ordering::SeqCst) && !done[2].load(Ordering::SeqCst));
+        set(f, 5);
+        until(1);
+        until(2);
+        for w in waiters {
+            assert_eq!(w.join().expect("a waiter"), S_OK);
+        }
+        assert_eq!(BLOCKED.load(Ordering::SeqCst), 0);
+        assert_eq!(release(f), 0);
+    }
+
+    /// A set racing the start of a blocked wait (even from inside its settle)
+    /// is never lost.
+    #[test]
+    fn a_set_racing_a_blocked_wait_is_not_lost() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let at = f as usize;
+        assert_eq!(fence(f).wait_without_event(7, || set(at as This, 7)), S_OK);
+        for round in 1..=64u64 {
+            let wanted = 10 + round;
+            let setter = std::thread::spawn(move || set(at as This, wanted));
+            assert_eq!(fence(f).wait_without_event(wanted, std::thread::yield_now), S_OK);
+            setter.join().expect("the setter");
+        }
+        assert_eq!(release(f), 0);
+    }
+
+    /// A list's bottom-of-pipe write at the fence's address ends a blocked
+    /// wait, and so does a plain store there (looked at again each ms).
+    #[cfg(windows)]
+    #[test]
+    fn a_written_value_ends_a_blocked_wait() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let at = f as usize;
+        let address = gpu_address(f) as usize;
+        let waiter = std::thread::spawn(move || set_event_on_completion(at as This, 4, std::ptr::null_mut()));
+        std::thread::sleep(Duration::from_millis(20));
+        crate::queue::Written::Value(4).write(address as *mut u8, 8);
+        assert_eq!(waiter.join().expect("the waiter"), S_OK);
+        let waiter = std::thread::spawn(move || set_event_on_completion(at as This, 6, std::ptr::null_mut()));
+        std::thread::sleep(Duration::from_millis(20));
+        // SAFETY: the fence's value, which the title may store to.
+        unsafe { &*(address as *const AtomicU64) }.store(6, Ordering::Release);
+        assert_eq!(waiter.join().expect("the waiter"), S_OK);
+        assert_eq!(release(f), 0);
     }
 }

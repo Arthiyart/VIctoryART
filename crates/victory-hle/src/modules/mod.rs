@@ -32,6 +32,7 @@ pub mod net;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+pub mod waits;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -71,6 +72,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(net::module());
     all.push(rpcrt4::module());
+    // Serves nothing unless VICTORY_SPIN_PARK=1.
+    all.push(waits::module());
     #[cfg(windows)]
     all.push(xmem::module());
     #[cfg(windows)]
