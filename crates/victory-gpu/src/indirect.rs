@@ -77,6 +77,14 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+// `super::clamp_fits` (`VICTORY_CLAMP_FITS`): the whole group fitted, `fits`
+// was not written.
+#ifndef FITS
+#define FITS 0
+#endif
+#if FITS
+groupshared uint group_all_fit;
+#endif
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -97,6 +105,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+#if FITS
+        group_all_fit = 0;
+#endif
     }
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
@@ -160,6 +171,26 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
+        // `FITS` (VICTORY_CLAMP_FITS; From TrustNo1/Darner bc1fc80 (Lucid),
+        // after larpcity 81f6c0e): the group's cost summed once, `BUDGET + 1`
+        // as soon as it passes the budget (so that `BUDGET - total` never
+        // wraps). A group that fits whole in what is left is charged in one
+        // step and its records are not walked; one that does not is charged
+        // and walked as below. The records come out the same.
+#if FITS
+        uint group_total = 0;
+        uint group_largest = 0;
+        for (uint i = 0; i < n; i++) {
+            uint c = costs[i];
+            if (c > BUDGET - group_total) {
+                group_total = BUDGET + 1u;
+                break;
+            }
+            group_total += c;
+            group_largest = max(group_largest, c);
+        }
+        bool group_fits = false;
+#endif
         // What the records charge, from `before` on, in lane order: a
         // record that does not fit whole runs empty and takes the rest
         // (`rest`).
@@ -169,6 +200,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         [allow_uav_condition]
         while (before < BUDGET) {
             uint next = before;
+#if FITS
+            group_fits = group_total <= BUDGET - before;
+            if (group_fits) {
+                next = before + group_total;
+            } else
+#endif
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
                 if (c > 0 && next < BUDGET) {
@@ -184,6 +221,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint at = before;
         uint refused = 0;
         uint biggest = 0;
+#if FITS
+        if (group_fits && before < BUDGET) {
+            // (every record fits: the largest cost as the walk finds it)
+            group_all_fit = 1u;
+            biggest = group_largest;
+        } else
+#endif
         for (uint k = 0; k < n; k++) {
             uint c = costs[k];
             uint fit = 1;
@@ -214,7 +258,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
+#if FITS
+    bool over = group_all_fit == 0u && fits[gi] == 0u;
+#else
     bool over = fits[gi] == 0;
+#endif
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -366,6 +414,25 @@ fn charge_once() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_BATCH_CHARGE_ONCE"))
 }
 
+/// Whether the clamps charge a group whose records all fit in what is left
+/// of the budget in one step, without walking its records one by one into
+/// `fits` (`VICTORY_CLAMP_FITS=1`; off by default): [`SOURCE`]'s and
+/// [`batch::SOURCE`]'s `FITS`. The records and what is charged come out the
+/// same. Upstream (RTX 5080, 1440p): card time -2.1 ms a frame on a drive,
+/// nothing standing.
+///
+/// From TrustNo1/Darner bc1fc80 + 44ea0cb (Lucid), after larpcity 81f6c0e.
+fn clamp_fits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_CLAMP_FITS");
+        if on {
+            tracing::info!("VICTORY_CLAMP_FITS=1: the indirect clamps charge a group that fits whole in one step");
+        }
+        on
+    })
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
@@ -376,11 +443,13 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
 fn make_with(device: &ID3D12Device, source: &str, defines: &str) -> windows::core::Result<Clamp> {
     let amd = amd(device);
     let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n#define CHARGE_ONCE {}\n{defines}{source}",
+        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n#define CHARGE_ONCE {}\n{}{defines}{source}",
         widest(amd),
         rest(),
         one_dim(amd),
-        u32::from(charge_once())
+        u32::from(charge_once()),
+        // (Only when on, so a test's `defines` can name it whatever the switch says.)
+        if clamp_fits() && !defines.contains("FITS") { "#define FITS 1\n" } else { "" },
     );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -3462,12 +3531,54 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!(left, 50);
     }
 
+    /// `VICTORY_CLAMP_FITS` (after Darner bc1fc80's test): a group that fits
+    /// whole is charged its sum and runs as asked; one that does not is
+    /// walked record by record; either way the records and what is left
+    /// come out as without the shortcut. Both batched clamps compile with it.
+    #[test]
+    fn warp_the_whole_group_shortcut_clamps_as_the_walk_does() {
+        let Some(warp) = WarpHarness::new() else {
+            return;
+        };
+        make_with(&warp.device, batch::SOURCE, "#define FITS 1
+").expect("the batched clamp with the shortcut compiles");
+        make_with(&warp.device, batch::SOURCE, &format!("{RUN_DEFINES}#define FITS 1
+"))
+            .expect("the run clamp with the shortcut compiles");
+        drop(warp);
+        for rest in [false, true] {
+            for room in [0, 1, 99, 100, 300, 499, 500, 501, 1000, 1 << 27] {
+                let (Some(walked), Some(fitted)) = (records_of_a_group(rest, false, room), records_of_a_group(rest, true, room)) else {
+                    return;
+                };
+                assert_eq!(fitted, walked, "room {room}, rest {rest}");
+            }
+        }
+        let (left, out) = records_of_a_group(false, true, 1000).expect("WARP");
+        for (i, count) in [100, 250, 50, 100].into_iter().enumerate() {
+            assert_eq!(out[i * 4..i * 4 + 4], [count, 1, 7, 9], "record {i}");
+        }
+        assert_eq!(left, 500);
+        // Exactly what is left.
+        let (left, out) = records_of_a_group(false, true, 500).expect("WARP");
+        assert_eq!((left, out[4]), (0, 250));
+    }
+
     /// Draws of 100, 250, 50 and 100 with 300 left of the budget: what is
     /// left then, and the records as clamped.
     fn four_records_of_a_group(rest: bool) -> Option<(u32, Vec<u32>)> {
+        records_of_a_group(rest, false, 300)
+    }
+
+    /// [`four_records_of_a_group`] with `room` left of the budget, the
+    /// `VICTORY_CLAMP_FITS` shortcut if `fits`.
+    fn records_of_a_group(rest: bool, fits: bool, room: u32) -> Option<(u32, Vec<u32>)> {
         let mut warp = WarpHarness::new()?;
         let source = if rest { SOURCE.to_owned() } else { SOURCE.replace("REST ?", "false ?") };
-        let clamp = make_from(&warp.device, &source).expect("the clamp must compile on WARP");
+        let defines = if fits { "#define FITS 1
+" } else { "#define NO_FITS
+" };
+        let clamp = make_with(&warp.device, &source, defines).expect("the clamp must compile on WARP");
         const KIND_DRAW: u32 = 0;
         const STRIDE: u32 = 16;
         const BUDGET_CAP: u32 = 1 << 27;
@@ -3488,7 +3599,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 );
             }
             std::ptr::write_bytes(budget_ptr, 0, 256);
-            (budget_ptr as *mut u32).write_volatile(BUDGET_CAP - 300);
+            (budget_ptr as *mut u32).write_volatile(BUDGET_CAP - room);
         }
         assert!(record_clamp_as(
             &clamp,

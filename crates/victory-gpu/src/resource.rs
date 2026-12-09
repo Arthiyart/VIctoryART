@@ -639,6 +639,42 @@ pub(crate) fn family(format: u32) -> u32 {
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
+/// Every sRGB format with its linear twin, block-compressed ones too
+/// ([`srgb_typeless`]).
+pub(crate) const SRGB_ALL: [(u32, u32); 7] = [(29, 28), (91, 87), (93, 88), (72, 71), (75, 74), (78, 77), (99, 98)];
+
+/// Whether textures only shaders read, of a family with an sRGB member, get
+/// a typeless host copy (`VICTORY_SRGB_TYPELESS=1`, off by default): every
+/// view of them then reads in the title's format, linear or sRGB, with its
+/// conversion (the views' side: `crate::descriptor::host::srgb_typeless`).
+/// From OceanDrive cb5ad3477 (SpaYco).
+pub(crate) fn srgb_typeless_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_SRGB_TYPELESS");
+        if on {
+            tracing::info!("textures only shaders read, of a family with an sRGB member, have typeless host copies (VICTORY_SRGB_TYPELESS)");
+        }
+        on
+    })
+}
+
+/// The typeless format of `format`'s family if that family has an sRGB
+/// member (R8G8B8A8, B8G8R8A8, B8G8R8X8, BC1, BC2, BC3, BC7), else `format`.
+/// From OceanDrive cb5ad3477 (SpaYco).
+pub(crate) fn srgb_typeless(format: u32) -> u32 {
+    match format {
+        28 | 29 => 27,
+        71 | 72 => 70,
+        74 | 75 => 73,
+        77 | 78 => 76,
+        87 | 91 => 90,
+        88 | 93 => 92,
+        98 | 99 => 97,
+        other => other,
+    }
+}
+
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
@@ -4077,6 +4113,11 @@ fn host_texture_as(
     {
         d.format = typeless;
     }
+    // (`VICTORY_SRGB_TYPELESS`: a texture only shaders read, typeless when
+    // its family has an sRGB member, so its views keep their conversion.)
+    if d.flags & (TARGET | DEPTH | UNORDERED | DENY_SHADER_RESOURCE) == 0 && srgb_typeless_on() {
+        d.format = srgb_typeless(d.format);
+    }
     // The host has no sRGB unordered access: such textures are typeless,
     // their unordered access views plain UNORM.
     if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
@@ -4386,7 +4427,11 @@ fn hand_out_resource(
         // (from voidopcode/vilocity 9dfacff1b).
         const DEFAULT_HEAP: u32 = 1;
         let title_cannot_write = matches!(resource.backing, Backing::Committed(_)) && resource.heap.kind == DEFAULT_HEAP;
-        crate::shadow::register(at, resource.data() as u64, desc.width, title_cannot_write);
+        // A buffer at a piece's address (`VICTORY_PIECES`) is no title buffer: binds there are the
+        // piece's.
+        if !crate::pieces::holds(resource.data() as u64, desc.width) {
+            crate::shadow::register(at, resource.data() as u64, desc.width, title_cannot_write);
+        }
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -4435,6 +4480,12 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            // (`VICTORY_RELEASED_SLOTS`: the slots that still show them are
+            // made null within seconds.)
+            if crate::descriptor::host::released::on() {
+                let twins = twin.iter().flat_map(|t| std::iter::once(&t.colour.texture).chain(t.plane.as_ref().map(|p| &p.texture)));
+                crate::descriptor::host::released::released(&host.texture, twins);
+            }
             crate::host::retire(host);
             if let Some(twin) = twin {
                 crate::host::retire(twin);
@@ -4953,8 +5004,12 @@ pub(crate) extern "system" fn resource_release(this: This) -> u32 {
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
+        let data = resource(this).data();
+        // A buffer at a piece's address (`VICTORY_PIECES`): the CPU's bytes are its system copy.
+        #[cfg(windows)]
+        let data = crate::pieces::readable(data as u64, 1, crate::pieces::Reader::Map) as *mut u8;
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        unsafe { out.write(data) };
     }
     S_OK
 }

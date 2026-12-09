@@ -14,8 +14,11 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 mod null_class;
+pub(crate) mod released;
 mod sampler_views;
+mod srgb_typeless;
 mod unpin;
+mod va_reuse;
 pub(crate) use unpin::{REMADE as UNPIN_REMADE, recheck as unpin_recheck, remake_window as unpin_remake_window, unpin_idle_buffers};
 
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
@@ -1038,7 +1041,9 @@ pub(crate) fn read_all(start: u64) {
 pub(crate) struct Spans {
     /// When a newer view makes an older one stale.
     rule: Rule,
-    by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
+    /// By start: the end, what texture it is (`va_reuse::placed_identity`;
+    /// all 0 with `VICTORY_VA_REUSE` off) and the slots that view it.
+    by_start: std::collections::BTreeMap<u64, (u64, [u32; 12], std::collections::BTreeSet<u32>)>,
     // From edsuuu/VI-BR-PORT 4e26b2dff: the address hasher on these hot maps.
     by_slot: std::collections::HashMap<u32, u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The level each slot's view starts at, and where what it is read from
@@ -1129,8 +1134,18 @@ impl Spans {
     /// with it ([`Rule`]) are stale: they are returned, and forgotten.
     /// Otherwise (a draw made the slot from what it held), and under
     /// [`Rule::Never`], a view that clashes with other spans is left out.
+    #[cfg(test)]
     fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
-        let same = |span: Option<&(u64, std::collections::BTreeSet<u32>)>| span.is_some_and(|s| s.0 == end);
+        self.note_with_id(index, start, end, [0; 12], newer)
+    }
+
+    /// [`Spans::note`] for a texture that is `identity`
+    /// (`va_reuse::placed_identity`): one of another identity at the same
+    /// start and end is another texture (`VICTORY_VA_REUSE`), whose slots
+    /// are stale. From lobomfz/VIctory-xmem 443cac0 (Tim-van-Oudheusden).
+    fn note_with_id(&mut self, index: u32, start: u64, end: u64, identity: [u32; 12], newer: bool) -> Vec<u32> {
+        let same =
+            |span: Option<&(u64, [u32; 12], std::collections::BTreeSet<u32>)>| span.is_some_and(|s| s.0 == end && s.1 == identity);
         if self.by_slot.get(&index) == Some(&start) && same(self.by_start.get(&start)) {
             return Vec::new();
         }
@@ -1167,7 +1182,10 @@ impl Spans {
             if !newer || rule == Rule::Never {
                 return stale;
             }
-            if let Some((old_end, slots)) = self.by_start.remove(&at) {
+            if let Some((old_end, old_identity, slots)) = self.by_start.remove(&at) {
+                if at == start && old_end == end && old_identity != identity {
+                    va_reuse::identity_stale(slots.len());
+                }
                 // The first of them are said with both spans, to tell a
                 // replacement from a neighbour in one launch's log.
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1189,7 +1207,7 @@ impl Spans {
                 }
             }
         }
-        self.by_start.entry(start).or_insert_with(|| (end, Default::default())).1.insert(index);
+        self.by_start.entry(start).or_insert_with(|| (end, identity, Default::default())).2.insert(index);
         self.by_slot.insert(index, start);
         stale
     }
@@ -1207,7 +1225,7 @@ impl Spans {
 
     /// The lowest level a view of the texture at `start` starts at.
     fn first_viewed(&self, start: u64) -> Option<u32> {
-        self.by_start.get(&start)?.1.iter().filter_map(|slot| self.first.get(slot)).map(|&(first, _)| first).min()
+        self.by_start.get(&start)?.2.iter().filter_map(|slot| self.first.get(slot)).map(|&(first, _)| first).min()
     }
 
     /// The first span that starts inside `[start, end)` past the first
@@ -1218,7 +1236,7 @@ impl Spans {
 
     /// The slots that hold a view of the texture at `start`.
     fn slots_at(&self, start: u64) -> Vec<u32> {
-        self.by_start.get(&start).map(|span| span.1.iter().copied().collect()).unwrap_or_default()
+        self.by_start.get(&start).map(|span| span.2.iter().copied().collect()).unwrap_or_default()
     }
 
     /// Slot `index` holds no placed texture view any more.
@@ -1228,8 +1246,8 @@ impl Spans {
             return;
         };
         if let Some(span) = self.by_start.get_mut(&start) {
-            span.1.remove(&index);
-            if span.1.is_empty() {
+            span.2.remove(&index);
+            if span.2.is_empty() {
                 self.by_start.remove(&start);
             }
         }
@@ -1240,7 +1258,7 @@ impl Spans {
         self.overlapping(start, end)
             .iter()
             .filter_map(|at| self.by_start.get(at))
-            .flat_map(|span| span.1.iter().copied())
+            .flat_map(|span| span.2.iter().copied())
             .filter(|&slot| self.reaches(slot, start))
             .collect()
     }
@@ -1262,7 +1280,7 @@ impl Spans {
         before
             .into_iter()
             .chain(self.by_start.range(start..end).map(|(_, span)| span))
-            .flat_map(|span| span.1.iter().copied())
+            .flat_map(|span| span.2.iter().copied())
             .filter(|&slot| self.reaches(slot, start))
             .collect()
     }
@@ -3781,8 +3799,12 @@ impl HostHeap {
             let other = old.as_ref().map(|old| kin(old, &view));
             // (Moved without room, or another of its shape: while its copy
             // stays as it is, [`HostHeap::keep_safely`].)
-            let kept = other
-                .is_some_and(|kin| kin == Kin::Same || (crate::resource::room_lately() && kin.kept(keep_shown())))
+            let kept = other.is_some_and(|kin| {
+                kin == Kin::Same
+                    || (crate::resource::room_lately()
+                        && kin.kept(keep_shown())
+                        && old.as_ref().is_some_and(|old| va_reuse::stands_in(kin, old, &view)))
+            })
                 || match (old.as_ref(), other) {
                     (Some(old), Some(kin)) if shown != 0 => self.keep_safely(index, kin, (shown, old), (key, &view), handle),
                     _ => false,
@@ -4538,15 +4560,15 @@ impl HostHeap {
             SPANS_QUICK[1].fetch_add(1, Relaxed);
             let mut placed = crate::lockstat::lock(crate::lockstat::L::HostPlaced, &*self.placed);
             let span = placed_view.and_then(|(resource, start, first, held)| {
-                Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
+                Some((start, start.saturating_add(placed.bytes(resource)?), va_reuse::placed_identity(resource), first, held))
             });
             match span {
-                Some((start, end, first, held)) => {
+                Some((start, end, identity, first, held)) => {
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
                     self.spanned.put(index);
-                    let stale = placed.note(index, start, end, !seen);
+                    let stale = placed.note_with_id(index, start, end, identity, !seen);
                     placed.shows(index, first, held);
                     // (Under the lock of `placed`: a later write of one of
                     // them comes by here before it makes the slot.)
@@ -5494,7 +5516,7 @@ impl HostHeap {
                     // Moved while the card has no room, or another of its
                     // shape: kept while its copy stays as it is
                     // ([`HostHeap::keep_safely`]).
-                    let kept = crate::resource::room_lately() && kin.kept(keep_shown())
+                    let kept = crate::resource::room_lately() && kin.kept(keep_shown()) && va_reuse::stands_in(kin, &old, &view)
                         || self.keep_safely(index, kin, (shown, &old), (key, &view), handle);
                     rewritten(kin, kept);
                     if kept {
@@ -5533,7 +5555,10 @@ impl HostHeap {
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| match kin(&old, &view) {
                     Kin::Same => true,
-                    kin => kin.kept(keep_shown()) || self.keep_safely(index, kin, (shown, &old), (key, &view), handle),
+                    kin => {
+                        kin.kept(keep_shown()) && va_reuse::stands_in(kin, &old, &view)
+                            || self.keep_safely(index, kin, (shown, &old), (key, &view), handle)
+                    }
                 });
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
@@ -6610,6 +6635,9 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if let Some(format) = format
         && !typeless
     {
+        if view != own {
+            srgb_typeless::other_format(view, own);
+        }
         *format = d.Format;
     }
     true
@@ -7015,8 +7043,6 @@ fn texture_srv(
         return false;
     };
     let device = &host.device;
-    // (Named in the diagnostics' lines.)
-    let _ = resource;
     let texture = &copy.texture;
     // The title's views of textures with a stencil plane, as it
     // describes them (format, dimension, component mapping, a
@@ -7043,6 +7069,21 @@ fn texture_srv(
         }
     }
     let mut desc = desc.as_ref().map(srv_desc);
+    // A typeless copy of a typed title texture (`VICTORY_SRGB_TYPELESS`)
+    // needs the format spelled out: the view the host would make, in the
+    // title's format (or the title's view in it, where it names none).
+    // (Only those: a typeless depth copy has no view in the title's depth
+    // format.)
+    if desc.as_ref().is_none_or(|d| d.Format.0 == 0)
+        && crate::resource::srgb_typeless_on()
+        && let Some(own) = crate::resource::view_format(resource)
+        && crate::resource::srgb_typeless(own) != own
+    {
+        match &mut desc {
+            Some(d) => d.Format = DXGI_FORMAT(own as i32),
+            None => desc = Some(srgb_typeless::whole_view(texture, own)),
+        }
+    }
     if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
         return false;
     }

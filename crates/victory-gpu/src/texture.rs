@@ -17,6 +17,7 @@
 
 pub(crate) mod ahead;
 mod after_upload;
+pub(crate) mod tail_key;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -2719,6 +2720,13 @@ impl Staging {
     fn note_held_as(&self, hash: Option<Digest>) {
         let held = if self.on_demand { self.detiled.load(std::sync::atomic::Ordering::Relaxed) } else { u32::MAX };
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash, held));
+        // (`VICTORY_VA_REUSE`: what its smallest level holds, to tell it
+        // from another texture placed at its address.)
+        if let Some(hash) = hash
+            && tail_key::on()
+        {
+            tail_key::record(&self.holds, hash, &self.layout, self.first, self.memory, self.read);
+        }
     }
 
     /// Detiles the texture memory into the staging buffer if it changed

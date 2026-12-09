@@ -1037,6 +1037,12 @@ impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at` (for
     /// [`Written::From`], `bytes` bytes from there).
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+        // A piece's address (`VICTORY_PIECES`) is no memory: refused (counted).
+        #[cfg(windows)]
+        if crate::pieces::holds(at as u64, bytes as u64) {
+            crate::pieces::refused(crate::pieces::Refused::ListWrite, at as u64, bytes as u64);
+            return;
+        }
         let value = match self {
             Written::From(src) => {
                 // As a copy at submission is done (`Step::Copy`): pages that

@@ -265,20 +265,67 @@ pub fn run(
         // gamingwithhomie/larp #553 and cf2ef8f (Molier).
         // SAFETY: as above.
         unsafe { victory_loader::tint_lookup::apply_asked(image.base(), size) };
+        // The title's weather code: the persist flag passed on, the fallback
+        // to the season's calendar, the hold checked in its own timebase
+        // (weather stuck sunny, or jumping; VICTORY_WEATHER_FIX=1, off
+        // without it; hash-checked, all or none). From
+        // ReTerryDavis/ReVIctory 5aed864 (zeex64).
+        // SAFETY: as above.
+        unsafe { victory_loader::weather_fix::apply_asked(image.base(), size) };
         // The title's two root view setters tell each root shader resource
         // view's size (VICTORY_ROOT_EXACT=1, or VICTORY_ROOT_EXACT_CHECK=1 to
         // compare only; off without them). From Voidopcode/Vilocity
         // 6d23dc0fff, eb0ccf088e.
+        // Streamed buffers as write-once pieces of our card buffers
+        // (VICTORY_PIECES=1; off without it; hash-checked): six of the
+        // title's functions replaced, thirteen loads rewritten, gbuf_release
+        // detoured. Before the root view setters' detour: its two setters
+        // are among the six, and the replacements tell the sizes instead.
+        // From TrustNo1/Darner 99d6074, c03b879, fe03066 (Lucid), after
+        // CNF-Larp (recklessfish).
+        let pieces = {
+            use victory_hle::pieces as p;
+            let cards = victory_loader::pieces_title::Cards {
+                make: p::make,
+                unmade: p::unmade,
+                ended: p::ended,
+                holds: p::holds,
+                system: p::system,
+                alias_source: p::alias_source,
+                released: p::released,
+                open: p::open,
+                not_reserved: p::not_reserved,
+                classes: p::classes,
+            };
+            let learned = victory_loader::root_setters::asked().then_some(victory_hle::rootsize::learned as victory_loader::pieces_title::Learned);
+            // SAFETY: as above; the hooks are functions of ours.
+            unsafe { victory_loader::pieces_title::apply_asked(image.base(), size, cards, learned) }
+        };
+        // The title's two root view setters tell each root shader resource
+        // view's size (VICTORY_ROOT_EXACT=1, or VICTORY_ROOT_EXACT_CHECK=1 to
+        // compare only; off without them). From Voidopcode/Vilocity
+        // 6d23dc0fff, eb0ccf088e. With the pieces placed, their setters tell.
+        if pieces {
+            if victory_loader::root_setters::asked() {
+                victory_hle::rootsize::hooked();
+            }
         // SAFETY: as above; the hook is a function of ours.
-        if unsafe { victory_loader::root_setters::apply_asked(image.base(), size, victory_hle::rootsize::learned) } {
+        } else if unsafe { victory_loader::root_setters::apply_asked(image.base(), size, victory_hle::rootsize::learned) } {
             victory_hle::rootsize::hooked();
         }
         // The title's streaming pager tells each placed and released chunk
         // (VICTORY_FINALS=1 or VICTORY_FINALS_CHECK=1; off without them;
-        // hash-checked). From Voidopcode/Vilocity c850f3510f.
+        // hash-checked). From Voidopcode/Vilocity c850f3510f. With the
+        // pieces placed, every chunk going back is told to them too.
+        if pieces {
+            victory_loader::pager_hooks::also_tell(victory_loader::pieces_title::pager_released);
+        }
         // SAFETY: as above; the hooks are functions of ours.
         if unsafe { victory_loader::pager_hooks::apply_asked(image.base(), size, victory_hle::finals::placed, victory_hle::finals::released) } {
             victory_hle::finals::hooked();
+        } else if pieces && !victory_loader::pager_hooks::asked() {
+            // SAFETY: as above.
+            unsafe { victory_loader::pager_hooks::apply_for_pieces(image.base(), size) };
         }
     }
     // The title's allocator and freer of GPU memory tell the layer each

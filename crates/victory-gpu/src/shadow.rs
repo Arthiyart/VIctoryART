@@ -619,7 +619,11 @@ pub(crate) struct Shadow {
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    place: Option<(Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>, u64)>,
+    /// A piece of a streamed buffer (`crate::pieces`, `VICTORY_PIECES`): shaped as title memory
+    /// in place (`place` holds the piece's offset in its card buffer, no heap), its CPU side the
+    /// piece's system copy; nothing is copied either way.
+    piece: bool,
     /// A title buffer committed in a default heap, which the console's CPU
     /// cannot reach (GDK, D3D12_HEAP_TYPE_DEFAULT: "cannot provide CPU
     /// access"): only we write its title memory ([`unwatched_changes`]).
@@ -7830,6 +7834,10 @@ impl Drop for Shadow {
         crate::wset::side_gone(self.data);
         // (Out of the journal's index of stamps before its memory goes.)
         crate::watch::stamp_unregister(&self.stamp, self.start as usize, (self.start + self.len) as usize);
+        if self.piece {
+            // Never counted with the copies nor with what is in place (`piece_copy`).
+            return;
+        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -9645,7 +9653,7 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((placed.heap, placed.bias));
+        shadow.place = Some((Some(placed.heap), placed.bias));
         shadow.place_view = placed.view;
         // Shared (`crate::port::share_for`): its pages are shown at another
         // address at least, what shaders write here is noted as for the
@@ -9653,6 +9661,22 @@ impl Shadow {
         shadow.place_shared = placed.shared;
         shadow.notes_writes = relay_notes || placed.shared || crate::port::writes_noted(start, len);
         shadow
+    }
+
+    /// The copy that answers a piece of a streamed buffer at the addresses `[start, start + len)`
+    /// (`crate::pieces`): `offset` bytes into the card buffer `buffer`, its CPU side the piece's
+    /// system copy at `system`. Shaped as title memory in place, so that everything that binds,
+    /// views or keeps a copy works on it unchanged and what copies does nothing.
+    pub(crate) fn piece_copy(buffer: &ID3D12Resource, offset: u64, start: u64, len: u64, system: usize) -> Arc<Shadow> {
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+        let mut shadow = Shadow::new(buffer.clone(), system as *mut u8, gpu, start, len);
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.place = Some((None, offset));
+        shadow.piece = true;
+        Arc::new(shadow)
     }
 
     /// In place with writes noted ([`Shadow::notes_writes`]): shaders write
@@ -9775,6 +9799,7 @@ impl Shadow {
             prints: std::sync::OnceLock::new(),
             mirror: std::sync::OnceLock::new(),
             owned_blocks: std::sync::atomic::AtomicUsize::new(0),
+            piece: false,
         }
     }
 
@@ -9908,6 +9933,11 @@ impl Shadow {
         // declared, whatever is done about copying it back, in place or not.)
         if crate::draw::batch_spans() {
             list.shaders_write(address, len);
+        }
+        // A piece (`crate::pieces`): the card's from now on, nothing copied back.
+        if self.piece {
+            crate::pieces::gpu_written(address, len);
+            return;
         }
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
@@ -14826,6 +14856,9 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::shadow_at(address);
+    }
     let end = address.checked_add(len.max(1))?;
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
@@ -14951,6 +14984,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 }
 
 fn lookup_inner(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    // A piece's address (`VICTORY_PIECES`): the piece's own copy, never a window or a copy of
+    // title memory.
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::shadow_at(address);
+    }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -15345,6 +15383,9 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 /// the vertices into: another copy of the same bytes does not see what a
 /// submission's shaders wrote until it has run.
 pub(crate) fn copies_over(address: u64, len: u64) -> Vec<Arc<Shadow>> {
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::shadow_at(address).into_iter().collect();
+    }
     let Some(end) = address.checked_add(len.max(1)) else { return Vec::new() };
     let mut out: Vec<Arc<Shadow>> = buffers_read()
         .range(..=(address, usize::MAX))
@@ -15366,6 +15407,9 @@ pub(crate) fn copies_over(address: u64, len: u64) -> Vec<Arc<Shadow>> {
 
 /// Whether `[address, address + len)` lies in one title buffer.
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::shadow_at(address).map(|s| s.span());
+    }
     let end = address.checked_add(len)?;
     let map = buffers_read();
     let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
@@ -15481,6 +15525,9 @@ pub(crate) fn by_address_in(
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    if crate::pieces::holds(start, len) {
+        return crate::pieces::shadow_at(start);
+    }
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -15736,6 +15783,9 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::shadow_at(address);
+    }
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
     const MANY: usize = 256;

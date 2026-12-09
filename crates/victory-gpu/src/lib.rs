@@ -106,6 +106,10 @@ pub mod rootsize;
 // Voidopcode/Vilocity c850f3510f.
 #[cfg(windows)]
 pub mod finals;
+// Streamed buffers as write-once pieces of our own card buffers (`VICTORY_PIECES`). From
+// TrustNo1/Darner 99d6074, c03b879, fe03066 (Lucid), after CNF-Larp (recklessfish).
+#[cfg(windows)]
+pub mod pieces;
 #[cfg(windows)]
 mod join;
 #[cfg(windows)]

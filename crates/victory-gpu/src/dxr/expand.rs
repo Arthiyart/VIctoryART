@@ -154,7 +154,8 @@ fn upload(host: &HostList, len: u64) -> Result<(u64, usize), Refused> {
 /// triangles, in upload memory of `host`'s list written at its submission:
 /// the GPU address.
 pub(super) fn indices(host: &HostList, t: &Triangles, tally: &mut Tally) -> Result<u64, Refused> {
-    let at = t.index_buffer;
+    // A piece's address (`VICTORY_PIECES`) is no memory: its system copy is read.
+    let at = crate::pieces::readable(t.index_buffer, 8, crate::pieces::Reader::Expand);
     let triangles = t.index_count / 3;
     let flip = t.vertex_stride & packed::FLIP != 0;
     let vertices = t.vertex_count;
@@ -219,7 +220,9 @@ pub(super) fn positions(host: &HostList, t: &Triangles, tally: &mut Tally) -> Re
             ),
         ));
     }
-    let Some(at) = t.vertex_buffer.checked_sub(packed::QUANTIZATION) else {
+    // A piece's address (`VICTORY_PIECES`): its system copy, with the header before it there.
+    let vertex_buffer = crate::pieces::readable(t.vertex_buffer, 1, crate::pieces::Reader::Expand);
+    let Some(at) = vertex_buffer.checked_sub(packed::QUANTIZATION) else {
         return Err((
             Refusal::PackedLayout,
             format!("quantized positions at {:#x}", t.vertex_buffer),

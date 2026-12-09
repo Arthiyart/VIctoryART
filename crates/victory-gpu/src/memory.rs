@@ -552,6 +552,8 @@ struct Memory {
     chunks: Vec<ArenaChunk>,
     /// The last frame the directory changed in ([`cold_skip`]).
     directory_dirty_frame: u64,
+    /// And the frame each 64 KiB of it changed in (`VICTORY_DIR_CHUNKS`).
+    dir_chunks: dir_chunks::DirChunks,
     /// Goes up when the directory or a chunk turns dirty in a frame: lists
     /// bring the copies up again ([`ready`]).
     dirty_epoch: u64,
@@ -688,6 +690,9 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 /// [`Memory::land`] calls at submissions, with their own wait for the lock;
 /// the [`Memory::bring_up`] calls (refreshes of every copy recorded into a
 /// list) and their nanoseconds.
+// `VICTORY_DIR_CHUNKS`: the directory brought up by the parts of it changed.
+mod dir_chunks;
+
 mod timing {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -783,6 +788,7 @@ impl Memory {
             pools: Vec::new(),
             chunks: Vec::new(),
             directory_dirty_frame: 0,
+            dir_chunks: dir_chunks::DirChunks::new(),
             dirty_epoch: 0,
             numbers: HashMap::new(),
             arenas: Vec::new(),
@@ -862,9 +868,13 @@ impl Memory {
         self.faults.2
     }
 
-    /// The directory changed this frame ([`cold_skip`]).
-    fn mark_directory_dirty(&mut self) {
-        if self.directory_dirty_frame != self.frame {
+    /// The directory's entries of pages `[first, last]` changed this frame
+    /// ([`cold_skip`]; by its 64 KiB parts with `VICTORY_DIR_CHUNKS`, a part
+    /// that turns changed bringing the copies up again as the first change
+    /// of a frame does).
+    fn mark_directory_dirty(&mut self, first: u64, last: u64) {
+        let part = dir_chunks::mode() != dir_chunks::Mode::Off && self.dir_chunks.mark(first, last, self.frame);
+        if self.directory_dirty_frame != self.frame || part {
             self.directory_dirty_frame = self.frame;
             self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
         }
@@ -1021,6 +1031,7 @@ impl Memory {
                         self.entry(page).add(1).write_volatile(0);
                     }
                     crate::watch::owner_told(self.entry(page) as usize, 8);
+                    self.mark_directory_dirty(page, page);
                 }
             }
             ORPHANS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1028,7 +1039,6 @@ impl Memory {
             self.quieting.push_back((n, now, started));
             let_go.push(shadow);
         }
-        self.mark_directory_dirty();
         self.directory_owed = true;
     }
 
@@ -1128,15 +1138,15 @@ impl Memory {
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
                         close(entry, n, at - first);
+                        self.mark_directory_dirty(at / PAGE, at / PAGE);
                     }
                     at += PAGE;
                 }
-                self.mark_directory_dirty();
             }
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
                 close(self.entry(page), n, start - shadow.span().0);
-                self.mark_directory_dirty();
+                self.mark_directory_dirty(page, page);
             }
             return true;
         }
@@ -1149,7 +1159,7 @@ impl Memory {
                 self.windows += 1;
                 self.window_page[n] = Some(page);
                 fill(self.entry(page), n, 0);
-                self.mark_directory_dirty();
+                self.mark_directory_dirty(page, page);
                 return true;
             }
             return false;
@@ -1276,7 +1286,7 @@ impl Memory {
         self.pages.insert(page, held);
         self.order.push(page);
         fill(self.entry(page), slot, gpu_offset);
-        self.mark_directory_dirty();
+        self.mark_directory_dirty(page, page);
     }
 
     /// Gives `page`'s arena place back and clears its directory entry.
@@ -1290,7 +1300,7 @@ impl Memory {
         // SAFETY: an entry of the directory, under the mutex.
         unsafe { self.entry(page).write_volatile(0) };
         crate::watch::owner_told(self.entry(page) as usize, 8);
-        self.mark_directory_dirty();
+        self.mark_directory_dirty(page, page);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -1413,9 +1423,9 @@ impl Memory {
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
                 fill(self.entry(page), n, page * PAGE - first);
+                self.mark_directory_dirty(page, page);
             }
         }
-        self.mark_directory_dirty();
     }
 
     /// [`Memory::map`] of the pages of `[address, address + len)`, up to the
@@ -1792,7 +1802,28 @@ impl Memory {
         if !skip || land || owed || self.frame <= self.directory_dirty_frame.saturating_add(DIRTY_WINDOW) {
             let (start, len) = self.directory.1.span();
             self.directory.1.used_as(crate::volume::ADDR);
-            self.directory.1.refresh(list, start, len);
+            // (`VICTORY_DIR_CHUNKS`: the parts changed within the window
+            // alone; a number given back and a landing, whole as before.)
+            match dir_chunks::mode() {
+                dir_chunks::Mode::On if skip && !land && !owed => {
+                    dir_chunks::count(dir_chunks::BY_PARTS, 1);
+                    let directory = &self.directory.1;
+                    self.dir_chunks.for_each_run(self.frame, len, |off, part| {
+                        dir_chunks::count(dir_chunks::RUNS, 1);
+                        dir_chunks::count(dir_chunks::KIB, part >> 10);
+                        directory.refresh(list, start + off, part);
+                    });
+                }
+                mode => {
+                    if mode == dir_chunks::Mode::Check && skip && !land && !owed {
+                        self.dir_chunks.check(start, len, self.frame);
+                    }
+                    if mode != dir_chunks::Mode::Off {
+                        dir_chunks::count(dir_chunks::WHOLE, 1);
+                    }
+                    self.directory.1.refresh(list, start, len);
+                }
+            }
         }
         for shadow in self.slot_shadows.iter().flatten() {
             let (start, len) = shadow.span();
@@ -1834,6 +1865,7 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        dir_chunks::line(frames);
         let ms = |(_, nanos): (u64, u64)| nanos as f64 / 1e6 / frames;
         let calls = |(calls, _): (u64, u64)| calls as f64 / frames;
         let (ready, wait, another, land, bring_up) = (
@@ -2259,6 +2291,7 @@ pub(crate) fn ready(
     let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
+        m.dir_chunks.prune(frame);
         m.refused.clear();
         m.take_faults();
         m.take_rt_counts();

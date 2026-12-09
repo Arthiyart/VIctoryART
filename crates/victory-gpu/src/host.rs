@@ -1102,7 +1102,8 @@ fn bury(finished: u64) {
 /// [`bury`] here and now, the drops handed to `aside` if any; the objects
 /// taken out.
 fn bury_now(finished: u64, aside: Option<&BuryAside>) -> usize {
-    let finished = finished.saturating_sub(bury_lag_now());
+    // Nothing before the lag's submissions have finished (`VICTORY_BURY_CUTOFF`).
+    let Some(finished) = hostfix::cutoff(finished, bury_lag_now()) else { return 0 };
     let mut all: Vec<(u64, Retired)> = Vec::new();
     let mut taken = 0;
     for part in &RETIRED {
@@ -2657,7 +2658,7 @@ static PRELUDE_BATCHES: Mutex<std::collections::VecDeque<(u64, PreludeBatch)>> =
 /// Whether a batch last recorded for submission `at` may record again:
 /// `at` finished [`bury_lag`] submissions ago.
 fn prelude_batch_free(at: u64, finished: u64, lag: u64) -> bool {
-    at <= finished.saturating_sub(lag)
+    hostfix::cutoff(finished, lag).is_some_and(|last| at <= last)
 }
 
 /// A batch with at least `count` lists, all closed: the oldest of the pool
@@ -9079,10 +9080,12 @@ mod shade;
 pub(crate) mod line_reuse;
 mod lazy;
 mod pace;
+mod pieces_send;
 mod panel;
 pub(crate) mod place;
 // From bymsec/victory-rx580 6a174a4 / 33699a5, from ITzNomadic/VIctory ce8f46eb (GPL-3).
 mod reap;
+mod hostfix;
 pub(crate) mod rec;
 // From zortos293/XSEmu ed58ff898d and a87bdabd8f: the refreshes' time split.
 pub(crate) mod refresh_split;
@@ -10940,6 +10943,7 @@ impl Host {
                 if let Some(queue) = &copy_queue {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
+                    hostfix::sent(&fence, sent);
                     meanwhile();
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
@@ -12400,6 +12404,8 @@ impl Host {
         sweep_air::began(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        // The pieces' bytes up ahead of anything of this submission (`VICTORY_PIECES`).
+        pieces_send::send(self, this_submission);
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         ahead.part(14);
@@ -19239,6 +19245,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if len == 0 {
         return;
     }
+    // A piece's address (`VICTORY_PIECES`): read from its system copy; a write there refused.
+    let Some(src) = crate::pieces::copy_source(dst, src, len, title_dst) else { return };
     if title_dst {
         crate::finals::written(dst as usize, len);
     }
@@ -19309,6 +19317,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 /// source is not there, or it cannot be, as [`copy_mapped`] (which copies it
 /// all again, zeros for what is not there). The same bytes either way.
 pub(crate) fn copy_mapped_streamed(dst: *mut u8, src: *const u8, len: usize) {
+    let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
     #[cfg(feature = "diagnostics")]
     if crate::copystat::mode() != 0 {
         return copy_mapped(dst, src, len, false);
@@ -19355,8 +19364,8 @@ impl Drop for FallbackTimer {
 /// such a change may wait for (`crate::texback`'s write without the mapping
 /// lock). Whether all of it went; if not, the first pages may have.
 pub(crate) fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize) -> bool {
-    if len == 0 {
-        return true;
+    if len == 0 || crate::pieces::copy_source(dst, src, len, true).is_none() {
+        return len == 0;
     }
     // The kernel writes the destination: it must not be guarded.
     crate::watch::writing(dst as usize, len);
@@ -19438,6 +19447,7 @@ fn zero(to: *mut u8, n: usize) {
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    let src = crate::pieces::readable(src as u64, dst.len() as u64, crate::pieces::Reader::Fill) as *const u8;
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
@@ -20045,7 +20055,9 @@ impl Meter {
             crate::volume::line();
             crate::draw::constant_views_line(frames);
             crate::rootsize::line(frames);
+            crate::pieces::line(frames);
             crate::finals::line();
+            hostfix::line();
             crate::draw::tables_memo_line(frames);
             crate::read_mostly::line(frames);
             crate::descriptor::host::list_views_line(frames);
@@ -20103,6 +20115,8 @@ impl Meter {
             crate::watch::guard_keep_line(frames);
             // VICTORY_KEEP_GUARD_LOCK.
             crate::watch::keep_guard_line(frames);
+            // Questions about holes; VICTORY_HOLES_KEPT.
+            crate::watch::holes_line(frames);
             // VICTORY_BESIDE_PARTS, VICTORY_COVERED_REFRESH.
             crate::watch::beside_parts_line(frames);
             covered::line(frames);
@@ -21585,7 +21599,8 @@ impl Host {
     /// buffer `buffer` (multiples of 64 KiB): a heap of its own, resident,
     /// mapped there on a copy queue of its own, and waited for, so every
     /// queue's later work sees it. The heap, to be kept as long as the
-    /// buffer is used.
+    /// buffer is used. Behind our other queues' work on title memory
+    /// (`VICTORY_TILES_AFTER_COPIES`, `hostfix`).
     /// From ReTerryDavis/ReVIctory 925ac0a32.
     pub(crate) fn map_buffer_tiles(&self, buffer: &ID3D12Resource, offset: u64, size: u64) -> Option<ID3D12Heap> {
         const TILE: u64 = 65536;
@@ -21617,7 +21632,8 @@ impl Host {
         let coord = D3D12_TILED_RESOURCE_COORDINATE { X: (offset / TILE) as u32, Y: 0, Z: 0, Subresource: 0 };
         let region = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), Width: 0, Height: 0, Depth: 0 };
         let (flags, heap_offset) = (D3D12_TILE_RANGE_FLAG_NONE, 0u32);
-        let (fence, value) = {
+        let started = std::time::Instant::now();
+        let (fence, value, waits) = {
             let mut slot = TILE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_none() {
                 // SAFETY: a plain copy queue and fence on a live device.
@@ -21640,6 +21656,7 @@ impl Host {
                 }
             }
             let (queue, fence, value) = slot.as_mut()?;
+            let waits = hostfix::tiles_before(queue, (&self.fence, SIGNALED.load(Ordering::Acquire)));
             // SAFETY: a live reserved buffer, a resident heap, a tile range
             // inside both.
             unsafe {
@@ -21662,7 +21679,7 @@ impl Host {
                 tracing::warn!(error = %e, "the tile mappings' fence was not signalled");
                 return None;
             }
-            (fence.clone(), *value)
+            (fence.clone(), *value, waits)
         };
         // SAFETY: a live fence; no event: waits until the mapping is done.
         let waited = unsafe {
@@ -21676,6 +21693,7 @@ impl Host {
             tracing::warn!(error = %e, "the tile mappings' fence was not waited for");
             return None;
         }
+        hostfix::tiles_done(started, waits);
         Some(heap)
     }
 }

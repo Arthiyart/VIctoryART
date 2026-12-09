@@ -42,6 +42,12 @@ iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "d
 memchr = "2.8.3"
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate (MIT, C built with `cc` and the MSVC compiler that links Rust)
+# through `libdeflater` (Apache-2.0): whole-buffer zlib decoding for
+# `VICTORY_INFLATE=libdeflate`. From Lucid/Darner d3b9676 (Lucid). Held at
+# 1.26.1 (and libdeflate-sys 1.26.1 in Cargo.lock): libdeflate-sys 1.27.0 does
+# not build with the MSVC 14.39 compiler.
+libdeflater = "=1.26.1"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).

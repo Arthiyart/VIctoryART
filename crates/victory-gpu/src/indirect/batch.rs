@@ -52,10 +52,18 @@ static const uint GROUPS = 1u << 20;
 #ifndef CHARGE_ONCE
 #define CHARGE_ONCE 0
 #endif
+// `super::clamp_fits` (`VICTORY_CLAMP_FITS`).
+#ifndef FITS
+#define FITS 0
+#endif
 groupshared uint costs[THREADS];
 groupshared uint fits[THREADS];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#if FITS
+// The whole group fitted, `fits` was not written.
+groupshared uint group_all_fit;
+#endif
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
@@ -79,6 +87,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+#if FITS
+        group_all_fit = 0;
+#endif
     }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
@@ -142,6 +153,25 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // compare and exchange. What it charges is the same. From
         // ProjectLeonida/mandy de4e4dc6d.
         bool charged = false;
+#if FITS
+        // `FITS` (VICTORY_CLAMP_FITS; From TrustNo1/Darner bc1fc80 (Lucid),
+        // after larpcity 81f6c0e), as in `super::SOURCE`: the group's cost
+        // summed once, `BUDGET + 1` once it passes the budget; a group that
+        // fits whole in what is left is charged in one step and its records
+        // are not walked.
+        uint group_total = 0;
+        uint group_largest = 0;
+        for (uint i = 0; i < n; i++) {
+            uint c = costs[i];
+            if (c > BUDGET - group_total) {
+                group_total = BUDGET + 1u;
+                break;
+            }
+            group_total += c;
+            group_largest = max(group_largest, c);
+        }
+        bool group_fits = false;
+#endif
         if (CHARGE_ONCE && count <= (uint)THREADS && seen < BUDGET) {
             uint left = BUDGET - seen;
             uint total = 0;
@@ -163,12 +193,22 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 charged = true;
             }
         }
+#if FITS
+        // (charged at once: every record fitted in what was there)
+        group_fits = charged;
+#endif
         if (!charged) {
             budget.InterlockedOr(0, 0, before);
         }
         [allow_uav_condition]
         while (!charged && before < BUDGET) {
             uint next = before;
+#if FITS
+            group_fits = group_total <= BUDGET - before;
+            if (group_fits) {
+                next = before + group_total;
+            } else
+#endif
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
                 if (c > 0 && next < BUDGET) {
@@ -184,6 +224,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint at = before;
         uint refused = 0;
         uint biggest = 0;
+#if FITS
+        if (group_fits && before < BUDGET) {
+            // (every record fits: the largest cost as the walk finds it)
+            group_all_fit = 1u;
+            biggest = group_largest;
+        } else
+#endif
         for (uint k = 0; k < n; k++) {
             uint c = costs[k];
             uint fit = 1;
@@ -214,7 +261,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
+#if FITS
+    if (group_all_fit == 0u && fits[gi] == 0u) {
+#else
     if (fits[gi] == 0) {
+#endif
         record[0] = 0;
         record[1] = 0;
         if (kind > 1) {

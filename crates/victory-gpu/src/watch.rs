@@ -48,6 +48,9 @@ mod faults;
 pub(crate) use faults::line as fault_clock_line;
 mod beside_parts;
 mod cover_once;
+// `VICTORY_HOLES_KEPT`, `VICTORY_HOLES_LOOK_EVERY`; the questions about holes a frame.
+mod holes_kept;
+pub(crate) use holes_kept::line as holes_line;
 pub(crate) use beside_parts::{line as beside_parts_line, parts_of, writing_beside};
 pub(crate) use owned_check::line as owned_line;
 pub(crate) use next::{Installed, NextAsking, ask_next};
@@ -4509,7 +4512,7 @@ fn publish(pages: &[usize]) {
         let g = guards_shared();
         for &page in pages {
             let _claim = Claims::wait_for(&[page]);
-            if g.clean.contains(page) || g.held.contains(page) {
+            if g.publishable(page) {
                 PUBLISHED.set(page);
                 if BESIDE.any(page, page + 1) {
                     PUBLISHED.clear(page);
@@ -4520,7 +4523,7 @@ fn publish(pages: &[usize]) {
     }
     let g = guards();
     for &page in pages {
-        if g.clean.contains(page) || g.held.contains(page) {
+        if g.publishable(page) {
             PUBLISHED.set(page);
             // (Put there since: whoever did clears the bit after this is
             // set, or its own bit is found here.)
@@ -4602,14 +4605,23 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         return;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    // (Before looking: a guard that asked about holes meanwhile asks again
+    // before it holds them, `VICTORY_HOLES_KEPT`.)
+    holes_kept::told();
     // No known hole there: the lock alone is not taken ([`guards_fast`]).
-    if guards_fast() && guards_shared().held.range(first..last).next().is_none() {
+    if guards_fast() && {
+        let g = guards_shared();
+        g.held.range(first..last).next().is_none() && g.kept.range(first..last).next().is_none()
+    } {
         return;
     }
     let g = guards();
-    let blocks: Vec<usize> = g.held.range(first..last).collect();
+    // (And what `VICTORY_HOLES_KEPT=check` noted.)
+    let blocks: Vec<usize> = g.held.range(first..last).chain(g.kept.range(first..last)).collect();
     for block in blocks {
         g.held.remove(block);
+        g.kept.remove(block);
+        holes_kept::forget(block);
         PUBLISHED.clear(block);
     }
 }
@@ -4663,9 +4675,11 @@ pub(crate) fn look_at_holes() {
         part
     };
     let mut until = 0;
+    let mut questions = 0;
     for block in blocks {
         if block >= until {
             until = uncommitted_end(block);
+            questions += 1;
         }
         if block >= until {
             // (Or unmapped memory was mapped since the part was taken: told
@@ -4673,6 +4687,11 @@ pub(crate) fn look_at_holes() {
             let g = guards();
             if g.held.remove(block) {
                 PUBLISHED.clear(block);
+                holes_kept::forget(block);
+                if g.kept.remove(block) {
+                    holes_kept::untold(block);
+                    continue;
+                }
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::warn!(
@@ -4683,6 +4702,7 @@ pub(crate) fn look_at_holes() {
             }
         }
     }
+    holes_kept::count(holes_kept::HUNDREDTH, questions);
 }
 
 /// Whether a block of `[start, end)` is view memory read-only by our hand:
@@ -4903,8 +4923,12 @@ struct Guards {
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
     absent: Blocks,
-    /// Of those, the ones in placeholders ([`known_holes`]).
+    /// Of those, the ones in placeholders ([`known_holes`]), and those
+    /// `VICTORY_HOLES_KEPT` holds.
     held: Blocks,
+    /// Of the absent blocks, those `VICTORY_HOLES_KEPT` held (`1`, `all`) or
+    /// noted (`check`) ([`holes_kept`]): let go of with the others.
+    kept: Blocks,
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
@@ -4976,6 +5000,22 @@ impl Opened {
 }
 
 impl Guards {
+    /// `block` is no known hole any more (the runtime told of it): whether
+    /// it was held.
+    fn forget_hole(&self, block: usize) -> bool {
+        self.absent.remove(block);
+        self.kept.remove(block);
+        holes_kept::forget(block);
+        self.held.remove(block)
+    }
+
+    /// Whether an asking that took `block` may note it known by its bit
+    /// ([`PUBLISHED`]): clean, or a hole held, but not by
+    /// `VICTORY_HOLES_KEPT`, whose holds the guard looks at in turns.
+    fn publishable(&self, block: usize) -> bool {
+        self.clean.contains(block) || (self.held.contains(block) && !self.kept.contains(block))
+    }
+
     fn left_alone(&self, block: usize) -> bool {
         self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
     }
@@ -5276,6 +5316,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     clean: Blocks::new(),
     absent: Blocks::new(),
     held: Blocks::new(),
+    kept: Blocks::new(),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
@@ -5908,13 +5949,27 @@ fn guard_known(first: usize, last: usize) -> Vec<(usize, u16)> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    let unsure: Vec<usize> = {
-        let of = |g: &Guards| -> Option<Vec<usize>> {
+    // (With whether `VICTORY_HOLES_KEPT=check` noted it already.) And the
+    // holes `VICTORY_HOLES_KEPT` holds whose turn this frame is and that were
+    // not looked at in it ([`holes_kept::Looks`]).
+    let holding = holes_kept::mode();
+    let told = holes_kept::told_now();
+    let looks = holes_kept::Looks::now();
+    let (unsure, due): (Vec<(usize, bool)>, Vec<usize>) = {
+        let of = |g: &Guards| -> Option<(Vec<(usize, bool)>, Vec<usize>)> {
             // (A word at a time: tshadofr/Leila aa1c8154b.)
             if g.clean.all(first, last) && !BESIDE.any(first, last) {
                 return None;
             }
-            Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
+            let unsure = g.absent.range(first..last).filter(|block| !g.held.contains(*block));
+            Some(if holding == holes_kept::Kept::Off {
+                (unsure.map(|block| (block, false)).collect(), Vec::new())
+            } else {
+                (
+                    unsure.map(|block| (block, g.kept.contains(block))).collect(),
+                    holes_kept::held_to_look_at(g, first, last, looks),
+                )
+            })
         };
         // (Renderer port #6: shared, a look only. A block a fault opens
         // meanwhile was clean, read-only and unwritten when looked at.)
@@ -5923,7 +5978,7 @@ fn guard_known(first: usize, last: usize) -> Vec<(usize, u16)> {
         } else if keep_guard_lock() {
             let g = guards_timed();
             let unsure = of(&g);
-            if unsure.as_ref().is_some_and(Vec::is_empty) {
+            if unsure.as_ref().is_some_and(|(unsure, due)| unsure.is_empty() && due.is_empty()) {
                 kept = Some(g);
             }
             unsure
@@ -5941,11 +5996,17 @@ fn guard_known(first: usize, last: usize) -> Vec<(usize, u16)> {
         }
     };
     let mut came: Vec<(usize, bool)> = Vec::new();
-    let mut uncommitted_until = first;
-    for block in unsure {
+    // The holes found again that `VICTORY_HOLES_KEPT` keeps: the block asked
+    // about, and the block.
+    let mut keep = holes_kept::Keep { blocks: Vec::new(), kept: holding, told, stamp: looks.stamp };
+    let (mut uncommitted_until, mut asked, mut keeps, mut questions) = (first, first, false, 0);
+    for (block, noted) in unsure {
         // One question for the blocks of a region.
         if block >= uncommitted_until {
             uncommitted_until = uncommitted_end(block);
+            asked = block;
+            questions += 1;
+            keeps = uncommitted_until > block && holes_kept::keeps(block, holding);
             #[cfg(feature = "diagnostics")]
             tally(9, 1);
         }
@@ -5953,15 +6014,34 @@ fn guard_known(first: usize, last: usize) -> Vec<(usize, u16)> {
             // The hole may have been given up, and its address be the
             // title's heap's, or code's, now: not ours to guard.
             came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+        } else if keeps && !noted {
+            keep.blocks.push((asked, block));
         }
     }
+    holes_kept::count(holes_kept::REFRESH, questions);
+    // The holes `VICTORY_HOLES_KEPT` holds, looked at in their turn, one
+    // question a region: one that a commit filled with nobody telling
+    // (another view of a reserved section, or the title's own) is let go of,
+    // and its bytes are taken now.
+    let mut until = first;
+    let mut looked = 0;
+    for block in due {
+        if block >= until {
+            until = uncommitted_end(block);
+            looked += 1;
+        }
+        if block >= until {
+            came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+        }
+    }
+    holes_kept::count(holes_kept::LOOKED_AT, looked);
     let rest = rest();
     if port_guard() {
         // (Renderer port #6: known for a view from now on.)
         if !VIEWS.all(first, last) {
             (first..last).for_each(|block| VIEWS.set(block));
         }
-        return guard_shared(first, last, &came, rest);
+        return guard_shared(first, last, &came, &keep, rest);
     }
     let mut g = match kept {
         Some(g) => {
@@ -5973,10 +6053,12 @@ fn guard_known(first: usize, last: usize) -> Vec<(usize, u16)> {
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     for &(block, view) in &came {
+        holes_kept::came(&g, block);
         if g.absent.remove(block) && !view {
             g.foreign.insert(block);
         }
     }
+    holes_kept::keep_holes(&g, &keep);
     // The range's blocks that are neither clean nor known to be holes. A
     // frame asks about some 10 GB of view memory, 150,000 blocks, nearly all
     // clean.
@@ -6311,7 +6393,13 @@ pub(crate) fn quick_line(frames: f64) {
 /// never in between; a block whose claim another holds (a fault, a cover of
 /// another range's) is left as it is, written: told so now, and looked at
 /// again at the next asking.
-fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<(usize, u16)> {
+fn guard_shared(
+    first: usize,
+    last: usize,
+    came: &[(usize, bool)],
+    keep: &holes_kept::Keep,
+    rest: std::time::Duration,
+) -> Vec<(usize, u16)> {
     // With `VICTORY_GUARD_SHARED_CHUNKS` a part at a time ([`guard_shared_chunks`]).
     let per_hold = match guard_shared_chunks() {
         0 => came.len().max(1),
@@ -6326,10 +6414,14 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         // (Changes no block's protection: the sets of what is where.)
         let mut g = guards_timed();
         for &(block, view) in part {
+            holes_kept::came(&g, block);
             if g.absent.remove(block) && !view {
                 g.foreign.insert(block);
             }
         }
+    }
+    if !keep.blocks.is_empty() {
+        holes_kept::keep_holes(&guards_timed(), keep);
     }
     port6_count(P6_GUARDS, 1);
     let g = asking_shared();
@@ -6903,6 +6995,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     };
     let by_block = |g: &Guards, from: usize, to: usize| {
         let mut uncommitted_until = from;
+        let (mut questions, mut placeholders) = (0, 0);
         for block in from..to {
             // (Not one question a block of a region that is not there.)
             if block >= uncommitted_until && set(block, block + 1) {
@@ -6912,16 +7005,22 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             PROTECTED.clear(block);
             if block >= uncommitted_until {
                 uncommitted_until = uncommitted_end(block);
+                questions += 1;
                 #[cfg(feature = "diagnostics")]
                 tally(9, 1);
             }
             if block < uncommitted_until {
                 g.absent.insert(block);
-                if known_holes() && placeholder(block) {
+                if known_holes() && {
+                    placeholders += 1;
+                    placeholder(block)
+                } {
                     g.held.insert(block);
                 }
             }
         }
+        holes_kept::count(holes_kept::FIRST_LOOK, questions);
+        holes_kept::count(holes_kept::PLACEHOLDER, placeholders);
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
@@ -6954,6 +7053,8 @@ fn uncommitted_end(block: usize) -> usize {
     use windows_sys::Win32::System::Memory::{
         MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
+    #[cfg(test)]
+    holes_kept::QUESTIONS_IN_TEST.set(holes_kept::QUESTIONS_IN_TEST.get() + 1);
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -8740,6 +8841,8 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     seal::kernel_write_begin(first * BLOCK, if len == 0 { 0 } else { (last - first) * BLOCK });
     let late = {
         let mut g = guards_timed();
+        // (`VICTORY_HOLES_KEPT`: holes asked about meanwhile are asked again.)
+        holes_kept::told();
         // (`VICTORY_KERNEL_OPEN_LATE`: the read's own blocks noted open and
         // claimed here, made writable after the lock below; BeornBlackclaw/
         // Darner 2e05bc4a, Xebeth.)
@@ -8761,8 +8864,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
             for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
+                if g.forget_hole(block) {
                     PUBLISHED.clear(block);
                 }
             }
@@ -9508,6 +9610,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     };
     crate::shadow::gpu_readonly_freed(at, ro_len);
     let mut g = guards();
+    holes_kept::told();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
@@ -9523,8 +9626,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     let absent: Vec<usize> = g.absent.range(first..end).collect();
     for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
+        if g.forget_hole(block) {
             PUBLISHED.clear(block);
         }
     }
@@ -9586,13 +9688,13 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
+    holes_kept::told();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     hot_forget(range.start, range.end);
     keep_forget(range.start, range.end);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
+        if g.forget_hole(block) {
             PUBLISHED.clear(block);
         }
     }

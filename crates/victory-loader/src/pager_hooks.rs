@@ -152,6 +152,17 @@ mod hook {
     pub(super) static GLOBALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
     pub(super) static PLACED: AtomicUsize = AtomicUsize::new(0);
     pub(super) static RELEASED: AtomicUsize = AtomicUsize::new(0);
+    /// Told of every chunk going back, physical or not (`VICTORY_PIECES`): its address, its bytes.
+    pub(super) static ALSO: AtomicUsize = AtomicUsize::new(0);
+
+    fn also(at: usize, len: usize) {
+        let also = ALSO.load(Ordering::Acquire);
+        if also != 0 && at != 0 {
+            // SAFETY: a `fn(usize, usize)` stored by `also_tell`.
+            let also: fn(usize, usize) = unsafe { std::mem::transmute(also) };
+            also(at, len);
+        }
+    }
 
     type Original = extern "system" fn(usize, u64, u64, u64) -> u64;
 
@@ -200,12 +211,23 @@ mod hook {
         if is_physical & 0xff != 0 {
             released(address, size as usize, false);
         }
+        also(address, size as usize);
         original(super::RELEASE)(address, size, is_physical, r9)
     }
 
     /// In place of the release of a map: its physical chunks that go back other than through the
     /// free of one chunk told first, then as it was.
     pub(super) extern "system" fn release_map(manager: usize, map: u64, r8: u64, r9: u64) -> u64 {
+        if map != 0 && ALSO.load(Ordering::Acquire) != 0 {
+            // SAFETY: the map the title passed, alive for this call.
+            let (whole, chunks) =
+                unsafe { (((map as usize + 2) as *const u16).read_unaligned() != 0, super::physical_chunks(map as usize)) };
+            for (at, len) in chunks {
+                if whole || len < 0x801 {
+                    also(at, len);
+                }
+            }
+        }
         if map != 0 && RELEASED.load(Ordering::Acquire) != 0 {
             // SAFETY: the map the title passed, alive for this call.
             let (whole, chunks) =
@@ -360,6 +382,33 @@ pub unsafe fn apply(base: usize, size: usize, layout: &Layout, placed: Placed, r
 /// Whether a switch is on (`1`).
 fn on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v.trim() == "1")
+}
+
+/// Every chunk that goes back from now on, physical or not, is told to `f` too (its address and
+/// bytes, before the title's function runs): streamed buffers as pieces (`VICTORY_PIECES`). Set
+/// before [`apply`].
+#[cfg(windows)]
+pub fn also_tell(f: fn(usize, usize)) {
+    hook::ALSO.store(f as usize, std::sync::atomic::Ordering::Release);
+}
+
+/// [`apply`] on [`TITLE`] for the pieces' releases alone (no placement or release told
+/// otherwise), when the finals did not ask for it. True if all three were detoured.
+///
+/// # Safety
+/// As [`apply`].
+#[cfg(windows)]
+pub unsafe fn apply_for_pieces(base: usize, size: usize) -> bool {
+    fn placed(_: usize, _: usize, _: usize, _: &[(usize, usize)]) {}
+    fn released(_: usize, _: usize, _: usize, _: usize, _: usize, _: bool) {}
+    // SAFETY: by the caller.
+    let done = unsafe { apply(base, size, &TITLE, placed, released) };
+    hook::PLACED.store(0, std::sync::atomic::Ordering::Release);
+    hook::RELEASED.store(0, std::sync::atomic::Ordering::Release);
+    let line = format!("streamed buffers as pieces (VICTORY_PIECES): the title's pager {done:?} for the releases");
+    tracing::info!("{line}");
+    println!("{line}");
+    done == Patched::Done(3)
 }
 
 /// Whether the pager is to be detoured: `VICTORY_FINALS=1` or `VICTORY_FINALS_CHECK=1`.

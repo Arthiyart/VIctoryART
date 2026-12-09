@@ -456,6 +456,53 @@ fn limited(key: [u8; 32], container: &[u8]) -> ([u8; 32], Option<u32>) {
     }
 }
 
+/// `key`, or a key of its own for a program one of these rules changes,
+/// so that only that program is translated again, every other keeps its key
+/// and with the rule off the translation cached before is found:
+///
+/// - `CS_ShadowTileBalanceRTCost` while its tile loop is bounded
+///   (`VICTORY_TILE_BALANCE_CLAMP`, on unless `=0`, `victory_shader`'s
+///   `emit/tile_balance.rs`; from TrustNo1/Darner 4aa5ce6, Lucid). Only a
+///   wave64 compute program of its code's size is hashed.
+/// - the four shadow programs whose R32_UINT views are read and written as
+///   integers (`VICTORY_SHADOW_TILE_INT=1`, `emit/shadow_tiles.rs`; from
+///   lobomfz/VIctory-xmem 90e0ffd, d5b11d8, 77f18c8, 51da983, delacor).
+///   Only containers of their sizes are hashed.
+fn balanced(key: [u8; 32], container: &[u8], programs: &[victory_shader::NativeProgram]) -> [u8; 32] {
+    let tile_balance = victory_shader::emit::tile_balance_clamp()
+        && programs.iter().any(|p| p.stage == victory_shader::HwStage::Cs && p.wave64 && p.code.len() == 11_648);
+    let tile_int = victory_shader::emit::shadow_tile_int() && victory_shader::emit::shadow_tile_int_may_be(container.len());
+    if !tile_balance && !tile_int {
+        return key;
+    }
+    let name = container_name(container);
+    let rule: &[u8] = if tile_balance && name == victory_shader::emit::TILE_BALANCE_PROGRAM {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                "VICTORY_TILE_BALANCE_CLAMP: CS_ShadowTileBalanceRTCost (7b2c3c1db2298f44) keyed apart, its tile loop bounded to 12 rounds"
+            );
+        });
+        b"VICTORY_TILE_BALANCE_CLAMP=1"
+    } else if tile_int && victory_shader::emit::shadow_tile_int_program(name, container.len()) {
+        static PROGRAMS: AtomicU64 = AtomicU64::new(0);
+        let n = PROGRAMS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 {
+            tracing::info!(
+                program = format!("{name:016x}"),
+                "VICTORY_SHADOW_TILE_INT=1: a shadow program keyed apart, its R32_UINT views read and written as integers"
+            );
+        }
+        b"VICTORY_SHADOW_TILE_INT=1"
+    } else {
+        return key;
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(&key);
+    hash.update(rule);
+    *hash.finalize().as_bytes()
+}
+
 /// `translate` of `c` with the program's own loop limit ([`limited`]).
 fn translate_limited(c: &[u8], limit: Option<u32>) -> Result<HostShader, String> {
     // Only a miss translates: a draw waiting for the pipeline this thread
@@ -499,7 +546,12 @@ pub(crate) fn entry_path(container: &[u8], masked: bool) -> Option<PathBuf> {
         }
     }
     let cache = CACHE.get()?;
-    let build = if masked { masked_key(build()) } else { limited(build_for(&programs(container)), container).0 };
+    let build = if masked {
+        masked_key(build())
+    } else {
+        let programs = programs(container);
+        limited(balanced(build_for(&programs), container, &programs), container).0
+    };
     let input = [&build[..], container].concat();
     Some(cache.path_for(&victory_pipeline::CacheKey::new(&Key, &input)))
 }
@@ -511,7 +563,8 @@ pub(crate) fn entry_path(container: &[u8], masked: bool) -> Option<PathBuf> {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let (key, limit) = limited(build_for(&programs(container)), container);
+    let programs = programs(container);
+    let (key, limit) = limited(balanced(build_for(&programs), container, &programs), container);
     let translate = |c: &[u8]| translate_limited(c, limit);
     match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate, true)?,
@@ -525,7 +578,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one. `programs`: the container's console programs, which the
 /// caller has parsed already ([`build_for`]).
 pub(crate) fn host_shader(container: &[u8], programs: &[victory_shader::NativeProgram]) -> Result<HostShader, String> {
-    let (key, limit) = limited(build_for(programs), container);
+    let (key, limit) = limited(balanced(build_for(programs), container, programs), container);
     let translate = |c: &[u8]| translate_limited(c, limit);
     match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate, refresh_in_runs()),

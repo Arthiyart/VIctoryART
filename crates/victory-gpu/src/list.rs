@@ -3322,6 +3322,47 @@ impl BarrierNeed {
     }
 }
 
+/// Enhanced barrier records with `SYNC_NONE` and an access before other
+/// than `NO_ACCESS` since the last line, and those of them kept as a
+/// card-wide barrier (`crate::host` `hostfix`'s line once a minute).
+#[cfg(windows)]
+static SYNC_NONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether such records keep the card-wide barrier, as if their sync before
+/// were `SYNC_ALL` (`VICTORY_BARRIER_STRICT_NONE=1`; off by default). From
+/// gamingwithhomie/larp 365b248 (vanya890, #2389).
+#[cfg(windows)]
+pub(crate) fn strict_none() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BARRIER_STRICT_NONE"))
+}
+
+/// One such record seen: counted (the first one said at once); whether it
+/// keeps the card-wide barrier ([`strict_none`]).
+#[cfg(windows)]
+fn sync_none_seen() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let strict = strict_none();
+    SYNC_NONE[0].fetch_add(1, Relaxed);
+    if strict {
+        SYNC_NONE[1].fetch_add(1, Relaxed);
+    }
+    if !EVER.swap(true, Relaxed) {
+        tracing::info!(
+            strict,
+            "the title sent an enhanced barrier with SYNC_NONE and an access before (counted once a minute;              VICTORY_BARRIER_STRICT_NONE=1 keeps the card-wide barrier for them)"
+        );
+    }
+    strict
+}
+
+/// Those records and those kept since the last call.
+#[cfg(windows)]
+pub(crate) fn sync_none_take() -> [u64; 2] {
+    SYNC_NONE.each_ref().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// One `D3D12_BARRIER_GROUP` as the title passes it: type, count, records.
 #[cfg(windows)]
 #[repr(C)]
@@ -3391,6 +3432,16 @@ pub(super) fn barrier_groups_need(count: u32, groups: *const u8) -> BarrierNeed 
             // A resource pointer out of range: the layout is not what was
             // thought, so the barrier stays.
             if resource.is_some_and(|r| !ADDRESSES.contains(&r)) {
+                return BarrierNeed::Global;
+            }
+            // `SYNC_NONE` with an access before is malformed (the access is
+            // to be `NO_ACCESS`): counted, and with
+            // `VICTORY_BARRIER_STRICT_NONE=1` taken as `SYNC_ALL`, which
+            // keeps the card-wide barrier ([`sync_none_seen`]).
+            if sync_before == D3D12_BARRIER_SYNC_NONE.0
+                && access_before != D3D12_BARRIER_ACCESS_NO_ACCESS.0
+                && sync_none_seen()
+            {
                 return BarrierNeed::Global;
             }
             if sync_before == D3D12_BARRIER_SYNC_NONE.0 || access_before == D3D12_BARRIER_ACCESS_NO_ACCESS.0 {
@@ -3738,6 +3789,12 @@ mod tests {
         // Texture transitions after reads or render targets: nothing card-wide.
         assert_eq!(need(D3D12_BARRIER_TYPE_TEXTURE, &[tex(all, rt, sr), tex(all, sr, uav)]), BarrierNeed::None);
         assert_eq!(need(D3D12_BARRIER_TYPE_TEXTURE, &[tex(0, D3D12_BARRIER_ACCESS_NO_ACCESS.0, rt)]), BarrierNeed::None);
+        // SYNC_NONE with a read before (malformed): counted; kept card-wide
+        // only with `VICTORY_BARRIER_STRICT_NONE=1` (unset here). Larp 365b248.
+        let seen = SYNC_NONE[0].load(std::sync::atomic::Ordering::Relaxed);
+        let want = if strict_none() { BarrierNeed::Global } else { BarrierNeed::None };
+        assert_eq!(need(D3D12_BARRIER_TYPE_TEXTURE, &[tex(0, sr, rt)]), want);
+        assert!(SYNC_NONE[0].load(std::sync::atomic::Ordering::Relaxed) > seen);
         // After unordered access, a copy or COMMON: kept.
         for before in [uav, D3D12_BARRIER_ACCESS_COPY_DEST.0, D3D12_BARRIER_ACCESS_COMMON.0] {
             assert_eq!(need(D3D12_BARRIER_TYPE_TEXTURE, &[tex(all, before, sr)]), BarrierNeed::Global);

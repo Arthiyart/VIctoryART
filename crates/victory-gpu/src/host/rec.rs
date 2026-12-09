@@ -103,11 +103,28 @@ pub(crate) struct Rec {
     /// `Deref` and every barrier sets it; the state setters, the close and
     /// the reset go through [`Rec::quiet`], which does not.
     work: AtomicBool,
+    /// The list's `ID3D12GraphicsCommandList1`, asked for once
+    /// ([`Rec::quiet1`], `VICTORY_STATE_DEDUP`).
+    list1: std::sync::OnceLock<Option<ID3D12GraphicsCommandList1>>,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held::default()), work: AtomicBool::new(false) }
+        Self {
+            list,
+            any: AtomicBool::new(false),
+            held: Mutex::new(Held::default()),
+            work: AtomicBool::new(false),
+            list1: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// As [`Rec::quiet`], through the list's `ID3D12GraphicsCommandList1`
+    /// (kept from the first call). From gamingwithhomie/larp 54bf91a (Logan).
+    pub(crate) fn quiet1(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        use windows::core::Interface;
+        let list = self.quiet();
+        self.list1.get_or_init(|| list.cast().ok()).as_ref()
     }
 
     /// Notes that something but state is recorded ([`Rec::worked`]).

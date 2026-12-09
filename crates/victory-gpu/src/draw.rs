@@ -1564,6 +1564,29 @@ fn copy_key<T>(copy: &std::sync::Arc<T>) -> usize {
 mod heap_sweep;
 #[cfg(test)]
 mod heap_sweep_tests;
+mod state_dedup;
+
+/// Whether unchanged fixed-function state calls are skipped
+/// (`VICTORY_STATE_DEDUP`, [`state_dedup`]).
+pub(crate) fn state_dedup() -> bool {
+    state_dedup::on()
+}
+
+/// Those calls skipped and looked at since the last call.
+pub(crate) fn state_dedup_take() -> [u64; 2] {
+    state_dedup::take()
+}
+
+/// Whether a state call of the title is skipped: `same` (it sets what the
+/// host list has) with `VICTORY_STATE_DEDUP` on; counted.
+fn state_unchanged(same: impl FnOnce() -> bool) -> bool {
+    if !state_dedup::on() {
+        return false;
+    }
+    let skip = same();
+    state_dedup::count(skip);
+    skip
+}
 
 /// Whether each host copy's span over a heap's buffer views is kept up to
 /// date as its slots change (`heap_sweep::IndexedSweep`), instead of made
@@ -2403,8 +2426,16 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if state_unchanged(|| self.topology_set && self.topology == topology) {
+            return;
+        }
         self.topology = topology;
         self.topology_set = true;
+        Self::topology_on(list, topology);
+    }
+
+    /// `topology` on the host list.
+    fn topology_on(list: &HostList, topology: u32) {
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -2632,14 +2663,26 @@ impl State {
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
+        if state_unchanged(|| state_dedup::viewports_same(&self.viewports, viewports)) {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if state_unchanged(|| state_dedup::rects_same(&self.scissors, rects)) {
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
+        self.scissors_on(list);
+    }
+
+    /// The kept scissors on the host list (widened with `SCISSOR_TEST`).
+    fn scissors_on(&self, list: &HostList) {
+        let rects = &self.scissors[..];
         if scissor_test() {
             // The experiment: every rectangle the title sets is widened to
             // the largest target there is, so nothing is cut by one. What
@@ -2657,16 +2700,25 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if state_unchanged(|| state_dedup::blend_same(self.blend, factor)) {
+            return;
+        }
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if state_unchanged(|| self.stencil == Some(reference)) {
+            return;
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        if state_unchanged(|| self.depth_bounds.is_some_and(|kept| state_dedup::floats_eq(&kept, &[min, max]))) {
+            return;
+        }
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
     }
@@ -2688,8 +2740,9 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        // (Set again whatever it was: the new host list has none of it.)
         if self.topology_set {
-            self.set_topology(list, self.topology);
+            Self::topology_on(list, self.topology);
         }
         self.host_targets = None;
         if self.targets_set {
@@ -2700,8 +2753,7 @@ impl State {
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            self.scissors_on(list);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -6679,6 +6731,8 @@ impl State {
                 once!(slot, "rectangle vertices outside their buffer");
                 return false;
             }
+            // A piece's address (`VICTORY_PIECES`) is no memory: its system copy is read.
+            let from = crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects);
             let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
                 return false;
             };
@@ -8484,9 +8538,18 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.quiet().cast::<ID3D12GraphicsCommandList1>()
-    {
+    if !crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        return;
+    }
+    // With `VICTORY_STATE_DEDUP` the list's interface kept once (larp 54bf91a).
+    if state_dedup::on() {
+        if let Some(l1) = list.list.quiet1() {
+            // SAFETY: an open list on a device that supports depth bounds.
+            unsafe { l1.OMSetDepthBounds(min, max) };
+        }
+        return;
+    }
+    if let Ok(l1) = list.list.quiet().cast::<ID3D12GraphicsCommandList1>() {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
     }

@@ -114,7 +114,11 @@ mod rayquery;
 mod rect;
 mod sampler;
 mod shader;
+mod shadow_tiles;
+pub use shadow_tiles::{accesses as shadow_tile_int_accesses, is_program as shadow_tile_int_program, may_be_program as shadow_tile_int_may_be, shadow_tile_int};
 mod threading;
+mod tile_balance;
+pub use tile_balance::{PROGRAM as TILE_BALANCE_PROGRAM, tile_balance_clamp};
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
@@ -1019,6 +1023,8 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::intersect::note_program(container);
     // (whether its heap indices are all non-uniform: `VICTORY_HEAP_NONUNIFORM`)
     lower::note_container(container);
+    // (whether its shadow tile views are integers: `VICTORY_SHADOW_TILE_INT`)
+    shadow_tiles::note(container);
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -1048,6 +1054,10 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // (`CS_ShadowTileBalanceRTCost`'s tile loop bounded as the console's
+    // array bounds it: `VICTORY_TILE_BALANCE_CLAMP`, `tile_balance.rs`)
+    let mut native = native;
+    tile_balance::apply(container, &mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').

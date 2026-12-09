@@ -56,6 +56,9 @@ pub use victory_gpu::rootsize;
 /// Streamed chunks final (VICTORY_FINALS), for the run.
 #[cfg(windows)]
 pub use victory_gpu::finals;
+/// Streamed buffers as pieces of our card buffers (VICTORY_PIECES), for the run.
+#[cfg(windows)]
+pub use victory_gpu::pieces;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

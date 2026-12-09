@@ -52,7 +52,7 @@ pub use amd_heap::{
     SizeApart, heap_first_lane, heap_key, heap_line, heap_nonuniform_programs, note_container, set_container_hasher,
     size_handle_apart,
 };
-pub(super) use amd_heap::heap_nonuniform_here;
+pub(super) use amd_heap::{container_name, heap_nonuniform_here};
 #[cfg(test)]
 pub(super) use amd_heap::{TEST_AMD, TEST_FIRST_LANE, TEST_NONUNIFORM};
 
@@ -4792,6 +4792,18 @@ impl<'a> Lower<'a> {
         };
         let a = self.scalar.get(load).filter(|a| a.dynamic.is_none())?;
         Some((a.param, a.offset + 4 * u32::from(*first)))
+    }
+
+    /// The table entry `src` is loaded from: its root parameter's index and
+    /// dword (`VICTORY_SHADOW_TILE_INT`; From lobomfz/VIctory-xmem d5b11d8
+    /// (delacor)).
+    fn table_place(&self, src: &Source) -> Option<(u8, u32)> {
+        let Source::Loaded { load, first } = src else {
+            return None;
+        };
+        let a = self.scalar.get(load)?;
+        let rp = self.x.native.layout.get(a.param)?;
+        (rp.root == RootType::Table && a.dynamic.is_none()).then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
     }
 
     /// See [`Lower::coherent`].
@@ -15803,7 +15815,20 @@ impl<'a> Lower<'a> {
             }
         }
         let c = self.cur;
-        let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
+        // `VICTORY_SHADOW_TILE_INT` (From lobomfz/VIctory-xmem 90e0ffd,
+        // d5b11d8, 77f18c8, 51da983 (delacor), after gamingwithhomie/larp
+        // #730): the shadow passes' scalar R32_UINT views, declared as
+        // what they are and read and written as integers (`shadow_tiles.rs`).
+        let shadow_place = (typed && count == 1 && !d16 && super::shadow_tiles::here())
+            .then(|| self.table_place(src))
+            .flatten();
+        let uint_tile = super::shadow_tiles::tile_view(shadow_place);
+        let uint_index = !store && super::shadow_tiles::index_view(shadow_place, inst.machine.offset);
+        let uint_buffer = uint_tile || uint_index;
+        let uav = uint_tile
+            || store
+            || atomic.is_some()
+            || (!uint_index && used.is_some_and(|u| u.kind == ResourceType::Uav));
         let mut u = if uav { 0x1000 } else { 0 };
         if uav && !typed && self.entry(src).is_some_and(|e| self.coherent.contains(&e)) {
             u |= 0x4000;
@@ -16005,7 +16030,15 @@ impl<'a> Lower<'a> {
                 vals = wide;
             }
             let mut args = Vec::new();
-            let (op, name) = if typed {
+            let (op, name) = if uint_buffer && !*offen && *offset == 0 {
+                // (`VICTORY_SHADOW_TILE_INT`: one unsigned channel; the other
+                // three are written as 0, as a typed store writes all four)
+                super::shadow_tiles::counted();
+                args.push(self.handle(site, src, false, (10 | u, 0x105))?);
+                let zero = self.s.m.i32(0);
+                args.extend([index.unwrap_or(zero), iu, vals[0], zero, zero, zero]);
+                (69, "bufferStore.i32")
+            } else if typed {
                 // shortcut: typed stores are taken to write all four channels
                 // of a float format.
                 if count != 4 || *offen || *offset != 0 {
@@ -16076,8 +16109,22 @@ impl<'a> Lower<'a> {
             if uav {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
-            let h = self.handle(site, src, false, (10 | u, 0x409))?;
             let index = index.unwrap_or(self.s.m.i32(0));
+            if uint_buffer {
+                // (`VICTORY_SHADOW_TILE_INT`: one unsigned channel, its bits)
+                super::shadow_tiles::counted();
+                let h = self.handle(site, src, false, (10 | u, 0x105))?;
+                let i32t = self.s.t.i32;
+                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
+                let Some(Operand::Vector { reg, .. }) = *data else {
+                    return Err("a buffer result");
+                };
+                let x = self.s.m.extract(c, r, 0);
+                self.write(inst, Reg::V(reg), x, guard);
+                return Ok(());
+            }
+            let h = self.handle(site, src, false, (10 | u, 0x409))?;
             self.s.op(
                 c,
                 "bufferLoad.f32",

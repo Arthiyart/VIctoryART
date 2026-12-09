@@ -111,6 +111,7 @@ impl Host {
                     fc.queue.ExecuteCommandLists(&[Some(fc.list.cast()?)]);
                     fc.seq += 1;
                     fc.queue.Signal(&fc.fence, fc.seq)?;
+                    super::hostfix::sent(&fc.fence, fc.seq);
                     if fc.fence.GetCompletedValue() < fc.seq {
                         fc.fence.SetEventOnCompletion(fc.seq, fc.event)?;
                         WaitForSingleObject(fc.event, INFINITE);

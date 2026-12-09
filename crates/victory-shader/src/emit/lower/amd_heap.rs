@@ -164,6 +164,13 @@ pub fn set_container_hasher(hasher: fn(&[u8]) -> u64) {
     let _ = HASHER.set(hasher);
 }
 
+/// The 16-hex-digit name of `container` as a number, if the host gave the
+/// way to make it ([`set_container_hasher`]); for programs patched by name
+/// (`emit/tile_balance.rs`).
+pub(in crate::emit) fn container_name(container: &[u8]) -> Option<u64> {
+    HASHER.get().map(|hash| hash(container))
+}
+
 thread_local! {
     /// Whether the container being translated on this thread is one of
     /// [`heap_nonuniform_programs`] ([`note_container`]).

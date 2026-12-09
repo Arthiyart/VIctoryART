@@ -362,8 +362,11 @@ fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
 }
 
+#[path = "guard_wide.rs"]
+mod guard_wide;
+
 /// Whether the driver's compiler crashes are caught
-/// (`VICTORY_COMPILER_GUARD=0`: not).
+/// (`VICTORY_COMPILER_GUARD=0`: not; `wide`: more of them, [`guard_wide`]).
 fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_COMPILER_GUARD").is_none_or(|v| v != "0"))
@@ -375,6 +378,8 @@ const MAX_SLOTS: usize = 128;
 static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
 static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
+/// The exception's code ([`guard_wide`] catches more than one).
+static FAULT_CODE: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// The event the handler signals (a Win32 handle).
 static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
@@ -402,6 +407,8 @@ impl Compile {
                 jobs.resize(MAX_SLOTS, None);
             }
             jobs[slot] = Some((p.clone(), screens_only));
+            drop(jobs);
+            guard_wide::find_module();
             COMPILING.set(true);
         }
         Compile { slot }
@@ -442,6 +449,7 @@ fn guard_start() {
             return;
         }
         CRASH_EVENT.store(event as usize, Ordering::Release);
+        let wide = guard_wide::init();
         let spawned = std::thread::Builder::new().name("victory-pipeline-watch".into()).spawn(watch);
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "no thread for the driver's compiler crashes: they are not caught");
@@ -451,21 +459,29 @@ fn guard_start() {
         unsafe {
             AddVectoredExceptionHandler(1, Some(compiler_crashed));
         }
-        tracing::info!("the driver's compiler crashing on a worker is caught (VICTORY_COMPILER_GUARD=0: not)");
+        tracing::info!(
+            wide,
+            "the driver's compiler crashing on a worker is caught (VICTORY_COMPILER_GUARD=0: not; =wide: any access, \
+             in-page error, illegal or privileged instruction or division by zero inside amdxc64.dll too)"
+        );
     });
 }
 
 /// The handler: a worker inside a compile read or wrote one of the first
-/// pages. See [`guard_start`].
+/// pages (or, with `VICTORY_COMPILER_GUARD=wide`, faulted inside the
+/// driver's compiler, [`guard_wide`]). See [`guard_start`].
 unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
-    const ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
     const CONTINUE_SEARCH: i32 = 0;
     // SAFETY: the system passes a live record.
     let record = unsafe { &*(*info).ExceptionRecord };
-    if record.ExceptionCode != ACCESS_VIOLATION || record.NumberParameters < 2 || record.ExceptionInformation[1] >= 0x10000 {
+    let code = record.ExceptionCode as u32;
+    let rip = record.ExceptionAddress as u64;
+    let low_page =
+        code == guard_wide::ACCESS_VIOLATION && record.NumberParameters >= 2 && record.ExceptionInformation[1] < 0x10000;
+    if !low_page && !guard_wide::catches(code, rip) {
         return CONTINUE_SEARCH;
     }
     if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
@@ -476,7 +492,9 @@ unsafe extern "system" fn compiler_crashed(
         return CONTINUE_SEARCH;
     }
     let _ = COMPILING.try_with(|c| c.set(false));
-    FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
+    let address = if record.NumberParameters >= 2 { record.ExceptionInformation[1] as u64 } else { 0 };
+    FAULT_ADDR[slot].store(address, Ordering::Relaxed);
+    FAULT_CODE[slot].store(u64::from(code), Ordering::Relaxed);
     #[cfg(target_arch = "x86_64")]
     // SAFETY: the system passes a live context.
     FAULT_RIP[slot].store(unsafe { (*(*info).ContextRecord).Rip }, Ordering::Relaxed);
@@ -520,6 +538,8 @@ fn lost(slot: usize) {
         key = p.key,
         shaders = ?p.shaders,
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
+        at = guard_wide::place(FAULT_RIP[slot].load(Ordering::Relaxed)),
+        code = format_args!("{:#x}", FAULT_CODE[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced"
     );

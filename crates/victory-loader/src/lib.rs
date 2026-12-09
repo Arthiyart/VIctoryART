@@ -39,6 +39,8 @@ pub mod resolve;
 pub mod root_setters;
 #[cfg(windows)]
 pub mod pager_hooks;
+#[cfg(windows)]
+pub mod pieces_title;
 pub mod rt_preset;
 pub mod stream_limits;
 pub mod subrender;
@@ -59,6 +61,8 @@ pub mod tint_lookup;
 #[cfg(windows)]
 mod tls;
 pub mod watchdog;
+#[cfg(windows)]
+pub mod weather_fix;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
