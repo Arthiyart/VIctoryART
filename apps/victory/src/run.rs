@@ -265,6 +265,12 @@ pub fn run(
         // gamingwithhomie/larp #553 and cf2ef8f (Molier).
         // SAFETY: as above.
         unsafe { victory_loader::tint_lookup::apply_asked(image.base(), size) };
+        // The title's fence wait parks on the fence's value instead of
+        // spinning (VICTORY_TITLE_FENCE_WAIT=1), or is only counted (=count);
+        // off without either; hash-checked. From larpcity/larp 25234f6
+        // (ExzoTikStyle).
+        // SAFETY: as above.
+        unsafe { victory_loader::title_fence_wait::apply_asked(image.base(), size) };
         // The title's weather code: the persist flag passed on, the fallback
         // to the season's calendar, the hold checked in its own timebase
         // (weather stuck sunny, or jumping; VICTORY_WEATHER_FIX=1, off

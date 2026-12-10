@@ -382,6 +382,10 @@ pub(crate) use loose_made::line as loose_made_line;
 mod unpin_idle;
 pub(crate) use unpin_idle::tick as unpin_idle;
 
+#[path = "shadow_card_pieces.rs"]
+mod card_pieces;
+pub(crate) use card_pieces::line as card_pieces_line;
+
 #[cfg(test)]
 mod page_cover_tests {
     use super::{COVER_MOST, COVER_TEST, Copied, PAGE, Shadow};
@@ -1612,6 +1616,7 @@ fn card_joins(shadow: &Arc<Shadow>) {
     if let Some(card) = &shadow.card {
         let _ = card.me.set(Arc::downgrade(shadow));
     }
+    card_pieces::joined(shadow); // `VICTORY_CARD_PIECES`, off by default
     let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push((start, end, Arc::downgrade(shadow)));
 }
@@ -1745,7 +1750,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(size);
+    let buffer = card_pieces::card_side(host, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }

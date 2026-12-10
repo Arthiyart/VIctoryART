@@ -177,6 +177,13 @@ fn build() -> [u8; 32] {
             "VICTORY_HEAP_NONUNIFORM",
             "VICTORY_SIZE_HANDLE_APART",
             "VICTORY_MAD64_DWORDS",
+            // Round 22: a wave32 program's lane number in the console wave
+            // (ReTerryDavis/ReVIctory 2fa8ca4), compute in waves of 32 on a
+            // 64-lane host (redoskance/victory-linux-gentoo 3e59e60), biased
+            // raw twin offsets clamped (TrustNo1/Darner c559a49).
+            "VICTORY_MBCNT_WAVE32",
+            "VICTORY_CS_PREFER32",
+            "VICTORY_TWIN_BIAS_CLAMP",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -214,6 +221,12 @@ fn build() -> [u8; 32] {
             "VICTORY_LOOP_EXIT",
             "VICTORY_JOIN_EDGES",
             "VICTORY_BOUNDED_LOOPS",
+            // Native bit field extracts (VictoryX-dev/VictoryX 48b8b2d), normalized fields
+            // and class tests (lobomfz/VIctory-xmem a50ebfb), point samples moved
+            // (Layne/larp 9ffcb88 + f5517fb).
+            "VICTORY_NATIVE_BFE",
+            "VICTORY_NORM_FMA",
+            "VICTORY_POINT_ROUND",
         ] {
             if std::env::var_os(name).is_some_and(|v| v == "1") {
                 bytes.extend_from_slice(name.as_bytes());

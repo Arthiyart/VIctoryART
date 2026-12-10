@@ -24,6 +24,7 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+pub mod denormals;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod frame_rate;
@@ -58,6 +59,7 @@ pub mod title_quiet;
 mod thunks;
 #[cfg(windows)]
 pub mod tint_lookup;
+pub mod title_fence_wait;
 #[cfg(windows)]
 mod tls;
 pub mod watchdog;

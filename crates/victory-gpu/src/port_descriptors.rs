@@ -39,6 +39,8 @@
 
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
+mod take_words;
+
 /// Whether renderer port #2 is on.
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -98,6 +100,10 @@ struct Adopted {
     count: usize,
     slots: &'static [AtomicU8],
     chunks: &'static [AtomicU8],
+    /// The same maps as words, padded to whole chunks / 8 chunks
+    /// ([`take_words`]).
+    slot_words: &'static [AtomicU64],
+    chunk_words: &'static [AtomicU64],
     writers: &'static [AtomicUsize],
 }
 
@@ -116,18 +122,28 @@ fn adopt_now(start: u64, count: u32) -> bool {
         return false;
     }
     let count = count as usize;
-    let leak = |n: usize| -> &'static [AtomicU8] { Box::leak((0..n).map(|_| AtomicU8::new(0)).collect()) };
+    let leak = |n: usize| -> &'static [AtomicU64] { Box::leak((0..n).map(|_| AtomicU64::new(0)).collect()) };
     // (Never freed: a store of the title's may be marking while the heap
-    // goes; a few MB at most.)
-    let slots = leak(count);
-    let chunks = leak(count.div_ceil(CHUNK));
+    // goes; a few MB at most.) Made of 64-bit words, padded to whole chunks,
+    // so `take_words` can read 8 marks at a time; the stores see bytes.
+    let chunk_count = count.div_ceil(CHUNK);
+    let slot_words = leak(chunk_count * (CHUNK / 8));
+    let chunk_words = leak(chunk_count.div_ceil(8));
+    // SAFETY: the words hold at least `count` (and `chunk_count`) zeroed
+    // bytes, leaked; a byte atomic has no alignment the word's lacks.
+    let (slots, chunks): (&'static [AtomicU8], &'static [AtomicU8]) = unsafe {
+        (
+            std::slice::from_raw_parts(slot_words.as_ptr().cast::<AtomicU8>(), count),
+            std::slice::from_raw_parts(chunk_words.as_ptr().cast::<AtomicU8>(), chunk_count),
+        )
+    };
     let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);
     // Last: a store that sees a length sees the rest.
     MARKS.len.store(count as u64 * 32, Release);
-    *adopted = Some(Adopted { start, count, slots, chunks, writers });
+    *adopted = Some(Adopted { start, count, slots, chunks, slot_words, chunk_words, writers });
     tracing::info!(
         start = format_args!("{start:#x}"),
         count,
@@ -186,6 +202,15 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     let a = adopted.as_ref().filter(|a| a.start == start)?;
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut n = 0u64;
+    let words = take_words::mode();
+    if words != take_words::Mode::Bytes {
+        let m = take_words::Maps { slot_words: a.slot_words, chunk_words: a.chunk_words, chunks: a.chunks, count: a.count, chunk: CHUNK };
+        let n = if words == take_words::Mode::Check { take_words::take_checked(&m, a.slots, &mut runs) } else { take_words::take(&m, &mut runs) };
+        TAKEN[0].fetch_add(n, Relaxed);
+        TAKEN[1].fetch_add(1, Relaxed);
+        TAKEN[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        return Some(runs);
+    }
     for (c, chunk) in a.chunks.iter().enumerate() {
         if chunk.load(Relaxed) == 0 {
             continue;
@@ -646,6 +671,7 @@ pub(crate) fn line(frames: f64) {
         tracing::info!("renderer port 2 (VICTORY_PORT_DESCRIPTORS=1): not working, no store of the title's was patched");
         return;
     }
+    take_words::line(frames);
     let writers = {
         let by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         let mut v: Vec<(&String, &u64)> = by.iter().collect();
@@ -758,6 +784,32 @@ mod tests {
         mark(start + 5 * 32);
         assert!(take(start).is_none());
         assert_eq!(MARKS.len.load(Relaxed), 0);
+    }
+
+    /// The adopted heap's maps, marked through the bytes the stores see,
+    /// are taken by words as they were by bytes (`VICTORY_TAKE_WORDS`).
+    #[test]
+    fn adopted_marks_are_taken_by_words_too() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let start = 0x3000_0000u64;
+        assert!(adopt_now(start, 1000));
+        mark(start + 5 * 32);
+        mark(start + 6 * 32);
+        for s in 16..32 {
+            mark(start + s * 32);
+        }
+        mark(start + 999 * 32);
+        let mut runs = Vec::new();
+        {
+            let adopted = ADOPTED.read().unwrap();
+            let a = adopted.as_ref().unwrap();
+            assert_eq!(a.slot_words.len(), 8 * 16);
+            let m = take_words::Maps { slot_words: a.slot_words, chunk_words: a.chunk_words, chunks: a.chunks, count: a.count, chunk: CHUNK };
+            assert_eq!(take_words::take(&m, &mut runs), 19);
+        }
+        assert_eq!(runs, [(5, 2), (16, 16), (999, 1)]);
+        assert_eq!(take(start).unwrap(), []);
+        let_go(start);
     }
 
     #[test]

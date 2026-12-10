@@ -1266,6 +1266,9 @@ pub(crate) struct State {
     /// While the list's tracked states have not moved since, asking again
     /// would record nothing. `None` after `set_targets` or a reset.
     targets_synced: Option<(usize, u64, u32)>,
+    /// What [`State::heap_buffers`] (0) and [`State::heap_strides`] (1)
+    /// gave last (`VICTORY_HEAP_TABLES_CACHE`, [`heap_tables`]).
+    heap_tables: [std::cell::Cell<heap_tables::Entry>; 2],
 }
 
 /// Whether [`State::bind`] skips asking for the targets' states when the
@@ -1278,6 +1281,11 @@ fn target_sync_cache() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_TARGET_SYNC_CACHE").as_deref() != Ok("0"))
 }
+
+/// The most entries a spare state's collection keeps room for
+/// ([`State::take_spare`]): a list of the opening cutscene makes 12,500
+/// tables, and up to 256 spares wait.
+const SPARE_MOST: usize = 1024;
 
 impl Drop for State {
     fn drop(&mut self) {
@@ -1562,6 +1570,7 @@ fn copy_key<T>(copy: &std::sync::Arc<T>) -> usize {
 }
 
 mod heap_sweep;
+mod heap_tables;
 #[cfg(test)]
 mod heap_sweep_tests;
 mod state_dedup;
@@ -2382,11 +2391,28 @@ impl State {
         // From ReTerryDavis/ReVIctory 925ac0a32: the heaps' lock once.
         crate::descriptor::release_dynamic_batch(&self.dynamic);
         self.dynamic.clear();
+        let mut fresh = self.take_collections(usize::MAX);
+        fresh.dynamic = std::mem::take(&mut self.dynamic);
+        // (Kept: what it remembers is of another epoch of the list from
+        // here on, so it is never found again.)
+        fresh.tables_memo = self.tables_memo.take();
+        fresh.pipeline = pipeline as usize;
+        *self = fresh;
+    }
+
+    /// A default state holding this one's collections a list fills again,
+    /// emptied, their allocations kept (those over `most` entries shrunk
+    /// to it). What is left here (dynamic slots, structures held, the
+    /// rest) goes with this state as before.
+    fn take_collections(&mut self, most: usize) -> State {
         let mut fresh = State::default();
         macro_rules! reuse {
             ($($field:ident),*) => {$(
                 fresh.$field = std::mem::take(&mut self.$field);
                 fresh.$field.clear();
+                if fresh.$field.capacity() > most {
+                    fresh.$field.shrink_to(most);
+                }
             )*};
         }
         reuse!(
@@ -2398,17 +2424,19 @@ impl State {
             scissors,
             ambient_tables,
             fresh_tables,
-            dynamic,
             root_srv_slots,
             root_uav_slots
         );
-        // (Kept: what it remembers is of another epoch of the list from
-        // here on, so it is never found again.)
-        fresh.tables_memo = self.tables_memo.take();
         #[cfg(feature = "diagnostics")]
         reuse!(user);
-        fresh.pipeline = pipeline as usize;
-        *self = fresh;
+        fresh
+    }
+
+    /// A cleared state for a list made or detached later, with this one's
+    /// collections (`VICTORY_LIST_REUSE`, `crate::list::spare`): this one
+    /// keeps the rest and goes as before (dropped or retired).
+    pub(crate) fn take_spare(&mut self) -> State {
+        self.take_collections(SPARE_MOST)
     }
 
     /// A number of this recording of the title list, no other recording's
@@ -3661,6 +3689,42 @@ impl State {
     /// slots made already (`victory_shader::emit::SLOT_TABLE_STRIDES`).
     /// From ProjectLeonida/mandy 1bb188cf5
     fn heap_strides(&self, list: &HostList) -> Option<u64> {
+        self.remembered_table(1, list, |s| s.heap_strides_slow(list))
+    }
+
+    /// [`State::heap_buffers`] (`i` 0) or [`State::heap_strides`] (1), the
+    /// address given last for the same host list, recording and heaps
+    /// given back without the slow path (`VICTORY_HEAP_TABLES_CACHE`; with
+    /// `=check` the slow path runs too and is compared).
+    fn remembered_table(&self, i: usize, list: &HostList, slow: impl FnOnce(&Self) -> Option<u64>) -> Option<u64> {
+        let mode = heap_tables::mode();
+        if mode == heap_tables::Mode::Off {
+            return slow(self);
+        }
+        let (at, resets) = (std::ptr::from_ref(list) as usize, list.resets());
+        if let Some(gpu) = self.heap_tables[i].get().hit(at, resets, self.heaps) {
+            heap_tables::hit();
+            if mode == heap_tables::Mode::On {
+                return Some(gpu);
+            }
+            // Both paths keep the table under this key: a list that has not
+            // seen it would have done the work the memory left out.
+            let seen = list.used(gpu as usize | 2);
+            let found = slow(self);
+            if !seen || found != Some(gpu) {
+                heap_tables::differed(gpu, found);
+            }
+            return found;
+        }
+        heap_tables::missed();
+        let found = slow(self);
+        if let Some(gpu) = found {
+            self.heap_tables[i].set(heap_tables::Entry::new(at, resets, self.heaps, gpu));
+        }
+        found
+    }
+
+    fn heap_strides_slow(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
@@ -3691,6 +3755,10 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+        self.remembered_table(0, list, |s| s.heap_buffers_slow(list))
+    }
+
+    fn heap_buffers_slow(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
@@ -6725,7 +6793,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || !vertices_fit(first, count, stride, u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangle vertices outside their buffer");
@@ -8675,12 +8743,31 @@ fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std:
     span.min(cap.saturating_sub(std::time::Duration::from_nanos(spent_ns)))
 }
 
+/// Whether the vertex range `[first, first + count)` fits a buffer of `size`
+/// bytes at `stride` bytes per vertex. The sum is taken in u64: added in u32,
+/// `first + count` wraps, and a wrapped range would pass for a huge draw.
+/// From larpcity/larp fab4a9d (amazedturnip).
+fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
+    let last = u64::from(first) + u64::from(count);
+    last.checked_mul(stride).is_some_and(|len| len <= size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         depth_companion, early_mb_from, pass_span_left, scan_window_from, staging_budget_per_frame, stencil_view,
-        texspk_catchup_from,
+        texspk_catchup_from, vertices_fit,
     };
+
+    /// From larpcity/larp fab4a9d (amazedturnip): a near-max `first` plus a
+    /// small `count` wrapped in u32 and passed the guard; now refused.
+    #[test]
+    fn rectangles_vertices_fit_refuses_wrapping_range() {
+        let (first, count, stride, size) = (0xFFFF_FFF0u32, 0x20u32, 4u64, 4096u64);
+        assert_eq!(u64::from(first.wrapping_add(count)) * stride, 64, "the old wrapped product fit");
+        assert!(!vertices_fit(first, count, stride, size), "a range that wraps in u32 is refused");
+        assert!(vertices_fit(100, 300, 16, 6400), "in-range draws keep passing");
+    }
 
     /// `VICTORY_TEXTURE_SCAN` and `VICTORY_EARLY_TEXTURES_MB` (from
     /// vix0e0e/VIctory-LITE f702b8022): unset as before, held in range.
@@ -8918,6 +9005,31 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// `VICTORY_LIST_REUSE`: a spare state has the collections, emptied, their
+/// room kept up to `SPARE_MOST`; the old state keeps its dynamic slots.
+#[cfg(test)]
+mod list_reuse_tests {
+    #[test]
+    fn list_reuse_take_spare_moves_emptied_collections() {
+        let mut s = super::State::default();
+        s.pipeline = 0x1234;
+        s.heaps = [0x10, 0x20];
+        s.targets.extend([1, 2, 3]);
+        s.viewports.reserve(8);
+        s.target_handles.reserve(super::SPARE_MOST * 4);
+        let room = s.targets.capacity();
+        let spare = s.take_spare();
+        assert_eq!(spare.pipeline, 0);
+        assert_eq!(spare.heaps, [0, 0]);
+        assert!(spare.targets.is_empty());
+        assert_eq!(spare.targets.capacity(), room);
+        assert!(spare.viewports.capacity() >= 8);
+        assert!(spare.target_handles.capacity() <= super::SPARE_MOST * 2, "a big one is shrunk");
+        assert!(s.targets.is_empty(), "moved out");
+        assert_eq!(s.heaps, [0x10, 0x20], "the rest stays");
     }
 }
 

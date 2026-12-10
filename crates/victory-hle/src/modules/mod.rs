@@ -32,6 +32,8 @@ pub mod net;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+pub mod threads;
 pub mod waits;
 pub mod xasync;
 pub mod xg;
@@ -78,6 +80,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // Serves nothing unless VICTORY_DENORMALS=flush or =check.
+    #[cfg(windows)]
+    all.push(threads::module());
     #[cfg(windows)]
     if fidelityfx::serving() {
         all.push(fidelityfx::module());

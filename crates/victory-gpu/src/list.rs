@@ -20,6 +20,12 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 pub(crate) mod thin;
+#[cfg(windows)]
+#[path = "list/barrier_fast.rs"]
+mod barrier_fast;
+#[cfg(windows)]
+pub(crate) use barrier_fast::line as barrier_fast_line;
+mod spare;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -155,6 +161,8 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
+    #[cfg(windows)]
+    barrier_fast::state_lock(); // `VICTORY_BARRIER_FAST=count`, off by default
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
@@ -542,8 +550,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         return;
     }
     let most = idle_most(crate::host::allocator_cap());
-    for (i, Detached { host, _uploads, _state, .. }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, _uploads, mut _state, .. }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
+        // (`VICTORY_LIST_REUSE`: its collections serve another list.)
+        spare::give(&mut _state);
         drop(_state);
         drop(_uploads);
         if !ran.contains(&i) {
@@ -596,7 +606,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 #[cfg(windows)]
 pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
     let most = idle_most(crate::host::allocator_cap());
-    for (i, Detached { host, _uploads, _state, .. }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, _uploads, mut _state, .. }) in lists.into_iter().enumerate() {
+        spare::give(&mut _state);
         crate::host::retire((_state, _uploads, host.take_held()));
         if !pools() || !ran.contains(&i) {
             crate::host::retire(host);
@@ -754,7 +765,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare::fresh());
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -830,7 +841,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::replace(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()), spare::fresh());
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -967,7 +978,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         }),
         #[cfg(windows)]
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = spare::fresh();
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
@@ -1087,55 +1098,79 @@ pub(crate) struct Barrier {
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
-            const BEGIN_ONLY: u32 = 1;
-            if b.flags & BEGIN_ONLY != 0 {
+            if !moves_state(b) {
                 return None;
             }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
             let (texture, before) = list.transition(b.first, wanted)?;
+            Some(moved_barrier(texture, before, b.last as u32))
+        }
+        1 => {
+            // Both ends resolved before either is kept, so a barrier that
+            // fails keeps nothing.
+            let first = if b.first.is_null() { None } else { Some(crate::resource::host_resource(b.first)?) };
+            let second = if b.second == 0 { None } else { Some(crate::resource::host_resource(b.second as This)?) };
+            barrier_keep(list, first);
+            barrier_keep(list, second);
             Some(Barrier {
-                kind: 0,
-                flags: 0,
-                first: texture.as_raw().cast_const().cast(),
-                second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                first: first.map_or(b.first, |h| h.as_raw().cast_const().cast()),
+                second: second.map_or(0, |h| h.as_raw() as usize as u64),
+                ..*b
             })
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
+        2 => {
+            let first = if b.first.is_null() {
+                None
             } else {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
+                Some(match crate::resource::twin_resource(b.first) {
+                    Some(twin) => twin,
+                    None => crate::resource::host_resource(b.first)?,
+                })
+            };
+            barrier_keep(list, first);
+            Some(Barrier { first: first.map_or(b.first, |h| h.as_raw().cast_const().cast()), ..*b })
+        }
         _ => None,
     }
+}
+
+/// Host resources kept by the lists for their alias and UAV barriers
+/// since the last line (`crate::host` `hostfix`'s line once a minute).
+#[cfg(windows)]
+static BARRIER_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a list keeps what its alias and UAV barriers name until it is
+/// reset (`VICTORY_BARRIER_KEEP`, on unless `0`): before, a host texture
+/// named only by a barrier was not held by the list. From
+/// lobomfz/VIctory-xmem e081e62 (Tim-van-Oudheusden).
+#[cfg(windows)]
+pub(crate) fn barrier_keep_on() -> bool {
+    crate::toggled!("VICTORY_BARRIER_KEEP")
+}
+
+/// [`barrier_keep_on`]: keeps `resource` on `list`, once per list.
+#[cfg(windows)]
+fn barrier_keep(list: &crate::host::HostList, resource: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>) {
+    if let Some(resource) = resource
+        && barrier_keep_on()
+        && list.keep_once(resource)
+    {
+        BARRIER_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// [`BARRIER_KEPT`] since the last call.
+#[cfg(windows)]
+pub(crate) fn barrier_kept_take() -> u64 {
+    BARRIER_KEPT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -1257,6 +1292,29 @@ fn full_wait_noted(this: This, host: &[Barrier]) {
     }
 }
 
+/// Whether title barrier `b` moves a texture's state (a transition, not
+/// the first half of a split one: its second half transitions).
+#[cfg(windows)]
+fn moves_state(b: &Barrier) -> bool {
+    const BEGIN_ONLY: u32 = 1;
+    b.kind == 0 && b.flags & BEGIN_ONLY == 0
+}
+
+/// The host transition of `texture` out of `before` for a title barrier to
+/// console state `last`.
+#[cfg(windows)]
+fn moved_barrier(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, before: u32, last: u32) -> Barrier {
+    use windows::core::Interface;
+    let wanted = crate::host::texture_state(last);
+    Barrier {
+        kind: 0,
+        flags: 0,
+        first: texture.as_raw().cast_const().cast(),
+        second: 0xffff_ffff | (u64::from(before) << 32),
+        last: u64::from(crate::host::legal_state(texture, wanted)),
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -1265,6 +1323,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        let _call = barrier_fast::Call::new(count, false);
+        let fast = barrier_fast::on();
         let needs_uav = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         });
@@ -1292,6 +1352,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     slice.len(),
                 )
             };
+            barrier_fast::held_lock();
             // SAFETY: an open list and live resources.
             unsafe { list.list.barriers(host) };
         };
@@ -1299,10 +1360,22 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // (`Barrier` is plain data: no drops.)
             let mut stack = [UAV_BARRIER; 16];
             let mut n = 0usize;
-            for b in barriers {
-                if let Some(hb) = host_barrier(list, b) {
+            {
+                let mut put = |hb: Barrier| {
                     stack[n] = hb;
                     n += 1;
+                };
+                if fast {
+                    barrier_fast::host_barriers(list, barriers, &mut put);
+                } else {
+                    for b in barriers {
+                        if moves_state(b) {
+                            barrier_fast::texture_lock();
+                        }
+                        if let Some(hb) = host_barrier(list, b) {
+                            put(hb);
+                        }
+                    }
                 }
             }
             let (kept, all) = uav_waits(this, &mut stack[..n], needs_uav);
@@ -1313,7 +1386,23 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             }
             submit(&stack[..n]);
             full_wait_noted(this, &stack[..n]);
+        } else if fast {
+            // `VICTORY_BARRIER_FAST=1`: the thread's buffer, kept.
+            barrier_fast::with_scratch(|host| {
+                barrier_fast::host_barriers(list, barriers, &mut |hb| host.push(hb));
+                let (kept, all) = uav_waits(this, host, needs_uav);
+                host.truncate(kept);
+                if all {
+                    host.push(UAV_BARRIER);
+                }
+                submit(host);
+                full_wait_noted(this, host);
+            });
         } else {
+            barrier_fast::allocated();
+            if barrier_fast::counting_now() {
+                barrier_fast::texture_locks(barriers.iter().filter(|b| moves_state(b)).count());
+            }
             let mut host: Vec<Barrier> = barriers
                 .iter()
                 .filter_map(|b| host_barrier(list, b))
@@ -3486,6 +3575,7 @@ pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        let _call = barrier_fast::Call::new(count, true);
         with_state(this, |_, state| state.synced());
         // ([`barrier_filter`]: the title still waits, as far as our own
         // batching knows, but nothing card-wide is recorded.)
@@ -3508,6 +3598,7 @@ pub(super) fn barrier_groups_with_need(this: This, count: u32, need: BarrierNeed
         }
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        barrier_fast::held_lock();
         // SAFETY: an open list.
         unsafe { list.list.barriers(&[barrier]) };
     }

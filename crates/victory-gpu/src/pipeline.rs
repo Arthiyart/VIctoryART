@@ -365,6 +365,10 @@ impl Shader {
                     let len = t.dxil.held.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(t.host.dxil.len(), |c| c.len());
                     KEPT[3].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
                 }
+                // `VICTORY_NATIVE_BFE` / `VICTORY_NORM_FMA` / `VICTORY_POINT_ROUND`: sites so far, once a minute.
+                if let Some(line) = victory_shader::emit::alu_ports_line() {
+                    tracing::info!("{line}");
+                }
                 if done.is_ok() && self.stage == "mesh" && std::env::var_os("VICTORY_MESH_COUNTS").is_some() {
                     // `VICTORY_MESH_COUNTS=exact` (tyr0nsur/Darner b7e8f43e2): so far in this run.
                     let (exact, kept) = victory_shader::emit::mesh_counts_exact_programs();

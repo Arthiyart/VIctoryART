@@ -111,6 +111,9 @@ if not defined VICTORY_STAGING_FREE set "VICTORY_STAGING_FREE=1"
 rem DirectStorage zlib chunks decoded by libdeflate, zlib-rs where it refuses one: 1.97 -> 1.49 ms
 rem a MB, the same bytes (Lucid/Darner d3b9676, a2f351d).
 if not defined VICTORY_INFLATE set "VICTORY_INFLATE=libdeflate"
+rem Lists keep what their alias and UAV barriers name (lobomfz e081e62): a lock on the submit
+rem thread for each, 33.0 ms and 12-13 frames over 50 ms without against 33.4-34.8 and 19-43 with.
+if not defined VICTORY_BARRIER_KEEP set "VICTORY_BARRIER_KEEP=0"
 if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
 if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
 if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"

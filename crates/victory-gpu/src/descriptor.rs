@@ -792,8 +792,11 @@ pub(crate) fn sync_line(frames: f64) {
     crate::title_waits::line(frames);
     crate::lockstat::line(frames);
     crate::shadow::loose_made_line(frames);
+    crate::shadow::card_pieces_line(frames);
+    crate::list::barrier_fast_line(frames);
     batch_free_line(frames);
     host::view_cache_line(frames);
+    host::view_mirror::line(frames);
     view_growth_line();
     // (From ProjectLeonida/mandy 1bb188cf5: and those kept with a bias.)
     let [twins, moved, lost, biased] = [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
@@ -1186,13 +1189,35 @@ pub(crate) fn constant_slots(
     }
 }
 
+/// Card heaps let go after the submissions running at their drop
+/// (`VICTORY_BARRIER_KEEP`), since the last call of [`heaps_retired_take`].
+#[cfg(windows)]
+static HEAPS_RETIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn heaps_retired_take() -> u64 {
+    HEAPS_RETIRED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            heaps.retain(|&(_, _, h)| h != at);
+        }
         crate::port_descriptors::let_go(self.start);
+        // The card's heap (and what its slots keep) goes once the submissions
+        // running now have finished, not at once: they may still read it
+        // (`VICTORY_BARRIER_KEEP`, on unless `0`). From lobomfz/VIctory-xmem
+        // e081e62 (Tim-van-Oudheusden).
+        if crate::list::barrier_keep_on()
+            && let Some(Some(host)) = self.host.take()
+        {
+            crate::host::retire(host);
+            HEAPS_RETIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 

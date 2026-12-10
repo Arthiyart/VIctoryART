@@ -136,6 +136,9 @@ mod twin_bias_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+mod wave_port;
+#[cfg(all(test, windows))]
+mod wave_port_tests;
 pub mod walk;
 
 use crate::dxbc::{Container, FourCC};
@@ -145,7 +148,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    MulLegacy, host_settings, mesh_counts_exact_programs, mul_legacy_mode, set_host_max_wave, set_host_rdna, set_thread_max_wave, with_pixel_mask,
+    MulLegacy, alu_ports_line, host_settings, mesh_counts_exact_programs, mul_legacy_mode, set_host_max_wave, set_host_rdna, set_thread_max_wave, with_pixel_mask,
 };
 pub use lower::{
     SizeApart, heap_first_lane, heap_key, heap_line, heap_nonuniform_programs, note_container, set_container_hasher,
@@ -156,6 +159,7 @@ pub use rayquery::{
     PROBE_STRUCTURE, ray_query_probe,
 };
 pub use rect::rect_list_gs;
+pub use wave_port::{cs_prefer32, mbcnt_wave32, twin_bias_clamp, wave_port_counts};
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RT_COUNTS, RT_DEEP, RT_DEEPEST, RT_DEEP_TURNS, RT_ENDED, RT_HITS, RT_STARTED, RT_STOPPED, RT_TESTS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_CONSTANTS, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_STRUCTURE, SLOT_TABLE_STRIDES, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_STRUCTURE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,

@@ -488,7 +488,17 @@ impl Shader {
         let args = match (at, args.first().and_then(|h| self.twin_bias.get(h)).copied()) {
             (Some(at), Some(bias)) if at < args.len() => {
                 let mut v = args.to_vec();
-                v[at] = self.m.bin(block, super::bitcode::Bin::Add, args[at], bias);
+                if super::wave_port::twin_bias_clamp() {
+                    // `VICTORY_TWIN_BIAS_CLAMP=1`: min(offset, 2^31) first (UMin, 40), so a
+                    // "negative" offset (x - 4 at x = 0) stays past the view, as through an
+                    // unbiased view, instead of reading the bias's bytes before it.
+                    // From TrustNo1/Darner c559a49 (trustno1-coder).
+                    let far = self.m.i32(super::wave_port::TWIN_FAR);
+                    let i32t = self.t.i32;
+                    v[at] = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], far]);
+                    super::wave_port::note(2);
+                }
+                v[at] = self.m.bin(block, super::bitcode::Bin::Add, v[at], bias);
                 moved = v;
                 &moved[..]
             }

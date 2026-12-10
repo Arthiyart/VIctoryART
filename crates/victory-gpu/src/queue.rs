@@ -9,6 +9,8 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 mod behind;
+#[cfg(windows)]
+mod soft;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -204,7 +206,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
-    release_held(false);
+    release_held_soft();
 }
 
 /// A submission to a queue that honours waits, list by list ([`split`]).
@@ -292,7 +294,7 @@ fn submit_split(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just held
     // may be free to run already.
-    release_held(false);
+    release_held_soft();
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -317,7 +319,16 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
-    release_where(&|_| all);
+    release_where(&|_| all, false);
+}
+
+/// [`release_held`]`(false)` for a look made only because a fence may have
+/// moved (after a submission, a queue's wait, the late helper's landing):
+/// with `VICTORY_RELEASE_HELD_SOFT=1` it does not wait for another thread
+/// that is looking already ([`soft`]).
+#[cfg(windows)]
+pub(crate) fn release_held_soft() {
+    release_where(&|_| false, soft::on());
 }
 
 /// Whether a present keeps another queue's wait across one present
@@ -371,7 +382,7 @@ fn release_at_present(this: This) {
                     "a present runs what queues held since the present before (their waits were not met)"
                 );
             }
-            release_where(&|q| stuck.contains(&q));
+            release_where(&|q| stuck.contains(&q), false);
         }
     }
     let now = lock(&WAITING).iter().map(|&q| (q, progress(q))).collect();
@@ -392,7 +403,7 @@ fn stuck_since(
 
 /// [`release_held`], running all that queue `q` holds where `force(q)`.
 #[cfg(windows)]
-fn release_where(force: &dyn Fn(usize) -> bool) {
+fn release_where(force: &dyn Fn(usize) -> bool, soft: bool) {
     if behind::on() {
         // What queues stand at is looked at by the thread that runs them.
         behind::wake();
@@ -404,7 +415,55 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
         return;
     }
     let _looking = crate::timeline::span("looking at what queues hold");
-    let _one = lock(&RELEASING);
+    let try_one = || match RELEASING.try_lock() {
+        Ok(one) => Some(one),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    let mut one = if soft {
+        // The note first: a holder that has just finished sees it.
+        soft::RECHECK.store(true, Ordering::SeqCst);
+        match try_one() {
+            Some(one) => one,
+            None => {
+                soft::backed_off();
+                return;
+            }
+        }
+    } else {
+        lock(&RELEASING)
+    };
+    let mut force = force;
+    loop {
+        if soft::on() {
+            soft::RECHECK.store(false, Ordering::SeqCst);
+        }
+        drain_held(force);
+        if !soft::on() {
+            break;
+        }
+        drop(one);
+        if !soft::RECHECK.load(Ordering::SeqCst) {
+            return;
+        }
+        // A look backed off meanwhile: again, nothing by force. (Taken by
+        // another thread: that one looks.)
+        one = match try_one() {
+            Some(one) => one,
+            None => return,
+        };
+        soft::looked_again();
+        fn none(_: usize) -> bool {
+            false
+        }
+        force = &none;
+    }
+    drop(one);
+}
+
+/// [`release_where`]'s pass, under its lock.
+#[cfg(windows)]
+fn drain_held(force: &dyn Fn(usize) -> bool) {
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
@@ -773,7 +832,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
-        release_held(false);
+        release_held_soft();
         return;
     }
     let _ = this;
@@ -992,7 +1051,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 }
             }
             // The fence may have got there meanwhile.
-            release_held(false);
+            release_held_soft();
         }
     }
     let _ = (this, value);
@@ -1263,6 +1322,16 @@ extern "system" fn present(
                     raw_reads,
                     looks,
                     "shader clean-up in programs translated so far: constant rows moved out of loops (VICTORY_SHADER_OPT 16384, 32768), raw view reads reused across blocks (65536), directory looks reused (131072)"
+                );
+            }
+            // Round 22: `VICTORY_MBCNT_WAVE32`, `VICTORY_CS_PREFER32`, `VICTORY_TWIN_BIAS_CLAMP`.
+            let [lanes, waves32, clamped] = victory_shader::emit::wave_port_counts();
+            if lanes + waves32 + clamped > 0 {
+                tracing::info!(
+                    lanes,
+                    waves32,
+                    clamped,
+                    "in programs translated so far: wave32 lane numbers kept in the console wave (VICTORY_MBCNT_WAVE32), compute programs in waves of 32 on a 64-lane host (VICTORY_CS_PREFER32), raw twin accesses clamped (VICTORY_TWIN_BIAS_CLAMP)"
                 );
             }
             // `VICTORY_LOOP_EXIT`, `VICTORY_BOUNDED_LOOPS`, `VICTORY_JOIN_EDGES`.

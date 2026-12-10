@@ -3051,3 +3051,185 @@ fn mul_legacy_switch_reads_its_modes() {
     assert_eq!(parse_mul_legacy(Some("safe")), MulLegacy::Safe);
     assert_eq!(parse_mul_legacy(Some("guarded-safe")), MulLegacy::Safe);
 }
+
+/// A small xorshift for the random cases below (fixed seed: the same cases each run).
+fn xorshift(state: &mut u32) -> u32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    x
+}
+
+/// `v_bfe_*` / `s_bfe_*` as RDNA runs them: the offset's low 5 bits, the width (5 bits for
+/// VALU, 7 for SALU; from 32 on every bit from the offset), sign-extended from the field's
+/// top bit (from bit 31 where the field runs past it).
+fn bfe_reference(a: u32, off: u32, width: u32, signed: bool) -> u32 {
+    let off = off & 31;
+    if width == 0 {
+        return 0;
+    }
+    if width >= 32 || off + width >= 32 {
+        return if signed { ((a as i32) >> off) as u32 } else { a >> off };
+    }
+    let field = (a >> off) & ((1 << width) - 1);
+    if signed {
+        (((field << (32 - width)) as i32) >> (32 - width)) as u32
+    } else {
+        field
+    }
+}
+
+/// `VICTORY_NATIVE_BFE=1` (From VictoryX-dev/VictoryX 48b8b2d): the native `Ubfe` / `Ibfe`
+/// give what the console's bit field extracts give, on random values, offsets and widths
+/// (variable, through VGPRs and SGPRs) and on constant widths 0 to 31 (VALU) and up to 127
+/// (SALU), on hardware and WARP, with the switch on and (as a check of the reference) off.
+#[test]
+fn native_bfe_matches_rdna_on_random_fields() {
+    let mut state = 0x1234_5678u32;
+    let mut cases = Vec::new();
+    for i in 0..160u32 {
+        let a = match i % 5 {
+            0 => 0x8000_0000 | xorshift(&mut state),
+            1 => xorshift(&mut state) & 0x7FFF_FFFF,
+            _ => xorshift(&mut state),
+        };
+        let off = xorshift(&mut state) % if i % 7 == 0 { 256 } else { 32 };
+        let width = match i % 6 {
+            0 => 0,
+            1 => 32 - (off & 31),
+            _ => xorshift(&mut state) % 33,
+        };
+        cases.push([a, off, width, 0]);
+    }
+    for on in [true, false] {
+        let was = lower::TEST_NATIVE_BFE.replace(Some(on));
+        for (name, op, signed) in [("v_bfe_u32", 0x148u16, false), ("v_bfe_i32", 0x149, true)] {
+            // Variable: v0 = bfe(v1, v2, v3).
+            let shader = build_valu_cs(&vop3(op, 0, vgpr(1), vgpr(2), vgpr(3)));
+            run_cases(&shader, &cases, |backend, _, [a, off, w, _], got| {
+                let want = bfe_reference(a, off, w & 31, signed);
+                assert_eq!(got, want, "{backend} (on={on}): {name}({a:#010x}, {off}, {w}) = {got:#010x}, want {want:#010x}");
+            });
+            // Constant widths (inline constants 0..=31) at variable offsets.
+            for w in [0u32, 1, 5, 8, 16, 24, 31] {
+                let shader = build_valu_cs(&vop3(op, 0, vgpr(1), vgpr(2), 128 + w as u16));
+                run_cases(&shader, &cases[..40], |backend, _, [a, off, ..], got| {
+                    let want = bfe_reference(a, off, w, signed);
+                    assert_eq!(got, want, "{backend} (on={on}): {name}({a:#010x}, {off}, const {w}) = {got:#010x}, want {want:#010x}");
+                });
+            }
+        }
+        for (name, op, signed) in [("s_bfe_u32", 0x27u8, false), ("s_bfe_i32", 0x28, true)] {
+            // Variable: s6 = bfe(s0, s1), the width in bits 16-22 of s1.
+            let packed: Vec<[u32; 4]> = cases
+                .iter()
+                .enumerate()
+                .map(|(i, &[a, off, w, _])| {
+                    let w = if i % 9 == 0 { 32 + (w * 3) % 96 } else { w };
+                    [a, (off & 31) | w << 16, 0, 0]
+                })
+                .collect();
+            let shader = build_valu_cs(&[sop2(op, 6, 0, 1), vop1(0x001, 0, sgpr(6))]);
+            run_cases(&shader, &packed, |backend, _, [a, b, ..], got| {
+                let want = bfe_reference(a, b, b >> 16 & 0x7F, signed);
+                assert_eq!(got, want, "{backend} (on={on}): {name}({a:#010x}, {b:#x}) = {got:#010x}, want {want:#010x}");
+            });
+            // Constant (literal) offset and width, widths past 31 included.
+            for (off, w) in [(0u32, 0u32), (3, 7), (12, 20), (31, 1), (20, 12), (8, 32), (4, 100)] {
+                let shader = build_valu_cs(&[sop2(op, 6, 0, 0xFF), off | w << 16, vop1(0x001, 0, sgpr(6))]);
+                run_cases(&shader, &cases[..20], |backend, _, [a, ..], got| {
+                    let want = bfe_reference(a, off, w, signed);
+                    assert_eq!(got, want, "{backend} (on={on}): {name}({a:#010x}, off {off}, width {w}) = {got:#010x}, want {want:#010x}");
+                });
+            }
+        }
+        lower::TEST_NATIVE_BFE.set(was);
+    }
+}
+
+/// `VICTORY_NORM_FMA=1` (From lobomfz/VIctory-xmem a50ebfb): normalized buffer fields decode
+/// by the product as the correctly rounded quotient, their ends exactly +-1.0, as in the
+/// test of the integer form above. Asserted on hardware: the product is exact where the
+/// host fuses its multiply-add (AMD's compiler does); WARP's misses are reported only.
+#[test]
+fn norm_fma_loads_correctly_rounded_quotients() {
+    let was = lower::TEST_NORM_FMA.replace(Some(true));
+    let x = 0;
+    for (format, bits, signed) in [(1u8, 8u32, false), (7, 16, false), (2, 8, true), (8, 16, true), (50, 10, false), (51, 10, true)] {
+        let shader = tbuffer_load_of_v1(x, format);
+        let cases: Vec<[u32; 4]> = normalized_codes(bits).iter().map(|&a| [a, 0, 0, 0]).collect();
+        let mut warp_misses = 0;
+        run_cases(&shader, &cases, |backend, _, [a, ..], got| {
+            let want = if signed {
+                let top = (1i32 << (bits - 1)) - 1;
+                let s = ((a << (32 - bits)) as i32) >> (32 - bits);
+                (s.max(-top) as f32 / top as f32).to_bits()
+            } else {
+                (a as f32 / ((1u32 << bits) - 1) as f32).to_bits()
+            };
+            if backend == "warp" {
+                warp_misses += u32::from(got != want);
+                return;
+            }
+            assert_eq!(got, want, "{backend}: {bits}-bit (signed {signed}) normalized {a:#x} loads as {got:#010x}, want {want:#010x}");
+        });
+        if warp_misses > 0 {
+            eprintln!("warp: format {format}: {warp_misses} codes off by the product (no fused multiply-add)");
+        }
+    }
+    lower::TEST_NORM_FMA.set(was);
+}
+
+/// `VICTORY_NORM_FMA=1`: `v_cmp_class_f32` / `_f16` with a constant mask, as ranges, give
+/// the mask's bit for each class. From lobomfz/VIctory-xmem a50ebfb (its test).
+#[test]
+fn class_with_constant_masks_matches_rdna2() {
+    let was = lower::TEST_NORM_FMA.replace(Some(true));
+    let masks: &[u32] = &[
+        0x000, 0x3FF, 0x204, 0x003, 0x207, 0x1F8, 0x060, 0x0F0, 0x108, 0x30C, 0x1FB, 0x264, 0x168, 0x29B,
+        0x200, 0x004, 0x040, 0x020, 0x03C, 0x3C0, 0x1FF, 0x240, 0x001, 0x002,
+    ];
+    let f32_classes: &[(u32, u32)] = &[
+        (0x7F80_0001, 0),
+        (0xFFBF_FFFF, 0),
+        (0x7FC0_0000, 1),
+        (0xFFFF_FFFF, 1),
+        (0xFF80_0000, 2),
+        (0xBF80_0000, 3),
+        (0x8000_0001, 4),
+        (0x8000_0000, 5),
+        (0x0000_0000, 6),
+        (0x0000_0001, 7),
+        (0x3F80_0000, 8),
+        (0x7F80_0000, 9),
+    ];
+    let f16_classes: &[(u32, u32)] = &[
+        (0x7C01, 0),
+        (0xFDFF, 0),
+        (0x7E00, 1),
+        (0xFE01, 1),
+        (0xFC00, 2),
+        (0xBC00, 3),
+        (0x8001, 4),
+        (0x8000, 5),
+        (0x0000, 6),
+        (0x0001, 7),
+        (0x3C00, 8),
+        (0x7C00, 9),
+    ];
+    let [c0, c1] = vop3(0x101, 0, 0x80, 0x81, sgpr(6));
+    for &mask in masks {
+        for (op, classes, width) in [(0x088u16, f32_classes, "f32"), (0x08f, f16_classes, "f16")] {
+            let [w0, w1] = vop3(op, 6, vgpr(1), 0xFF, 0);
+            let shader = build_valu_cs(&[w0, w1, mask, c0, c1]);
+            let inputs: Vec<[u32; 4]> = classes.iter().map(|&(b, _)| [b, 0, 0, 0]).collect();
+            run_cases(&shader, &inputs, |backend, i, inp, got| {
+                let want = u32::from((mask >> classes[i].1) & 1 != 0);
+                assert_eq!(got, want, "{backend}: v_cmp_class_{width}({:#010x}, {mask:#05x}) = {got}, want {want}", inp[0]);
+            });
+        }
+    }
+    lower::TEST_NORM_FMA.set(was);
+}

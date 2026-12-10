@@ -142,6 +142,9 @@ impl Port {
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
             std::thread::spawn(move || {
+                // `VICTORY_DENORMALS`: it runs the title's callbacks.
+                #[cfg(windows)]
+                victory_loader::denormals::title_thread();
                 loop {
                     match worker.take(1000, || false) {
                         Some(task) => task.run(false),
@@ -324,6 +327,9 @@ impl Pool {
     }
 
     fn work(&self) {
+        // `VICTORY_DENORMALS`: it runs the title's callbacks.
+        #[cfg(windows)]
+        victory_loader::denormals::title_thread();
         let mut state = lock(&self.state);
         loop {
             while state.tasks.is_empty() {

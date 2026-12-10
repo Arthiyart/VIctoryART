@@ -516,7 +516,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                     fence.SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE::default())?;
                 } else {
                     fence.SetEventOnCompletion(target, event)?;
-                    WaitForSingleObject(event, INFINITE);
+                    card_wait::wait(event);
                 }
             }
             MAPPED[3].fetch_add(u64::from(!send), Ordering::Relaxed);
@@ -526,7 +526,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             a.queue.Signal(&a.fence, a.value)?;
             if a.fence.GetCompletedValue() < a.value {
                 a.fence.SetEventOnCompletion(a.value, a.event)?;
-                WaitForSingleObject(a.event, INFINITE);
+                card_wait::wait(a.event);
             }
         }
     }
@@ -1539,7 +1539,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         // SAFETY: the clock's fence and this thread's event.
         unsafe {
             if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+                card_wait::wait(event);
             }
         }
         seen = target;
@@ -8390,7 +8390,7 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
         fail(format_args!("{context}: SetEventOnCompletion({target}) failed: {e}"));
     }
     // SAFETY: as above.
-    let status = unsafe { WaitForSingleObject(event, INFINITE) };
+    let status = unsafe { card_wait::wait(event) };
     if status != windows::Win32::Foundation::WAIT_OBJECT_0 {
         fail(format_args!("{context}: fence wait failed: {status:?}"));
     }
@@ -8492,7 +8492,7 @@ fn late_helper() {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
             land();
             helping.next("helper: looking at what queues hold");
-            crate::queue::release_held(false);
+            crate::queue::release_held_soft();
             continue;
         };
         // The card first, without the submission lock: the submitting
@@ -8513,7 +8513,7 @@ fn late_helper() {
             host.settle(&mut submitted, WHY_CARD_DONE);
         }
         land();
-        crate::queue::release_held(false);
+        crate::queue::release_held_soft();
     }
 }
 
@@ -9083,9 +9083,11 @@ mod pace;
 mod pieces_send;
 mod panel;
 pub(crate) mod place;
+mod barrier_states;
 // From bymsec/victory-rx580 6a174a4 / 33699a5, from ITzNomadic/VIctory ce8f46eb (GPL-3).
 mod reap;
 mod hostfix;
+mod card_wait;
 pub(crate) mod rec;
 // From zortos293/XSEmu ed58ff898d and a87bdabd8f: the refreshes' time split.
 pub(crate) mod refresh_split;
@@ -10948,7 +10950,7 @@ impl Host {
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    card_wait::wait(event);
                     return Ok(behind);
                 }
                 // (GPU profile: timed on the direct queue only.)
@@ -10968,7 +10970,7 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                card_wait::wait(event);
                 if let Some(p) = prof {
                     p.done();
                 }
@@ -11326,7 +11328,7 @@ impl Host {
                     signaled(*submitted);
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    card_wait::wait(self.event);
                     stood(waiting);
                     working(was_working);
                     if let Some(p) = prof {
@@ -11928,7 +11930,7 @@ impl Host {
                             working(false);
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
+                            card_wait::wait(self.event);
                             stood(waiting);
                             working(true);
                         }
@@ -13222,7 +13224,7 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        card_wait::wait(self.event);
                         stood(started);
                         working(true);
                     }
@@ -14289,34 +14291,8 @@ impl HostList {
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
-        // SAFETY: as in `crate::resource::host_resource`; the list's states
-        // hold the copy from here on.
-        let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
-        let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
-                self.state_moves.fetch_add(1, Ordering::Relaxed);
-                // DEPTH_READ, NON_PIXEL_SHADER_RESOURCE, PIXEL_SHADER_RESOURCE.
-                const READ_ONLY: u32 = 0x20 | 0x40 | 0x80;
-                if (srv_cache() || crate::draw::tables_memo_lean()) && wanted != 0 && wanted & !READ_ONLY == 0 {
-                    // (`write_epoch` stays.)
-                    self.epoch.store(next_epoch(), Ordering::Relaxed);
-                } else {
-                    self.changed_something();
-                }
-                None
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                if before != wanted {
-                    self.state_moves.fetch_add(1, Ordering::Relaxed);
-                    self.changed_something();
-                }
-                (before != wanted).then_some((texture, before))
-            }
-        }
+        self.transition_held(&mut states, copy, wanted)
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,

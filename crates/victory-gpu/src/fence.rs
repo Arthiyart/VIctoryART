@@ -257,6 +257,23 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     waiters.push((value, event as usize));
     S_OK
 }
+/// With the title's fence wait parked on values (`VICTORY_TITLE_FENCE_WAIT=1`,
+/// `victory-loader`'s `title_fence_wait`), wakes the title's threads parked on
+/// `value` after a store of it. Read once.
+// From larpcity/larp 25234f6 (ExzoTikStyle)
+fn parking() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TITLE_FENCE_WAIT").is_ok_and(|v| v.trim() == "1"))
+}
+fn wake_parked(value: &AtomicU64) {
+    if parking() {
+        #[cfg(windows)]
+        // SAFETY: an address; nothing is read or written there.
+        unsafe {
+            windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const *value).cast())
+        };
+    }
+}
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
@@ -264,6 +281,7 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    wake_parked(&fence.value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
@@ -282,7 +300,7 @@ pub(crate) fn set(this: This, value: u64) {
 // From ScarlettPort 4939e7974 (= trustno1-coder/VIctory-NVIDIA 85c425a9)
 pub(crate) fn written(at: usize, bytes: usize) {
     let events = crate::toggled!("VICTORY_FENCE_WRITE_EVENTS");
-    if !events && BLOCKED.load(Ordering::SeqCst) == 0 {
+    if !events && BLOCKED.load(Ordering::SeqCst) == 0 && !parking() {
         return;
     }
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -295,6 +313,7 @@ pub(crate) fn written(at: usize, bytes: usize) {
     // SAFETY: a live fence: one being dropped is taken off the list first,
     // under the lock held here.
     let fence = unsafe { &*(fence as *const Fence) };
+    wake_parked(&fence.value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     let value = fence.value.load(Ordering::Acquire);
     if events {

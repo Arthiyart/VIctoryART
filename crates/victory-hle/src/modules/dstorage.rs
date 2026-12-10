@@ -571,8 +571,11 @@ struct Scheduler {
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
-/// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+/// console's: about 10x per level, counted against request sizes. Four
+/// classes: real-time (priority 2) has its own clock instead of sharing
+/// high's. From larpcity/larp f9d8aee (vanya890, #4014).
+const PRIORITY_CLASSES: usize = 4;
+const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 /// [`small_first`]: how many smaller reads may start past a read that does
@@ -622,9 +625,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; PRIORITY_CLASSES],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; PRIORITY_CLASSES],
     /// Since the last debug summary: requests, bytes written, time spent
     /// running them.
     done: (u64, u64, std::time::Duration),
@@ -687,9 +690,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     blocked: None,
                     passed: 0,
                     passed_since: None,
-                    clock: [0; 3],
+                    clock: [0; PRIORITY_CLASSES],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; PRIORITY_CLASSES],
                     done: Default::default(),
                     refused: 0,
                     bcpack: Default::default(),
@@ -1105,10 +1108,22 @@ impl Lanes {
     }
 }
 
+/// The highest queue priority kept apart: 2 keeps real-time as its own class
+/// (default), `VICTORY_DSTORAGE_REALTIME=0` folds it into high as before.
+/// From larpcity/larp f9d8aee (vanya890, #4014).
+fn realtime_top() -> i8 {
+    static TOP: OnceLock<i8> = OnceLock::new();
+    *TOP.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DSTORAGE_REALTIME").is_none_or(|v| v != "0");
+        tracing::info!(on, "dstorage: real-time queues as their own class (VICTORY_DSTORAGE_REALTIME)");
+        if on { 2 } else { 1 }
+    })
+}
+
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority.clamp(-1, realtime_top()).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -2519,9 +2534,9 @@ mod tests {
             blocked: None,
             passed: 0,
             passed_since: None,
-            clock: [0; 3],
+            clock: [0; PRIORITY_CLASSES],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; PRIORITY_CLASSES],
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
@@ -2582,6 +2597,35 @@ mod tests {
     fn push_read(l: &mut Lanes, id: u64, size: u32) {
         read(l, id, ZLIB, size);
         l.submit(id, false);
+    }
+
+    // VICTORY_DSTORAGE_REALTIME: from larpcity/larp f9d8aee (vanya890, #4014).
+    #[test]
+    fn queue_priority_preserves_all_four_console_classes() {
+        let classes = [-1, 0, 1, 2].map(|priority| Lane::new(priority, 8).class);
+        assert_eq!(classes, [0, 1, 2, 3]);
+        assert_eq!(Lane::new(i8::MIN, 8).class, 0);
+        assert_eq!(Lane::new(i8::MAX, 8).class, 3);
+    }
+
+    #[test]
+    fn realtime_lane_has_its_own_virtual_clock_after_high_starts() {
+        let mut l = lanes(32 << 20);
+        l.lanes.insert(1, Lane::new(1, 8));
+        l.lanes.insert(2, Lane::new(1, 8));
+        l.lanes.insert(3, Lane::new(2, 8));
+        push_read(&mut l, 1, 1 << 20);
+        push_read(&mut l, 2, 1 << 20);
+        push_read(&mut l, 3, 1 << 20);
+        // The first high read ties at virtual time zero and starts before
+        // real-time. Once high's class clock moves, real-time must win over
+        // the other high lane; the old three-class clamp merged them.
+        let high = l.start().expect("high-priority read starts");
+        assert_eq!(high.lane, 1);
+        l.finish(&high, Ok(()));
+        let realtime = l.start().expect("real-time read starts next");
+        assert_eq!(realtime.lane, 3);
+        l.finish(&realtime, Ok(()));
     }
 
     #[test]
@@ -2732,7 +2776,9 @@ mod tests {
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 4096));
         l.lanes.insert(1, Lane::new(1, 4096));
-        l.lanes.insert(2, Lane::new(2, 4096)); // real-time: as high
+        // Real-time: a class of its own (VICTORY_DSTORAGE_REALTIME, from
+        // larpcity/larp f9d8aee), no longer as high.
+        l.lanes.insert(2, Lane::new(2, 4096));
         for _ in 0..400 {
             for id in 0..3 {
                 read(&mut l, id, 0, 4096);
@@ -2740,15 +2786,15 @@ mod tests {
         }
         (0..3).for_each(|id| l.submit(id, false));
         let mut started = [0u32; 3];
-        for _ in 0..330 {
+        for _ in 0..333 {
             let job = l.start().unwrap();
             started[job.lane as usize] += 1;
             l.finish(&job, Ok(()));
         }
-        // Normal gets about a tenth of what high and real-time get together.
-        assert_eq!(started[1] + started[2], 300, "{started:?}");
-        assert_eq!(started[0], 30, "{started:?}");
-        assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+        // Each class gets about ten times what the one below gets.
+        assert!(started[2].abs_diff(300) <= 2, "{started:?}");
+        assert!(started[1].abs_diff(30) <= 1, "{started:?}");
+        assert!(started[0].abs_diff(3) <= 1, "{started:?}");
     }
 
     #[test]

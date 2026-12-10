@@ -19,6 +19,7 @@ mod sampler_views;
 mod srgb_typeless;
 mod unpin;
 mod va_reuse;
+pub(crate) mod view_mirror;
 pub(crate) use unpin::{REMADE as UNPIN_REMADE, recheck as unpin_recheck, remake_window as unpin_remake_window, unpin_idle_buffers};
 
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
@@ -209,6 +210,8 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// `VICTORY_VIEW_MIRROR`: our copy of `strides`' dwords ([`view_mirror`]).
+    view_mirror: view_mirror::Mirror,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -3082,6 +3085,7 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let view_mirror = view_mirror::Mirror::new(strides.is_some(), (count + extra) as usize);
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
         let h = HostHeap {
             id: NEXT_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -3110,6 +3114,7 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
+            view_mirror,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: TextureShards::new(queued.clone(), if sampler { 1 } else { texture_shards() }),
@@ -4589,10 +4594,10 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(view.map_or(0, view_stride_word)) };
-            write_view_address(*data, index, view);
+            // (Inside the mapping; shaders read it while we write: a dword,
+            // either value is one the slot had.)
+            self.view_mirror.stride(*data, index, view.map_or(0, view_stride_word));
+            write_view_address(&self.view_mirror, *data, index, view);
         }
         let was = if stride.is_some() {
             self.buffers.put(index);
@@ -4713,10 +4718,10 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // single aligned dword: either value is one the slot had, and
-            // dynamic slots are this list's until its submission finishes).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            // (Inside the mapping; shaders read it while we write: a single
+            // aligned dword, either value is one the slot had, and dynamic
+            // slots are this list's until its submission finishes.)
+            self.view_mirror.stride(*data, index, word);
         }
     }
 
@@ -4737,7 +4742,7 @@ impl HostHeap {
                 let word = at.read_volatile();
                 let biased = with_twin_bias(word, bias);
                 if biased != word {
-                    at.write_volatile(biased);
+                    self.view_mirror.stride(*data, index, biased);
                 }
             }
         }
@@ -5234,14 +5239,10 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe {
-                (*data as *mut u32)
-                    .add(index as usize)
-                    .write_volatile(victory_shader::emit::SLOT_CONSTANTS)
-            };
-            write_view_address(*data, index, None);
+            // (Inside the mapping; shaders read it while we write: a dword,
+            // either value is one the slot had.)
+            self.view_mirror.stride(*data, index, victory_shader::emit::SLOT_CONSTANTS);
+            write_view_address(&self.view_mirror, *data, index, None);
         }
     }
 
@@ -5905,19 +5906,13 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
 /// after the strides in the mapping at `data`
 /// (`victory_shader::emit::VIEW_ADDRESSES`): shaders that pick a view at a
 /// computed index and read its address as a pointer read it there.
-fn write_view_address(data: usize, index: u32, view: Option<&View>) {
-    use victory_shader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
-    if index >= SLOT_STRIDES_COUNT {
+fn write_view_address(mirror: &view_mirror::Mirror, data: usize, index: u32, view: Option<&View>) {
+    if index >= victory_shader::emit::SLOT_STRIDES_COUNT {
         return;
     }
-    let address = view.and_then(view_address).unwrap_or(0);
-    let at = (data + VIEW_ADDRESSES as usize) as *mut u32;
-    // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read it
-    // while we write (each dword is one the slot had or has).
-    unsafe {
-        at.add(2 * index as usize).write_volatile(address as u32);
-        at.add(2 * index as usize + 1).write_volatile((address >> 32) as u32);
-    }
+    // (Inside the mapping, `SLOT_STRIDES_BYTES`; shaders read it while we
+    // write: each dword is one the slot had or has.)
+    mirror.address(data, index, view.and_then(view_address).unwrap_or(0));
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -8502,11 +8497,11 @@ mod tests {
         (desc[1], desc[4], desc[5]) = (STRUCTURE, 0x1234_5600, 0x42);
         let view = View::Shader(0, Some(desc));
         assert_eq!(view_address(&view), Some(0x42_1234_5600));
-        write_view_address(data, 7, Some(&view));
-        write_view_address(data, 8, None);
-        write_view_address(data, SLOT_STRIDES_COUNT - 1, Some(&view));
+        write_view_address(&view_mirror::Mirror::new(false, 0), data, 7, Some(&view));
+        write_view_address(&view_mirror::Mirror::new(false, 0), data, 8, None);
+        write_view_address(&view_mirror::Mirror::new(false, 0), data, SLOT_STRIDES_COUNT - 1, Some(&view));
         // Past the table: nothing written.
-        write_view_address(data, SLOT_STRIDES_COUNT, Some(&view));
+        write_view_address(&view_mirror::Mirror::new(false, 0), data, SLOT_STRIDES_COUNT, Some(&view));
         let at = VIEW_ADDRESSES as usize / 4;
         assert_eq!(table[at + 14..at + 18], [0x1234_5600, 0x42, 0, 0]);
         assert_eq!(table[at + 12..at + 14], [0xdead_beef; 2], "slot 6 untouched");

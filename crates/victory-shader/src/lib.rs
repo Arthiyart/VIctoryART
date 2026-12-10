@@ -98,7 +98,10 @@ pub mod structure;
 /// indices non-uniform, `VICTORY_HEAP_NONUNIFORM`, and in compute programs a
 /// buffer's size query on a handle of its own, ggwp/Darner 99cf2274,
 /// `VICTORY_SIZE_HANDLE_APART`.)
-pub const TRANSLATOR_VERSION: u32 = 16;
+/// (17: on a host with 64-lane waves a wave32 pixel or vertex program's own
+/// lane number (`v_mbcnt` of all lanes) masked to 0..31, ReTerryDavis/ReVIctory
+/// 2fa8ca4, `VICTORY_MBCNT_WAVE32`.)
+pub const TRANSLATOR_VERSION: u32 = 17;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

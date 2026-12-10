@@ -156,19 +156,27 @@ const FATAL: [i32; 6] = [
 /// changes frequency.
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
     // SAFETY: the system passes valid exception pointers; the faulting
-    // instruction's bytes are readable, as the CPU just fetched them.
+    // instruction's bytes are readable within its page, as the CPU just fetched them.
     unsafe {
         let record = &*(*info).ExceptionRecord;
         let context = &mut *(*info).ContextRecord;
         if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
             return false;
         }
+        // Only bytes inside the faulting instruction's page are read, before
+        // anything is matched: the next page may not be mapped. From
+        // MasterWolf/Darner 58dc153 (MasterWolf).
         let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => return clzero(context),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
-            [0x0f, 0x01, 0xfd] => {
+        let room = 0x1000 - (context.Rip as usize & 0xfff);
+        let mut bytes = [0u8; 32];
+        let n = room.min(bytes.len());
+        std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
+        let bytes = &bytes[..n];
+        match bytes.get(..3) {
+            Some([0x0f, 0x01, 0xfc]) => return clzero(context),
+            Some([0x0f, 0x01, 0xfa]) => {}
+            Some([0x0f, 0x01, 0xfb]) => std::thread::yield_now(),
+            Some([0x0f, 0x01, 0xfd]) => {
                 // Flags are left as they are: a Zen 3 changes none, for
                 // known counters or not (measured in user mode).
                 let known = context.Rcx as u32 <= 1;
@@ -177,13 +185,7 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                 context.Rdx = cycles >> 32;
             }
             _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
-                let room = 0x1000 - (context.Rip as usize & 0xfff);
-                let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
-                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
-                if let Some(pass) = clwb_loop(&bytes[..n])
+                if let Some(pass) = clwb_loop(bytes)
                     && let Some(end) =
                         clwb_loop_end(*gpr(context, pass.base), *gpr(context, pass.limit))
                 {
@@ -195,12 +197,12 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     context.Rip += pass.len as u64;
                     return true;
                 }
-                if let Some(len) = clwb_len(&bytes[..n]) {
+                if let Some(len) = clwb_len(bytes) {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
                     return true;
                 }
-                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
+                let Some(len) = sse4a(bytes, &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
                 context.Rip += len as u64;
@@ -434,33 +436,34 @@ pub(crate) fn cmp_flags(a: u64, b: u64) -> u32 {
 pub(crate) const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
-/// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefix = b(0);
-    let (rex, at) = if b(1) & 0xf0 == 0x40 {
-        (b(1), 2)
-    } else {
-        (0, 1)
-    };
-    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
+/// the saved XMM registers; returns the instruction's length. `code` holds
+/// the bytes left in the instruction's page: a short slice gives `None`.
+/// From MasterWolf/Darner 58dc153 (MasterWolf).
+fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
+    let prefix = *code.first()?;
+    let b1 = *code.get(1)?;
+    let (rex, at) = if b1 & 0xf0 == 0x40 { (b1, 2) } else { (0, 1) };
+    let op = *code.get(at + 1)?;
+    if !matches!(prefix, 0x66 | 0xf2) || *code.get(at)? != 0x0f || !matches!(op, 0x78 | 0x79) {
         return None;
     }
-    let modrm = b(at + 2);
+    let modrm = *code.get(at + 2)?;
     if modrm >> 6 != 3 {
         return None;
     }
     let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
     let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = b(at + 1) == 0x78;
+    let immediate = op == 0x78;
     let (fields, len) = if immediate {
-        ((b(at + 3), b(at + 4)), at + 5)
+        ((*code.get(at + 3)?, *code.get(at + 4)?), at + 5)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
         let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
         ((f as u8, (f >> 8) as u8), at + 3)
     };
+    if len > code.len() {
+        return None;
+    }
     let (n, at_bit) = (u32::from(fields.0 & 63), u32::from(fields.1 & 63));
     let bits = if n == 0 { 64 } else { n };
     let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
@@ -479,9 +482,19 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // A null pointer, record or context is passed on, not read. From
+    // Lucid/Darner 1dd4e0c (Lucid), from larpcity/larp dee0d4f (#2213).
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: not null; the system passes an EXCEPTION_POINTERS structure.
+    let pointers = unsafe { &*info };
+    if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
-    // SAFETY: the system passes valid exception pointers.
-    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
+    // SAFETY: the record was checked above.
+    if unsafe { (*pointers.ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
         let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {
@@ -530,63 +543,160 @@ unsafe fn instruction_bytes(at: usize) -> String {
 const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
 const CPP_MAGIC: usize = 0x1993_0520;
 
+/// `buf.len()` bytes of this process from `at`, through the kernel, which
+/// refuses a page that cannot be read instead of faulting: whether all of
+/// them were read. From MasterWolf/Darner 58dc153 (MasterWolf).
+fn read_memory(at: usize, buf: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0usize;
+    // SAFETY: a read into our own buffer of its length; the kernel checks
+    // the source.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), at as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut read)
+    } != 0;
+    ok && read == buf.len()
+}
+
+fn read_u32(at: usize) -> Option<u32> {
+    let mut buf = [0u8; 4];
+    read_memory(at, &mut buf).then(|| u32::from_le_bytes(buf))
+}
+
+fn read_usize(at: usize) -> Option<usize> {
+    let mut buf = [0u8; size_of::<usize>()];
+    read_memory(at, &mut buf).then(|| usize::from_le_bytes(buf))
+}
+
+/// A C string of at most 256 bytes (longer ones are cut there).
+fn read_cstr(at: usize) -> Option<String> {
+    const MAX_LEN: usize = 256;
+    let mut bytes = Vec::new();
+    for offset in 0..MAX_LEN {
+        let mut b = 0u8;
+        if !read_memory(at.checked_add(offset)?, std::slice::from_mut(&mut b)) {
+            return None;
+        }
+        if b == 0 {
+            break;
+        }
+        bytes.push(b);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// What a C++ throw threw: the decorated name of its type, then its value
 /// where that names the cause (an integer, e.g. an HRESULT; a standard
-/// exception's message).
-///
-/// # Safety
-/// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
-unsafe fn thrown(p: &[usize]) -> String {
-    // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
-    // type array at +12 (count, then type RVAs), each type's descriptor at
-    // +4, whose decorated name starts at +16; the object is at `p[1]`.
-    unsafe {
-        let rva = |at: usize| (at as *const u32).read_unaligned() as usize;
-        let types = p[3] + rva(p[2] + 12);
-        let name = |i: usize| {
-            let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char)
-                .to_string_lossy()
-        };
-        let first = name(0);
-        let value = match &*first {
-            // int, unsigned, long (HRESULT), unsigned long
-            ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
-                format!(" = {:#010x}", (p[1] as *const u32).read_unaligned())
-            }
-            // std::exception keeps its message after the table pointer.
-            _ if (0..rva(types)).any(|i| name(i) == ".?AVexception@std@@") => {
-                let message = (p[1] as *const *const std::ffi::c_char).add(1).read();
-                if message.is_null() {
-                    String::new()
-                } else {
-                    format!(": {}", std::ffi::CStr::from_ptr(message).to_string_lossy())
-                }
-            }
-            _ => String::new(),
-        };
-        format!("{first}{value}")
+/// exception's message). Every read goes through [`read_memory`], so a
+/// rethrow (`p[2]` 0), metadata that is null or cannot be read, or a count of
+/// catchable types that is 0 or past 64 gives `None` instead of a second
+/// fault inside the reporter; an object or a message that cannot be read
+/// leaves out only the value. From Lucid/Darner 1dd4e0c (Lucid), from
+/// larpcity/larp dee0d4f (#2213), and MasterWolf/Darner 58dc153 (MasterWolf).
+fn thrown(p: &[usize]) -> Option<String> {
+    if p.len() < 4 || p[0] != CPP_MAGIC || p[2] == 0 || p[3] == 0 {
+        return None;
     }
+    // A corrupted count must not make the handler walk an unbounded array.
+    const MAX_CATCHABLE_TYPES: usize = 64;
+    let rva = |at: usize| -> Option<usize> {
+        if at == 0 {
+            return None;
+        }
+        let value = read_u32(at)? as usize;
+        (value != 0).then_some(value)
+    };
+    // The throw's ThrowInfo, its RVAs relative to `p[3]`: catchable type
+    // array at +12 (count, then type RVAs), each type's descriptor at +4,
+    // whose decorated name starts at +16; the object is at `p[1]`.
+    let types = p[3].checked_add(rva(p[2].checked_add(12)?)?)?;
+    let count = read_u32(types)? as usize;
+    if count == 0 || count > MAX_CATCHABLE_TYPES {
+        return None;
+    }
+    let name = |i: usize| -> Option<String> {
+        let entry = types.checked_add(4usize.checked_add(i.checked_mul(4)?)?)?;
+        let catchable = p[3].checked_add(rva(entry)?)?;
+        let descriptor = p[3].checked_add(rva(catchable.checked_add(4)?)?)?;
+        // The decorated name begins after the two pointer-sized header fields.
+        read_cstr(descriptor.checked_add(16)?)
+    };
+    // The first entry is read only once the count has been checked.
+    let first = name(0)?;
+    let value = match first.as_str() {
+        // int, unsigned, long (HRESULT), unsigned long
+        ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
+            read_u32(p[1]).map_or_else(String::new, |v| format!(" = {v:#010x}"))
+        }
+        // std::exception keeps its message after the table pointer.
+        _ if (0..count).any(|i| name(i).as_deref() == Some(".?AVexception@std@@")) => {
+            if p[1] == 0 {
+                String::new()
+            } else {
+                p[1].checked_add(size_of::<usize>())
+                    .and_then(read_usize)
+                    .filter(|&message| message != 0)
+                    .and_then(read_cstr)
+                    .map_or_else(String::new, |message| format!(": {message}"))
+            }
+        }
+        _ => String::new(),
+    };
+    Some(format!("{first}{value}"))
+}
+
+/// An access violation's kind and address, and what is there; an AV record
+/// with fewer than the two parameters those need says so instead. From
+/// Lucid/Darner 1dd4e0c (Lucid), from larpcity/larp dee0d4f (#2213).
+fn access_violation_detail(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> String {
+    if record.NumberParameters < 2 {
+        return format!(
+            " (access violation details unavailable: {} exception parameter(s))",
+            record.NumberParameters
+        );
+    }
+    let p = record.ExceptionInformation;
+    let kind = match p[0] {
+        0 => "read",
+        1 => "write",
+        _ => "execute",
+    };
+    format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
 }
 
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
-    // SAFETY: the system passes valid exception pointers.
+    // A null pointer, record or context is said, not read. From
+    // Lucid/Darner 1dd4e0c (Lucid), from larpcity/larp dee0d4f (#2213).
+    let missing = if info.is_null() {
+        Some("null exception pointers")
+    // SAFETY: not null; the system passes an EXCEPTION_POINTERS structure.
+    } else if unsafe { (*info).ExceptionRecord.is_null() || (*info).ContextRecord.is_null() } {
+        Some("exception record or context is null")
+    } else {
+        None
+    };
+    if let Some(missing) = missing {
+        let text = format!("VIctory: {what}: {missing}\n");
+        eprint!("{text}");
+        if to_file {
+            append_to_log(&text);
+        }
+        return;
+    }
+    // SAFETY: both pointers were checked above and come from the system.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
-        let kind = match p[0] {
-            0 => "read",
-            1 => "write",
-            _ => "execute",
-        };
-        format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
+        access_violation_detail(record)
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
-        // SAFETY: a live MSVC throw.
-        format!(" (C++ {} thrown)", unsafe { thrown(&p) })
+        match thrown(&p) {
+            Some(thrown) => format!(" (C++ {thrown} thrown)"),
+            None => " (C++ exception metadata unavailable)".into(),
+        }
     } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
         // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
         format!(" (code {})", unsafe { instruction_bytes(at) })
@@ -679,7 +789,9 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        // (Checked: an rsp near the top wrapped past the stack. From
+        // MasterWolf/Darner 58dc153.)
+        if rsp < low || rsp.checked_add(8).is_none_or(|end| end > high) {
             break;
         }
         let mut image = 0;
@@ -1503,6 +1615,178 @@ mod tests {
             let end = page.add(0x1000 - 3);
             end.copy_from_nonoverlapping(code.as_ptr(), 3);
             assert_eq!(instruction_bytes(end as usize), "0f 01 fd");
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    // From MasterWolf/Darner 58dc153 (MasterWolf).
+    #[test]
+    fn unwind_into_stops_cleanly_when_rsp_near_usize_max() {
+        // SAFETY: a zeroed CONTEXT is valid test input.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = 0x1234_5678;
+        for rsp in [u64::MAX - 4, u64::MAX - 7] {
+            context.Rsp = rsp;
+            let mut frames = Vec::with_capacity(MAX_FRAMES);
+            unwind_into(context, 0, usize::MAX, &mut frames);
+            assert_eq!(frames, [0x1234_5678]);
+        }
+    }
+
+    // From MasterWolf/Darner 58dc153 (MasterWolf).
+    #[test]
+    fn sse4a_handles_short_page_tail_slices() {
+        let mut xmm = [M128A { Low: 0, High: 0 }; 16];
+        // Truncated slices give None without touching xmm.
+        assert_eq!(sse4a(&[], &mut xmm), None);
+        assert_eq!(sse4a(&[0x66], &mut xmm), None);
+        assert_eq!(sse4a(&[0x66, 0x0f], &mut xmm), None);
+        assert_eq!(sse4a(&[0x66, 0x0f, 0x78], &mut xmm), None);
+        assert_eq!(sse4a(&[0x66, 0x0f, 0x78, 0xc0], &mut xmm), None);
+        assert_eq!(sse4a(&[0x66, 0x0f, 0x78, 0xc0, 0x08], &mut xmm), None);
+        // Register `extrq xmm1, xmm0` (4 bytes): 8 bits at bit 4.
+        xmm[0].Low = 0x0408;
+        xmm[1].Low = 0x0ff0;
+        assert_eq!(sse4a(&[0x66, 0x0f, 0x79, 0xc8], &mut xmm), Some(4));
+        assert_eq!(xmm[1].Low, 0xff);
+        // Immediate `extrq xmm0, 8, 4` (6 bytes).
+        xmm[0].Low = 0x0ff0;
+        assert_eq!(sse4a(&[0x66, 0x0f, 0x78, 0xc0, 0x08, 0x04], &mut xmm), Some(6));
+        assert_eq!(xmm[0].Low, 0xff);
+        // Register `insertq xmm1, xmm0` (4 bytes): 8 bits at bit 8.
+        xmm[0] = M128A { Low: 0xab, High: 0x0808 };
+        xmm[1].Low = 0x0011_0022;
+        assert_eq!(sse4a(&[0xf2, 0x0f, 0x79, 0xc8], &mut xmm), Some(4));
+        assert_eq!(xmm[1].Low, 0x0011_ab22);
+    }
+
+    // From MasterWolf/Darner 58dc153 (MasterWolf) and Lucid/Darner 1dd4e0c (Lucid).
+    #[test]
+    fn thrown_handles_rethrow_and_invalid_pointers_safely() {
+        use std::mem::offset_of;
+        assert_eq!(thrown(&[]), None);
+        assert_eq!(thrown(&[CPP_MAGIC, 0, 0]), None);
+        // A rethrow (`p[2] == 0`).
+        assert_eq!(thrown(&[CPP_MAGIC, 0, 0, 0]), None);
+        // An unreadable ThrowInfo, with a null and then a non-null image base.
+        assert_eq!(thrown(&[CPP_MAGIC, 0x1000, 0x1000, 0]), None);
+        assert_eq!(thrown(&[CPP_MAGIC, 0x1000, 0x1000, 0x1000]), None);
+
+        #[repr(C)]
+        struct MockThrow {
+            throw_info: [u32; 4],
+            catchable_array: [u32; 3],
+            ct0: [u32; 2],
+            ct1: [u32; 2],
+            td0: [u8; 48],
+            td1: [u8; 48],
+        }
+        let mut mock = MockThrow {
+            throw_info: [0, 0, 0, offset_of!(MockThrow, catchable_array) as u32],
+            catchable_array: [0, offset_of!(MockThrow, ct0) as u32, offset_of!(MockThrow, ct1) as u32],
+            ct0: [0, offset_of!(MockThrow, td0) as u32],
+            ct1: [0, offset_of!(MockThrow, td1) as u32],
+            td0: [0; 48],
+            td1: [0; 48],
+        };
+        let base = (&raw const mock) as usize;
+        let throw_info = base + offset_of!(MockThrow, throw_info);
+        // No catchable types.
+        assert_eq!(thrown(&[CPP_MAGIC, 0, throw_info, base]), None);
+        // An integer throw (`.H`), then one whose object cannot be read.
+        mock.catchable_array[0] = 1;
+        mock.td0[16..19].copy_from_slice(b".H\0");
+        let int_val: u32 = 0x1234_5678;
+        assert_eq!(
+            thrown(&[CPP_MAGIC, (&raw const int_val) as usize, throw_info, base]),
+            Some(".H = 0x12345678".into())
+        );
+        assert_eq!(thrown(&[CPP_MAGIC, 0x1000, throw_info, base]), Some(".H".into()));
+        // A std::exception subclass with a good, a null and an unreadable message.
+        #[repr(C)]
+        struct MockStdException {
+            vptr: usize,
+            what: usize,
+        }
+        let runtime_err = b".?AVruntime_error@std@@\0";
+        let std_exc = b".?AVexception@std@@\0";
+        mock.catchable_array[0] = 2;
+        mock.td0[16..16 + runtime_err.len()].copy_from_slice(runtime_err);
+        mock.td1[16..16 + std_exc.len()].copy_from_slice(std_exc);
+        let exc = MockStdException { vptr: 0, what: c"boom".as_ptr() as usize };
+        assert_eq!(
+            thrown(&[CPP_MAGIC, (&raw const exc) as usize, throw_info, base]),
+            Some(".?AVruntime_error@std@@: boom".into())
+        );
+        assert_eq!(thrown(&[CPP_MAGIC, 0, throw_info, base]), Some(".?AVruntime_error@std@@".into()));
+        let bad_exc = MockStdException { vptr: 0, what: 0x1000 };
+        assert_eq!(
+            thrown(&[CPP_MAGIC, (&raw const bad_exc) as usize, throw_info, base]),
+            Some(".?AVruntime_error@std@@".into())
+        );
+        // Too many catchable types (a corrupt count).
+        std::hint::black_box(&mut mock).catchable_array[0] = 65;
+        assert_eq!(thrown(&[CPP_MAGIC, 0, throw_info, base]), None);
+    }
+
+    // From Lucid/Darner 1dd4e0c (Lucid), from larpcity/larp dee0d4f (#2213).
+    #[test]
+    fn access_violation_without_two_parameters_has_no_memory_detail() {
+        // SAFETY: EXCEPTION_RECORD is a C record; zero is a valid empty value.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        for count in [0, 1] {
+            record.NumberParameters = count;
+            assert_eq!(
+                access_violation_detail(&record),
+                format!(" (access violation details unavailable: {count} exception parameter(s))")
+            );
+        }
+    }
+
+    // From Lucid/Darner 1dd4e0c (Lucid), from larpcity/larp dee0d4f (#2213).
+    #[test]
+    fn handler_ignores_null_exception_pointers_record_or_context() {
+        // SAFETY: a null pointer is refused before any read.
+        assert_eq!(unsafe { handler(std::ptr::null_mut()) }, EXCEPTION_CONTINUE_SEARCH);
+        // SAFETY: C records; zero is a valid empty value.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        let mut pointers = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: null_mut() };
+        // SAFETY: a null record or context is refused before any read.
+        assert_eq!(unsafe { handler(&mut pointers) }, EXCEPTION_CONTINUE_SEARCH);
+        pointers.ExceptionRecord = null_mut();
+        pointers.ContextRecord = &mut context;
+        // SAFETY: as above.
+        assert_eq!(unsafe { handler(&mut pointers) }, EXCEPTION_CONTINUE_SEARCH);
+    }
+
+    // From MasterWolf/Darner 58dc153 (MasterWolf).
+    #[test]
+    fn an_instruction_in_the_last_bytes_of_a_page_is_declined_without_reading_past_it() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        // SAFETY: two pages of ours, the second unreadable so reading past the first faults.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            let mut old = 0;
+            let guard = page.add(0x1000).cast();
+            assert_ne!(VirtualProtect(guard, 0x1000, PAGE_NOACCESS, &mut old), 0);
+            // `ud2` in the last 2 bytes, then a lone `0f` in the last byte:
+            // shorter than the 3 bytes every AMD-only form starts with.
+            for insn in [&[0x0f, 0x0b][..], &[0x0f][..]] {
+                let end = page.add(0x1000 - insn.len());
+                end.copy_from_nonoverlapping(insn.as_ptr(), insn.len());
+                let mut record: EXCEPTION_RECORD = std::mem::zeroed();
+                record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+                let mut context: CONTEXT = std::mem::zeroed();
+                context.Rip = end as u64;
+                let mut pointers = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context };
+                assert!(!emulate_amd_only(&mut pointers));
+                assert_eq!(context.Rip, end as u64);
+            }
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
     }

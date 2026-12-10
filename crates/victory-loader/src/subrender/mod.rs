@@ -68,7 +68,7 @@
 #[cfg(windows)]
 mod after;
 #[cfg(windows)]
-mod detour;
+pub(crate) mod detour;
 pub mod layout;
 mod relocate;
 #[cfg(windows)]

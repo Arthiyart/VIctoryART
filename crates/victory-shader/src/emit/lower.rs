@@ -48,6 +48,12 @@ pub(super) use movrel::TEST_MOVREL_ARRAY;
 /// Heap handles written for AMD's compiler, `v_mad_u64_u32`'s carry on its dwords
 /// (From ReTerryDavis/ReVIctory 087d7d9, ggwp/Darner f2fca56f and 99cf2274, Vect/veccnf 03e1d3b).
 mod amd_heap;
+/// `VICTORY_NATIVE_BFE`, `VICTORY_NORM_FMA` and `VICTORY_POINT_ROUND` (From VictoryX-dev/VictoryX
+/// 48b8b2d, lobomfz/VIctory-xmem a50ebfb, Layne/larp 9ffcb88 + f5517fb).
+mod alu_ports;
+pub use alu_ports::alu_ports_line;
+#[cfg(test)]
+pub(super) use alu_ports::{TEST_NATIVE_BFE, TEST_NORM_FMA};
 pub use amd_heap::{
     SizeApart, heap_first_lane, heap_key, heap_line, heap_nonuniform_programs, note_container, set_container_hasher,
     size_handle_apart,
@@ -2952,7 +2958,10 @@ impl<'a> Lower<'a> {
             // lane-constant masks), nor when LDS may be shared within the console wave without
             // barriers (a group over 32 threads with LDS): those still need 64-lane waves.
             // (`ds_bpermute` stays in its half: From Vice-Tay 9bb7dbf, `VICTORY_BPERMUTE_HALF`.)
-            if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
+            // `VICTORY_CS_PREFER32=1`: on a 64-lane host too, but only where no exchange or
+            // split LDS is needed (From redoskance/victory-linux-gentoo 3e59e60 (redoskance)).
+            let prefer32 = host_max_wave() != 32 && super::wave_port::cs_prefer32();
+            if wave == 64 && (host_max_wave() == 32 || prefer32) && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -2960,11 +2969,17 @@ impl<'a> Lower<'a> {
                         || n.starts_with("ds_permute")
                         || n.starts_with("ds_bpermute") && !bpermute_half()
                         || reads_mask_as_data(x.st, i)
+                        // (with 64-lane host waves the first lane is the console wave's,
+                        // `VICTORY_FORCE_WAVE64`: kept so under `VICTORY_CS_PREFER32`)
+                        || prefer32 && n == "v_readfirstlane_b32" && force_wave64()
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
-                } else {
+                    if host_max_wave() != 32 {
+                        super::wave_port::note(1);
+                    }
+                } else if host_max_wave() == 32 {
                     // (Groups of several console waves too: each console wave is two host
                     // waves, which exchange through their own pair of dwords.)
                     // LDS the console shares within its one wave without barriers: split into
@@ -6587,6 +6602,9 @@ impl<'a> Lower<'a> {
     /// field that runs past bit 31 extends from bit 31, as the hardware
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+        if alu_ports::native_bfe() {
+            return self.bfe_native(a, off, width, signed);
+        }
         let c = self.cur;
         let (k31, k32, zero, one, ones) = (
             self.s.m.i32(31),
@@ -10574,6 +10592,17 @@ impl<'a> Lower<'a> {
             // may divide through a reciprocal and land just below 1.0: RDNA
             // 4 loaded 16_16_UNORM's 65535 as the half 0x3BFF, not 0x3C00.
             let x = match numeric {
+                // `VICTORY_NORM_FMA=1` (From lobomfz/VIctory-xmem a50ebfb): one product
+                // and one fused multiply-add, the ends exact without a select (AMD hosts only).
+                Numeric::Unorm if (2..=16).contains(&w) && alu_ports::norm_product_on() => {
+                    let q = self.norm_fma_unorm(field, w);
+                    float(self, q)
+                }
+                Numeric::Snorm if (3..=17).contains(&w) && alu_ports::norm_product_on() => {
+                    let s = signed(self);
+                    let q = self.norm_fma_snorm(s, w);
+                    float(self, q)
+                }
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
                     let q = if w <= 16 {
@@ -14117,13 +14146,17 @@ impl<'a> Lower<'a> {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
+                let mut every_lane = false;
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
                     let host = match v.src.first() {
-                        Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Const(193)) => {
+                            every_lane = true;
+                            true
+                        }
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -14138,7 +14171,17 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if every_lane && !self.x.native.wave64 && host_max_wave() != 32 && super::wave_port::mbcnt_wave32() {
+                    // A wave32 program's own lane number is 0..31 on the console; a host
+                    // that runs pixel waves of 64 lanes (AMD RDNA) puts two console waves
+                    // in one, and unmasked every lane from 32 to 63 reads 32: glass that
+                    // dithers its light grid by lane number showed horizontal bands on 4
+                    // of every 8 rows. `VICTORY_MBCNT_WAVE32=0`: as before.
+                    // From ReTerryDavis/ReVIctory 2fa8ca4 (SovietBearz0r), from larp #2257 92a4c6b (popgirl993).
+                    lane = m31(self, lane);
+                    super::wave_port::note(0);
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -14168,7 +14211,7 @@ impl<'a> Lower<'a> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
         let c = self.cur;
         let r = match ty {
-            "f32" | "f16" if op == "class" => {
+            "f32" | "f16" if op == "class" => 'class: {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
                 let f16 = ty == "f16";
@@ -14191,6 +14234,13 @@ impl<'a> Lower<'a> {
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
+                // `VICTORY_NORM_FMA=1`: a constant mask as one or two range compares (From
+                // lobomfz/VIctory-xmem a50ebfb).
+                if alu_ports::norm_fma()
+                    && let Some(r) = self.class_by_ranges(x, mask, f16)
+                {
+                    break 'class r;
+                }
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
                     (10, 15, 0x1F, 0x03FF, 0x0200)
@@ -15235,6 +15285,25 @@ impl<'a> Lower<'a> {
                     let k26 = self.s.m.i32(26);
                     os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
                 }
+            }
+            // `VICTORY_POINT_ROUND=1` (From Layne/larp 9ffcb88 + f5517fb): a point sample at
+            // a named level through an immediate sampler that rounds; not for texel
+            // coordinates, cubes, gathers or samplers from the heap or control flow.
+            if op == 62
+                && !*unorm
+                && kind != 5
+                && alu_ports::point_round()
+                && let Source::Constant(w) = ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && alu_ports::point_rounds(w0, w2)
+            {
+                let lod = if name == "image_sample_l" {
+                    let x = addr_packed(self, coord_base, coords)?;
+                    Some(to_float(self, x))
+                } else {
+                    None
+                };
+                self.point_round_coords(h, &mut cs, spatial, [w0, w1, w2, w3], lod);
             }
             let mut args = vec![h, sh];
             args.extend(&cs);

@@ -150,6 +150,15 @@ pub(super) fn line() {
     let [maps, waits, us, most] = TILES.each_ref().map(|a| a.swap(0, Relaxed));
     let [skipped, calls] = crate::draw::state_dedup_take();
     let [none_access, none_strict] = crate::list::sync_none_take();
+    // Round 22: VICTORY_BARRIER_KEEP and VICTORY_CARD_WAIT_BOUND.
+    let (barrier_kept, heaps_retired) = (crate::list::barrier_kept_take(), crate::descriptor::heaps_retired_take());
+    let [slow_waits, slowest] = super::card_wait::slow_take();
+    tracing::info!(
+        "last minute: barrier resources kept by their lists {barrier_kept}, card heaps let go after the card {heaps_retired} \
+         (VICTORY_BARRIER_KEEP: {}); card waits past 1 s {slow_waits}, longest {slowest} s (VICTORY_CARD_WAIT_BOUND: {})",
+        if crate::list::barrier_keep_on() { "on" } else { "off" },
+        if super::card_wait::bound() { "on" } else { "off" },
+    );
     tracing::info!(
         "last minute: {maps} tile mappings of reserved buffers, {waits} waits for our other queues put ahead of them, {} us a \
          mapping, at most {most} (VICTORY_TILES_AFTER_COPIES: {}); fixed-function state calls skipped as unchanged {skipped} of \

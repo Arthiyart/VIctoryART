@@ -927,6 +927,33 @@ impl Module {
         }
     }
 
+    /// The bits of an integer the program computes from constants alone (integer
+    /// operations on constants, up to `depth` deep), before the folding pass has run:
+    /// for a lowering that takes a shorter form for a constant (`VICTORY_NATIVE_BFE`).
+    pub(crate) fn int_fold(&self, v: V, depth: u32) -> Option<u64> {
+        if let Some((_, k)) = self.int_k(v) {
+            return Some(k);
+        }
+        let V::Inst(i) = v else { return None };
+        let inst = self.insts.get(i as usize)?;
+        let Op::Bin(op, a, b) = &inst.op else { return None };
+        let bits = self.int_bits(inst.ty).filter(|_| depth > 0)?;
+        let (x, y) = (self.int_fold(*a, depth - 1)?, self.int_fold(*b, depth - 1)?);
+        let amount = u32::try_from(y).ok().filter(|&y| y < bits);
+        let r = match op {
+            Bin::Add => x.wrapping_add(y),
+            Bin::Sub => x.wrapping_sub(y),
+            Bin::Mul => x.wrapping_mul(y),
+            Bin::And => x & y,
+            Bin::Or => x | y,
+            Bin::Xor => x ^ y,
+            Bin::Shl => x << amount?,
+            Bin::LShr => x >> amount?,
+            _ => return None,
+        };
+        Some(r & mask(bits))
+    }
+
     /// An integer constant's width and value (the bits of that width).
     pub(crate) fn int_k(&self, v: V) -> Option<(u32, u64)> {
         let V::Const(i) = v else { return None };

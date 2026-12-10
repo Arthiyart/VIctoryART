@@ -33,6 +33,12 @@
 //! (`crate::residency::small_host_ram`) or under the commit's low line or
 //! memory pressure, none under the commit floor or when commit is critical;
 //! no new block is made then (a buffer is its own, as before).
+//!
+//! A third kind ([`CARD`], `VICTORY_CARD_PIECES=1`, `crate::shadow`): card
+//! sides of title buffers' copies, in blocks of the card's own memory that no
+//! CPU maps. A piece used before cannot be zeroed by the CPU there: its taker
+//! is told ([`card_buffer`]) and sends the whole piece up from its CPU side.
+//! From Voidopcode/Vilocity abfc5f3 and e9769b2 (Voidopcode).
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -48,6 +54,8 @@ use super::{BLOCK, Piece, Pool, lock, now};
 pub(crate) const UPLOAD: usize = 0;
 /// Buffers in the PC's memory that the CPU maps write-back and shaders write.
 pub(crate) const SHARED: usize = 1;
+/// Buffers in the card's own memory that shaders write and no CPU maps.
+pub(crate) const CARD: usize = 2;
 
 /// The largest buffer placed in a block.
 pub(crate) const MOST: u64 = 4 << 20;
@@ -121,7 +129,7 @@ impl Small {
     }
 }
 
-static SMALL: [Small; 2] = [Small::new(UPLOAD), Small::new(SHARED)];
+static SMALL: [Small; 3] = [Small::new(UPLOAD), Small::new(SHARED), Small::new(CARD)];
 
 /// A buffer's piece on its way back: in its pool's [`Small::back`] when
 /// dropped.
@@ -218,6 +226,8 @@ fn give_back_with(buffer: &ID3D12Resource, small: &'static Small, piece: Piece, 
 fn properties(kind: usize) -> D3D12_HEAP_PROPERTIES {
     if kind == UPLOAD {
         D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }
+    } else if kind == CARD {
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
     } else {
         D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -248,19 +258,43 @@ fn block(device: &ID3D12Device, kind: usize) -> Option<ID3D12Heap> {
         return None;
     }
     let heap = heap?;
-    let what = if kind == UPLOAD { crate::host::NewMemory::UploadBuffer } else { crate::host::NewMemory::SharedBuffer };
+    let what = match kind {
+        UPLOAD => crate::host::NewMemory::UploadBuffer,
+        CARD => crate::host::NewMemory::UnorderedAccessBuffer,
+        _ => crate::host::NewMemory::SharedBuffer,
+    };
     if let Err(e) = crate::host::resident(device, &heap, what).and_then(|()| crate::host::mapped(device)) {
         tracing::warn!(error = %e, kind, "a block of small buffers is not resident");
         return None;
     }
-    crate::host::name(&heap, || if kind == UPLOAD { "a block of upload buffers" } else { "a block of shared buffers" }.into());
+    crate::host::name(&heap, || {
+        match kind {
+            UPLOAD => "a block of upload buffers",
+            CARD => "a block of card buffers",
+            _ => "a block of shared buffers",
+        }
+        .into()
+    });
     Some(heap)
 }
 
 /// A buffer of `size` bytes of `kind` placed in a block of `small`, mapped,
 /// all zeros, and its piece; `gone` is called with the piece when the device
-/// destroys the buffer. `None`: too big, or the host refused.
+/// destroys the buffer. `None`: too big, or the host refused. A [`CARD`]
+/// buffer is not mapped (null) and is zeros only if its piece is new: see
+/// [`place_again`].
 fn place(device: &ID3D12Device, small: &'static Small, size: u64, gone: fn(&'static Small, Piece)) -> Option<(ID3D12Resource, *mut u8, Piece)> {
+    place_again(device, small, size, gone).map(|(buffer, data, piece, _)| (buffer, data, piece))
+}
+
+/// [`place`], and whether the piece was used before (a [`CARD`] one then
+/// holds what its last buffer left there).
+fn place_again(
+    device: &ID3D12Device,
+    small: &'static Small,
+    size: u64,
+    gone: fn(&'static Small, Piece),
+) -> Option<(ID3D12Resource, *mut u8, Piece, bool)> {
     let len = piece_len(size)?;
     let kind = small.kind;
     let (piece, heap, again) = small.pool().take(len, ALIGN, now(), || block(device, kind))?;
@@ -278,15 +312,17 @@ fn place(device: &ID3D12Device, small: &'static Small, size: u64, gone: fn(&'sta
     let state = if kind == UPLOAD { D3D12_RESOURCE_STATE_GENERIC_READ } else { D3D12_RESOURCE_STATE_COMMON };
     let mut made: Option<ID3D12Resource> = None;
     let mut data = std::ptr::null_mut();
+    let card = kind == CARD;
     // SAFETY: the piece is no one else's; the heap lives while a piece of it
     // is taken (and the buffer holds it too).
     let result = unsafe {
         device.CreatePlacedResource(&heap, piece.start, &desc, state, None, &mut made).and_then(|()| {
-            made.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data))
+            let made = made.as_ref().ok_or_else(windows::core::Error::empty)?;
+            if card { Ok(()) } else { made.Map(0, None, Some(&mut data)) }
         })
     };
     let buffer = match (result, made) {
-        (Ok(()), Some(buffer)) if !data.is_null() => buffer,
+        (Ok(()), Some(buffer)) if card || !data.is_null() => buffer,
         (result, made) => {
             if let Err(e) = result {
                 tracing::warn!(error = %e, kind, size, "no small buffer placed in a block");
@@ -301,8 +337,13 @@ fn place(device: &ID3D12Device, small: &'static Small, size: u64, gone: fn(&'sta
     if !give_back_with(&buffer, small, piece, gone) {
         return None;
     }
-    crate::wset::heap_mapped(data.cast_const().cast(), piece.len, if kind == UPLOAD { crate::wset::Heap::Upload } else { crate::wset::Heap::Shared });
     small.held.fetch_add(piece.len, Ordering::Relaxed);
+    if card {
+        #[cfg(feature = "diagnostics")]
+        crate::book::made(&buffer, || "a card buffer in a block".into());
+        return Some((buffer, std::ptr::null_mut(), piece, again));
+    }
+    crate::wset::heap_mapped(data.cast_const().cast(), piece.len, if kind == UPLOAD { crate::wset::Heap::Upload } else { crate::wset::Heap::Shared });
     let data = data.cast::<u8>();
     if again {
         // SAFETY: the mapping holds the buffer's bytes, which are ours alone.
@@ -310,7 +351,7 @@ fn place(device: &ID3D12Device, small: &'static Small, size: u64, gone: fn(&'sta
     }
     #[cfg(feature = "diagnostics")]
     crate::book::made(&buffer, || if kind == UPLOAD { "an upload buffer in a block" } else { "a shared buffer in a block" }.into());
-    Some((buffer, data, piece))
+    Some((buffer, data, piece, again))
 }
 
 /// A buffer of `size` bytes of `kind` ([`UPLOAD`], [`SHARED`]) placed in a
@@ -323,10 +364,28 @@ pub(crate) fn buffer(device: &ID3D12Device, kind: usize, size: u64) -> Option<(I
     place(device, &SMALL[kind], size, retired).map(|(buffer, data, _)| (buffer, data))
 }
 
+/// A buffer of `size` bytes in the card's own memory that shaders write,
+/// placed in a block of [`CARD`], and whether its piece was used before
+/// (then it holds what the last buffer there left: the caller sends it up
+/// whole); `None`: too big or no room, the caller makes one of its own.
+/// The piece comes back as the others do, once the submissions that may read
+/// it have run ([`crate::host::retire`]).
+pub(crate) fn card_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, bool)> {
+    piece_len(size)?;
+    place_again(device, &SMALL[CARD], size, retired).map(|(buffer, _, _, again)| (buffer, again))
+}
+
+/// Bytes of blocks of card buffers and of their pieces buffers hold.
+pub(crate) fn card_memory() -> [u64; 2] {
+    [lock(&SMALL[CARD].pool).blocks() as u64 * BLOCK, SMALL[CARD].held.load(Ordering::Relaxed)]
+}
+
 /// Makes free what came back and lets go of empty blocks past `limit` (asked
-/// once a second, [`super::room`]).
+/// once a second, [`super::room`]; one at most of card buffers, which hold
+/// the card's memory).
 pub(crate) fn room(tick: u64, limit: usize) {
     for small in &SMALL {
+        let limit = if small.kind == CARD { limit.min(1) } else { limit };
         let back = std::mem::take(&mut *small.back.lock().unwrap_or_else(|e| e.into_inner()));
         let gone = match small.pool.try_lock() {
             Ok(mut pool) => {
@@ -497,5 +556,39 @@ mod tests {
         // SAFETY: the test's own event, waited on no more.
         let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
         eprintln!("small buffers placed in blocks, copied on the card and placed again");
+    }
+
+    /// Card buffers (`VICTORY_CARD_PIECES`): placed in a block of the card's
+    /// own memory, unmapped, writable by shaders; a piece that came back is
+    /// said to be used before (its taker sends it up whole).
+    #[test]
+    fn card_buffers_are_placed_in_card_blocks_and_said_used_again() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 device; card buffers in blocks not tested");
+            return;
+        };
+        if no_growth() {
+            eprintln!("commit is short; card buffers in blocks not tested");
+            return;
+        }
+        static CARDS: Small = Small::new(CARD);
+        /// Back at once, as if every submission had run.
+        fn at_once(small: &'static Small, piece: Piece) {
+            drop(Back { small, piece });
+        }
+        let (a, data, piece, again) = place_again(&host.device, &CARDS, 1000, at_once).expect("a card buffer in a block");
+        assert!(data.is_null() && !again);
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: a live buffer; out structures of ours.
+        unsafe {
+            assert_eq!(a.GetDesc().Width, 1000);
+            assert_eq!(a.GetDesc().Flags, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            a.GetHeapProperties(Some(&raw mut heap), None).unwrap();
+        }
+        assert_eq!(heap.Type, D3D12_HEAP_TYPE_DEFAULT);
+        drop(a);
+        let (_b, _, again_piece, again) = place_again(&host.device, &CARDS, 1000, at_once).expect("placed again");
+        assert_eq!(again_piece, piece);
+        assert!(again, "a card piece used before is said to be");
     }
 }
